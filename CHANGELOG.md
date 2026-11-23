@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- SDK (EVM): manual execution on a 2.0 OffRamp (`generateUnsignedExecute`, `execute`, `ccip-cli manual-exec -L` / `--estimate-gas-limit` without `-G`) sizes the transaction for a callback gas override. The gas limit floor was 1.2x the message's `executionGasLimit`, which counts `ccipReceiveGasLimit`, so a larger override left the callback short and the first execution failed `NotEnoughGasForCall` (state 3, retryable). The floor now replaces the `ccipReceiveGasLimit` share with the override when the override is larger. 1.5/1.6 OffRamps are unchanged
+
 ## [1.18.1] - 2026-12-01
 
 - Canton SDK: a send no longer picks locked holdings, or holdings owned by another party, as token or fee inputs when it selects them itself. The active party can see holdings it does not own (for example as the instrument admin), and a locked or foreign holding was counted as spendable, so a transfer could include it and the EDS pool-send call failed with a 500. Pass `tokenTransferHoldingCids` / `feeTokenHoldingCids` to choose holdings explicitly.
