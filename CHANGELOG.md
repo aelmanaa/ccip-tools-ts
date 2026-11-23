@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- CLI: `send --fee-token <symbol>` no longer takes whichever fee token the RPC lists first. A symbol carried by several of the router's fee tokens (Solana Devnet lists two `LINK` billing mints, one with a stale price) now fails with `ARGUMENT_INVALID` naming every candidate address, and the fee token is chosen by passing its address. Symbols compare case-insensitively, and the router's native wrapper also answers to its symbol with or without the `W` prefix (`--fee-token WSOL` and `SOL` on Solana, `WETH` and `ETH` on EVM); before, `WSOL` failed with `TOKEN_NOT_FOUND`
+
 ## [1.18.1] - 2026-12-01
 
 - Canton SDK: a send no longer picks locked holdings, or holdings owned by another party, as token or fee inputs when it selects them itself. The active party can see holdings it does not own (for example as the instrument admin), and a locked or foreign holding was counted as spendable, so a transfer could include it and the EDS pool-send call failed with a 500. Pass `tokenTransferHoldingCids` / `feeTokenHoldingCids` to choose holdings explicitly.
