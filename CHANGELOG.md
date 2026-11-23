@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- CLI: `send` warns before sending a CCIP 2.0 message that carries fewer CCVs than the destination requires (`requiredCCVs` + `optionalThreshold`), which the executor never executes, and `send --only-ccvs` prints the CCVs the message will carry (`messageCCVs`) and that verdict next to the destination's set. The check is by count, as the executor's; it runs for EVM sources (the OnRamp 2.0 resolution of user or default, lane-mandated and pool CCVs) to destinations with a required-CCV view, warns without blocking, and is skipped (debug log) on pre-2.0 lanes or when it can't run. SDK: add `getCCVCoverage`, which returns the destination's requirement, the predicted message CCVs and `enoughCCVs`
+
 ## [1.18.1] - 2026-12-01
 
 - Canton SDK: a send no longer picks locked holdings, or holdings owned by another party, as token or fee inputs when it selects them itself. The active party can see holdings it does not own (for example as the instrument admin), and a locked or foreign holding was counted as spendable, so a transfer could include it and the EDS pool-send call failed with a 500. Pass `tokenTransferHoldingCids` / `feeTokenHoldingCids` to choose holdings explicitly.
