@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- SDK: the token rate-limit precheck (`getFee`, `sendMessage`, `ccip-cli send` on the source; the destination preflight of `estimateReceiveExecution` and `ccip-cli send` on the destination) checks the fast-finality bucket of single-token 2.0 pools for a message that requests a non-default finality, as the pool debits it: outbound in `checkSendMessage` (with the pool's allowed finality and the fast-finality fee, as for multi-token pools), inbound in `checkExecute` from the message's `finality`. It checked the finalized bucket, so a fast transfer over the fast bucket was quoted and sent (and failed on chain), and one whose finalized bucket was empty was refused although the fast bucket had room. A disabled fast bucket still falls back to the finalized one; pre-2.0 pools and finalized messages are checked as before
+
 ## [1.18.1] - 2026-12-01
 
 - Canton SDK: a send no longer picks locked holdings, or holdings owned by another party, as token or fee inputs when it selects them itself. The active party can see holdings it does not own (for example as the instrument admin), and a locked or foreign holding was counted as spendable, so a transfer could include it and the EDS pool-send call failed with a 500. Pass `tokenTransferHoldingCids` / `feeTokenHoldingCids` to choose holdings explicitly.
