@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 
 import { getAddress } from 'ethers'
 
+import { CCIPLaneNotFoundError } from '../../../../errors/index.ts'
 import { CPS, FPS, OTHER, PCM, POOL, defaultStack, stackChain } from '../stack.test.helpers.ts'
 import { GetMultiTokenPoolStack } from './get-multi-token-pool-stack.ts'
 
@@ -59,5 +60,19 @@ describe('GetMultiTokenPoolStack (cct/evm multi-token-pool)', () => {
       r.findings.map((f) => f.check),
       ['TAR_MISMATCH'],
     )
+  })
+
+  it('reads the stack when the Router lists no OnRamp to resolve its registry: a warning, not a failure', async () => {
+    const { chain } = stackChain()
+    Object.assign(chain, {
+      getTokenAdminRegistryFor: () =>
+        Promise.reject(new CCIPLaneNotFoundError(1n, 2n, { context: { router: 'R' } })),
+    })
+    const r = await new GetMultiTokenPoolStack().query(chain, { poolAddress: POOL })
+    assert.deepEqual(
+      r.findings.map((f) => [f.check, f.severity]),
+      [['TAR_MISMATCH', 'warning']],
+    )
+    assert.match(r.findings[0]!.reason, /lists no OnRamp/)
   })
 })

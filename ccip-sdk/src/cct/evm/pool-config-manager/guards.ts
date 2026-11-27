@@ -420,7 +420,7 @@ export function evaluateMultiTokenPoolGuards({
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
           'error',
-          `destGasOverhead ${fee.destGasOverhead} is below ${minGas}${remoteHook ? ' (a hook resolves on the remote lane)' : ''}: the destination release can run out of gas`,
+          `destGasOverhead ${fee.destGasOverhead} is below ${minGas}${remoteHook ? ' (a hook resolves on the remote lane)' : ''}: the destination release can run out of gas; raise this lane's destGasOverhead (applyMultiTokenPoolInlineDestOverheadConfigUpdates)`,
           'destOverhead',
         )
       // the resolved token fee, both tiers
@@ -541,7 +541,7 @@ export function evaluateMultiTokenPoolGuards({
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
           'error',
-          `the remote lane back's destGasOverhead ${remote.remoteDestGasOverhead} is below ${minInbound}, and hook ${lane.verification.hook} runs in this chain's release: an inbound release can run out of gas (the message then needs manual execution); raise it on the remote side`,
+          `the remote lane back's destGasOverhead ${remote.remoteDestGasOverhead} is below ${minInbound}, and hook ${lane.verification.hook} runs in this chain's release: an inbound release can run out of gas (the message then needs manual execution). Only the remote side can fix it: raise its destGasOverhead toward this chain first, then retry this write`,
           'destOverhead',
         )
     }
