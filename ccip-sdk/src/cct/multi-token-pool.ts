@@ -262,7 +262,12 @@ export type MultiTokenPoolLane = {
  * - `LEGACY_RECEIVE_FROM_MULTI_TOKEN_POOL`: the lane accepts legacy pool data, which names no source
  *   token, from a remote multi-token pool.
  * - `DEST_BYTES_OVERHEAD_TOO_LOW` / `DEST_GAS_OVERHEAD_TOO_LOW`: the destination overheads cannot carry
- *   the pool data, or the release.
+ *   the pool data, or the release. The release runs on the receiving side, with that side's hook: a
+ *   lane's `destGasOverhead` must carry the remote lane's hook, and the remote lane's record must
+ *   carry this lane's hook (A26). Both sides judge both, so a record is fixed in order: the side
+ *   whose record is too low raises it first (its own rule checks it against the other side's hook),
+ *   then any write on the other side passes. Raising only the side that reports the finding on the
+ *   remote record does not clear it.
  * - `NO_FEE_RECORD`: no fee record resolves; a send reverts.
  * - `TRANSFER_FEE_ABOVE_CAP`: the resolved basis-point fee is above the caller's cap.
  * - `INBOUND_BELOW_REMOTE_OUTBOUND`: the inbound rate limit is below the remote outbound one.
