@@ -80,9 +80,10 @@ export type MultiTokenPoolGuardOptions = {
   /** Highest resolved transfer fee in bps on any affected lane, both tiers. Defaults to 1,000. */
   maxTransferFeeBps?: number
   /**
-   * Lowest resolved `destGasOverhead`, on this lane and on its remote lane back. Defaults to 200,000,
-   * plus 100,000 when a hook resolves on the side that releases (the remote lane for this record, the
-   * local lane for the remote record).
+   * Lowest resolved `destGasOverhead`, on this lane and on its remote lane back: an SDK safety
+   * minimum, not the gas a release needs (A27: a hooked receive measured about 154,000). Defaults to
+   * 200,000, plus 100,000 when a hook resolves on the side that releases (the remote lane for this
+   * record, the local lane for the remote record).
    */
   minDestGasOverhead?: number
   /** Lanes the caller agrees this write closes (connection gone after the write). */
@@ -420,7 +421,7 @@ export function evaluateMultiTokenPoolGuards({
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
           'error',
-          `destGasOverhead ${fee.destGasOverhead} is below ${minGas}${remoteHook ? ' (a hook resolves on the remote lane)' : ''}: the destination release can run out of gas; raise this lane's destGasOverhead (applyMultiTokenPoolInlineDestOverheadConfigUpdates)`,
+          `destGasOverhead ${fee.destGasOverhead} is below the SDK minimum ${minGas}${options.minDestGasOverhead === undefined ? ` (200,000, +100,000 when a hook resolves${remoteHook ? '; one resolves on the remote lane' : ''})` : ''} for a safety margin on the destination release; raise this lane's destGasOverhead (applyMultiTokenPoolInlineDestOverheadConfigUpdates), or pass minDestGasOverhead`,
           'destOverhead',
         )
       // the resolved token fee, both tiers
@@ -541,7 +542,7 @@ export function evaluateMultiTokenPoolGuards({
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
           'error',
-          `the remote lane back's destGasOverhead ${remote.remoteDestGasOverhead} is below ${minInbound}, and hook ${lane.verification.hook} runs in this chain's release: an inbound release can run out of gas (the message then needs manual execution). Only the remote side can fix it: raise its destGasOverhead toward this chain first, then retry this write`,
+          `the remote lane back's destGasOverhead ${remote.remoteDestGasOverhead} is below the SDK minimum ${minInbound}${options.minDestGasOverhead === undefined ? ' (200,000, +100,000 when a hook resolves)' : ''} for a safety margin, and hook ${lane.verification.hook} runs in this chain's release (a release that runs short needs manual execution). Only the remote side can raise it: raise its destGasOverhead toward this chain first, then retry this write`,
           'destOverhead',
         )
     }
