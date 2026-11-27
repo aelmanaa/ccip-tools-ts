@@ -202,7 +202,7 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.deepEqual(back.errors, ['DEST_GAS_OVERHEAD_TOO_LOW'])
     assert.match(
       back.findings[0]!.reason,
-      /remote lane back's destGasOverhead 200000 is below 300000/,
+      /remote lane back's destGasOverhead 200000 is below the SDK minimum 300000 .* for a safety margin/,
     )
     assert.deepEqual(judge(inlineLane(T1, { gas: 200_000 }), { facts: lowBack }).errors, [])
     assert.deepEqual(
