@@ -4,7 +4,11 @@
 
 import type { JsonRpcProvider } from 'ethers'
 
+import type { ChainGetter } from '../../../../chain.ts'
+import type { EVMChain } from '../../../../evm/index.ts'
 import { CCTTxNotConfirmedError } from '../../../errors.ts'
+import type { MultiTokenPoolLaneKey } from '../../../multi-token-pool.ts'
+import { CheckMultiTokenPoolLane } from './check-multi-token-pool-lane.ts'
 
 /**
  * Awaits a signed write and returns its receipt's status (`1` for success; the test asserts it). A
@@ -26,4 +30,26 @@ export async function mined(
   }
   const receipt = await provider.waitForTransaction(hash, 1, 180_000)
   return receipt?.status
+}
+
+/**
+ * Skips a test whose fixture lane is not healthy on the live chain (or the fork of it): the lane
+ * check runs first, and any error finding is live drift, reported by name, not a failure of the
+ * code under test. Returns `true` when it skipped.
+ */
+export async function skipUnlessLaneHealthy(
+  t: { skip(message?: string): void },
+  chain: EVMChain,
+  lane: MultiTokenPoolLaneKey & { poolAddress: string },
+  getChain: ChainGetter,
+): Promise<boolean> {
+  const { findings } = await new CheckMultiTokenPoolLane().query(chain, { ...lane, getChain })
+  const errors = findings.filter((f) => f.severity === 'error')
+  if (!errors.length) return false
+  t.skip(
+    `live drift: the fixture lane ${lane.tokenAddress} → ${lane.remoteChainSelector} on ${lane.poolAddress} is not healthy (${errors
+      .map((f) => `${f.check}: ${f.reason}`)
+      .join('; ')}); fix the live lane, or point the test at a healthy one`,
+  )
+  return true
 }
