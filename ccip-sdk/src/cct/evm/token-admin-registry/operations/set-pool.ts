@@ -7,33 +7,54 @@
  * for the token goes live through it: each runs the lane check (`checkMultiTokenPoolLane`, no
  * attestations). `checkLanes: 'fund-loss'` (the default) refuses only the findings that lose funds
  * (`POOL_DATA_FORMAT_MISMATCH`, `REMOTE_TOKEN_ENCODING`, `REMOTE_TOKEN_SHARED`, `NO_REMOTE_POOL`) and
- * returns the rest in `warnings`; `'all'` refuses every error finding. A lane paused outbound is not
- * made live outbound, so its outbound rules wait for the unpause check. A long-data lane not paused
- * outbound must have its remote read (`getChain`), since its format decides whether a send mints;
- * a legacy lane builds without it. `requireOutboundPause` also requires the token served by the pool
+ * returns the rest in `warnings`; `'all'` refuses every error finding. A direction held by a pause
+ * or a stop does not go live, so `LANE_PAUSED` / `LANE_STOPPED` never refuse (the unpause or lift
+ * check judges it); on a lane paused outbound, `POOL_DATA_FORMAT_MISMATCH` and
+ * `REMOTE_TOKEN_ENCODING` wait for the unpause check too. `NO_REMOTE_POOL` waits only on a
+ * token-level pause or a stop (the guard's onboarding exception). A long-data lane not paused
+ * outbound must have its remote read (`getChain`), since its format decides whether a send mints; a
+ * legacy lane builds without it. A token the PCM does not register is `TOKEN_NOT_REGISTERED`: a
+ * warning, refused under `'all'`. `requireOutboundPause` also requires the token served by the pool
  * and paused outbound.
+ *
+ * The multi-token pool path seals a snapshot of what it judged (the registry's pool, the PCM, the
+ * lanes and every finding): `checkMultiTokenPoolSnapshot` re-checks a proposal before it executes,
+ * and `execute` rebuilds before it sends and refuses if anything moved. Its signed result carries
+ * `affectedLanes`, `warnings` and `snapshot`.
  *
  * @packageDocumentation
  */
 
-import { ZeroAddress, getAddress } from 'ethers'
+import { type Result, ZeroAddress, getAddress, keccak256 } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
-import { CCTParamsInvalidError } from '../../../errors.ts'
-import type { MultiTokenPoolLaneFinding, MultiTokenPoolLaneKey } from '../../../multi-token-pool.ts'
-import { latestBlock } from '../../mined-block.ts'
+import { canonicalHash, sealMultiTokenPoolSnapshot } from '../../../canonical.ts'
+import { CCTParamsInvalidError, CCTStateChangedError } from '../../../errors.ts'
+import type {
+  MultiTokenPoolLaneFinding,
+  MultiTokenPoolLaneKey,
+  MultiTokenPoolSnapshot,
+  MultiTokenPoolSnapshotCheck,
+} from '../../../multi-token-pool.ts'
+import type { TransactionResult } from '../../../operation.ts'
+import { latestBlock, noteMinedBlock } from '../../mined-block.ts'
 import { reportsMultiTokenPool, resolveMultiTokenPool } from '../../multi-token-pool/contracts.ts'
-import { EVMOperation, callTx } from '../../operation.ts'
+import { recheckSealedFacts } from '../../multi-token-pool/write-operation.ts'
+import { type EVMExecuteParams, EVMOperation, callTx } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
+import { snapshotChanges } from '../../pool-config-manager/guard-run.ts'
 import { CheckMultiTokenPoolLane } from '../../pool-config-manager/operations/check-multi-token-pool-lane.ts'
 import {
+  laneKey,
   multiTokenPoolSupportedChains,
   tokenRecordsOf,
 } from '../../pool-config-manager/projection.ts'
 import { readMultiTokenPoolRecordState } from '../../pool-config-manager/record-state.ts'
+import { readRegistryPool } from '../../pool-config-manager/serving-pools.ts'
 import { readContractTypeOrNull } from '../../query.ts'
+import { submit } from '../../submit.ts'
 import { validateAddress, validateBoolean, validateOneOf } from '../../validate.ts'
 import { getTokenAdminRegistryInterface } from '../contracts.ts'
 
@@ -61,12 +82,20 @@ export type SetPoolParams = {
 }
 
 /** Unsigned `setPool`; for a multi-token pool, the lanes it makes live and the non-refused findings. */
-export type SetPoolUnsignedTx = UnsignedEVMTx & {
+export type SetPoolUnsignedTx = UnsignedEVMTx & SetPoolImpact
+
+/** What a switch to a multi-token pool does; absent for any other pool. */
+export type SetPoolImpact = {
   /** Multi-token pools only: the lanes the switch makes live. */
   affectedLanes?: MultiTokenPoolLaneKey[]
   /** Multi-token pools only: the lane-check findings `checkLanes` does not refuse. */
   warnings?: MultiTokenPoolLaneFinding[]
+  /** Multi-token pools only: what the switch was judged on, for `checkMultiTokenPoolSnapshot`. */
+  snapshot?: MultiTokenPoolSnapshot
 }
+
+/** Signed `setPool`: the hash, and for a multi-token pool its block and impact. */
+export type SetPoolResult = TransactionResult & SetPoolImpact & { blockNumber?: number }
 
 /** The findings that lose funds: a burn on this side with no mint on the other. */
 const FUND_LOSS: ReadonlySet<MultiTokenPoolLaneFinding['check']> = new Set([
@@ -75,11 +104,45 @@ const FUND_LOSS: ReadonlySet<MultiTokenPoolLaneFinding['check']> = new Set([
   'REMOTE_TOKEN_SHARED',
   'NO_REMOTE_POOL',
 ])
+/** A held direction does not go live: its unpause or lift check judges it. */
+const HELD: ReadonlySet<MultiTokenPoolLaneFinding['check']> = new Set([
+  'LANE_PAUSED',
+  'LANE_STOPPED',
+])
 /** The fund-loss rules of the send side, deferred while the lane is paused outbound. */
 const OUTBOUND_RULES: ReadonlySet<MultiTokenPoolLaneFinding['check']> = new Set([
   'POOL_DATA_FORMAT_MISMATCH',
   'REMOTE_TOKEN_ENCODING',
 ])
+
+/**
+ * Which lane-check findings of one lane refuse a switch to a multi-token pool, per `checkLanes`:
+ * - a held direction (`LANE_PAUSED`, `LANE_STOPPED`) never refuses: it does not go live;
+ * - on a lane paused outbound, the send-side format rules wait for the unpause check;
+ * - `'fund-loss'` refuses the fund-loss rules, and `REMOTE_UNREADABLE` on a long-data lane that
+ *   sends (its format decides whether a send mints); `'all'` refuses every other error.
+ * @internal
+ */
+export function judgeSetPoolLaneFindings(
+  findings: readonly MultiTokenPoolLaneFinding[],
+  lane: { outboundPaused: boolean; poolDataFormat: 'long' | 'legacy' },
+  checkLanes: 'fund-loss' | 'all',
+): { refused: MultiTokenPoolLaneFinding[]; warnings: MultiTokenPoolLaneFinding[] } {
+  const refused: MultiTokenPoolLaneFinding[] = []
+  const warnings: MultiTokenPoolLaneFinding[] = []
+  for (const f of findings) {
+    const deferred = lane.outboundPaused && OUTBOUND_RULES.has(f.check)
+    const unread =
+      f.check === 'REMOTE_UNREADABLE' && lane.poolDataFormat === 'long' && !lane.outboundPaused
+    const refuses =
+      f.severity === 'error' &&
+      !deferred &&
+      !HELD.has(f.check) &&
+      (checkLanes === 'all' || FUND_LOSS.has(f.check) || unread)
+    ;(refuses ? refused : warnings).push(f)
+  }
+  return { refused, warnings }
+}
 
 /** Registers a pool for a token in the TokenAdminRegistry resolved from `address`. */
 export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolUnsignedTx> {
@@ -119,7 +182,142 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
         )
       return unsigned
     }
-    return { ...unsigned, ...(await this.#checkMultiTokenPool(chain, p, pool)) }
+    const { judged, facts, blockTag } = await this.#checkMultiTokenPool(chain, p, pool, to)
+    const snapshot = sealMultiTokenPoolSnapshot({
+      observedAt: BigInt(blockTag),
+      operation: this.name,
+      calldataHash: keccak256(unsigned.transactions[0]!.data as string),
+      guardInputsHash: canonicalHash({}),
+      expected: {
+        ...facts,
+        'confirm.checkLanes': p.checkLanes ?? 'fund-loss',
+        'confirm.requireOutboundPause': !!p.requireOutboundPause,
+      },
+    })
+    return { ...unsigned, ...judged, snapshot }
+  }
+
+  /**
+   * {@link generate}, then sign and submit. For a multi-token pool, the switch is rebuilt right before
+   * the send and refused if anything it was judged on moved; the result carries its impact.
+   * @throws {@link CCTStateChangedError} if what the switch was judged on moved before the send
+   */
+  override async execute(
+    chain: EVMChain,
+    params: EVMExecuteParams<SetPoolParams>,
+  ): Promise<SetPoolResult> {
+    const sender = await this.resolveWalletSender(params.wallet, params.sender)
+    const first = await this.generate(chain, { ...params, sender })
+    let unsigned = first
+    if (first.snapshot) {
+      unsigned = await this.generate(chain, { ...params, sender })
+      const changed = snapshotChanges(first.snapshot, unsigned.snapshot!)
+      if (first.snapshot.calldataHash !== unsigned.snapshot!.calldataHash)
+        changed.unshift({
+          path: 'calldataHash',
+          expected: first.snapshot.calldataHash,
+          actual: unsigned.snapshot!.calldataHash,
+        })
+      if (changed.length)
+        throw new CCTStateChangedError(
+          this.name,
+          `${changed.map((c) => c.path).join(', ')} moved between the build and the send`,
+          { context: { changed } },
+        )
+    }
+    const { response, receipt } = await submit(chain, params.wallet, unsigned, this.name)
+    if (!unsigned.snapshot) return { hash: response.hash }
+    noteMinedBlock(chain, receipt.blockNumber)
+    const { family: _, transactions: __, ...impact } = unsigned
+    return { hash: response.hash, blockNumber: receipt.blockNumber, ...impact }
+  }
+
+  /**
+   * Re-checks a proposal of a switch to a multi-token pool on current state: the switch is rebuilt
+   * from the calldata (the sealed `checkLanes` / `requireOutboundPause` with it), and what it is
+   * judged on now is compared with what was sealed. A refusal now is returned as findings.
+   * @throws {@link CCTParamsInvalidError} if the calldata is not a `setPool` call
+   * @internal
+   */
+  async recheck(
+    chain: EVMChain,
+    {
+      data,
+      to,
+      sender,
+      snapshot,
+      getChain,
+    }: {
+      data: string
+      to: string
+      sender: string
+      snapshot: MultiTokenPoolSnapshot
+      getChain?: ChainGetter
+    },
+  ): Promise<MultiTokenPoolSnapshotCheck> {
+    let args: Result
+    try {
+      args = getTokenAdminRegistryInterface().decodeFunctionData('setPool', data)
+    } catch (cause) {
+      throw new CCTParamsInvalidError(
+        this.name,
+        'transaction',
+        'is not a setPool call, which the snapshot was built for',
+        {
+          cause: cause instanceof Error ? cause : undefined,
+        },
+      )
+    }
+    const checkLanes = snapshot.expected['confirm.checkLanes']
+    const params: SetPoolParams = {
+      tokenAddress: getAddress(String(args[0])),
+      poolAddress: getAddress(String(args[1])),
+      address: getAddress(to),
+      sender,
+      ...((checkLanes === 'all' || checkLanes === 'fund-loss') && { checkLanes }),
+      ...(snapshot.expected['confirm.requireOutboundPause'] === true && {
+        requireOutboundPause: true,
+      }),
+      ...(getChain && { getChain }),
+    }
+    let rebuilt: SetPoolUnsignedTx
+    try {
+      rebuilt = await this.generate(chain, params)
+    } catch (err) {
+      // a refusal now is the re-check's answer, not an error of the check: its findings, or the
+      // refused param (e.g. requireOutboundPause once the token is unpaused)
+      if (!(err instanceof CCTParamsInvalidError)) throw err
+      const findings = err.context.findings
+      return {
+        ok: false,
+        changed: Array.isArray(findings)
+          ? []
+          : [
+              {
+                path: `refused.${String(err.context.param)}`,
+                expected: undefined,
+                actual: err.context.reason,
+              },
+            ],
+        findings: Array.isArray(findings) ? (findings as MultiTokenPoolLaneFinding[]) : [],
+      }
+    }
+    if (!rebuilt.snapshot)
+      return {
+        ok: false,
+        changed: [{ path: 'pool.type', expected: 'multi-token pool', actual: 'another pool' }],
+        findings: [],
+      }
+    const facts = Object.fromEntries(
+      Object.entries(rebuilt.snapshot.expected).filter(([path]) => !path.startsWith('confirm.')),
+    )
+    return recheckSealedFacts({
+      snapshot,
+      facts,
+      rebuild: () =>
+        Promise.resolve({ snapshot: rebuilt.snapshot!, warnings: rebuilt.warnings ?? [] }),
+      tolerated: () => false,
+    })
   }
 
   /**
@@ -131,14 +329,23 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
     chain: EVMChain,
     p: SetPoolParams,
     pool: string,
-  ): Promise<Required<Pick<SetPoolUnsignedTx, 'affectedLanes' | 'warnings'>>> {
+    registry: string,
+  ): Promise<{
+    judged: Required<Pick<SetPoolUnsignedTx, 'affectedLanes' | 'warnings'>>
+    facts: Record<string, unknown>
+    blockTag: number
+  }> {
     await resolveMultiTokenPool(chain, pool)
     const pcm = await resolvePoolConfigManagerTarget(chain, { poolAddress: pool })
     const token = getAddress(p.tokenAddress)
-    const { state } = await readMultiTokenPoolRecordState(chain, pcm.address, pcm.version, {
-      blockTag: await latestBlock(chain),
-      tokenAddresses: [token],
-    })
+    const blockTag = await latestBlock(chain)
+    const [{ state }, registryPool] = await Promise.all([
+      readMultiTokenPoolRecordState(chain, pcm.address, pcm.version, {
+        blockTag,
+        tokenAddresses: [token],
+      }),
+      readRegistryPool(chain, registry, token),
+    ])
     const records = tokenRecordsOf(state, token)
     if (p.requireOutboundPause) {
       if (!records?.profile?.isRegistered)
@@ -160,6 +367,15 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
     }))
     const refused: MultiTokenPoolLaneFinding[] = []
     const warnings: MultiTokenPoolLaneFinding[] = []
+    // the PCM must register the token, or every transfer through the pool reverts (m8)
+    if (!records?.profile?.isRegistered)
+      (p.checkLanes === 'all' ? refused : warnings).push({
+        check: 'TOKEN_NOT_REGISTERED',
+        severity: p.checkLanes === 'all' ? 'error' : 'warning',
+        tokenAddress: token,
+        remoteChainSelector: 0n,
+        reason: `the PoolConfigManager ${pcm.address} does not register ${token}: every transfer through ${pool} reverts until it does`,
+      })
     for (const lane of lanes) {
       const { lane: read, findings } = await this.#laneCheck.checkWith(
         chain,
@@ -167,18 +383,16 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
         pool,
         pcm,
       )
-      const outboundPaused = read.outboundStatus.status === 'paused'
-      for (const f of findings) {
-        const deferred = outboundPaused && OUTBOUND_RULES.has(f.check)
-        // a long-data lane that sends needs its remote read: its format decides whether it mints
-        const unread =
-          f.check === 'REMOTE_UNREADABLE' && read.poolDataFormat === 'long' && !outboundPaused
-        const refuses =
-          f.severity === 'error' &&
-          !deferred &&
-          (p.checkLanes === 'all' || FUND_LOSS.has(f.check) || unread)
-        ;(refuses ? refused : warnings).push(f)
-      }
+      const judged = judgeSetPoolLaneFindings(
+        findings,
+        {
+          outboundPaused: read.outboundStatus.status === 'paused',
+          poolDataFormat: read.poolDataFormat,
+        },
+        p.checkLanes ?? 'fund-loss',
+      )
+      refused.push(...judged.refused)
+      warnings.push(...judged.warnings)
     }
     if (refused.length)
       throw new CCTParamsInvalidError(
@@ -189,6 +403,17 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
           .join('; ')}`,
         { context: { findings: refused } },
       )
-    return { affectedLanes: lanes, warnings }
+    // what the switch was judged on: a re-check compares it (the findings carry the remote facts)
+    const facts = {
+      'registry.pool': registryPool ?? ZeroAddress,
+      'pool.poolConfigManager': pcm.address,
+      'token.registered': !!records?.profile?.isRegistered,
+      'token.outboundPaused': !!records?.isOutboundPaused,
+      lanes: lanes.map((l) => laneKey(l.tokenAddress, l.remoteChainSelector)),
+      findings: warnings
+        .map((f) => `${f.check}:${f.severity}:${laneKey(f.tokenAddress, f.remoteChainSelector)}`)
+        .sort(),
+    }
+    return { judged: { affectedLanes: lanes, warnings }, facts, blockTag }
   }
 }
