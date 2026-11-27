@@ -7,7 +7,8 @@ import { CCIPExecTxRevertedError, CCIPWalletInvalidError } from '../../../../err
 import type { EVMChain } from '../../../../evm/index.ts'
 import { ChainFamily, networkInfo } from '../../../../networks.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
-import { type SetPoolParams, SetPool } from './set-pool.ts'
+import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
+import { type SetPoolParams, SetPool, judgeSetPoolLaneFindings } from './set-pool.ts'
 
 const TOKEN = '0x' + '11'.repeat(20)
 const POOL = '0x' + '22'.repeat(20)
@@ -178,5 +179,84 @@ describe('SetPool (cct/evm)', () => {
         CCIPWalletInvalidError,
       )
     })
+  })
+})
+
+describe('judgeSetPoolLaneFindings (a switch to a multi-token pool, E8 review M2, M21–M24)', () => {
+  const f = (
+    check: MultiTokenPoolLaneFinding['check'],
+    severity: MultiTokenPoolLaneFinding['severity'] = 'error',
+  ): MultiTokenPoolLaneFinding => ({
+    check,
+    severity,
+    tokenAddress: TOKEN,
+    remoteChainSelector: 1n,
+    reason: check,
+  })
+  const open = { outboundPaused: false, poolDataFormat: 'long' } as const
+  const paused = { outboundPaused: true, poolDataFormat: 'long' } as const
+  const refused = (
+    findings: MultiTokenPoolLaneFinding[],
+    lane: { outboundPaused: boolean; poolDataFormat: 'long' | 'legacy' },
+    checkLanes: 'fund-loss' | 'all',
+  ) => judgeSetPoolLaneFindings(findings, lane, checkLanes).refused.map((x) => x.check)
+
+  it("refuses every fund-loss rule under 'fund-loss', and only those (M24)", () => {
+    const fundLoss = [
+      'POOL_DATA_FORMAT_MISMATCH',
+      'REMOTE_TOKEN_ENCODING',
+      'REMOTE_TOKEN_SHARED',
+      'NO_REMOTE_POOL',
+    ] as const
+    for (const check of fundLoss) assert.deepEqual(refused([f(check)], open, 'fund-loss'), [check])
+    const other = judgeSetPoolLaneFindings([f('DEST_GAS_OVERHEAD_TOO_LOW')], open, 'fund-loss')
+    assert.deepEqual(
+      [other.refused, other.warnings.map((x) => x.check)],
+      [[], ['DEST_GAS_OVERHEAD_TOO_LOW']],
+    )
+  })
+
+  it("refuses every error under 'all', never a warning (M22)", () => {
+    assert.deepEqual(refused([f('DEST_GAS_OVERHEAD_TOO_LOW')], open, 'all'), [
+      'DEST_GAS_OVERHEAD_TOO_LOW',
+    ])
+    assert.deepEqual(refused([f('INBOUND_BELOW_REMOTE_OUTBOUND', 'warning')], open, 'all'), [])
+  })
+
+  it('defers the send-side format rules on a lane paused outbound, not the others (M21)', () => {
+    for (const checkLanes of ['fund-loss', 'all'] as const) {
+      assert.deepEqual(
+        refused([f('POOL_DATA_FORMAT_MISMATCH'), f('REMOTE_TOKEN_ENCODING')], paused, checkLanes),
+        [],
+      )
+      assert.deepEqual(refused([f('POOL_DATA_FORMAT_MISMATCH')], open, checkLanes), [
+        'POOL_DATA_FORMAT_MISMATCH',
+      ])
+      assert.deepEqual(refused([f('REMOTE_TOKEN_SHARED')], paused, checkLanes), [
+        'REMOTE_TOKEN_SHARED',
+      ])
+    }
+  })
+
+  it("never refuses a held direction, even under 'all' with the pause requireOutboundPause demands (M2)", () => {
+    const held = [f('LANE_PAUSED'), f('LANE_STOPPED')]
+    assert.deepEqual(refused(held, paused, 'all'), [])
+    assert.deepEqual(
+      judgeSetPoolLaneFindings(held, paused, 'all').warnings.map((x) => x.check),
+      ['LANE_PAUSED', 'LANE_STOPPED'],
+    )
+  })
+
+  it('refuses REMOTE_UNREADABLE only on a long-data lane that sends (M20)', () => {
+    assert.deepEqual(refused([f('REMOTE_UNREADABLE')], open, 'fund-loss'), ['REMOTE_UNREADABLE'])
+    assert.deepEqual(refused([f('REMOTE_UNREADABLE')], paused, 'fund-loss'), [])
+    assert.deepEqual(
+      refused(
+        [f('REMOTE_UNREADABLE')],
+        { outboundPaused: false, poolDataFormat: 'legacy' },
+        'fund-loss',
+      ),
+      [],
+    )
   })
 })

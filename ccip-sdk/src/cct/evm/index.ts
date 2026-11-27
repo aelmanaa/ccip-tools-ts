@@ -272,6 +272,7 @@ import {
   type GetTokenAdminRegistryResult,
   type RegisterAdminParams,
   type SetPoolParams,
+  type SetPoolResult,
   type SetPoolUnsignedTx,
   type TransferAdminParams,
   AcceptAdmin,
@@ -775,7 +776,11 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * 'fund-loss'` (default) refuses only findings that lose funds and returns the rest in
    * `warnings`; `'all'` refuses every error finding. A long-data lane not paused outbound needs
    * `getChain` (its remote format decides whether a send mints); a legacy one builds without it.
-   * `requireOutboundPause` also requires the token served by the pool and paused outbound.
+   * `requireOutboundPause` also requires the token served by the pool and paused outbound. A
+   * direction held by a pause or a stop does not go live, so `LANE_PAUSED` / `LANE_STOPPED` never
+   * refuse; a token the PCM does not register is `TOKEN_NOT_REGISTERED` (refused under `'all'`).
+   * The result carries a `snapshot`: a Safe re-checks the proposal with
+   * {@link checkMultiTokenPoolSnapshot} before executing it.
    * @throws {@link CCTParamsInvalidError} if any param is invalid; for a multi-token pool, if a
    * lane the switch makes live has a refused finding, or `requireOutboundPause` is set and the
    * token is not served or not paused
@@ -797,9 +802,17 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Registers a pool, signing + submitting with `opts.wallet` (the token admin). A zero/empty
    * `poolAddress` delists the token from the registry.
+   * @remarks For a multi-token pool, every lane its PCM has for the token goes live through it: each
+   * runs the lane check, `checkLanes` decides which findings refuse (see
+   * {@link generateUnsignedSetPool}), the switch is rebuilt right before the send and refused if
+   * what it was judged on moved, and the result carries `affectedLanes`, `warnings` and `snapshot`.
+   * Any other pool behaves as before and resolves to `{ hash }`.
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTParamsInvalidError} if any param is invalid
+   * @throws {@link CCTParamsInvalidError} if any param is invalid, or a lane of a multi-token pool has
+   *   a refused finding (`context.findings`)
+   * @throws {@link CCTStateChangedError} if, for a multi-token pool, what the switch was judged on
+   *   moved between the build and the send
    * @throws {@link CCTTxFailedError} if the tx reverts or fails
    * @example
    * ```typescript
@@ -812,7 +825,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * })
    * ```
    */
-  setPool(opts: EVMExecuteParams<SetPoolParams>): Promise<TransactionResult> {
+  setPool(opts: EVMExecuteParams<SetPoolParams>): Promise<SetPoolResult> {
     return this.#setPool.execute(this.chain, opts)
   }
 

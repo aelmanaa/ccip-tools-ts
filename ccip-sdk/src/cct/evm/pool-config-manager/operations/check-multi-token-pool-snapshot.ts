@@ -28,6 +28,7 @@ import { SetPoolConfigManager } from '../../multi-token-pool/operations/set-pool
 import type { MultiTokenPoolOwnedWriteOperation } from '../../multi-token-pool/owned-write-operation.ts'
 import { UpdatePolicyStoreAuthorizedCallers } from '../../policy-store/operations/update-policy-store-authorized-callers.ts'
 import { EVMQuery } from '../../query.ts'
+import { SetPool } from '../../token-admin-registry/operations/set-pool.ts'
 import { validateNonZeroAddress } from '../../validate.ts'
 import { decodeMultiTokenPoolWrite } from '../calldata.ts'
 import { resolvePoolConfigManagerTarget } from '../contracts.ts'
@@ -139,6 +140,15 @@ export const OWNED_SEALED_OPS: ReadonlyMap<
 )
 
 /**
+ * The registry writes that seal a snapshot (a switch to a multi-token pool), by op name: each
+ * rebuilds from the calldata and compares what it is judged on now (E8 review M5).
+ * @internal
+ */
+export const REGISTRY_SEALED_OPS: ReadonlyMap<string, Pick<SetPool, 'recheck'>> = new Map([
+  ['setPool', new SetPool()],
+])
+
+/**
  * Every PCM record write, by op name. What each sealed (the values its calldata replaces) is read
  * again through the op's own `sealedFrom`, on the proposal's calldata and a fresh read: the check
  * never takes a sealed value as the current one. A unit test keeps this list equal to the op map's
@@ -237,7 +247,8 @@ export class CheckMultiTokenPoolSnapshot extends EVMQuery<
   ): Promise<MultiTokenPoolSnapshotCheck> {
     const tx = transaction.transactions[0]!
     // a sealed write to the pool, a store or the hooks: its own op re-reads what it sealed
-    const owned = OWNED_SEALED_OPS.get(snapshot.operation)
+    const owned =
+      OWNED_SEALED_OPS.get(snapshot.operation) ?? REGISTRY_SEALED_OPS.get(snapshot.operation)
     if (owned)
       return owned.recheck(chain, {
         data: tx.data as string,
