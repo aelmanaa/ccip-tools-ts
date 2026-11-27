@@ -15,6 +15,7 @@ import {
   Interface,
   Wallet,
   ZeroAddress,
+  ZeroHash,
   getAddress,
   toBeHex,
   zeroPadValue,
@@ -44,6 +45,7 @@ import { UpdatePolicyStoreAuthorizedCallers } from '../../policy-store/operation
 import { mined as minedOn } from '../../pool-config-manager/operations/fork.test.helpers.ts'
 import { readOwnership } from '../contracts.ts'
 import { GetMultiTokenPoolStack } from './get-multi-token-pool-stack.ts'
+import { GetMultiTokenPoolState } from './get-multi-token-pool-state.ts'
 import {
   AcceptMultiTokenPoolHooksOwnership,
   AcceptMultiTokenPoolOwnership,
@@ -76,6 +78,8 @@ const skip = !!process.env.SKIP_INTEGRATION_TESTS || !isAnvilAvailable()
 const testLogger = new Console(process.stdout, process.stderr)
 
 const CORE_POOL = '0x91b33bfc6B7E4ee5511BB654e9f93b6d3e72671b' // mttp-core, Sepolia
+/** The mttp-core token whose Sepolia lane to Fuji resolves a hook (the E8 live finding). */
+const HOOKED_TOKEN = getAddress('0x42F4acF3Aef15CfC4E419aA4c4838EfbDef891b2')
 const FUJI_HOOKS = getAddress('0xcfd121c8801f70eda03ff03b6cf11fe51b2da603') // MultiTokenPoolHooks
 const FUJI_BLOCKLIST_HOOKS = getAddress('0xac2252c295a9a7c49f50702de2a09e67876a993b')
 
@@ -148,6 +152,80 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
       pendingOwner: null,
     })
     return owner
+  }
+
+  /**
+   * A second pool on Sepolia: mttp-core's code on a fresh address with its first 32 storage slots
+   * (owner, Router, PCM), so it shares mttp-core's PCM; `pcm`, when given, replaces that slot.
+   * Returns the clone and the slot that holds its PCM.
+   */
+  const corePoolClone = async (pcm?: string) => {
+    let pcmSlot = -1
+    const clone = Wallet.createRandom().address
+    await sepolia.provider.send('anvil_setCode', [clone, await sepolia.provider.getCode(CORE_POOL)])
+    const { poolConfigManager } = await withForkRetry(() =>
+      new GetMultiTokenPoolState().query(sepolia.chain, { poolAddress: CORE_POOL }),
+    )
+    for (let slot = 0; slot < 32; slot++) {
+      let value = await sepolia.provider.getStorage(CORE_POOL, slot)
+      if (value === zeroPadValue(poolConfigManager.toLowerCase(), 32)) {
+        pcmSlot = slot
+        if (pcm) value = zeroPadValue(pcm.toLowerCase(), 32)
+      }
+      if (value !== ZeroHash)
+        await sepolia.provider.send('anvil_setStorageAt', [clone, toBeHex(slot, 32), value])
+    }
+    assert.ok(pcmSlot >= 0, 'the PCM slot is among the first 32')
+    return { pool: getAddress(clone), pcmSlot }
+  }
+
+  /**
+   * Sets the Fuji peer's record (its lane → Sepolia) of an mttp-core token's lane to Fuji: its gas
+   * runs the Sepolia release, so it must carry a Sepolia hook (A26). The Fuji PCM admin holds
+   * CONFIG_ROLE.
+   */
+  const raiseFujiRecord = async (sepoliaToken: string, destGasOverhead: number) => {
+    const FUJI = 14767482510784806043n
+    const getChain: ChainGetter = async (selector) =>
+      BigInt(selector) === FUJI ? fuji.chain : sepolia.chain
+    const { lane } = await withForkRetry(() =>
+      EVMTokenManager.fromChain(sepolia.chain).checkMultiTokenPoolLane({
+        poolAddress: CORE_POOL,
+        tokenAddress: sepoliaToken,
+        remoteChainSelector: FUJI,
+        getChain,
+      }),
+    )
+    const fujiCct = EVMTokenManager.fromChain(fuji.chain)
+    const fujiPool = lane.remotePools[0]!.address
+    const fujiLane = {
+      tokenAddress: lane.remoteToken!,
+      remoteChainSelector: sepolia.chain.network.chainSelector,
+    }
+    const { poolConfigManager } = await withForkRetry(() =>
+      new GetMultiTokenPoolStack().query(fuji.chain, { poolAddress: fujiPool }),
+    )
+    const [fee] = await withForkRetry(() =>
+      fujiCct.getMultiTokenPoolLaneTokenTransferFeeConfigs({
+        poolAddress: fujiPool,
+        lanes: [fujiLane],
+      }),
+    )
+    if (fee!.destGasOverhead >= destGasOverhead) return
+    await mined(
+      fuji.provider,
+      fujiCct.applyMultiTokenPoolInlineDestOverheadConfigUpdates({
+        poolAddress: fujiPool,
+        set: [
+          {
+            ...fujiLane,
+            destOverheadConfig: { destGasOverhead, destBytesOverhead: fee!.destBytesOverhead },
+          },
+        ],
+        getChain,
+        wallet: await impersonate(fuji.provider, poolConfigManager.defaultAdmin),
+      }),
+    )
   }
 
   it('moves the pool through transfer and accept', async () => {
@@ -359,7 +437,9 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
           wallet: configWallet,
         }),
       )
-    // a lane with a hook needs 100,000 more destination gas (the guard's minimum, 300,000)
+    // a lane with a hook: its Sepolia release runs the hook under the Fuji record's gas, which must
+    // carry it (300,000, A26); the Sepolia record carries the Fuji peer's own hook, so it goes first
+    // (the Fuji write is judged against it)
     const { destOverhead } = await withForkRetry(() =>
       cct.getMultiTokenPoolInlineConfigs({ poolAddress: pool, tokenAddress: token }),
     )
@@ -378,6 +458,7 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
         wallet: configWallet,
       }),
     )
+    await raiseFujiRecord(token, 350_000)
     await setSecurity(hooks)
     const remove = { hooks, removedCallers: [pool] }
     const refusal = await withForkRetry(() =>
@@ -409,6 +490,30 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
       stale.changed.map((c) => c.path),
       [`removed.${pool}.lanes`],
     )
+    // a lane on the hooks that the registry routes to another pool is not this pool's: removing it
+    // needs no confirmation (E8 review M8)
+    await setSecurity(hooks)
+    const registry = await sepolia.chain.getTokenAdminRegistryFor(pool)
+    const { administrator } = await sepolia.chain.getRegistryTokenConfig(registry, token)
+    const tokenAdmin = await impersonate(sepolia.provider, administrator)
+    const route = (to: string) =>
+      mined(
+        sepolia.provider,
+        tokenAdmin.sendTransaction({
+          to: registry,
+          data: new Interface(['function setPool(address,address)']).encodeFunctionData('setPool', [
+            token,
+            to,
+          ]),
+        }),
+      )
+    await route((await corePoolClone()).pool)
+    const elsewhere = await withForkRetry(() =>
+      callers.generate(sepolia.chain, { ...remove, sender: owner }),
+    )
+    assert.deepEqual(elsewhere.snapshot.expected[`removed.${pool}.lanes`], [])
+    await route(pool)
+    await setSecurity(null)
   })
   it('refuses a store caller that is not its PCM, and removing the PCM a pool still serves through', async () => {
     const stack = await withForkRetry(() =>
@@ -521,34 +626,161 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
       ),
     )
     assert.ok(notRouter instanceof CCTParamsInvalidError && notRouter.context.param === 'router')
-    // M: every OffRamp, no OnRamp to Fuji; N: the same, and the Fuji OnRamp back
+    // read before the switch: the stack read resolves the registry through the pool's Router
+    const stack = await withForkRetry(() =>
+      new GetMultiTokenPoolStack().query(sepolia.chain, { poolAddress: CORE_POOL }),
+    )
+    // M: every OffRamp, no OnRamp to Fuji. It closes Fuji outbound on every lane the pool serves
+    // there (E8 review R2), so it is refused unless each lane is confirmed
     const m = await routerCopy(false)
+    const toM = { poolAddress: CORE_POOL, router: m, getChain, sender: owner }
+    const unconfirmed = await withForkRetry(() =>
+      rejectionOf(op.generate(sepolia.chain, toM), 'expected a refusal'),
+    )
+    assert.ok(
+      unconfirmed instanceof CCTParamsInvalidError &&
+        unconfirmed.context.param === 'confirmClosing',
+    )
+    const closingKeys = unconfirmed.context.lanes as string[]
+    assert.ok(closingKeys.length > 0 && closingKeys.every((k) => k.endsWith(`:${FUJI}`)))
+    const confirmClosing = closingKeys.map((k) => {
+      const [tokenAddress, c] = k.split(':')
+      return { tokenAddress: tokenAddress!, remoteChainSelector: BigInt(c!) }
+    })
+    const closing = await withForkRetry(() =>
+      op.generate(sepolia.chain, { ...toM, confirmClosing }),
+    )
+    assert.deepEqual(
+      closing.closing!.map((l) => `${l.tokenAddress}:${l.remoteChainSelector}`).sort(),
+      [...closingKeys].sort(),
+    )
+    assert.ok(closing.closing!.every((l) => l.directions.join() === 'outbound'))
+    assert.equal(closing.affectedLanes.length, closingKeys.length)
+    assert.equal(
+      closing.warnings.filter((w) => w.check === 'LANE_CLOSED').length,
+      closingKeys.length,
+    )
+    // the confirmation is sealed: the snapshot check re-judges the closure with it
+    const closingCheck = await withForkRetry(() =>
+      cct.checkMultiTokenPoolSnapshot({
+        snapshot: closing.snapshot,
+        transaction: closing,
+        sender: owner,
+        getChain,
+      }),
+    )
+    assert.deepEqual([closingCheck.ok, closingCheck.changed], [true, []])
     await mined(
       sepolia.provider,
       op.execute(sepolia.chain, {
         poolAddress: CORE_POOL,
         router: m,
         getChain,
+        confirmClosing,
         wallet: ownerWallet,
       }),
     )
+    // N: the Fuji OnRamp back. With Fuji paused outbound first (the safe order), no lane goes live:
+    // the switch builds, and the held lanes are warnings (E8 review R1)
     const n = await routerCopy(true)
     const toN = { poolAddress: CORE_POOL, router: n, getChain, sender: owner }
-    // live mttp-core lanes to Fuji with a hook but 200,000 gas: opening them is refused
-    const refused = await withForkRetry(() =>
-      rejectionOf(op.generate(sepolia.chain, toN), 'expected a refusal'),
+    const admin = await impersonate(sepolia.provider, stack.poolConfigManager.defaultAdmin)
+    const fujiPause = {
+      poolAddress: CORE_POOL,
+      remoteChainSelectors: [FUJI],
+      direction: 'outbound' as const,
+      getChain,
+    }
+    await mined(sepolia.provider, cct.pauseMultiTokenPoolChains({ ...fujiPause, wallet: admin }))
+    const held = await withForkRetry(() => op.generate(sepolia.chain, toN))
+    assert.deepEqual(held.goingLive, [])
+    assert.ok(
+      held.warnings.some((w) => w.check === 'LANE_PAUSED' && w.remoteChainSelector === FUJI),
     )
-    assert.ok(refused instanceof CCTParamsInvalidError && refused.context.param === 'guards')
-    const lowGas = (refused.context.findings as MultiTokenPoolLaneFinding[]).filter(
+    // the live finding (E8 review M6): the Sepolia hook of 0x42F4… runs in the Sepolia release, under
+    // the Fuji record's gas (since raised live to 300,000; set back to 200,000 here)
+    const hookedLane = () =>
+      withForkRetry(() =>
+        cct.checkMultiTokenPoolLane({
+          poolAddress: CORE_POOL,
+          tokenAddress: HOOKED_TOKEN,
+          remoteChainSelector: FUJI,
+          getChain,
+        }),
+      )
+    const inboundGas = (findings: MultiTokenPoolLaneFinding[]) =>
+      findings.filter(
+        (f) =>
+          f.check === 'DEST_GAS_OVERHEAD_TOO_LOW' &&
+          /remote lane back's destGasOverhead/.test(f.reason),
+      )
+    const { lane: sepoliaLane } = await hookedLane()
+    const fujiCct = EVMTokenManager.fromChain(fuji.chain)
+    const fujiPool = sepoliaLane.remotePools[0]!.address
+    const fujiToken = sepoliaLane.remoteToken!
+    const SEPOLIA = sepolia.chain.network.chainSelector
+    const fujiStack = await withForkRetry(() =>
+      new GetMultiTokenPoolStack().query(fuji.chain, { poolAddress: fujiPool }),
+    )
+    const fujiAdminAddress = fujiStack.poolConfigManager.defaultAdmin
+    const fujiAdmin = await impersonate(fuji.provider, fujiAdminAddress)
+    // the Fuji PCM admin holds CONFIG_ROLE (the record writes' gate)
+    const [fujiFee] = await withForkRetry(() =>
+      fujiCct.getMultiTokenPoolLaneTokenTransferFeeConfigs({
+        poolAddress: fujiPool,
+        lanes: [{ tokenAddress: fujiToken, remoteChainSelector: SEPOLIA }],
+      }),
+    )
+    const fujiGas = (destGasOverhead: number, minDestGasOverhead?: number) =>
+      fujiCct.applyMultiTokenPoolInlineDestOverheadConfigUpdates({
+        poolAddress: fujiPool,
+        set: [
+          {
+            tokenAddress: fujiToken,
+            remoteChainSelector: SEPOLIA,
+            destOverheadConfig: { destGasOverhead, destBytesOverhead: fujiFee!.destBytesOverhead },
+          },
+        ],
+        getChain,
+        ...(minDestGasOverhead !== undefined && { minDestGasOverhead }),
+        wallet: fujiAdmin,
+      })
+    // the Fuji-side rule now sees the Sepolia hook (the direction at risk): 200,000 is refused
+    const fujiLow = await withForkRetry(() => rejectionOf(fujiGas(200_000), 'expected a refusal'))
+    assert.ok(fujiLow instanceof CCTParamsInvalidError)
+    assert.match(
+      String(fujiLow.context.reason),
+      /DEST_GAS_OVERHEAD_TOO_LOW.*destGasOverhead 200000 is below 300000 \(a hook resolves on the remote lane\)/,
+    )
+    await mined(fuji.provider, fujiGas(200_000, 200_000))
+    assert.match(
+      inboundGas((await hookedLane()).findings)[0]?.reason ?? '',
+      /remote lane back's destGasOverhead 200000 is below 300000/,
+    )
+    // the fix is on the Fuji side: its record carries the Sepolia hook
+    await mined(fuji.provider, fujiGas(350_000))
+    assert.deepEqual(inboundGas((await hookedLane()).findings), [])
+    // unpausing Fuji makes its lanes live: refused on each lane whose Sepolia record is too low for
+    // the Fuji release (a Fuji hook, or below the base minimum); raised on Sepolia, it goes through
+    const lowGas = await withForkRetry(() =>
+      rejectionOf(
+        cct.generateUnsignedUnpauseMultiTokenPoolChains({
+          ...fujiPause,
+          sender: stack.poolConfigManager.defaultAdmin,
+        }),
+        'expected a refusal',
+      ),
+    )
+    assert.ok(lowGas instanceof CCTParamsInvalidError && lowGas.context.param === 'guards')
+    const refusedGas = (lowGas.context.findings as MultiTokenPoolLaneFinding[]).filter(
       (f) => f.check === 'DEST_GAS_OVERHEAD_TOO_LOW',
     )
-    assert.ok(lowGas.length > 0)
-    // raised to 350,000 (CONFIG_ROLE, an inline record per lane), the opening builds
+    assert.ok(refusedGas.length > 0 && !inboundGas(refusedGas).length)
     const configWallet = await impersonate(
       sepolia.provider,
       '0x3F7Ba502948E1A74d2eF94908CA3e0Bb8f17C7Ca',
     )
-    for (const { tokenAddress, remoteChainSelector } of lowGas) {
+    for (const { tokenAddress, remoteChainSelector } of refusedGas) {
       const [fee] = await withForkRetry(() =>
         cct.getMultiTokenPoolLaneTokenTransferFeeConfigs({
           poolAddress: CORE_POOL,
@@ -574,11 +806,13 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
         }),
       )
     }
-    const opening = await op.generate(sepolia.chain, toN)
+    await mined(sepolia.provider, cct.unpauseMultiTokenPoolChains({ ...fujiPause, wallet: admin }))
+    // unpaused, the Fuji lanes go live outbound through N, and each runs the lane check
+    const opening = await withForkRetry(() => op.generate(sepolia.chain, toN))
     assert.ok(opening.goingLive.length > 0)
     assert.ok(
       opening.goingLive.every(
-        (l) => l.remoteChainSelector === FUJI && l.directions.includes('outbound'),
+        (l) => l.remoteChainSelector === FUJI && l.directions.join() === 'outbound',
       ),
     )
     const check = await withForkRetry(() =>
@@ -673,6 +907,132 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
     )
     assert.deepEqual([check.ok, check.changed], [true, []])
   })
+  it('setPoolConfigManager over other stores: a registry mismatch, an unauthorized PCM, held lanes, and the lane check (M1, M3, M17, M19)', async () => {
+    const V5V9_PCM = '0x8AEe4112612168c05db5Dc204E18dCa6b3aD8Cc6' // another stack: other stores
+    const FUJI = 14767482510784806043n
+    const cct = EVMTokenManager.fromChain(sepolia.chain)
+    const getChain: ChainGetter = async (selector) =>
+      BigInt(selector) === FUJI ? fuji.chain : sepolia.chain
+    const op = new SetPoolConfigManager()
+    const stack = await withForkRetry(() =>
+      new GetMultiTokenPoolStack().query(sepolia.chain, { poolAddress: CORE_POOL }),
+    )
+    const corePcm = stack.pool.poolConfigManager
+    const refusal = (poolAddress: string, poolConfigManager: string) =>
+      withForkRetry(() =>
+        rejectionOf(
+          op.generate(sepolia.chain, { poolAddress, poolConfigManager, getChain }),
+          'expected a refusal',
+        ),
+      )
+    // M17: the PCM's code with another registry in its immutables
+    const registry = getAddress(stack.poolConfigManager.tokenAdminRegistry)
+    const otherRegistry = Wallet.createRandom().address
+    const code = await sepolia.provider.getCode(corePcm)
+    assert.ok(code.includes(registry.slice(2).toLowerCase()))
+    const foreign = Wallet.createRandom().address
+    await sepolia.provider.send('anvil_setCode', [
+      foreign,
+      code.replaceAll(registry.slice(2).toLowerCase(), otherRegistry.slice(2).toLowerCase()),
+    ])
+    const mismatch = await refusal(CORE_POOL, foreign)
+    assert.ok(mismatch instanceof CCTParamsInvalidError)
+    assert.match(
+      String(mismatch.context.reason),
+      /uses TokenAdminRegistry .* but the pool's tokens are registered in/,
+    )
+    // a pool on another stack's PCM (V5V9: other stores) that the registry routes an mttp-core token
+    // to: it serves no lane, and mttp-core's PCM resolves the token's lanes for it
+    const excluded = [
+      HOOKED_TOKEN,
+      '0x6377325E0D7F2E0D2Bc770860F0eB3B6c62F7cEd',
+      '0x4b8BB05227b2a37dA4e7097C31F674a108bD4ad8',
+      '0xE1ac2D2F2F60f8cC82A4A7134853118349F8e0a4',
+    ].map((a) => getAddress(a))
+    const configs = await withForkRetry(async () =>
+      cct.getMultiTokenPoolTokenConfigs({
+        poolAddress: CORE_POOL,
+        tokenAddresses: (await cct.getMultiTokenPoolConfiguredTokens({ poolAddress: CORE_POOL }))
+          .tokens,
+      }),
+    )
+    const token = getAddress(
+      configs.find(
+        (c) => c.supportedChains.length && !excluded.includes(getAddress(c.tokenAddress)),
+      )!.tokenAddress,
+    )
+    const { pool, pcmSlot } = await corePoolClone()
+    const { administrator } = await sepolia.chain.getRegistryTokenConfig(registry, token)
+    await mined(
+      sepolia.provider,
+      (await impersonate(sepolia.provider, administrator)).sendTransaction({
+        to: registry,
+        data: new Interface(['function setPool(address,address)']).encodeFunctionData('setPool', [
+          token,
+          pool,
+        ]),
+      }),
+    )
+    await sepolia.provider.send('anvil_setStorageAt', [
+      pool,
+      toBeHex(pcmSlot, 32),
+      zeroPadValue(V5V9_PCM.toLowerCase(), 32),
+    ])
+    // M3: a PCM over other stores that resolves lanes for the pool must be authorized by its stores
+    const unauthorizedCopy = Wallet.createRandom().address
+    await sepolia.provider.send('anvil_setCode', [unauthorizedCopy, code])
+    const unauthorized = await refusal(pool, unauthorizedCopy)
+    assert.ok(unauthorized instanceof CCTParamsInvalidError)
+    assert.match(String(unauthorized.context.reason), /is not an authorized caller of/)
+    // M19: the lanes mttp-core's PCM resolves for the pool run the lane check (the clone holds no
+    // mint or burn role on the token, so it is refused)
+    const checked = await refusal(pool, corePcm)
+    assert.ok(checked instanceof CCTParamsInvalidError && checked.context.param === 'guards')
+    assert.match(
+      String(checked.context.reason),
+      /the new PoolConfigManager makes \d+ lane\(s\) live/,
+    )
+    assert.ok(
+      (checked.context.findings as MultiTokenPoolLaneFinding[]).some(
+        (f) => f.check === 'POOL_CANNOT_MINT_BURN' && f.tokenAddress === token,
+      ),
+    )
+    // M1: the safe migration builds the new PCM's lanes paused first: nothing goes live, the switch
+    // builds, and the held lanes are warnings
+    const admin = await impersonate(sepolia.provider, stack.poolConfigManager.defaultAdmin)
+    await mined(
+      sepolia.provider,
+      cct.pauseMultiTokenPoolTokens({
+        poolAddress: CORE_POOL,
+        tokenAddresses: [token],
+        direction: 'both',
+        wallet: admin,
+      }),
+    )
+    const { owner } = await withForkRetry(() => readOwnership(sepolia.chain, pool))
+    const held = await withForkRetry(() =>
+      op.generate(sepolia.chain, {
+        poolAddress: pool,
+        poolConfigManager: corePcm,
+        getChain,
+        sender: owner,
+      }),
+    )
+    assert.deepEqual(held.goingLive, [])
+    assert.ok(
+      held.affectedLanes.length > 0 && held.affectedLanes.every((l) => l.tokenAddress === token),
+    )
+    assert.ok(held.warnings.some((w) => w.check === 'LANE_PAUSED' && w.tokenAddress === token))
+    const check = await withForkRetry(() =>
+      cct.checkMultiTokenPoolSnapshot({
+        snapshot: held.snapshot,
+        transaction: held,
+        sender: owner,
+        getChain,
+      }),
+    )
+    assert.deepEqual([check.ok, check.changed], [true, []])
+  })
   it('setPool to a multi-token pool checks the lanes it makes live; any other pool builds as before', async () => {
     const FUJI = 14767482510784806043n
     const token = getAddress('0x6377325E0D7F2E0D2Bc770860F0eB3B6c62F7cEd') // mttp-core, a long-data lane
@@ -705,5 +1065,114 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
     )
     assert.equal(other.affectedLanes, undefined)
     assert.equal(other.warnings, undefined)
+    assert.equal(other.snapshot, undefined)
+    // a token the PCM does not register: a warning (m8), refused under 'all'; requireOutboundPause
+    // refuses it as not served (M23)
+    const stranger = { ...params, tokenAddress: Wallet.createRandom().address, getChain }
+    const unregistered = await withForkRetry(() => cct.generateUnsignedSetPool(stranger))
+    assert.deepEqual(
+      unregistered.warnings!.map((w) => w.check),
+      ['TOKEN_NOT_REGISTERED'],
+    )
+    const unregisteredAll = await withForkRetry(() =>
+      rejectionOf(
+        cct.generateUnsignedSetPool({ ...stranger, checkLanes: 'all' }),
+        'expected a refusal',
+      ),
+    )
+    assert.match(
+      String((unregisteredAll as CCTParamsInvalidError).context.reason),
+      /TOKEN_NOT_REGISTERED/,
+    )
+    const notServed = await withForkRetry(() =>
+      rejectionOf(
+        cct.generateUnsignedSetPool({ ...stranger, requireOutboundPause: true }),
+        'expected a refusal',
+      ),
+    )
+    assert.match(String((notServed as CCTParamsInvalidError).context.reason), /is not served by/)
+    // the planners' migration: 'all' and requireOutboundPause together, the token paused outbound
+    // first; the pause it requires is not a refusal (E8 review M2, R3). Its Sepolia record first
+    // carries the Fuji peer's hook (A26), which 'all' would refuse otherwise
+    const configWallet = await impersonate(
+      sepolia.provider,
+      '0x3F7Ba502948E1A74d2eF94908CA3e0Bb8f17C7Ca',
+    )
+    const [fee] = await withForkRetry(() =>
+      cct.getMultiTokenPoolLaneTokenTransferFeeConfigs({
+        poolAddress: CORE_POOL,
+        lanes: [{ tokenAddress: token, remoteChainSelector: FUJI }],
+      }),
+    )
+    if (fee!.destGasOverhead < 300_000)
+      await mined(
+        sepolia.provider,
+        cct.applyMultiTokenPoolInlineDestOverheadConfigUpdates({
+          poolAddress: CORE_POOL,
+          set: [
+            {
+              tokenAddress: token,
+              remoteChainSelector: FUJI,
+              destOverheadConfig: {
+                destGasOverhead: 350_000,
+                destBytesOverhead: fee!.destBytesOverhead,
+              },
+            },
+          ],
+          getChain,
+          wallet: configWallet,
+        }),
+      )
+    const { poolConfigManager } = await withForkRetry(() =>
+      new GetMultiTokenPoolStack().query(sepolia.chain, { poolAddress: CORE_POOL }),
+    )
+    const admin = await impersonate(sepolia.provider, poolConfigManager.defaultAdmin)
+    const tokenPause = {
+      poolAddress: CORE_POOL,
+      tokenAddresses: [token],
+      direction: 'outbound' as const,
+    }
+    await mined(sepolia.provider, cct.pauseMultiTokenPoolTokens({ ...tokenPause, wallet: admin }))
+    const { administrator } = await sepolia.chain.getRegistryTokenConfig(registry, token)
+    const migration = {
+      ...params,
+      getChain,
+      checkLanes: 'all' as const,
+      requireOutboundPause: true,
+    }
+    const planned = await withForkRetry(() =>
+      cct.generateUnsignedSetPool({ ...migration, sender: administrator }),
+    )
+    assert.ok(planned.warnings!.some((w) => w.check === 'LANE_PAUSED'))
+    // the proposal is sealed (M5): it re-checks, and goes stale when what it was judged on moves
+    const recheck = () =>
+      withForkRetry(() =>
+        cct.checkMultiTokenPoolSnapshot({
+          snapshot: planned.snapshot!,
+          transaction: planned,
+          sender: administrator,
+          getChain,
+        }),
+      )
+    assert.deepEqual([(await recheck()).ok, (await recheck()).changed], [true, []])
+    await mined(
+      sepolia.provider,
+      cct.unpauseMultiTokenPoolTokens({ ...tokenPause, getChain, wallet: admin }),
+    )
+    const stale = await recheck()
+    assert.equal(stale.ok, false)
+    assert.deepEqual(
+      stale.changed.map((c) => c.path),
+      ['refused.requireOutboundPause'],
+    )
+    // the signed path returns the impact (M5): lanes, warnings and the snapshot
+    const signed = await cct.setPool({
+      ...params,
+      getChain,
+      wallet: await impersonate(sepolia.provider, administrator),
+    })
+    assert.equal(await minedOn(sepolia.provider, Promise.resolve(signed)), 1)
+    assert.ok(signed.affectedLanes!.some((l) => l.remoteChainSelector === FUJI))
+    assert.ok(Array.isArray(signed.warnings) && signed.snapshot && signed.blockNumber! > 0)
   })
 })

@@ -2,28 +2,38 @@
  * setMultiTokenPoolRouter — `pool.setRouter(newRouter)`: points a multi-token pool at a new Router.
  *
  * @remarks The pool accepts `lockOrBurn` from the Router's OnRamps (`_onlyOnRamp`) and
- * `releaseOrMint` from its OffRamps, for every chain at once and from the next block (F8). So:
- * - every OffRamp the current Router lists for a chain the pool serves must stay listed, or the
- *   messages in flight from that chain can no longer execute;
- * - a chain the new Router adds an OnRamp for (or OffRamps for) has its lanes made live in that
- *   direction: each runs the lane check (`checkMultiTokenPoolLane`, no attestations), and any error
- *   finding refuses the write.
- * The Router's ramps are read from the chain (`getOnRamp`, `getOffRamps`), never from an address
- * table. What the write is judged on is sealed: the snapshot check re-reads it.
+ * `releaseOrMint` from its OffRamps, for every chain at once and from the next block (F8). For each
+ * chain a lane the pool serves goes to (its PCM's lanes for the tokens the registry routes to it):
+ * - every OffRamp the current Router lists must stay listed, or the messages in flight from that
+ *   chain can no longer execute;
+ * - a chain the new Router drops the OnRamp of has those lanes closed outbound: refused unless each
+ *   is listed in `confirmClosing` (F11), and reported in `closing`;
+ * - a chain the new Router adds an OnRamp (or OffRamps) for has those lanes made live in that
+ *   direction, only where the records keep it live (not paused, not stopped: E6's rule); each runs
+ *   the lane check (`checkMultiTokenPoolLane`, no attestations) in those directions, and any error
+ *   finding refuses the write. A held direction is a warning: its unpause or lift check judges it;
+ * - an OnRamp swapped for another one is a warning (`RAMP_CHANGED`).
+ * The new Router must report `Router` (`typeAndVersion`). Its ramps are read from the chain at the
+ * build block, never from an address table. What the write is judged on is sealed: the snapshot
+ * check re-reads it.
  *
  * @packageDocumentation
  */
 
-import { type Result, ZeroAddress, getAddress } from 'ethers'
+import { type Result, Contract, ZeroAddress, getAddress } from 'ethers'
+import type { TypedContract } from 'ethers-abitype'
 
 import type { ChainGetter } from '../../../../chain.ts'
+import type Router_ABI from '../../../../evm/abi/Router.ts'
+import { interfaces } from '../../../../evm/const.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import { resultToObject } from '../../../../evm/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
-import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
+import type { MultiTokenPoolLaneFinding, MultiTokenPoolLaneKey } from '../../../multi-token-pool.ts'
 import type { MultiTokenPoolLaneDirections } from '../../pool-config-manager/contracts.ts'
+import { validateMultiTokenPoolGuardOptions } from '../../pool-config-manager/guards.ts'
 import { CheckMultiTokenPoolLane } from '../../pool-config-manager/operations/check-multi-token-pool-lane.ts'
-import { multiTokenPoolSupportedChains } from '../../pool-config-manager/projection.ts'
+import { laneKey } from '../../pool-config-manager/projection.ts'
 import { readMultiTokenPoolRecordState } from '../../pool-config-manager/record-state.ts'
 import { validateNonZeroAddress } from '../../validate.ts'
 import {
@@ -32,6 +42,13 @@ import {
   multiTokenPoolFunctionOf,
   resolveMultiTokenPoolContract,
 } from '../contracts.ts'
+import {
+  type MultiTokenPoolLaneHolds,
+  checkLanesGoingLive,
+  multiTokenPoolLaneHolds,
+  multiTokenPoolLanesServedBy,
+  splitGoingLive,
+} from '../lanes-going-live.ts'
 import {
   type MultiTokenPoolOwnedWriteContext,
   type MultiTokenPoolOwnedWriteImpact,
@@ -48,21 +65,43 @@ export type SetMultiTokenPoolRouterParams = {
   router: string
   /** Resolves the remote chains the lane check reads, for chains the new Router opens. */
   getChain?: ChainGetter
+  /** Lanes the caller agrees the new Router closes outbound (it lists no OnRamp to their chain). */
+  confirmClosing?: MultiTokenPoolLaneKey[]
   /** The pool owner; optional when generating an unsigned transaction. */
   sender?: string
 }
 
+type Parsed = SetMultiTokenPoolRouterParams & { confirmClosing: MultiTokenPoolLaneKey[] }
+
 /** One chain's ramps on the current and the new Router, as sealed. */
 type ChainRamps = { onRamp: [string, string]; offRamps: [string[], string[]] }
 
-const ROUTER_PATH = 'pool.router'
-const rampsPath = (chain: bigint) => `ramps.${chain}`
+const PATHS = {
+  router: 'pool.router',
+  pcm: 'pool.poolConfigManager',
+  served: 'lanes.served',
+  holds: 'lanes.holds',
+  ramps: (chain: bigint) => `ramps.${chain}`,
+} as const
+
+/** The sealed served lane keys, back as lanes. */
+const lanesOf = (keys: readonly string[]): MultiTokenPoolLaneKey[] =>
+  keys.map((k) => {
+    const [tokenAddress, chain] = k.split(':')
+    return { tokenAddress: tokenAddress!, remoteChainSelector: BigInt(chain!) }
+  })
+
+/** The sealed ramps, per chain. */
+const rampsOf = (facts: Record<string, unknown>): [bigint, ChainRamps][] =>
+  Object.entries(facts)
+    .filter(([path]) => path.startsWith('ramps.'))
+    .map(([path, value]) => [BigInt(path.slice('ramps.'.length)), value as ChainRamps])
 
 /** Points a multi-token pool at a new Router. Pool owner. */
 export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
   'pool',
   SetMultiTokenPoolRouterParams,
-  SetMultiTokenPoolRouterParams,
+  Parsed,
   MultiTokenPoolUnsignedTx
 > {
   readonly name = 'setMultiTokenPoolRouter'
@@ -70,177 +109,266 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
   protected override readonly seals = true
   readonly #laneCheck = new CheckMultiTokenPoolLane()
 
-  /** Validates the Router as main's `setDynamicConfig` (non-zero), before any RPC. */
-  protected override prepare(params: SetMultiTokenPoolRouterParams): SetMultiTokenPoolRouterParams {
+  /** Validates the Router as main's `setDynamicConfig` (non-zero), and the confirmed lanes. */
+  protected override prepare(params: SetMultiTokenPoolRouterParams): Parsed {
     super.prepare(params)
     validateNonZeroAddress(this.name, 'router', params.router)
-    return { ...params, router: getAddress(params.router) }
+    const { confirmClosing = [] } = params
+    validateMultiTokenPoolGuardOptions(this.name, '', { confirmClosing })
+    return { ...params, router: getAddress(params.router), confirmClosing }
   }
 
   /**
-   * The current Router, and for each chain the pool's PCM has a lane to, the OnRamp and OffRamps on
-   * the current and the new Router.
+   * The current Router and PCM, the lanes the pool serves (registry-routed) and how their records
+   * hold each direction, and for each of their chains the OnRamp and OffRamps on both Routers, all
+   * at the build block.
    */
   protected override async readFacts(
     chain: EVMChain,
-    { router }: SetMultiTokenPoolRouterParams,
+    { router }: Parsed,
     { address, version, blockTag }: Omit<MultiTokenPoolOwnedWriteContext, 'facts'>,
   ): Promise<Record<string, unknown>> {
+    await this.#assertRouter(chain, router)
     const pool = multiTokenPoolContract(chain, address, version)
     const [current, pcmAddress] = await Promise.all([
       pool.getRouter({ blockTag }).then((r) => getAddress(resultToObject(r))),
       pool.getPoolConfigManager({ blockTag }).then((r) => getAddress(resultToObject(r))),
     ])
     const pcm = await resolveMultiTokenPoolContract(chain, pcmAddress, [POOL_CONFIG_MANAGER_TYPE])
-    const { state } = await readMultiTokenPoolRecordState(chain, pcmAddress, pcm.version, {
+    const { state, staticConfig } = await readMultiTokenPoolRecordState(
+      chain,
+      pcmAddress,
+      pcm.version,
+      { blockTag },
+    )
+    const served = await multiTokenPoolLanesServedBy(chain, {
+      poolConfigManager: pcmAddress,
+      version: pcm.version,
+      state,
+      tokenAdminRegistry: getAddress(staticConfig.tokenAdminRegistry),
+      pool: address,
       blockTag,
     })
-    const chains = [
-      ...new Set(state.tokens.flatMap((t) => multiTokenPoolSupportedChains(state, t.tokenAddress))),
-    ].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-    const ramps = await Promise.all(
-      chains.map(async (c): Promise<[string, ChainRamps]> => {
-        const [onOld, onNew, offOld, offNew] = await Promise.all([
-          this.#onRamp(chain, current, c),
-          this.#onRamp(chain, router, c),
-          this.#offRamps(chain, current, c),
-          this.#offRamps(chain, router, c),
-        ])
-        return [rampsPath(c), { onRamp: [onOld, onNew], offRamps: [offOld, offNew] }]
-      }),
+    const chains = [...new Set(served.map((l) => l.remoteChainSelector))].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
     )
-    return { [ROUTER_PATH]: current, ...Object.fromEntries(ramps) }
+    const [holds, before, after] = await Promise.all([
+      multiTokenPoolLaneHolds(chain, state, served, blockTag),
+      this.#ramps(chain, current, chains, blockTag),
+      this.#ramps(chain, router, chains, blockTag),
+    ])
+    return {
+      [PATHS.router]: current,
+      [PATHS.pcm]: pcmAddress,
+      [PATHS.served]: served.map((l) => l.key),
+      [PATHS.holds]: holds,
+      ...Object.fromEntries(
+        chains.map((c, i): [string, ChainRamps] => [
+          PATHS.ramps(c),
+          {
+            onRamp: [before[i]!.onRamp, after[i]!.onRamp],
+            offRamps: [before[i]!.offRamps, after[i]!.offRamps],
+          },
+        ]),
+      ),
+    }
   }
 
-  /** A Router's OnRamp for `chain` (`ZeroAddress` when none); a contract that is no Router is refused. */
-  async #onRamp(chain: EVMChain, router: string, remote: bigint): Promise<string> {
+  /** Refuses a contract that does not report `Router` (the settled trust rule: `typeAndVersion`). */
+  async #assertRouter(chain: EVMChain, router: string): Promise<void> {
+    let type: string | undefined
     try {
-      return getAddress(await chain.getOnRampForRouter(router, remote))
+      ;[type] = await chain.typeAndVersion(router)
     } catch (cause) {
       throw new CCTParamsInvalidError(
         this.name,
         'router',
-        `${router} answers no getOnRamp: it is not a Router`,
+        `${router} is not a Router: it reports no typeAndVersion`,
         {
           cause: cause instanceof Error ? cause : undefined,
         },
       )
     }
-  }
-
-  /** A Router's OffRamps for `chain`, sorted. */
-  async #offRamps(chain: EVMChain, router: string, remote: bigint): Promise<string[]> {
-    try {
-      return (await chain.getOffRampsForRouter(router, remote)).map((o) => getAddress(o)).sort()
-    } catch (cause) {
+    if (type !== 'Router')
       throw new CCTParamsInvalidError(
         this.name,
         'router',
-        `${router} answers no getOffRamps: it is not a Router`,
-        {
-          cause: cause instanceof Error ? cause : undefined,
-        },
+        `${router} is not a Router: it reports ${type}`,
       )
-    }
   }
 
-  /** Refuses a chain whose current OffRamps the new Router drops (messages in flight would strand). */
+  /** A Router's OnRamp and sorted OffRamps per chain, at `blockTag`: one `getOffRamps` per Router. */
+  async #ramps(
+    chain: EVMChain,
+    router: string,
+    chains: readonly bigint[],
+    blockTag: number,
+  ): Promise<{ onRamp: string; offRamps: string[] }[]> {
+    const contract = new Contract(
+      router,
+      interfaces.Router,
+      chain.provider,
+    ) as unknown as TypedContract<typeof Router_ABI>
+    const [offRamps, onRamps] = await Promise.all([
+      chains.length ? contract.getOffRamps({ blockTag }) : [],
+      Promise.all(chains.map((c) => contract.getOnRamp(c, { blockTag }))),
+    ])
+    return chains.map((c, i) => ({
+      onRamp: getAddress(onRamps[i] as string),
+      offRamps: offRamps
+        .filter((o) => o.sourceChainSelector === c)
+        .map((o) => getAddress(o.offRamp as string))
+        .sort(),
+    }))
+  }
+
+  /**
+   * Refuses a chain whose current OffRamps the new Router drops (messages in flight would strand),
+   * and lanes it closes outbound that `confirmClosing` does not list.
+   */
   protected encode(
     _chain: EVMChain,
-    { router }: SetMultiTokenPoolRouterParams,
+    { router, confirmClosing }: Parsed,
     ctx: MultiTokenPoolOwnedWriteContext,
   ): string {
-    for (const [path, value] of Object.entries(ctx.facts)) {
-      if (!path.startsWith('ramps.')) continue
-      const { offRamps } = value as ChainRamps
+    for (const [c, { offRamps }] of rampsOf(ctx.facts)) {
       const dropped = offRamps[0].filter((o) => !offRamps[1].includes(o))
       if (dropped.length)
         throw this.refuse(
           'router',
-          `${router} does not list the OffRamps ${dropped.join(', ')} the current Router lists for chain ${path.slice('ramps.'.length)}: messages in flight from it could no longer execute on this pool`,
+          `${router} does not list the OffRamps ${dropped.join(', ')} the current Router lists for chain ${c}: messages in flight from it could no longer execute on this pool`,
         )
     }
+    const confirmed = new Set(
+      confirmClosing.map((l) => laneKey(l.tokenAddress, l.remoteChainSelector)),
+    )
+    const unconfirmed = this.#closing(ctx.facts)
+      .map((l) => laneKey(l.tokenAddress, l.remoteChainSelector))
+      .filter((k) => !confirmed.has(k))
+    if (unconfirmed.length)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'confirmClosing',
+        `${router} lists no OnRamp to the chain of ${unconfirmed.length} lane(s) the pool serves (${unconfirmed.join(', ')}): every send on them reverts (CallerIsNotARampOnRouter). List them in confirmClosing to proceed`,
+        { context: { lanes: unconfirmed } },
+      )
     return ownedTargetInterface(ctx).encodeFunctionData(multiTokenPoolFunctionOf(this.name), [
       router,
     ])
   }
 
+  /** The served lanes on chains whose OnRamp the new Router drops: closed outbound. */
+  #closing(facts: Record<string, unknown>): MultiTokenPoolLaneDirections[] {
+    const closes = new Set(
+      rampsOf(facts)
+        .filter(([, { onRamp }]) => onRamp[0] !== ZeroAddress && onRamp[1] === ZeroAddress)
+        .map(([c]) => c),
+    )
+    return lanesOf(facts[PATHS.served] as string[])
+      .filter((l) => closes.has(l.remoteChainSelector))
+      .map((l) => ({ ...l, directions: ['outbound'] }))
+  }
+
   /**
-   * The lanes the new Router makes live (an OnRamp, or OffRamps, where the current Router has none)
-   * each run the lane check; an error finding refuses the write, the rest are warnings.
+   * The lanes the new Router opens (an OnRamp, or OffRamps, where the current Router has none) go
+   * live where the records keep them live; those run the lane check, and an error finding refuses
+   * the write. Held directions, closures and swapped OnRamps are reported.
    */
   protected override async judge(
     chain: EVMChain,
-    { getChain }: SetMultiTokenPoolRouterParams,
+    { getChain }: Parsed,
     ctx: MultiTokenPoolOwnedWriteContext,
   ): Promise<MultiTokenPoolOwnedWriteImpact> {
-    const opened = new Map<bigint, ('outbound' | 'inbound')[]>()
-    for (const [path, value] of Object.entries(ctx.facts)) {
-      if (!path.startsWith('ramps.')) continue
-      const { onRamp, offRamps } = value as ChainRamps
+    const served = lanesOf(ctx.facts[PATHS.served] as string[])
+    const opens = new Map<bigint, ('outbound' | 'inbound')[]>()
+    const swapped = new Set<bigint>()
+    for (const [c, { onRamp, offRamps }] of rampsOf(ctx.facts)) {
       const directions: ('outbound' | 'inbound')[] = []
       if (onRamp[0] === ZeroAddress && onRamp[1] !== ZeroAddress) directions.push('outbound')
       if (!offRamps[0].length && offRamps[1].length) directions.push('inbound')
-      if (directions.length) opened.set(BigInt(path.slice('ramps.'.length)), directions)
+      if (directions.length) opens.set(c, directions)
+      if (onRamp[0] !== ZeroAddress && onRamp[1] !== ZeroAddress && onRamp[0] !== onRamp[1])
+        swapped.add(c)
     }
-    if (!opened.size) return { affectedLanes: [], goingLive: [], warnings: [] }
-    const pcmAddress = getAddress(
-      resultToObject(
-        await multiTokenPoolContract(chain, ctx.address, ctx.version).getPoolConfigManager({
-          blockTag: ctx.blockTag,
-        }),
-      ),
+    const { goingLive, held } = splitGoingLive(
+      served
+        .filter((l) => opens.has(l.remoteChainSelector))
+        .map((l) => ({ ...l, directions: opens.get(l.remoteChainSelector)! })),
+      ctx.facts[PATHS.holds] as MultiTokenPoolLaneHolds,
+      'the new Router',
     )
-    const pcm = await resolveMultiTokenPoolContract(chain, pcmAddress, [POOL_CONFIG_MANAGER_TYPE])
-    const { state } = await readMultiTokenPoolRecordState(chain, pcmAddress, pcm.version, {
-      blockTag: ctx.blockTag,
-    })
-    const goingLive: MultiTokenPoolLaneDirections[] = state.tokens.flatMap((t) =>
-      multiTokenPoolSupportedChains(state, t.tokenAddress)
-        .filter((c) => opened.has(c))
-        .map((c) => ({
-          tokenAddress: t.tokenAddress,
-          remoteChainSelector: c,
-          directions: opened.get(c)!,
-        })),
-    )
-    const findings: MultiTokenPoolLaneFinding[] = []
-    for (const lane of goingLive) {
-      const { findings: f } = await this.#laneCheck.query(chain, {
-        poolAddress: ctx.address,
-        tokenAddress: lane.tokenAddress,
-        remoteChainSelector: lane.remoteChainSelector,
-        expectOpen: lane.directions,
-        ...(getChain && { getChain }),
-      })
-      findings.push(...f)
-    }
-    const errors = findings.filter((f) => f.severity === 'error')
-    if (errors.length)
-      throw new CCTParamsInvalidError(
-        this.name,
-        'guards',
-        `the new Router makes ${goingLive.length} lane(s) live with ${errors.length} problem(s): ${errors
-          .map((f) => `${f.check} on ${f.tokenAddress} → ${f.remoteChainSelector}: ${f.reason}`)
-          .join('; ')}`,
-        { context: { findings: errors } },
-      )
-    return {
-      affectedLanes: goingLive.map(({ tokenAddress, remoteChainSelector }) => ({
-        tokenAddress,
-        remoteChainSelector,
+    const warnings = goingLive.length
+      ? await checkLanesGoingLive(this.name, this.#laneCheck, chain, {
+          pool: ctx.address,
+          pcm: {
+            address: ctx.facts[PATHS.pcm] as string,
+            version: (
+              await resolveMultiTokenPoolContract(chain, ctx.facts[PATHS.pcm] as string, [
+                POOL_CONFIG_MANAGER_TYPE,
+              ])
+            ).version,
+          },
+          goingLive,
+          ...(getChain && { getChain }),
+          what: 'the new Router',
+        })
+      : []
+    const closing = this.#closing(ctx.facts)
+    const reported: MultiTokenPoolLaneFinding[] = [
+      ...closing.map((l): MultiTokenPoolLaneFinding => ({
+        check: 'LANE_CLOSED',
+        severity: 'warning',
+        tokenAddress: l.tokenAddress,
+        remoteChainSelector: l.remoteChainSelector,
+        reason:
+          'the new Router lists no OnRamp to this chain: the lane closes outbound (confirmed in confirmClosing)',
       })),
+      ...served
+        .filter((l) => swapped.has(l.remoteChainSelector))
+        .map((l): MultiTokenPoolLaneFinding => ({
+          check: 'RAMP_CHANGED',
+          severity: 'warning',
+          tokenAddress: l.tokenAddress,
+          remoteChainSelector: l.remoteChainSelector,
+          reason: `the new Router swaps the OnRamp to this chain for another one: sends go through ${(ctx.facts[PATHS.ramps(l.remoteChainSelector)] as ChainRamps).onRamp[1]}`,
+        })),
+    ]
+    const affected = new Map<string, MultiTokenPoolLaneKey>()
+    for (const l of [...goingLive, ...held, ...closing])
+      affected.set(laneKey(l.tokenAddress, l.remoteChainSelector), {
+        tokenAddress: l.tokenAddress,
+        remoteChainSelector: l.remoteChainSelector,
+      })
+    return {
+      affectedLanes: [...affected.values()],
       goingLive,
-      warnings: findings.filter((f) => f.severity !== 'error'),
+      ...(closing.length && { closing }),
+      warnings: [...warnings, ...held, ...reported],
     }
   }
 
-  /** The pool and the Router are the calldata. */
+  /** The confirmed closures (no calldata carries them). */
+  protected override confirmations({ confirmClosing }: Parsed): Record<string, unknown> {
+    return confirmClosing.length
+      ? {
+          closing: confirmClosing.map((l) => laneKey(l.tokenAddress, l.remoteChainSelector)).sort(),
+        }
+      : {}
+  }
+
+  /** The pool and the Router are the calldata; the closures the proposal confirmed are sealed. */
   override paramsFromCalldata(
     args: Result,
     target: string,
     sender: string,
+    sealed: Record<string, unknown>,
   ): SetMultiTokenPoolRouterParams {
-    return { poolAddress: target, router: getAddress(String(args[0])), sender }
+    const closing = sealed['confirm.closing']
+    return {
+      poolAddress: target,
+      router: getAddress(String(args[0])),
+      ...(Array.isArray(closing) && { confirmClosing: lanesOf(closing as string[]) }),
+      sender,
+    }
   }
 }

@@ -190,7 +190,10 @@ export class UpdateMultiTokenPoolHooksAuthorizedCallers extends MultiTokenPoolOw
     const confirmed = new Set(
       confirmClosing.map((l) => laneKey(l.tokenAddress, l.remoteChainSelector)),
     )
+    // removes run before adds, so a pool in both lists stays authorized (m5)
+    const readded = new Set(addedCallers)
     removedCallers.forEach((pool, i) => {
+      if (readded.has(pool)) return
       const open = (ctx.facts[lanesPath(pool)] as string[]).filter((l) => !confirmed.has(l))
       if (open.length)
         throw this.refuse(

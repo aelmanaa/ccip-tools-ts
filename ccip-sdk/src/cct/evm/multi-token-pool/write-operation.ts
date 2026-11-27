@@ -61,6 +61,8 @@ export type MultiTokenPoolWriteImpact = {
   affectedLanes: MultiTokenPoolLaneKey[]
   /** Lanes live in a direction after the write that were not before, with those directions. */
   goingLive: MultiTokenPoolLaneDirections[]
+  /** Lanes a pool-level write closes in a direction (each confirmed in `confirmClosing`). */
+  closing?: MultiTokenPoolLaneDirections[]
   /** Warning findings on the state after the write (error findings refuse the write). */
   warnings: MultiTokenPoolLaneFinding[]
   /** Writes this one makes necessary (e.g. the stores still authorizing a replaced PCM). */
@@ -247,4 +249,27 @@ export async function recheckSealedFacts({
       actual: rebuilt.snapshot.calldataHash,
     })
   return { ok: !changed.length, changed, findings: rebuilt.warnings }
+}
+
+/**
+ * A re-check whose rebuild the op refuses on current state: the refusal is the answer (`ok: false`),
+ * with its findings, or the refused param when it carries none. Anything else is rethrown.
+ * @internal
+ */
+export function refusedRecheck(err: unknown): MultiTokenPoolSnapshotCheck {
+  if (!(err instanceof CCTParamsInvalidError)) throw err
+  const findings = err.context.findings
+  return Array.isArray(findings)
+    ? { ok: false, changed: [], findings: findings as MultiTokenPoolLaneFinding[] }
+    : {
+        ok: false,
+        changed: [
+          {
+            path: `refused.${String(err.context.param)}`,
+            expected: undefined,
+            actual: err.context.reason,
+          },
+        ],
+        findings: [],
+      }
 }
