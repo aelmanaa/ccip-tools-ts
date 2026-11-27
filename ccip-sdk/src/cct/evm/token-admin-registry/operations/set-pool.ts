@@ -3,7 +3,9 @@
  * Version-independent (v1.5–v2.0 share one encoding).
  *
  * @remarks For a pool that does not answer `typeAndVersion` as a multi-token pool (a custom pool, any
- * other pool, the zero address), behavior is unchanged. For a multi-token pool, every lane its PCM has
+ * other pool, the zero address), the calldata is main's; the build adds one `typeAndVersion` read
+ * of the pool (a transport error there fails the build), and a multi-token pool of a version the
+ * SDK does not support is refused. For a multi-token pool, every lane its PCM has
  * for the token goes live through it: each runs the lane check (`checkMultiTokenPoolLane`, no
  * attestations). `checkLanes: 'fund-loss'` (the default) refuses only the findings that lose funds
  * (`POOL_DATA_FORMAT_MISMATCH`, `REMOTE_TOKEN_ENCODING`, `REMOTE_TOKEN_SHARED`, `NO_REMOTE_POOL`) and
@@ -41,7 +43,7 @@ import type {
 import type { TransactionResult } from '../../../operation.ts'
 import { latestBlock, noteMinedBlock } from '../../mined-block.ts'
 import { reportsMultiTokenPool, resolveMultiTokenPool } from '../../multi-token-pool/contracts.ts'
-import { recheckSealedFacts } from '../../multi-token-pool/write-operation.ts'
+import { recheckSealedFacts, refusedRecheck } from '../../multi-token-pool/write-operation.ts'
 import { type EVMExecuteParams, EVMOperation, callTx } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
 import { snapshotChanges } from '../../pool-config-manager/guard-run.ts'
@@ -284,23 +286,8 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
     try {
       rebuilt = await this.generate(chain, params)
     } catch (err) {
-      // a refusal now is the re-check's answer, not an error of the check: its findings, or the
-      // refused param (e.g. requireOutboundPause once the token is unpaused)
-      if (!(err instanceof CCTParamsInvalidError)) throw err
-      const findings = err.context.findings
-      return {
-        ok: false,
-        changed: Array.isArray(findings)
-          ? []
-          : [
-              {
-                path: `refused.${String(err.context.param)}`,
-                expected: undefined,
-                actual: err.context.reason,
-              },
-            ],
-        findings: Array.isArray(findings) ? (findings as MultiTokenPoolLaneFinding[]) : [],
-      }
+      // a refusal now is the re-check's answer, not an error of the check (m4)
+      return refusedRecheck(err)
     }
     if (!rebuilt.snapshot)
       return {

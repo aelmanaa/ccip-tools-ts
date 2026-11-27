@@ -38,6 +38,7 @@ import {
   type MultiTokenPoolWriteImpact,
   MultiTokenPoolWriteOperation,
   recheckSealedFacts,
+  refusedRecheck,
 } from './write-operation.ts'
 
 /** The contracts an owner-gated MTTP write targets. @internal */
@@ -199,6 +200,7 @@ export abstract class MultiTokenPoolOwnedWriteOperation<
       owner,
       pendingOwner,
     })
+    // a rebuild the op refuses now is the re-check's answer (m4), as on the PCM path
     return recheckSealedFacts({
       snapshot,
       facts,
@@ -211,7 +213,7 @@ export abstract class MultiTokenPoolOwnedWriteOperation<
         return { snapshot: rebuilt.snapshot!, warnings: rebuilt.warnings }
       },
       tolerated: (c) => this.tolerated(c),
-    })
+    }).catch(refusedRecheck)
   }
 
   /** Encodes the calldata sent to the target. */
