@@ -680,6 +680,17 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
         wallet: ownerWallet,
       }),
     )
+    // with no OnRamp to Fuji on the pool's Router, the stack still reads: its registry is the PCM's,
+    // the Router cross-check a warning
+    const underM = await withForkRetry(() =>
+      new GetMultiTokenPoolStack().query(sepolia.chain, { poolAddress: CORE_POOL }),
+    )
+    assert.equal(underM.pool.router, getAddress(m))
+    assert.ok(
+      underM.findings
+        .filter((f) => f.check === 'TAR_MISMATCH')
+        .every((f) => f.severity === 'warning'),
+    )
     // N: the Fuji OnRamp back. With Fuji paused outbound first (the safe order), no lane goes live:
     // the switch builds, and the held lanes are warnings (E8 review R1)
     const n = await routerCopy(true)
@@ -761,21 +772,27 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
     await mined(fuji.provider, fujiGas(350_000))
     assert.deepEqual(inboundGas((await hookedLane()).findings), [])
     // unpausing Fuji makes its lanes live: refused on each lane whose Sepolia record is too low for
-    // the Fuji release (a Fuji hook, or below the base minimum); raised on Sepolia, it goes through
+    // the Fuji release (a Fuji hook, or below the base minimum), never on the inbound rule any more;
+    // raised on Sepolia, it goes through (the live records were raised on 2026-11-27, so a fork of
+    // later state may have none to raise)
     const lowGas = await withForkRetry(() =>
-      rejectionOf(
-        cct.generateUnsignedUnpauseMultiTokenPoolChains({
+      cct
+        .generateUnsignedUnpauseMultiTokenPoolChains({
           ...fujiPause,
           sender: stack.poolConfigManager.defaultAdmin,
-        }),
-        'expected a refusal',
-      ),
+        })
+        .then(
+          () => undefined,
+          (err: unknown) => err,
+        ),
     )
-    assert.ok(lowGas instanceof CCTParamsInvalidError && lowGas.context.param === 'guards')
-    const refusedGas = (lowGas.context.findings as MultiTokenPoolLaneFinding[]).filter(
+    if (lowGas !== undefined)
+      assert.ok(lowGas instanceof CCTParamsInvalidError && lowGas.context.param === 'guards')
+    const refusedGas = ((lowGas?.context.findings ?? []) as MultiTokenPoolLaneFinding[]).filter(
       (f) => f.check === 'DEST_GAS_OVERHEAD_TOO_LOW',
     )
-    assert.ok(refusedGas.length > 0 && !inboundGas(refusedGas).length)
+    assert.equal(refusedGas.length, ((lowGas?.context.findings ?? []) as unknown[]).length)
+    assert.deepEqual(inboundGas(refusedGas), [])
     const configWallet = await impersonate(
       sepolia.provider,
       '0x3F7Ba502948E1A74d2eF94908CA3e0Bb8f17C7Ca',

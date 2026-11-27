@@ -55,6 +55,8 @@ const PCM_IFACE = getMultiTokenPoolInterface(POOL_CONFIG_MANAGER_TYPE, V)
 const OUTBOUND = 0
 const INBOUND = 1
 
+import { skipUnlessLaneHealthy } from './operations/fork.test.helpers.ts'
+
 describe('MTTP post-state guard (Sepolia v5v9, read-only)', { skip, timeout: 600_000 }, () => {
   let base: Omit<RunMultiTokenPoolGuardsInput, 'operation' | 'data'>
   let deployed = false
@@ -201,6 +203,15 @@ describe('MTTP post-state guard (Sepolia v5v9, read-only)', { skip, timeout: 600
   it('accepts a real change on a healthy lane: every rule, the remote side read on Fuji', async (t) => {
     if (!(await EVMTokenManager.fromChain(base.chain).isMultiTokenPool({ poolAddress: CORE_POOL })))
       return t.skip('mttp-core multi-token pool not deployed')
+    if (
+      await skipUnlessLaneHealthy(
+        t,
+        base.chain,
+        { poolAddress: CORE_POOL, tokenAddress: CORE_TOKEN, remoteChainSelector: FUJI },
+        base.getChain!,
+      )
+    )
+      return
     const cct = EVMTokenManager.fromChain(base.chain)
     const lane = { tokenAddress: CORE_TOKEN, remoteChainSelector: FUJI }
     const [fee] = await cct.getMultiTokenPoolLaneTokenTransferFeeConfigs({
