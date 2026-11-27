@@ -232,7 +232,10 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
         `uses TokenAdminRegistry ${next.tokenAdminRegistry}, but the pool's tokens are registered in ${old.tokenAdminRegistry}`,
       )
     const served = ctx.facts[PATHS.lanes('old')] as string[] | undefined
-    if (served === undefined) {
+    const resolves = ctx.facts[PATHS.lanes('new')] as string[] | undefined
+    // the new PCM must be an authorized caller of its stores whenever it serves the pool: over the
+    // same stores always, over other stores once it resolves any lane for the pool's tokens (M3)
+    if (served === undefined || resolves?.length) {
       const authorizes = ctx.facts[PATHS.callers('new')] as Record<PolicyStoreType, boolean>
       const missing = POLICY_STORE_TYPES.filter((t) => !authorizes[t])
       if (missing.length)
@@ -240,7 +243,8 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
           'poolConfigManager',
           `is not an authorized caller of ${missing.map((t) => `${t} ${next.stores[t]}`).join(', ')}: every validate call would revert and stop the pool. Authorize it first (updatePolicyStoreAuthorizedCallers)`,
         )
-    } else if (served.length)
+    }
+    if (served?.length)
       throw this.refuse(
         'poolConfigManager',
         `uses other policy stores than the pool's PoolConfigManager while the pool serves ${served.length} lane(s) (${served.join(', ')}): another configuration, and none of its pauses. Move the tokens first, or use replacePoolConfigManager`,
