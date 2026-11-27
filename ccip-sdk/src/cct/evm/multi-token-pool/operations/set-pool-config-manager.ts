@@ -10,7 +10,7 @@
  *   the pool serves any lane through the current PCM; otherwise every lane the new PCM resolves for
  *   the pool's tokens runs the lane check (no attestations), and any error finding refuses it.
  * The replaced PCM keeps write access to its stores until removed (F4): `followUps` lists each store
- * that still authorizes it, unless another pool still uses it. Prefer `replacePoolConfigManager`.
+ * that still authorizes it, unless another pool still uses it.
  * What the write is judged on is sealed: the snapshot check re-reads it.
  *
  * @packageDocumentation
@@ -247,7 +247,7 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
     if (served?.length)
       throw this.refuse(
         'poolConfigManager',
-        `uses other policy stores than the pool's PoolConfigManager while the pool serves ${served.length} lane(s) (${served.join(', ')}): another configuration, and none of its pauses. Move the tokens first, or use replacePoolConfigManager`,
+        `uses other policy stores than the pool's PoolConfigManager while the pool serves ${served.length} lane(s) (${served.join(', ')}): another configuration, and none of its pauses. Move the tokens first`,
       )
     return ownedTargetInterface(ctx).encodeFunctionData(multiTokenPoolFunctionOf(this.name), [
       poolConfigManager,

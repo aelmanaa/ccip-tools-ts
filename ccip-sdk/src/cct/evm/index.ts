@@ -8760,8 +8760,11 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Builds an unsigned `setRouter` transaction: points the pool at a new Router.
    * @remarks Refused unless the new Router lists every OffRamp the old one lists for the pool's
-   * configured chains (pending messages must still execute). A new OnRamp makes that chain's lanes
-   * live (`_onlyOnRamp`), so the live-making lane check runs on them (no attestations). Takes
+   * configured chains (pending messages must still execute). A new OnRamp (or new OffRamps) makes
+   * that chain's lanes live outbound (or inbound), so the lane check runs on the directions the
+   * records keep live (no attestations; a paused or stopped one is a warning). A dropped OnRamp
+   * closes the chain's lanes outbound: refused unless each is in `confirmClosing`, and listed in
+   * `closing`. The new Router must report `Router`; pass `getChain` for the chains it opens. Takes
    * effect at once (F8). Signer: the pool owner. `sender` is optional here (multisig and offline
    * signing); when given, the gate is pre-flighted.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
@@ -8773,7 +8776,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * @example
    * ```typescript
    * const unsigned = await cct.generateUnsignedSetMultiTokenPoolRouter({
-   *   poolAddress: '0xMultiTokenPool...', router: '0xNewRouter...',
+   *   poolAddress: '0xMultiTokenPool...', router: '0xNewRouter...', getChain,
    *   sender: '0xSigner...',
    * })
    * ```
@@ -8787,8 +8790,11 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Signs and submits `setRouter` with `opts.wallet`: points the pool at a new Router.
    * @remarks Refused unless the new Router lists every OffRamp the old one lists for the pool's
-   * configured chains (pending messages must still execute). A new OnRamp makes that chain's lanes
-   * live (`_onlyOnRamp`), so the live-making lane check runs on them (no attestations). Takes
+   * configured chains (pending messages must still execute). A new OnRamp (or new OffRamps) makes
+   * that chain's lanes live outbound (or inbound), so the lane check runs on the directions the
+   * records keep live (no attestations; a paused or stopped one is a warning). A dropped OnRamp
+   * closes the chain's lanes outbound: refused unless each is in `confirmClosing`, and listed in
+   * `closing`. The new Router must report `Router`; pass `getChain` for the chains it opens. Takes
    * effect at once (F8). `sender` defaults to the wallet, so the gate always runs.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
    * and lacks the gate (the pool owner), or a guard refuses the state after the write; `reason`
@@ -8805,7 +8811,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * @example
    * ```typescript
    * const { hash } = await cct.setMultiTokenPoolRouter({
-   *   poolAddress: '0xMultiTokenPool...', router: '0xNewRouter...',
+   *   poolAddress: '0xMultiTokenPool...', router: '0xNewRouter...', getChain,
    *   wallet,
    * })
    * ```
@@ -8819,10 +8825,12 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Builds an unsigned `setPoolConfigManager` transaction: points the pool at another PCM.
    * @remarks The new PCM's TAR must equal the old one's, and it must use the same stores unless the
-   * pool serves no token with lanes; the post-state guards run on every lane the new PCM resolves
+   * pool serves no token with lanes; over other stores, the lane check runs on every lane the new PCM
+   * resolves for the pool that goes live (a paused or stopped one is a warning), and the new PCM must
+   * be an authorized caller of its stores
    * (a new PCM over other stores means another configuration and no pauses). The old PCM keeps
    * write access to its stores until removed (F4): `followUps` lists each store still authorizing
-   * it, unless another pool still uses the old PCM. Prefer `replacePoolConfigManager`. Signer: the
+   * it, unless another pool still uses the old PCM. Signer: the
    * pool owner. `sender` is optional here (multisig and offline signing); when given, the gate is
    * pre-flighted.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
@@ -8848,10 +8856,12 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Signs and submits `setPoolConfigManager` with `opts.wallet`: points the pool at another PCM.
    * @remarks The new PCM's TAR must equal the old one's, and it must use the same stores unless the
-   * pool serves no token with lanes; the post-state guards run on every lane the new PCM resolves
+   * pool serves no token with lanes; over other stores, the lane check runs on every lane the new PCM
+   * resolves for the pool that goes live (a paused or stopped one is a warning), and the new PCM must
+   * be an authorized caller of its stores
    * (a new PCM over other stores means another configuration and no pauses). The old PCM keeps
    * write access to its stores until removed (F4): `followUps` lists each store still authorizing
-   * it, unless another pool still uses the old PCM. Prefer `replacePoolConfigManager`. `sender`
+   * it, unless another pool still uses the old PCM. `sender`
    * defaults to the wallet, so the gate always runs.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
    * and lacks the gate (the pool owner), or a guard refuses the state after the write; `reason`
