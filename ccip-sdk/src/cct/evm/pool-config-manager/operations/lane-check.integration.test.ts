@@ -43,6 +43,8 @@ const V5V9_SOLANA = {
   remoteChainSelector: SOLANA_DEVNET,
 }
 
+import { skipUnlessLaneHealthy } from './fork.test.helpers.ts'
+
 describe('MTTP lane view and lane check (Sepolia, read-only)', { skip, timeout: 600_000 }, () => {
   let cct: EVMTokenManager
   let getChain: ChainGetter
@@ -88,6 +90,7 @@ describe('MTTP lane view and lane check (Sepolia, read-only)', { skip, timeout: 
 
   it('passes a healthy lane end to end', async (t) => {
     if (!deployed) return t.skip('stacks not deployed')
+    if (await skipUnlessLaneHealthy(t, cct.chain, CORE, getChain)) return
     const r = await cct.checkMultiTokenPoolLane({ ...CORE, getChain })
     assert.equal(r.remote, 'known')
     assert.deepEqual(
