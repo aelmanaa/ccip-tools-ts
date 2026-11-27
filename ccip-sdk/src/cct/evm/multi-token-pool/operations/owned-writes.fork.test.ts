@@ -761,12 +761,12 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
     assert.ok(fujiLow instanceof CCTParamsInvalidError)
     assert.match(
       String(fujiLow.context.reason),
-      /DEST_GAS_OVERHEAD_TOO_LOW.*destGasOverhead 200000 is below 300000 \(a hook resolves on the remote lane\)/,
+      /DEST_GAS_OVERHEAD_TOO_LOW.*destGasOverhead 200000 is below the SDK minimum 300000 \(200,000, \+100,000 when a hook resolves; one resolves on the remote lane\) for a safety margin/,
     )
     await mined(fuji.provider, fujiGas(200_000, 200_000))
     assert.match(
       inboundGas((await hookedLane()).findings)[0]?.reason ?? '',
-      /remote lane back's destGasOverhead 200000 is below 300000/,
+      /remote lane back's destGasOverhead 200000 is below the SDK minimum 300000 .* for a safety margin/,
     )
     // the fix is on the Fuji side: its record carries the Sepolia hook
     await mined(fuji.provider, fujiGas(350_000))
