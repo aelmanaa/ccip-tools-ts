@@ -799,9 +799,11 @@ export function validateMultiTokenPoolGuardOptions(
 
 /**
  * Whether a lane is live in a direction: it has a connection, and neither a pause nor a rate limit
- * stop holds that direction (so lifting a stop shows in `goingLive`).
+ * stop holds that direction (so lifting a stop shows in `goingLive`). Shared with the pool-level
+ * switches (a Router or a PCM), which make live only what the records keep live.
+ * @internal
  */
-function liveIn(l: ProjectedMultiTokenPoolLane, d: TransferDirection): boolean {
+export function liveIn(l: ProjectedMultiTokenPoolLane, d: TransferDirection): boolean {
   return (
     l.connection.hasConnection &&
     !(d === 'outbound' ? l.connection.isOutboundPaused : l.connection.isInboundPaused) &&
