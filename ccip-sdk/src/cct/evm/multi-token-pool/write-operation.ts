@@ -61,6 +61,8 @@ export type MultiTokenPoolWriteImpact = {
   affectedLanes: MultiTokenPoolLaneKey[]
   /** Lanes live in a direction after the write that were not before, with those directions. */
   goingLive: MultiTokenPoolLaneDirections[]
+  /** Lanes a pool-level write closes in a direction (each confirmed in `confirmClosing`). */
+  closing?: MultiTokenPoolLaneDirections[]
   /** Warning findings on the state after the write (error findings refuse the write). */
   warnings: MultiTokenPoolLaneFinding[]
   /** Writes this one makes necessary (e.g. the stores still authorizing a replaced PCM). */
