@@ -287,6 +287,8 @@ export type MultiTokenPoolLane = {
  *   the write is refused. It is about the token: its `remoteChainSelector` is `0n`.
  * - `LANE_UNREADABLE`: a local fact of the lane could not be read (e.g. a hook's authorized callers,
  *   or a pool-group account), so the check fails closed. `REMOTE_UNREADABLE` is the remote side.
+ * - `RAMP_CHANGED`: a Router change swaps a live lane's OnRamp for another one (a ramp version
+ *   change): a warning, the lane stays open through the new ramp.
  */
 export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TOKEN_NOT_REGISTERED',
@@ -317,6 +319,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'REMOTE_ATTESTED',
   'UID_MIGRATION_UNCHECKED',
   'LANE_UNREADABLE',
+  'RAMP_CHANGED',
 ] as const
 
 /** One lane check code. */

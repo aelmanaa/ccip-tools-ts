@@ -97,6 +97,39 @@ describe('updatePolicyStoreAuthorizedCallers', () => {
     )
   })
 
+  it('a re-check the rebuild refuses now returns the refusal, never throws (m4)', async () => {
+    const { chain, state } = serving()
+    const tx = await op.generate(chain, {
+      policyStore: CPS,
+      removedCallers: [PCM],
+      confirmRemovingServingCallers: [PCM],
+      sender: OWNER,
+    })
+    // the store changes hands: the sealed facts still hold, the proposal's signer no longer can
+    state.stores[CPS]!.owner = getAddress('0x' + '9e'.repeat(20))
+    const check = await new CheckMultiTokenPoolSnapshot().query(chain, {
+      snapshot: tx.snapshot,
+      transaction: tx,
+      sender: OWNER,
+    })
+    assert.equal(check.ok, false)
+    assert.deepEqual(
+      check.changed.map((c) => c.path),
+      ['refused.sender'],
+    )
+  })
+
+  it('a serving PCM both removed and re-added stays authorized: no confirmation (m5)', async () => {
+    const { chain } = serving()
+    const tx = await op.generate(chain, {
+      policyStore: CPS,
+      removedCallers: [PCM],
+      addedCallers: [PCM],
+      sender: OWNER,
+    })
+    assert.deepEqual(tx.snapshot.expected[`removed.${PCM}.servingPools`], [POOL])
+  })
+
   it('removes a caller no pool serves without a confirmation', async () => {
     const { chain } = stackChain()
     const tx = await op.generate(chain, { policyStore: CPS, removedCallers: [PCM] })

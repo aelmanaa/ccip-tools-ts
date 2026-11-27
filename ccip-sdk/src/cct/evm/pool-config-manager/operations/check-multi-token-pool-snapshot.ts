@@ -28,6 +28,7 @@ import { SetPoolConfigManager } from '../../multi-token-pool/operations/set-pool
 import type { MultiTokenPoolOwnedWriteOperation } from '../../multi-token-pool/owned-write-operation.ts'
 import { UpdatePolicyStoreAuthorizedCallers } from '../../policy-store/operations/update-policy-store-authorized-callers.ts'
 import { EVMQuery } from '../../query.ts'
+import { SetPool } from '../../token-admin-registry/operations/set-pool.ts'
 import { validateNonZeroAddress } from '../../validate.ts'
 import { decodeMultiTokenPoolWrite } from '../calldata.ts'
 import { resolvePoolConfigManagerTarget } from '../contracts.ts'
@@ -89,7 +90,7 @@ import { WithdrawMultiTokenPoolFeeTokens } from './withdraw-multi-token-pool-fee
 export type CheckMultiTokenPoolSnapshotParams = MultiTokenPoolRemoteCheckOptions & {
   /** The snapshot the op returned with the proposal's transaction. */
   snapshot: MultiTokenPoolSnapshot
-  /** The proposal's unsigned transaction: one PoolConfigManager call. */
+  /** The proposal's unsigned transaction: one call (to the PCM, the pool, a store, the hooks or the registry). */
   transaction: UnsignedEVMTx
   /** The account that will execute (the Safe or timelock). */
   sender: string
@@ -137,6 +138,15 @@ export const OWNED_SEALED_OPS: ReadonlyMap<
     op as unknown as { recheck: MultiTokenPoolOwnedWriteOperation<never, never>['recheck'] },
   ]),
 )
+
+/**
+ * The registry writes that seal a snapshot (a switch to a multi-token pool), by op name: each
+ * rebuilds from the calldata and compares what it is judged on now (E8 review M5).
+ * @internal
+ */
+export const REGISTRY_SEALED_OPS: ReadonlyMap<string, Pick<SetPool, 'recheck'>> = new Map([
+  ['setPool', new SetPool()],
+])
 
 /**
  * Every PCM record write, by op name. What each sealed (the values its calldata replaces) is read
@@ -212,7 +222,7 @@ export class CheckMultiTokenPoolSnapshot extends EVMQuery<
       throw new CCTParamsInvalidError(
         this.name,
         'transaction',
-        'must hold exactly one PoolConfigManager call (with `to` and `data`), as every MTTP write builds it',
+        'must hold exactly one call (with `to` and `data`), as every MTTP write builds it',
       )
     validateNonZeroAddress(this.name, 'transaction.transactions[0].to', tx.to)
     validateNonZeroAddress(this.name, 'sender', params.sender)
@@ -237,7 +247,8 @@ export class CheckMultiTokenPoolSnapshot extends EVMQuery<
   ): Promise<MultiTokenPoolSnapshotCheck> {
     const tx = transaction.transactions[0]!
     // a sealed write to the pool, a store or the hooks: its own op re-reads what it sealed
-    const owned = OWNED_SEALED_OPS.get(snapshot.operation)
+    const owned =
+      OWNED_SEALED_OPS.get(snapshot.operation) ?? REGISTRY_SEALED_OPS.get(snapshot.operation)
     if (owned)
       return owned.recheck(chain, {
         data: tx.data as string,
@@ -246,6 +257,13 @@ export class CheckMultiTokenPoolSnapshot extends EVMQuery<
         snapshot,
         ...(getChain && { getChain }),
       })
+    // any other op (an unsealed owned write, or none) is refused by name before its target is read
+    if (!RECORD_FREE_OPS.has(snapshot.operation) && !RECORD_WRITE_OPS.has(snapshot.operation))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'snapshot.operation',
+        `${snapshot.operation} is not a multi-token pool write this check can re-read`,
+      )
     const { address, version } = await resolvePoolConfigManagerTarget(chain, {
       poolConfigManager: tx.to as string,
     })

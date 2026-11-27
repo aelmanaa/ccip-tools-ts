@@ -4,8 +4,10 @@
  *
  * @remarks An authorized caller writes the store directly and can consume its rate limit buckets
  * (F5), so only a PoolConfigManager whose static config names this store is ever added. Removing a
- * PCM that a pool still names stops every transfer of that pool and fails its in-flight inbound
- * messages, so it needs `confirmRemovingServingCallers`. Validation of the lists is main's
+ * PCM that serves a pool the registry routes a token to stops every transfer of that pool and fails
+ * its in-flight inbound messages, so it needs `confirmRemovingServingCallers`. A pool that calls the
+ * PCM but that no registered token routes to (mid-migration, or before `setPool`) cannot be found
+ * this way. A caller both removed and added stays authorized (removes run first). Validation of the lists is main's
  * (`parseAuthorizedCallerUpdates`). The callers, and the pools each removed PCM serves, are sealed:
  * the snapshot check re-reads them.
  *
@@ -182,9 +184,11 @@ export class UpdatePolicyStoreAuthorizedCallers extends MultiTokenPoolOwnedWrite
         )
     })
     const confirmed = new Set(confirmRemovingServingCallers)
+    // removes run before adds, so a caller in both lists stays authorized (m5)
+    const readded = new Set(addedCallers)
     removedCallers.forEach((c, i) => {
       const serving = ctx.facts[servingPath(c)] as string[]
-      if (serving.length && !confirmed.has(c))
+      if (serving.length && !confirmed.has(c) && !readded.has(c))
         throw this.refuse(
           `removedCallers[${i}]`,
           `${c} is the PoolConfigManager of pools still named by the registry (${serving.join(', ')}): removing it stops every transfer of those pools and fails their in-flight inbound messages. List it in confirmRemovingServingCallers to proceed`,

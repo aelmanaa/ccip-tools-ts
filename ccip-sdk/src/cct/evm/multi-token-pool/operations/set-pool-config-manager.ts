@@ -10,7 +10,7 @@
  *   the pool serves any lane through the current PCM; otherwise every lane the new PCM resolves for
  *   the pool's tokens runs the lane check (no attestations), and any error finding refuses it.
  * The replaced PCM keeps write access to its stores until removed (F4): `followUps` lists each store
- * that still authorizes it, unless another pool still uses it. Prefer `replacePoolConfigManager`.
+ * that still authorizes it, unless another pool still uses it.
  * What the write is judged on is sealed: the snapshot check re-reads it.
  *
  * @packageDocumentation
@@ -22,10 +22,8 @@ import type { ChainGetter } from '../../../../chain.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import { resultToObject } from '../../../../evm/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
-import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import { readAllAuthorizedCallers } from '../../advanced-pool-hooks/contracts.ts'
 import { CheckMultiTokenPoolLane } from '../../pool-config-manager/operations/check-multi-token-pool-lane.ts'
-import { laneKey, multiTokenPoolSupportedChains } from '../../pool-config-manager/projection.ts'
 import { readMultiTokenPoolRecordState } from '../../pool-config-manager/record-state.ts'
 import { readPoolsServingPoolConfigManager } from '../../pool-config-manager/serving-pools.ts'
 import { validateNonZeroAddress } from '../../validate.ts'
@@ -39,6 +37,13 @@ import {
   policyStoresOf,
   resolveMultiTokenPoolContract,
 } from '../contracts.ts'
+import {
+  type MultiTokenPoolLaneHolds,
+  checkLanesGoingLive,
+  multiTokenPoolLaneHolds,
+  multiTokenPoolLanesServedBy,
+  splitGoingLive,
+} from '../lanes-going-live.ts'
 import {
   type MultiTokenPoolOwnedWriteContext,
   type MultiTokenPoolOwnedWriteImpact,
@@ -74,6 +79,7 @@ const PATHS = {
   config: (side: 'old' | 'new') => `${side}.staticConfig`,
   callers: (side: 'old' | 'new') => `${side}.storeAuthorizes`,
   lanes: (side: 'old' | 'new') => `${side}.servedLanes`,
+  holds: 'new.laneHolds',
   shared: 'old.sharedWith',
 } as const
 
@@ -134,6 +140,10 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
           blockTag,
         }),
       ])
+    // over other stores, how the new PCM's records hold each lane: only a live one goes live
+    const holds = newServed?.length
+      ? await multiTokenPoolLaneHolds(chain, next.state, newServed, blockTag)
+      : undefined
     return {
       [PATHS.current]: current,
       [PATHS.config('old')]: old.config,
@@ -143,6 +153,7 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
       [PATHS.shared]: sharedWith,
       ...(oldServed && { [PATHS.lanes('old')]: oldServed.map((l) => l.key) }),
       ...(newServed && { [PATHS.lanes('new')]: newServed.map((l) => l.key) }),
+      ...(holds && { [PATHS.holds]: holds }),
     }
   }
 
@@ -181,32 +192,22 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
     ) as Record<PolicyStoreType, boolean>
   }
 
-  /** The lanes `pcm` resolves for tokens the registry routes to `pool`, as sorted keys. */
-  async #servedLanes(
+  /** The lanes `pcm` resolves for tokens the registry routes to `pool`, sorted. */
+  #servedLanes(
     chain: EVMChain,
     pcm: string,
     { version, state, config }: PcmRead,
     pool: string,
     blockTag: number,
   ) {
-    const tokens = state.tokens.map((t) => t.tokenAddress)
-    const { entries } = await readPoolsServingPoolConfigManager(chain, {
+    return multiTokenPoolLanesServedBy(chain, {
       poolConfigManager: pcm,
       version,
+      state,
       tokenAdminRegistry: config.tokenAdminRegistry,
-      tokens,
+      pool,
       blockTag,
     })
-    return tokens
-      .filter((t) => entries.get(getAddress(t))?.pool === getAddress(pool))
-      .flatMap((tokenAddress) =>
-        multiTokenPoolSupportedChains(state, tokenAddress).map((remoteChainSelector) => ({
-          tokenAddress,
-          remoteChainSelector,
-          key: laneKey(tokenAddress, remoteChainSelector),
-        })),
-      )
-      .sort((a, b) => a.key.localeCompare(b.key))
   }
 
   /**
@@ -231,7 +232,10 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
         `uses TokenAdminRegistry ${next.tokenAdminRegistry}, but the pool's tokens are registered in ${old.tokenAdminRegistry}`,
       )
     const served = ctx.facts[PATHS.lanes('old')] as string[] | undefined
-    if (served === undefined) {
+    const resolves = ctx.facts[PATHS.lanes('new')] as string[] | undefined
+    // the new PCM must be an authorized caller of its stores whenever it serves the pool: over the
+    // same stores always, over other stores once it resolves any lane for the pool's tokens (M3)
+    if (served === undefined || resolves?.length) {
       const authorizes = ctx.facts[PATHS.callers('new')] as Record<PolicyStoreType, boolean>
       const missing = POLICY_STORE_TYPES.filter((t) => !authorizes[t])
       if (missing.length)
@@ -239,10 +243,11 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
           'poolConfigManager',
           `is not an authorized caller of ${missing.map((t) => `${t} ${next.stores[t]}`).join(', ')}: every validate call would revert and stop the pool. Authorize it first (updatePolicyStoreAuthorizedCallers)`,
         )
-    } else if (served.length)
+    }
+    if (served?.length)
       throw this.refuse(
         'poolConfigManager',
-        `uses other policy stores than the pool's PoolConfigManager while the pool serves ${served.length} lane(s) (${served.join(', ')}): another configuration, and none of its pauses. Move the tokens first, or use replacePoolConfigManager`,
+        `uses other policy stores than the pool's PoolConfigManager while the pool serves ${served.length} lane(s) (${served.join(', ')}): another configuration, and none of its pauses. Move the tokens first`,
       )
     return ownedTargetInterface(ctx).encodeFunctionData(multiTokenPoolFunctionOf(this.name), [
       poolConfigManager,
@@ -274,33 +279,33 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
       const [tokenAddress, chainSelector] = k.split(':')
       return { tokenAddress: tokenAddress!, remoteChainSelector: BigInt(chainSelector!) }
     })
-    const { version } = await resolveMultiTokenPoolContract(chain, poolConfigManager, [
-      POOL_CONFIG_MANAGER_TYPE,
-    ])
-    const findings: MultiTokenPoolLaneFinding[] = []
-    for (const lane of lanes) {
-      const { findings: f } = await this.#laneCheck.checkWith(
-        chain,
-        { ...lane, poolAddress: ctx.address, ...(getChain && { getChain }) },
-        ctx.address,
-        { address: poolConfigManager, version },
-      )
-      findings.push(...f)
-    }
-    const errors = findings.filter((f) => f.severity === 'error')
-    if (errors.length)
-      throw new CCTParamsInvalidError(
-        this.name,
-        'guards',
-        `the new PoolConfigManager serves ${lanes.length} lane(s) of the pool with ${errors.length} problem(s): ${errors
-          .map((f) => `${f.check} on ${f.tokenAddress} → ${f.remoteChainSelector}: ${f.reason}`)
-          .join('; ')}`,
-        { context: { findings: errors } },
-      )
+    // nothing went through the new PCM before: a lane goes live in the directions its records keep
+    // live; a held one is judged by its unpause or lift check (M1)
+    const { goingLive, held } = splitGoingLive(
+      lanes.map((l) => ({ ...l, directions: ['outbound', 'inbound'] })),
+      (ctx.facts[PATHS.holds] as MultiTokenPoolLaneHolds | undefined) ?? {},
+      'the new PoolConfigManager',
+    )
+    const warnings = goingLive.length
+      ? await checkLanesGoingLive(this.name, this.#laneCheck, chain, {
+          pool: ctx.address,
+          pcm: {
+            address: poolConfigManager,
+            version: (
+              await resolveMultiTokenPoolContract(chain, poolConfigManager, [
+                POOL_CONFIG_MANAGER_TYPE,
+              ])
+            ).version,
+          },
+          goingLive,
+          ...(getChain && { getChain }),
+          what: 'the new PoolConfigManager',
+        })
+      : []
     return {
       affectedLanes: lanes,
-      goingLive: lanes.map((l) => ({ ...l, directions: ['outbound', 'inbound'] })),
-      warnings: findings.filter((f) => f.severity !== 'error'),
+      goingLive,
+      warnings: [...warnings, ...held],
       ...(followUps.length && { followUps }),
     }
   }
