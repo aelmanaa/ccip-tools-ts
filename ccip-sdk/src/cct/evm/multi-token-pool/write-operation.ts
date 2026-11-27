@@ -250,3 +250,26 @@ export async function recheckSealedFacts({
     })
   return { ok: !changed.length, changed, findings: rebuilt.warnings }
 }
+
+/**
+ * A re-check whose rebuild the op refuses on current state: the refusal is the answer (`ok: false`),
+ * with its findings, or the refused param when it carries none. Anything else is rethrown.
+ * @internal
+ */
+export function refusedRecheck(err: unknown): MultiTokenPoolSnapshotCheck {
+  if (!(err instanceof CCTParamsInvalidError)) throw err
+  const findings = err.context.findings
+  return Array.isArray(findings)
+    ? { ok: false, changed: [], findings: findings as MultiTokenPoolLaneFinding[] }
+    : {
+        ok: false,
+        changed: [
+          {
+            path: `refused.${String(err.context.param)}`,
+            expected: undefined,
+            actual: err.context.reason,
+          },
+        ],
+        findings: [],
+      }
+}
