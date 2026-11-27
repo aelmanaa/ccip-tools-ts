@@ -90,7 +90,7 @@ import { WithdrawMultiTokenPoolFeeTokens } from './withdraw-multi-token-pool-fee
 export type CheckMultiTokenPoolSnapshotParams = MultiTokenPoolRemoteCheckOptions & {
   /** The snapshot the op returned with the proposal's transaction. */
   snapshot: MultiTokenPoolSnapshot
-  /** The proposal's unsigned transaction: one PoolConfigManager call. */
+  /** The proposal's unsigned transaction: one call (to the PCM, the pool, a store, the hooks or the registry). */
   transaction: UnsignedEVMTx
   /** The account that will execute (the Safe or timelock). */
   sender: string
@@ -222,7 +222,7 @@ export class CheckMultiTokenPoolSnapshot extends EVMQuery<
       throw new CCTParamsInvalidError(
         this.name,
         'transaction',
-        'must hold exactly one PoolConfigManager call (with `to` and `data`), as every MTTP write builds it',
+        'must hold exactly one call (with `to` and `data`), as every MTTP write builds it',
       )
     validateNonZeroAddress(this.name, 'transaction.transactions[0].to', tx.to)
     validateNonZeroAddress(this.name, 'sender', params.sender)
@@ -257,6 +257,13 @@ export class CheckMultiTokenPoolSnapshot extends EVMQuery<
         snapshot,
         ...(getChain && { getChain }),
       })
+    // any other op (an unsealed owned write, or none) is refused by name before its target is read
+    if (!RECORD_FREE_OPS.has(snapshot.operation) && !RECORD_WRITE_OPS.has(snapshot.operation))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'snapshot.operation',
+        `${snapshot.operation} is not a multi-token pool write this check can re-read`,
+      )
     const { address, version } = await resolvePoolConfigManagerTarget(chain, {
       poolConfigManager: tx.to as string,
     })
