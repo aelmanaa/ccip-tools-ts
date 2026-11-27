@@ -97,7 +97,11 @@ export type SetPoolImpact = {
 }
 
 /** Signed `setPool`: the hash, and for a multi-token pool its block and impact. */
-export type SetPoolResult = TransactionResult & SetPoolImpact & { blockNumber?: number }
+export type SetPoolResult = TransactionResult &
+  SetPoolImpact & {
+    /** Multi-token pools only: the block the switch mined in. */
+    blockNumber?: number
+  }
 
 /** The findings that lose funds: a burn on this side with no mint on the other. */
 const FUND_LOSS: ReadonlySet<MultiTokenPoolLaneFinding['check']> = new Set([
