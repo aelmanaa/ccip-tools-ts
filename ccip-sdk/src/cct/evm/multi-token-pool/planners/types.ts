@@ -162,6 +162,15 @@ export type EVMMultiTokenPoolPlannerExecutionOptions = {
   confirmClosing?: MultiTokenPoolLaneKey[]
 }
 
+/** EVM options of `removeMultiTokenPoolToken`: the execution options, and more tokens to batch. */
+export type EVMMultiTokenPoolTokenRemovalOptions = EVMMultiTokenPoolPlannerExecutionOptions & {
+  /**
+   * More tokens that leave in the same plan, batched with `tokenAddress`: each PCM write is one call
+   * per chunk of tokens (`chunkSize`), so the cost is constant in N but for one `setPool` per token.
+   */
+  tokenAddresses?: string[]
+}
+
 /** A remote pool of a chain-level record: it holds an address only, never legacy pool data. */
 export type EVMMultiTokenPoolChainRemotePool = MultiTokenPoolRemotePool & {
   /** Always `false`: a remote pool policy record holds addresses only and always sends long data. */
@@ -302,14 +311,14 @@ export type RemoveMultiTokenPoolTokenParams = MultiTokenPoolPlanOptions & {
   poolAddress: string
   /** TAR or Router; with it the last step delists the token (`setPool` to zero). */
   registryAddress?: string
-  /** The token. */
+  /** The token (with `evm.tokenAddresses`, the first of them). */
   tokenAddress: string
   /** Lowest resolved `destGasOverhead` the lane checks accept. */
   minDestGasOverhead?: number
   /** Highest resolved transfer fee the lane checks accept, in bps. */
   maxTransferFeeBps?: number
-  /** EVM execution options. */
-  evm?: EVMMultiTokenPoolPlannerExecutionOptions
+  /** EVM options: execution, and more tokens to batch. */
+  evm?: EVMMultiTokenPoolTokenRemovalOptions
   /** Solana only. */
   solana?: never
   /** The default actor (unsigned path). */
@@ -352,7 +361,7 @@ export type EVMMultiTokenPoolPlannerBindings = {
   tokenRemoval: {
     target: { poolAddress: string; registryAddress?: string }
     policyField: {}
-    extension: EVMMultiTokenPoolPlannerExecutionOptions
+    extension: EVMMultiTokenPoolTokenRemovalOptions
     tokenExtension: {}
     plan: EVMMultiTokenPoolPlan<MultiTokenPoolTokenRemovalStepName>
     generated: GenerateMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>
