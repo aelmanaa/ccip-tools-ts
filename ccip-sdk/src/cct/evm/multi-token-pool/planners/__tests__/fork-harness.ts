@@ -8,7 +8,7 @@ import { execSync } from 'node:child_process'
 import { Console } from 'node:console'
 import { type AddressInfo, createServer } from 'node:net'
 
-import { type JsonRpcProvider, Contract, Interface, Wallet, getAddress } from 'ethers'
+import { type JsonRpcProvider, Contract, Interface, Wallet, getAddress, isError } from 'ethers'
 import { Instance } from 'prool'
 
 import { type RpcEnvName, rpcEndpoint } from '../../../../../../../scripts/test-endpoints.ts'
@@ -87,9 +87,23 @@ export type SignedRun = {
 }
 
 /**
+ * `hash`'s receipt, waiting by hash (never resubmitting) through up to five 180 s waits: a fork
+ * fetching upstream state can take minutes to mine.
+ */
+export async function patientReceipt(provider: JsonRpcProvider, hash: string) {
+  for (let i = 0; ; i++) {
+    try {
+      return await provider.waitForTransaction(hash, 1, 180_000)
+    } catch (err) {
+      if (i >= 4 || !isError(err, 'TIMEOUT')) throw err
+    }
+  }
+}
+
+/**
  * A signed planner run, resumed across fork confirmation timeouts: the step in flight is waited for
- * by its hash (never resent), then the same run goes on with every landed id. The result's steps
- * are every step of the run's calls.
+ * by its hash (never resent), then the same run goes on with every landed id; a transaction that
+ * times out a 4th time fails the run. The result's steps are every step of the run's calls.
  */
 export async function settled<R extends SignedRun>(
   provider: JsonRpcProvider,
@@ -99,19 +113,24 @@ export async function settled<R extends SignedRun>(
   const landed = [...(from.landedStepIds ?? [])]
   const before: SignedRun['steps'] = []
   let resume: Resume = { ...from }
-  for (let attempt = 0; ; attempt++) {
+  // timeouts per transaction: a long run on a slow fork times out on many, each one recovered
+  const timeouts = new Map<string, number>()
+  for (;;) {
     try {
       const r = await call(resume)
       return { ...r, steps: [...before, ...r.steps] }
     } catch (err) {
-      if (!(err instanceof CCTTxNotConfirmedError) || attempt >= 6) throw err
+      if (!(err instanceof CCTTxNotConfirmedError)) throw err
       const ctx = err.context as {
         txHash: string
         runId: string
         executedSteps: SignedRun['steps']
         pendingStepId?: string
       }
-      const receipt = await provider.waitForTransaction(ctx.txHash, 1, 180_000)
+      const n = (timeouts.get(ctx.txHash) ?? 0) + 1
+      if (n > 3) throw err
+      timeouts.set(ctx.txHash, n)
+      const receipt = await patientReceipt(provider, ctx.txHash)
       before.push(...ctx.executedSteps)
       landed.push(...ctx.executedSteps.map((st) => st.id))
       if (receipt?.status === 1 && ctx.pendingStepId) {
