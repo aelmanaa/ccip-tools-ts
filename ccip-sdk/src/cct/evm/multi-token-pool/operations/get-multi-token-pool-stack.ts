@@ -7,6 +7,7 @@
 
 import { getAddress } from 'ethers'
 
+import { CCIPLaneNotFoundError } from '../../../../errors/index.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import { type MultiTokenPoolFinding, sortFindings } from '../../../multi-token-pool.ts'
 import {
@@ -36,7 +37,8 @@ export type MultiTokenPoolStackFinding = MultiTokenPoolFinding<
    * - `EXTRA_STORE_CALLER`: a store authorizes a contract that is not a PoolConfigManager.
    * - `OWNER_MISMATCH`: the pool owner, the store owners and the PCM default admin differ.
    * - `PENDING_OWNERSHIP`: an ownership or default-admin transfer is pending.
-   * - `TAR_MISMATCH`: the PCM's TokenAdminRegistry is not the one the pool's Router uses.
+   * - `TAR_MISMATCH`: the PCM's TokenAdminRegistry is not the one the pool's Router uses (a warning
+   *   when the Router lists no OnRamp to resolve its registry through, so the two are not compared).
    * - `REGISTRATION_DIVERGED`: a token the PCM registers is served by a pool that does not use this PCM.
    * - `ZERO_ADMIN_DELAY`: PCM governance changes are instant.
    *
@@ -121,7 +123,12 @@ export class GetMultiTokenPoolStack extends EVMQuery<
             ] as const,
         ),
       ).then((e) => Object.fromEntries(e) as GetMultiTokenPoolStackResult['policyStores']),
-      chain.getTokenAdminRegistryFor(pool.router),
+      // the registry is the PCM's immutable; the Router's is only a cross-check, and a Router with no
+      // OnRamp to resolve it through must not fail the whole read
+      chain.getTokenAdminRegistryFor(pool.router).catch((err: unknown) => {
+        if (err instanceof CCIPLaneNotFoundError) return null
+        throw err
+      }),
       readConfiguredTokens(chain, pcm.poolConfigManager, pcm.version),
     ])
 
@@ -179,7 +186,13 @@ export class GetMultiTokenPoolStack extends EVMQuery<
           severity: 'warning',
           reason: `${what} transfer to ${pending} is pending; until it is accepted the current owner keeps every privilege`,
         })
-    if (getAddress(routerRegistry) !== pcm.tokenAdminRegistry)
+    if (routerRegistry === null)
+      findings.push({
+        check: 'TAR_MISMATCH',
+        severity: 'warning',
+        reason: `the pool's Router ${pool.router} lists no OnRamp to resolve its TokenAdminRegistry through, so it was not compared with the PoolConfigManager's ${pcm.tokenAdminRegistry}`,
+      })
+    else if (getAddress(routerRegistry) !== pcm.tokenAdminRegistry)
       findings.push({
         check: 'TAR_MISMATCH',
         severity: 'error',

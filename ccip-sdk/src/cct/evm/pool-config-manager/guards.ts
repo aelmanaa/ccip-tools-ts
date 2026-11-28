@@ -79,7 +79,12 @@ export type MultiTokenPoolGuardOptions = {
   allowDroppingDefaultCCVs?: boolean
   /** Highest resolved transfer fee in bps on any affected lane, both tiers. Defaults to 1,000. */
   maxTransferFeeBps?: number
-  /** Lowest resolved `destGasOverhead`. Defaults to 200,000, plus 100,000 when a hook resolves. */
+  /**
+   * Lowest resolved `destGasOverhead`, on this lane and on its remote lane back: an SDK safety
+   * minimum, not the gas a release needs (A27: a hooked receive measured about 154,000). Defaults to
+   * 200,000, plus 100,000 when a hook resolves on the side that releases (the remote lane for this
+   * record, the local lane for the remote record).
+   */
   minDestGasOverhead?: number
   /** Lanes the caller agrees this write closes (connection gone after the write). */
   confirmClosing?: MultiTokenPoolLaneKey[]
@@ -147,6 +152,16 @@ export type MultiTokenPoolRemoteLaneFacts = MultiTokenPoolRemoteFact<{
   remoteDecimals?: number
   /** Why the remote outbound bucket could not be read, when it was asked for and the lane back exists. */
   remoteOutboundUnknownReason?: string
+  /**
+   * Whether a hook resolves on the remote lane back (a remote multi-token pool's lane toward this
+   * chain): it runs in the remote release, under this lane's `destGasOverhead`. `undefined`: not read.
+   */
+  remoteHasHook?: boolean
+  /**
+   * The remote lane back's resolved `destGasOverhead` (its fee record enabled): the gas this chain's
+   * release runs in, the local hook's `postflightCheck` included. `undefined`: not read, or no record.
+   */
+  remoteDestGasOverhead?: number
   /** The attestation the long-data fact came from, for a family the SDK cannot read. */
   attestation?: MultiTokenPoolRemoteAttestation
 }>
@@ -395,15 +410,31 @@ export function evaluateMultiTokenPoolGuards({
           `destBytesOverhead ${fee.destBytesOverhead} is below the ${needed} bytes of ${c.poolDataFormat} pool data this lane sends: every send reverts`,
           'destOverhead',
         )
-      // too little gas for the destination releaseOrMint
+      // too little gas for the destination releaseOrMint: it runs on the remote chain, with the
+      // remote lane's hook (A26), never this lane's (that one runs in sends and local releases)
+      const remoteAt = facts.remoteLanes.get(guardLaneKey(key))
+      const remoteHook = remoteAt?.status === 'known' && !!remoteAt.remoteHasHook
       const minGas =
         options.minDestGasOverhead ??
-        DEFAULT_MIN_DEST_GAS_OVERHEAD + (lane.verification.hook ? HOOK_DEST_GAS_OVERHEAD : 0)
+        DEFAULT_MIN_DEST_GAS_OVERHEAD + (remoteHook ? HOOK_DEST_GAS_OVERHEAD : 0)
       if (fee.destGasOverhead < minGas)
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
           'error',
-          `destGasOverhead ${fee.destGasOverhead} is below ${minGas}${lane.verification.hook ? ' (a hook resolves)' : ''}: the destination release can run out of gas`,
+          `destGasOverhead ${fee.destGasOverhead} is below the SDK minimum ${minGas}${options.minDestGasOverhead === undefined ? ` (200,000, +100,000 when a hook resolves${remoteHook ? '; one resolves on the remote lane' : ''})` : ''} for a safety margin on the destination release; raise this lane's destGasOverhead (applyMultiTokenPoolInlineDestOverheadConfigUpdates), or pass minDestGasOverhead`,
+          'destOverhead',
+        )
+      // a remote hook the SDK cannot read (another pool type, Solana, an attestation) is never taken
+      // as none: below the hook floor, it is reported (A27: fail toward the margin)
+      else if (
+        options.minDestGasOverhead === undefined &&
+        !(remoteAt?.status === 'known' && remoteAt.remoteHasHook !== undefined) &&
+        fee.destGasOverhead < DEFAULT_MIN_DEST_GAS_OVERHEAD + HOOK_DEST_GAS_OVERHEAD
+      )
+        add(
+          'DEST_GAS_OVERHEAD_TOO_LOW',
+          'warning',
+          `destGasOverhead ${fee.destGasOverhead} meets the SDK minimum 200,000, but the remote lane's hook could not be read: if one resolves there, the minimum is ${DEFAULT_MIN_DEST_GAS_OVERHEAD + HOOK_DEST_GAS_OVERHEAD} for a safety margin; check the remote lane, or raise this lane's destGasOverhead`,
           'destOverhead',
         )
       // the resolved token fee, both tiers
@@ -514,6 +545,19 @@ export function evaluateMultiTokenPoolGuards({
         ...(remote?.cause !== undefined && { cause: remote.cause }),
       })
       continue
+    }
+    // the local hook runs in this chain's release (postflightCheck), under the remote lane back's
+    // destGasOverhead: that record must carry it (A26); only the remote side can raise it
+    if (lane.verification.hook && remote.remoteDestGasOverhead !== undefined) {
+      const minInbound =
+        options.minDestGasOverhead ?? DEFAULT_MIN_DEST_GAS_OVERHEAD + HOOK_DEST_GAS_OVERHEAD
+      if (remote.remoteDestGasOverhead < minInbound)
+        add(
+          'DEST_GAS_OVERHEAD_TOO_LOW',
+          'error',
+          `the remote lane back's destGasOverhead ${remote.remoteDestGasOverhead} is below the SDK minimum ${minInbound}${options.minDestGasOverhead === undefined ? ' (200,000, +100,000 when a hook resolves)' : ''} for a safety margin, and hook ${lane.verification.hook} runs in this chain's release (a release that runs short needs manual execution). Only the remote side can raise it: raise its destGasOverhead toward this chain first, then retry this write`,
+          'destOverhead',
+        )
     }
     if (remote.attestation)
       add(
@@ -769,9 +813,11 @@ export function validateMultiTokenPoolGuardOptions(
 
 /**
  * Whether a lane is live in a direction: it has a connection, and neither a pause nor a rate limit
- * stop holds that direction (so lifting a stop shows in `goingLive`).
+ * stop holds that direction (so lifting a stop shows in `goingLive`). Shared with the pool-level
+ * switches (a Router or a PCM), which make live only what the records keep live.
+ * @internal
  */
-function liveIn(l: ProjectedMultiTokenPoolLane, d: TransferDirection): boolean {
+export function liveIn(l: ProjectedMultiTokenPoolLane, d: TransferDirection): boolean {
   return (
     l.connection.hasConnection &&
     !(d === 'outbound' ? l.connection.isOutboundPaused : l.connection.isInboundPaused) &&

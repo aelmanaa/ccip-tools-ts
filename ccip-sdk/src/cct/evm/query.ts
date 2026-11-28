@@ -12,8 +12,10 @@ import type { TypedContract } from 'ethers-abitype'
 
 import type { Chain } from '../../chain.ts'
 import { CCIPTypeVersionInvalidError } from '../../errors/index.ts'
+import { VersionedContractABI } from '../../evm/const.ts'
 import { getErrorData } from '../../evm/errors.ts'
 import type { EVMChain } from '../../evm/index.ts'
+import { parseTypeAndVersion } from '../../utils.ts'
 import { CCTContractTypeInvalidError } from '../errors.ts'
 import { Query } from '../query.ts'
 
@@ -78,13 +80,15 @@ export function isNotCcipContract(err: unknown): boolean {
  * The contract type an address reports, or `null` when it is not a CCIP contract (no code, no
  * `typeAndVersion`, or an unparseable one: e.g. a custom pool). Transport errors propagate. Works on
  * any family's chain (the Solana lane check reads EVM remote pools with it).
+ * @param blockTag - Read at this block (uncached, EVM), e.g. the read-after-write floor; latest otherwise.
  * @internal
  */
 export async function readContractTypeOrNull(
-  chain: Pick<Chain, 'typeAndVersion'>,
+  chain: Pick<Chain, 'typeAndVersion'> & { provider?: EVMChain['provider'] },
   address: string,
+  blockTag?: number,
 ): Promise<string | null> {
-  const read = await typeAndVersionOf(chain, address)
+  const read = await typeAndVersionOf(chain, address, blockTag)
   return 'typeAndVersion' in read ? read.typeAndVersion[0] : null
 }
 
@@ -94,12 +98,26 @@ export async function readContractTypeOrNull(
  * share.
  */
 async function typeAndVersionOf(
-  chain: Pick<Chain, 'typeAndVersion'>,
+  chain: Pick<Chain, 'typeAndVersion'> & { provider?: EVMChain['provider'] },
   address: string,
+  blockTag?: number,
 ): Promise<
   { typeAndVersion: Awaited<ReturnType<Chain['typeAndVersion']>> } | { notCcip: unknown }
 > {
   try {
+    // at a block: an uncached read there (the core read is memoized, at latest)
+    if (blockTag !== undefined && chain.provider)
+      return {
+        typeAndVersion: parseTypeAndVersion(
+          String(
+            await new Contract(address, VersionedContractABI, chain.provider).getFunction(
+              'typeAndVersion',
+            )({
+              blockTag,
+            }),
+          ),
+        ),
+      }
     return { typeAndVersion: await chain.typeAndVersion(address) }
   } catch (err) {
     if (isNotCcipContract(err)) return { notCcip: err }
@@ -117,13 +135,15 @@ async function typeAndVersionOf(
  * @returns The parsed `typeAndVersion` tuple.
  * @throws {@link CCTContractTypeInvalidError} if the address reports no `typeAndVersion`
  * @internal
+ * @param blockTag - Read at this block (uncached), e.g. the read-after-write floor; latest otherwise.
  */
 export async function readContractType(
   chain: EVMChain,
   address: string,
   expected: string,
+  blockTag?: number,
 ): Promise<Awaited<ReturnType<EVMChain['typeAndVersion']>>> {
-  const read = await typeAndVersionOf(chain, address)
+  const read = await typeAndVersionOf(chain, address, blockTag)
   if ('typeAndVersion' in read) return read.typeAndVersion
   throw new CCTContractTypeInvalidError(
     address,

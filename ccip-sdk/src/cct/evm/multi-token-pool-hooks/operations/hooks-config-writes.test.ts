@@ -131,6 +131,20 @@ describe('MTTP hook settings', () => {
       assert.equal(detach.args[0], ENGINE)
     })
 
+    it('refuses a non-boolean allowFailedDetach before any RPC (m11)', async () => {
+      const { chain, calls } = hooksStack()
+      await assert.rejects(
+        op.generate(chain, {
+          hooks: HOOKS,
+          newPolicyEngine: ENGINE,
+          allowFailedDetach: 'false' as unknown as boolean,
+        }),
+        (e: unknown) =>
+          e instanceof CCTParamsInvalidError && e.context.param === 'allowFailedDetach',
+      )
+      assert.deepEqual(calls, [])
+    })
+
     it("detaches with ZeroAddress; refuses an EOA engine with main's message", async () => {
       const { chain } = hooksStack()
       assert.equal(

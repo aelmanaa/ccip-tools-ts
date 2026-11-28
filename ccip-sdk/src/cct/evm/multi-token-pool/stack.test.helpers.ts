@@ -9,7 +9,7 @@
  * @packageDocumentation
  */
 
-import { Interface, ZeroAddress, getAddress, id, makeError, zeroPadValue } from 'ethers'
+import { AbiCoder, Interface, ZeroAddress, getAddress, id, makeError, zeroPadValue } from 'ethers'
 
 import type { EVMChain } from '../../../evm/index.ts'
 import { parseTypeAndVersion } from '../../../utils.ts'
@@ -105,8 +105,13 @@ export const WRITE_IFACE = new Interface([
   'function setPolicyEngine(address newPolicyEngine)',
   'function setPolicyEngineAllowFailedDetach(address newPolicyEngine)',
   'function setBlocklist(address blocklist)',
+  'function pauseGlobally()',
+  'function unpauseGlobally()',
 ])
 /** The TokenAdminRegistry view the registry reads use. */
+/** `typeAndVersion()` calldata. */
+const TYPE_AND_VERSION_DATA = id('typeAndVersion()').slice(0, 10)
+
 export const TAR_IFACE = new Interface([
   'function getTokenConfig(address token) view returns ((address administrator, address pendingAdministrator, address tokenPool))',
 ])
@@ -168,8 +173,11 @@ export type StackState = {
   writes?: Record<string, (args: readonly unknown[], to: string, from: string | undefined) => void>
   /** The timestamp of every block (`getBlock`); defaults to 0. */
   timestamp?: number
-  /** A node without archive state: historical `getCode` fails as pruned. */
-  pruned?: boolean
+  /**
+   * A node without archive state: historical `getCode` fails as pruned (for every address, or only
+   * for the ones listed).
+   */
+  pruned?: boolean | string[]
   /** Addresses with no code at any block (EOAs). */
   eoas?: string[]
   /** The PCM-wide pause, as the lane views report it. */
@@ -223,7 +231,7 @@ export function defaultStack(): StackState {
     ],
     deploymentBlock: 100,
     latestBlock: 1_000,
-    others: {},
+    others: { [TAR]: 'TokenAdminRegistry 1.5.0' },
     views: {},
     auxOwners: {},
     logs: [],
@@ -293,6 +301,12 @@ export function stackChain(state: StackState = defaultStack()) {
     }) => {
       const addr = getAddress(to)
       calls.push(`call:${addr}:${data.slice(0, 10)}`)
+      // a `typeAndVersion()` read at a block (uncached): the same answer as `chain.typeAndVersion`
+      if (data === TYPE_AND_VERSION_DATA) {
+        const tv = typeAndVersionOf(addr)
+        if (!tv) throw callException()
+        return AbiCoder.defaultAbiCoder().encode(['string'], [tv])
+      }
       const write = WRITE_IFACE.parseTransaction({ data })
       if (write) {
         callBlocks.push({ name: write.name, blockTag })
@@ -406,7 +420,10 @@ export function stackChain(state: StackState = defaultStack()) {
     },
     getCode: async (address: string, block?: number) => {
       calls.push(`getCode:${getAddress(address)}:${block}`)
-      if (state.pruned && block !== undefined && block < state.latestBlock)
+      const pruned = Array.isArray(state.pruned)
+        ? state.pruned.includes(getAddress(address))
+        : !!state.pruned
+      if (pruned && block !== undefined && block < state.latestBlock)
         throw makeError('missing trie node', 'SERVER_ERROR')
       if (state.eoas?.includes(getAddress(address))) return '0x'
       return (block ?? state.latestBlock) >= state.deploymentBlock ? '0x60806040' : '0x'

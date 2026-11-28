@@ -1,0 +1,370 @@
+/**
+ * The public types of the three shared planners on EVM (design addendum rev 3, §2.3-2.4): their
+ * step tuples, flat params, plan and results, and the EVM bindings the shared generic shapes take.
+ *
+ * @packageDocumentation
+ */
+
+import type { LaneRecordType, TokenTransferFeeConfig } from '../../../../chain.ts'
+import type { UnsignedEVMTx } from '../../../../evm/types.ts'
+import type {
+  MultiTokenPoolChainRemoteToken,
+  MultiTokenPoolExecutedStep,
+  MultiTokenPoolLaneFinding,
+  MultiTokenPoolLaneKey,
+  MultiTokenPoolPlan,
+  MultiTokenPoolPlanOptions,
+  MultiTokenPoolPlanStep,
+  MultiTokenPoolRateLimits,
+  MultiTokenPoolRemotePool,
+  MultiTokenPoolRemoteToken,
+  MultiTokenPoolSnapshot,
+} from '../../../multi-token-pool.ts'
+import type { PolicyName } from '../../pool-config-manager/contracts.ts'
+import type { MultiTokenPoolTokenProfile } from '../../pool-config-manager/operations/apply-multi-token-pool-token-profile-updates.ts'
+import type {
+  InlineRemotePoolConfig,
+  MultiTokenPoolDestOverheadConfig,
+  MultiTokenPoolFeeConfig,
+  MultiTokenPoolSecurityConfig,
+} from '../../pool-config-manager/records.ts'
+import type { MultiTokenPoolOperationName } from '../contracts.ts'
+import type { MultiTokenPoolFollowUp, MultiTokenPoolWriteImpact } from '../write-operation.ts'
+
+/** Token onboarding steps, in the spec's order (token expansion, spec:1531-1577). */
+export const MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS = [
+  'pauseNewTokens',
+  'grantMintAndBurnRoles',
+  'registerAdmin',
+  'acceptAdmin',
+  'registerProfiles',
+  'assignRemotePoolPolicy',
+  'assignRateLimitPolicy',
+  'assignFeePolicy',
+  'assignDestOverheadPolicy',
+  'assignSecurityPolicy',
+  'setInlineRemotePools',
+  'setInlineRateLimits',
+  'setInlineFees',
+  'setInlineDestOverheads',
+  'setInlineSecurity',
+  'setInlineConnections',
+  'assignConnectionPolicy',
+  'addSubsetTokens',
+  'setPool',
+  'checkLanes',
+  'unpauseTokens',
+] as const
+/** One token onboarding step name. */
+export type MultiTokenPoolTokenOnboardingStepName =
+  (typeof MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS)[number]
+
+/** Chain enablement steps. */
+export const MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS = [
+  'pauseNewChain',
+  'configureChainPolicies',
+  'addSubsetTokens',
+  'setInlineConnections',
+  'checkLanes',
+  'unpauseNewChain',
+] as const
+/** One chain enablement step name. */
+export type MultiTokenPoolChainEnablementStepName =
+  (typeof MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS)[number]
+
+/** Token removal steps. */
+export const MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS = [
+  'pauseOutbound',
+  'stopOutboundBuckets',
+  'awaitRemoteOutboundStop',
+  'awaitDrain',
+  'removeSubsetMemberships',
+  'clearConnectionPolicy',
+  'removeInlineConnections',
+  'clearOtherPolicies',
+  'clearLegacySend',
+  'removeInlineRecords',
+  'deregisterToken',
+  'delistToken',
+] as const
+/** One token removal step name. */
+export type MultiTokenPoolTokenRemovalStepName =
+  (typeof MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS)[number]
+
+/**
+ * A built step's transaction: an MTTP op's carries its impact (and `snapshot` when sealed); a
+ * registry or token op's (`registerAdmin`, `grantMintAndBurnRoles`) is a plain unsigned transaction.
+ */
+export type MultiTokenPoolPlannerTx = UnsignedEVMTx &
+  Partial<MultiTokenPoolWriteImpact> & {
+    /** The op's sealed snapshot, for `checkMultiTokenPoolSnapshot`. */
+    snapshot?: MultiTokenPoolSnapshot
+  }
+
+/** One EVM plan step: an existing E3-E9 op (or a virtual check), with its exact inputs. */
+export type EVMMultiTokenPoolPlanStep<Name extends string> = MultiTokenPoolPlanStep<
+  Name,
+  MultiTokenPoolOperationName | 'checkMultiTokenPoolLane' | 'await'
+>
+
+/** A plan on EVM: the remaining steps from chain state, this run's id and the plan's findings. */
+export type EVMMultiTokenPoolPlan<Name extends string> = MultiTokenPoolPlan<
+  Name,
+  MultiTokenPoolOperationName | 'checkMultiTokenPoolLane' | 'await'
+> & {
+  /** This run's id: pass it, with `landedStepIds`, on every call of one run. */
+  runId: string
+  /** Ids in `pendingStepHashes` that are no longer in the plan (they landed, or are not needed). */
+  vanishedPendingSteps: string[]
+  /** Warning findings of the plan (the lane checks' warnings, ignored inputs). */
+  findings: MultiTokenPoolLaneFinding[]
+}
+
+/**
+ * The unsigned result of a planner: every ready step (up to `maxReadySteps`), each with its one
+ * transaction built by its op on current chain state with every guard.
+ */
+export type GenerateMultiTokenPoolPlanResult<Name extends string> = EVMMultiTokenPoolPlan<Name> & {
+  /** The ready steps, built. */
+  ready: {
+    /** The step. */
+    step: EVMMultiTokenPoolPlanStep<Name>
+    /** Its transaction (with the op's impact, and its `snapshot` when the op seals one). */
+    transaction: MultiTokenPoolPlannerTx
+  }[]
+}
+
+/** A step a planner executed (the `onStep` payload, typed by step name). */
+export type ExecutedMultiTokenPoolStep<Name extends string> = MultiTokenPoolExecutedStep &
+  EVMMultiTokenPoolPlanStep<Name>
+
+/** The signed result of a planner. Errors carry `context.executedSteps`. */
+export type ExecuteMultiTokenPoolPlanResult<Name extends string> = {
+  /** This run's id. */
+  runId: string
+  /** The steps landed, in order. */
+  steps: ExecutedMultiTokenPoolStep<Name>[]
+  /** Set when the run stopped (a step for another actor, an await, a refused lane). */
+  blockedBy?: MultiTokenPoolPlan<Name>['blockedBy']
+  /** Warning findings of the plans and of the landed ops. */
+  findings: MultiTokenPoolLaneFinding[]
+  /** Writes the landed ops made necessary. */
+  followUps?: MultiTokenPoolFollowUp[]
+}
+
+/** EVM execution options of the shared planners. */
+export type EVMMultiTokenPoolPlannerExecutionOptions = {
+  /** Tokens per chunked PCM call; defaults to 50. */
+  chunkSize?: number
+  /** Accept non-empty CCV lists without the default-CCV placeholder. */
+  allowDroppingDefaultCCVs?: boolean
+  /** Lanes the caller agrees a step closes. */
+  confirmClosing?: MultiTokenPoolLaneKey[]
+}
+
+/** EVM options of `removeMultiTokenPoolToken`: the execution options, and more tokens to batch. */
+export type EVMMultiTokenPoolTokenRemovalOptions = EVMMultiTokenPoolPlannerExecutionOptions & {
+  /**
+   * More tokens that leave in the same plan, batched with `tokenAddress`: each PCM write is one call
+   * per chunk of tokens (`chunkSize`), so the cost is constant in N but for one `setPool` per token.
+   */
+  tokenAddresses?: string[]
+}
+
+/** A remote pool of a chain-level record: it holds an address only, never legacy pool data. */
+export type EVMMultiTokenPoolChainRemotePool = MultiTokenPoolRemotePool & {
+  /** Always `false`: a remote pool policy record holds addresses only and always sends long data. */
+  allowLegacyPoolData: false
+}
+
+/** A chain's fee and destination overheads: a fee policy record has no disabled state. */
+export type EVMMultiTokenPoolChainFeeConfig = TokenTransferFeeConfig & {
+  /** Always `true`. */
+  isEnabled: true
+}
+
+/** `remoteChain` on EVM: chain-level records hold addresses only and always send long data. */
+export type EVMMultiTokenPoolRemoteChainConfig = {
+  /** CCIP selector of the remote chain. */
+  remoteChainSelector: bigint
+  /** Trusted remote pools; a policy record cannot allow legacy pool data. */
+  remotePools: EVMMultiTokenPoolChainRemotePool[]
+  /** Chain-level records always send long pool data. */
+  poolDataFormat?: 'long'
+  /** The four buckets, in local token units. */
+  rateLimits: MultiTokenPoolRateLimits
+  /** The chain's fee and destination overheads; a fee record has no disabled state. */
+  tokenTransferFeeConfig: EVMMultiTokenPoolChainFeeConfig
+}
+
+/** Per-chain inline records of one onboarded token. */
+export type MultiTokenPoolTokenChainOverrides = {
+  /** The chain; it must be in the token's `remoteTokens`. */
+  remoteChainSelector: bigint
+  /** Inline remote pools. */
+  remotePool?: Omit<InlineRemotePoolConfig, 'tokenAddress' | 'remoteChainSelector'>
+  /** Inline buckets. */
+  rateLimits?: MultiTokenPoolRateLimits
+  /** Inline fee record. */
+  feeConfig?: MultiTokenPoolFeeConfig
+  /** Inline destination overheads. */
+  destOverheadConfig?: MultiTokenPoolDestOverheadConfig
+  /** Inline CCVs and hook. */
+  securityConfig?: MultiTokenPoolSecurityConfig
+}
+
+/** The EVM block of one onboarded token: its profile and its own records. */
+export type EVMMultiTokenPoolOnboardingTokenOptions = Omit<
+  MultiTokenPoolTokenProfile,
+  'tokenAddress'
+> & {
+  /** Per-type overrides of `policy`. */
+  policies?: Partial<Record<LaneRecordType, PolicyName>>
+  /** Per-token inline records; each chain must be in `remoteTokens`. */
+  chains?: MultiTokenPoolTokenChainOverrides[]
+  /** Registry module for `registerAdmin`, when the token is not yet registered. */
+  registryModule?: string
+}
+
+/** One token of `onboardMultiTokenPoolTokens` (EVM). */
+export type OnboardMultiTokenPoolTokensToken = {
+  /** The token. */
+  tokenAddress: string
+  /** Exact lane set: every chain the connection policy opens to this token must be listed. */
+  remoteTokens: MultiTokenPoolRemoteToken[]
+  /** For every record type; `evm.policies` overrides per type; types not set keep their assignment. */
+  policy?: PolicyName
+  /** The token's profile and own records. */
+  evm: EVMMultiTokenPoolOnboardingTokenOptions
+  /** Solana only. */
+  solana?: never
+}
+
+/** Parameters of `onboardMultiTokenPoolTokens` (EVM). */
+export type OnboardMultiTokenPoolTokensParams = MultiTokenPoolPlanOptions & {
+  /** The multi-token pool. */
+  poolAddress: string
+  /** Router or TAR, for `registerAdmin` and `setPool`. */
+  registryAddress: string
+  /** The tokens. */
+  tokens: OnboardMultiTokenPoolTokensToken[]
+  /** Defaults to `false`. Lifts the new-token pause only when this run's pause step landed. */
+  unpause?: boolean
+  /** Lowest resolved `destGasOverhead` the lane checks accept. */
+  minDestGasOverhead?: number
+  /** Highest resolved transfer fee the lane checks accept, in bps. */
+  maxTransferFeeBps?: number
+  /** EVM execution options. */
+  evm?: EVMMultiTokenPoolPlannerExecutionOptions
+  /** Solana only. */
+  solana?: never
+  /** The default actor (unsigned path). */
+  sender?: string
+}
+
+/** The EVM block of `enableMultiTokenPoolChain`. */
+export type EVMEnableMultiTokenPoolChainOptions = EVMMultiTokenPoolPlannerExecutionOptions & {
+  /** Decimals of the rate limit policy record; refused when the policy's record fixed others. */
+  rateLimitDecimals: number
+  /** Per-type policy names; defaults to `policy`. */
+  policies?: Partial<
+    Record<'remotePool' | 'rateLimit' | 'fee' | 'destOverhead' | 'security', PolicyName>
+  >
+  /** The chain's CCVs and hook; defaults to the ramps' default CCVs and no hook. */
+  securityConfig?: MultiTokenPoolSecurityConfig
+  /**
+   * The connection policy's remote token address provider: an address, `null` for none, or
+   * `'stack-same-address'` for the pool's stack's `SameAddressRemoteTokenAddressProvider`.
+   */
+  remoteTokenAddressProvider?: string | null
+}
+
+/** Parameters of `enableMultiTokenPoolChain` (EVM). */
+export type EnableMultiTokenPoolChainParams = MultiTokenPoolPlanOptions & {
+  /** The multi-token pool. */
+  poolAddress: string
+  /** The named policy that stores this chain's values. Required on EVM. */
+  policy: PolicyName
+  /** The chain's shared values. */
+  remoteChain: EVMMultiTokenPoolRemoteChainConfig
+  /** `'all-policy-tokens'`: every token assigned to `policy`'s connection type, now and later. */
+  tokenAddresses: string[] | 'all-policy-tokens'
+  /** Counterparts on this chain, for admitted tokens only. */
+  remoteTokens?: MultiTokenPoolChainRemoteToken[]
+  /** Defaults to `false`. Lifts the new-chain pause only when this run's pause step landed. */
+  unpause?: boolean
+  /** Lowest resolved `destGasOverhead` the lane checks accept. */
+  minDestGasOverhead?: number
+  /** Highest resolved transfer fee the lane checks accept, in bps. */
+  maxTransferFeeBps?: number
+  /** EVM options. */
+  evm: EVMEnableMultiTokenPoolChainOptions
+  /** Solana only. */
+  solana?: never
+  /** The default actor (unsigned path). */
+  sender?: string
+}
+
+/** Parameters of `removeMultiTokenPoolToken` (EVM). Destructive. */
+export type RemoveMultiTokenPoolTokenParams = MultiTokenPoolPlanOptions & {
+  /** The multi-token pool. */
+  poolAddress: string
+  /** TAR or Router; with it the last step delists the token (`setPool` to zero). */
+  registryAddress?: string
+  /** The token (with `evm.tokenAddresses`, the first of them). */
+  tokenAddress: string
+  /** Lowest resolved `destGasOverhead` the lane checks accept. */
+  minDestGasOverhead?: number
+  /** Highest resolved transfer fee the lane checks accept, in bps. */
+  maxTransferFeeBps?: number
+  /** EVM options: execution, and more tokens to batch. */
+  evm?: EVMMultiTokenPoolTokenRemovalOptions
+  /** Solana only. */
+  solana?: never
+  /** The default actor (unsigned path). */
+  sender?: string
+}
+
+/** EVM chain-level value types: what EVM refuses, the types refuse too. @internal */
+type EVMChainValues = {
+  remotePool: MultiTokenPoolRemotePool & { allowLegacyPoolData: false }
+  poolDataFormat: 'long'
+  tokenTransferFeeConfig: TokenTransferFeeConfig & { isEnabled: true }
+  allTokens: 'all-policy-tokens'
+}
+
+/** What EVM plugs into the shared planner shapes (addendum §2.3). @internal */
+export type EVMMultiTokenPoolPlannerBindings = {
+  extensionKey: 'evm'
+  unsignedSigner: { sender?: string }
+  signedSigner: { wallet: unknown }
+  policy: PolicyName
+  chainValues: EVMChainValues
+  onboarding: {
+    target: { poolAddress: string; registryAddress: string }
+    policyField: {}
+    extension: EVMMultiTokenPoolPlannerExecutionOptions
+    tokenExtension: EVMMultiTokenPoolOnboardingTokenOptions
+    plan: EVMMultiTokenPoolPlan<MultiTokenPoolTokenOnboardingStepName>
+    generated: GenerateMultiTokenPoolPlanResult<MultiTokenPoolTokenOnboardingStepName>
+    executed: ExecuteMultiTokenPoolPlanResult<MultiTokenPoolTokenOnboardingStepName>
+  }
+  chainEnablement: {
+    target: { poolAddress: string }
+    policyField: { policy: PolicyName }
+    extension: EVMEnableMultiTokenPoolChainOptions
+    tokenExtension: {}
+    plan: EVMMultiTokenPoolPlan<MultiTokenPoolChainEnablementStepName>
+    generated: GenerateMultiTokenPoolPlanResult<MultiTokenPoolChainEnablementStepName>
+    executed: ExecuteMultiTokenPoolPlanResult<MultiTokenPoolChainEnablementStepName>
+  }
+  tokenRemoval: {
+    target: { poolAddress: string; registryAddress?: string }
+    policyField: {}
+    extension: EVMMultiTokenPoolTokenRemovalOptions
+    tokenExtension: {}
+    plan: EVMMultiTokenPoolPlan<MultiTokenPoolTokenRemovalStepName>
+    generated: GenerateMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>
+    executed: ExecuteMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>
+  }
+}

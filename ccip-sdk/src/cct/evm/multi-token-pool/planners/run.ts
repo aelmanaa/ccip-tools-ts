@@ -1,0 +1,162 @@
+/**
+ * The three entry points every EVM planner shares: the plan from chain state, the unsigned build of
+ * every ready step, and the signed run that lands step after step and re-plans after each one. Each
+ * flow supplies only its expansion (state read → steps); the family-neutral half (virtual steps,
+ * actor holds, ready selection, the signed loop) is the shared engine's.
+ *
+ * @packageDocumentation
+ */
+
+import { getAddress } from 'ethers'
+
+import { CCIPError, CCIPWalletInvalidError } from '../../../../errors/index.ts'
+import { evaluateExpansion, runSignedPlan } from '../../../multi-token-pool-plan-engine.ts'
+import type {
+  MultiTokenPoolExecutedStep,
+  MultiTokenPoolLaneFinding,
+} from '../../../multi-token-pool.ts'
+import type { MultiTokenPoolFollowUp } from '../write-operation.ts'
+import type { Expansion, LandedStep, PlannerContext, StepSpec } from './context.ts'
+import type {
+  EVMMultiTokenPoolPlan,
+  ExecuteMultiTokenPoolPlanResult,
+  ExecutedMultiTokenPoolStep,
+  GenerateMultiTokenPoolPlanResult,
+} from './types.ts'
+
+/** The plan options the runner reads. @internal */
+export type RunOptions = {
+  pendingStepHashes?: Record<string, string>
+  maxReadySteps?: number
+  onStep?: (step: MultiTokenPoolExecutedStep) => void | Promise<void>
+  signal?: AbortSignal
+}
+
+/** One evaluated plan: the remaining specs, the ready ones and the block. @internal */
+export type EvaluatedPlan<Name extends string> = {
+  plan: EVMMultiTokenPoolPlan<Name>
+  specs: StepSpec<Name>[]
+  ready: StepSpec<Name>[]
+}
+
+/**
+ * Expands, then runs the engine's evaluation (virtual steps, actor holds, ready selection, merged
+ * blocks) and adds the plan's findings.
+ * @param walletActor - On the signed path: steps of any other actor are held, with an actor block.
+ * @internal
+ */
+export async function evaluatePlan<Name extends string>(
+  ctx: PlannerContext,
+  expand: () => Promise<Expansion<Name>>,
+  options: RunOptions,
+  walletActor?: string,
+): Promise<EvaluatedPlan<Name>> {
+  const expansion = await expand()
+  const { plan, specs, ready } = await evaluateExpansion<Name, StepSpec<Name>>(
+    expansion,
+    options,
+    ctx.runId,
+    walletActor,
+  )
+  return {
+    plan: { ...plan, findings: expansion.findings } as EVMMultiTokenPoolPlan<Name>,
+    specs,
+    ready,
+  }
+}
+
+/** The plan getter: remaining steps, ready selection and block; builds nothing. @internal */
+export async function planFlow<Name extends string>(
+  ctx: PlannerContext,
+  expand: () => Promise<Expansion<Name>>,
+  options: RunOptions,
+): Promise<EVMMultiTokenPoolPlan<Name>> {
+  return (await evaluatePlan(ctx, expand, options)).plan
+}
+
+/**
+ * The unsigned path: plans, then builds every ready step with its own op on current state, as the
+ * step's actor. Ready steps commute, so they may land in any order or in one Safe MultiSend.
+ * @internal
+ */
+export async function generateFlow<Name extends string>(
+  ctx: PlannerContext,
+  expand: () => Promise<Expansion<Name>>,
+  options: RunOptions,
+): Promise<GenerateMultiTokenPoolPlanResult<Name>> {
+  const { plan, ready } = await evaluatePlan(ctx, expand, options)
+  const built: GenerateMultiTokenPoolPlanResult<Name>['ready'] = []
+  const findings = [...plan.findings]
+  for (const spec of ready) {
+    const b = await spec.run!.generate(spec.step.signer.address)
+    built.push({ step: spec.step, transaction: b.transaction })
+    findings.push(...b.findings)
+  }
+  return { ...plan, findings, ready: built }
+}
+
+/**
+ * The address a signed planner call runs as.
+ * @throws {@link CCIPWalletInvalidError} if `wallet` cannot report its address
+ * @internal
+ */
+export async function walletAddressOf(wallet: unknown): Promise<string> {
+  const getter = (wallet as { getAddress?: unknown } | null)?.getAddress
+  if (typeof getter !== 'function') throw new CCIPWalletInvalidError(wallet)
+  return getAddress(String(await (getter as () => Promise<string>).call(wallet)))
+}
+
+/**
+ * The signed path: the engine's signed loop over this flow, with the wallet landing each step it is
+ * the actor of; the findings and follow-ups are gathered here.
+ * @throws {@link CCIPError} once steps have started, carrying `context.executedSteps`,
+ *   `context.pendingStepId` (a step whose transaction may still land) and `context.runId`
+ * @internal
+ */
+export async function executeFlow<Name extends string>(
+  ctx: PlannerContext,
+  expand: () => Promise<Expansion<Name>>,
+  options: RunOptions,
+  wallet: unknown,
+): Promise<ExecuteMultiTokenPoolPlanResult<Name>> {
+  const walletActor = await walletAddressOf(wallet)
+  const findings: MultiTokenPoolLaneFinding[] = []
+  const followUps: MultiTokenPoolFollowUp[] = []
+  const run = runSignedPlan<
+    Name,
+    StepSpec<Name>,
+    LandedStep & { followUps: MultiTokenPoolFollowUp[] },
+    EVMMultiTokenPoolPlan<Name>
+  >({
+    evaluate: () => evaluatePlan(ctx, expand, options, walletActor),
+    // EVM reads pin to the read-after-write floor every landed write sets: nothing to drop
+    refresh: () => {},
+    land: async (spec) => {
+      const landed = await spec.run!.execute(wallet)
+      return { ...landed, followUps: landed.followUps ?? [] }
+    },
+    landed: ctx.landed,
+    onPlan: (plan) => {
+      for (const f of plan.findings)
+        if (!findings.some((g) => g.check === f.check && g.reason === f.reason)) findings.push(f)
+    },
+    onLanded: (_spec, landed) => {
+      findings.push(...landed.findings)
+      followUps.push(...landed.followUps)
+    },
+    ...(options.onStep && { onStep: options.onStep }),
+    ...(options.signal && { signal: options.signal }),
+  })
+  const { steps, blockedBy } = await run.catch((err: unknown) => {
+    // the run to resume: pass this runId, and the landed ids, on the next call
+    if (CCIPError.isCCIPError(err)) Object.assign(err.context, { runId: ctx.runId })
+    throw err
+  })
+  return {
+    runId: ctx.runId,
+    steps: steps as ExecutedMultiTokenPoolStep<Name>[],
+    ...(blockedBy && { blockedBy }),
+    findings,
+    ...(followUps.length && { followUps }),
+  }
+}

@@ -32,7 +32,7 @@ import {
   parseAllowlistUpdates,
   readTokenPoolAllowlist,
 } from '../../token-pool/contracts.ts'
-import { validateAddress } from '../../validate.ts'
+import { validateAddress, validateBoolean } from '../../validate.ts'
 
 /** `applyMultiTokenPoolHooksAllowlistUpdates` (contract function `applyAllowListUpdates`). */
 export type ApplyMultiTokenPoolHooksAllowlistUpdatesParams = {
@@ -142,6 +142,8 @@ export class SetMultiTokenPoolHooksPolicyEngine extends MultiTokenPoolOwnedWrite
   ): SetMultiTokenPoolHooksPolicyEngineParams {
     super.prepare(params)
     validateAddress(this.name, 'newPolicyEngine', params.newPolicyEngine)
+    if (params.allowFailedDetach !== undefined)
+      validateBoolean(this.name, 'allowFailedDetach', params.allowFailedDetach)
     return params
   }
 
@@ -163,7 +165,12 @@ export class SetMultiTokenPoolHooksPolicyEngine extends MultiTokenPoolOwnedWrite
   }
 }
 
-/** Sets the external blocklist, or turns it off with `ZeroAddress`. Owner-only. */
+/**
+ * Sets the external blocklist, or turns it off with `ZeroAddress`. Owner-only.
+ *
+ * Only code presence is checked (as main's policy-engine stance): a blocklist that reverts stops
+ * every lane on these hooks and fails their in-flight inbound messages, so check it before.
+ */
 export class SetMultiTokenPoolHooksBlocklist extends MultiTokenPoolOwnedWriteOperation<
   'hooks',
   SetMultiTokenPoolHooksBlocklistParams
