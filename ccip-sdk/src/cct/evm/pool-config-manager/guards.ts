@@ -424,6 +424,19 @@ export function evaluateMultiTokenPoolGuards({
           `destGasOverhead ${fee.destGasOverhead} is below the SDK minimum ${minGas}${options.minDestGasOverhead === undefined ? ` (200,000, +100,000 when a hook resolves${remoteHook ? '; one resolves on the remote lane' : ''})` : ''} for a safety margin on the destination release; raise this lane's destGasOverhead (applyMultiTokenPoolInlineDestOverheadConfigUpdates), or pass minDestGasOverhead`,
           'destOverhead',
         )
+      // a remote hook the SDK cannot read (another pool type, Solana, an attestation) is never taken
+      // as none: below the hook floor, it is reported (A27: fail toward the margin)
+      else if (
+        options.minDestGasOverhead === undefined &&
+        !(remoteAt?.status === 'known' && remoteAt.remoteHasHook !== undefined) &&
+        fee.destGasOverhead < DEFAULT_MIN_DEST_GAS_OVERHEAD + HOOK_DEST_GAS_OVERHEAD
+      )
+        add(
+          'DEST_GAS_OVERHEAD_TOO_LOW',
+          'warning',
+          `destGasOverhead ${fee.destGasOverhead} meets the SDK minimum 200,000, but the remote lane's hook could not be read: if one resolves there, the minimum is ${DEFAULT_MIN_DEST_GAS_OVERHEAD + HOOK_DEST_GAS_OVERHEAD} for a safety margin; check the remote lane, or raise this lane's destGasOverhead`,
+          'destOverhead',
+        )
       // the resolved token fee, both tiers
       const bps = Math.max(fee.finalityTransferFeeBps, fee.fastFinalityTransferFeeBps)
       if (bps > maxBps)
