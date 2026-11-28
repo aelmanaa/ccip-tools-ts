@@ -24,6 +24,7 @@ import {
 import { getMultiTokenPoolArtifact } from '../../multi-token-pool/deploy-artifacts.ts'
 import { MultiTokenPoolDeployOperation } from '../../multi-token-pool/deploy-operation.ts'
 import type { DeployArtifact } from '../../operation.ts'
+import { readContractTypeOrNull } from '../../query.ts'
 import { validateAddress, validateNonZeroAddress } from '../../validate.ts'
 
 /** Parameters for `deployPoolConfigManager`. */
@@ -105,6 +106,14 @@ export class DeployPoolConfigManager extends MultiTokenPoolDeployOperation<Deplo
           `is not the registry ${params.router} uses (${registry}): the ramps would never find this stack's pools`,
         )
     }
+    // the registry is immutable too: it must be one (any version)
+    const registryType = await readContractTypeOrNull(chain, params.tokenAdminRegistry)
+    if (registryType !== 'TokenAdminRegistry')
+      throw new CCTParamsInvalidError(
+        this.name,
+        'tokenAdminRegistry',
+        `${params.tokenAdminRegistry} is not a TokenAdminRegistry (it reports ${registryType ?? 'no typeAndVersion'}): it is immutable on the PCM`,
+      )
     return unsigned
   }
 

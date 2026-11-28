@@ -22,7 +22,13 @@ export abstract class MultiTokenPoolDeployOperation<
     const result = await super.execute(chain, params)
     const receipt = await Promise.resolve()
       .then(() => chain.provider.getTransactionReceipt(result.hash))
-      .catch(() => null)
+      .catch((err: unknown) => {
+        chain.logger.debug(
+          `${this.name}: the receipt of ${result.hash} could not be read, so no read-after-write floor is recorded:`,
+          err,
+        )
+        return null
+      })
     if (receipt) noteMinedBlock(chain, receipt.blockNumber)
     return result
   }
