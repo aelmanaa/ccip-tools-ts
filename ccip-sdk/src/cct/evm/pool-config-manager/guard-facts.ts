@@ -5,7 +5,7 @@
  * @packageDocumentation
  */
 
-import { type Result, dataLength, getAddress } from 'ethers'
+import { type Result, ZeroAddress, dataLength, getAddress } from 'ethers'
 
 import type { Chain, ChainGetter } from '../../../chain.ts'
 import {
@@ -16,7 +16,11 @@ import { EVMChain } from '../../../evm/index.ts'
 import { decodeLaneConnection, decodeTokenProfileFields } from '../../../evm/multi-token-pool.ts'
 import { resultToObject } from '../../../evm/types.ts'
 import { ChainFamily } from '../../../networks.ts'
-import { CCTContractTypeInvalidError, CCTContractVersionUnsupportedError } from '../../errors.ts'
+import {
+  CCTContractTypeInvalidError,
+  CCTContractVersionUnsupportedError,
+  CCTOperationUnsupportedError,
+} from '../../errors.ts'
 import { type MultiTokenPoolRemoteAttestation, abiWord } from '../../multi-token-pool.ts'
 import { laneFamilyOf } from '../../remote-address.ts'
 import { readAllAuthorizedCallers } from '../advanced-pool-hooks/contracts.ts'
@@ -32,6 +36,7 @@ import {
 } from '../multi-token-pool/contracts.ts'
 import { isMissingFunction, isNotCcipContract, readContractTypeOrNull } from '../query.ts'
 import { toTokenTransferFeeConfig } from '../token-pool/contracts.ts'
+import { GetAdvancedPoolHooks } from '../token-pool/operations/get-advanced-pool-hooks.ts'
 import { toAbiLaneKey } from './contracts.ts'
 import {
   type MultiTokenPoolGuardFactRequests,
@@ -422,7 +427,11 @@ async function readRemoteLane(
   const provider =
     readsLongData && remote instanceof EVMChain
       ? await readRemoteMultiTokenPoolSide(remote, registryPool, remoteToken, localSelector, sends)
-      : { remoteSendsData: '0x', remoteSendsLegacy: true }
+      : {
+          remoteSendsData: '0x',
+          remoteSendsLegacy: true,
+          ...(remote instanceof EVMChain && (await standardPoolHook(remote, registryPool))),
+        }
   if (!legacy && !input.readRemoteRateLimits)
     return { status: 'known', readsLongData, registryPool, mapsBack: true, ...provider }
   const back = await remote
@@ -670,5 +679,30 @@ async function readSolanaRemoteLane(
       (back.outboundRateLimiterState !== undefined
         ? { remoteOutbound: back.outboundRateLimiterState, remoteDecimals: back.remoteDecimals }
         : { remoteOutboundUnknownReason: 'the remote reader returned no outbound bucket' })),
+  }
+}
+
+/**
+ * Whether a standard (single-token) remote pool resolves a hook, through main's `getAdvancedPoolHooks`
+ * read: a v2 pool's bound `AdvancedPoolHooks` runs in its release, under this lane's gas. A pre-v2
+ * pool has none. A pool type or version the read does not know is left unread (the gas rule then
+ * warns); transport errors propagate.
+ * @internal
+ */
+export async function standardPoolHook(
+  remote: EVMChain,
+  pool: string,
+): Promise<{ remoteHasHook?: boolean }> {
+  try {
+    const hooks = await new GetAdvancedPoolHooks().query(remote, { poolAddress: pool })
+    return { remoteHasHook: getAddress(hooks) !== ZeroAddress }
+  } catch (err) {
+    if (err instanceof CCTOperationUnsupportedError) return { remoteHasHook: false }
+    if (
+      err instanceof CCTContractTypeInvalidError ||
+      err instanceof CCTContractVersionUnsupportedError
+    )
+      return {}
+    throw err
   }
 }
