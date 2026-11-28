@@ -21,8 +21,10 @@ import { EVMChain } from '../../../../evm/index.ts'
 import { CCTTxNotConfirmedError } from '../../../errors.ts'
 import { EVMTokenManager } from '../../index.ts'
 import { deployed, mined } from '../../pool-config-manager/operations/fork.test.helpers.ts'
+import { POLICY_STORE_TYPES } from '../contracts.ts'
 import { GetMultiTokenPoolStack } from '../operations/get-multi-token-pool-stack.ts'
-import type { OnboardMultiTokenPoolTokensParams } from './types.ts'
+import { GetMultiTokenPoolState } from '../operations/get-multi-token-pool-state.ts'
+import type { EnableMultiTokenPoolChainParams, OnboardMultiTokenPoolTokensParams } from './types.ts'
 
 async function freePort(): Promise<number> {
   const server = createServer()
@@ -210,6 +212,69 @@ export function onboarding(
   }
 }
 
+/**
+ * A fresh multi-token pool stack deployed by a fresh operator (E9 deploys), on the Router, RMN proxy
+ * and registry the given live pool uses (read from the chain): a PCM no token reaches any chain on.
+ * The operator is its default admin and holds the roles the planners' steps gate on.
+ */
+export async function freshStack(f: Fork, livePool: string) {
+  const cct = EVMTokenManager.fromChain(f.chain)
+  const live = await withForkRetry(() =>
+    new GetMultiTokenPoolState().query(f.chain, { poolAddress: livePool }),
+  )
+  const tar = getAddress(await f.chain.getTokenAdminRegistryFor(live.router))
+  const operator = Wallet.createRandom().address
+  const wallet = await impersonate(f.provider, operator)
+  const deploy = (write: Promise<{ contractAddress: string }>) =>
+    deployed(f.chain, f.provider, write)
+  const stores = {} as Record<(typeof POLICY_STORE_TYPES)[number], string>
+  for (const type of POLICY_STORE_TYPES)
+    stores[type] = await deploy(cct.deployPolicyStore({ type, wallet }))
+  const pcm = await deploy(
+    cct.deployPoolConfigManager({
+      tokenAdminRegistry: tar,
+      connectionPolicyStore: stores.ConnectionPolicyStore,
+      feePolicyStore: stores.FeePolicyStore,
+      securityPolicyStore: stores.SecurityPolicyStore,
+      wallet,
+    }),
+  )
+  for (const store of Object.values(stores))
+    assert.equal(
+      await mined(
+        f.provider,
+        cct.updatePolicyStoreAuthorizedCallers({ policyStore: store, addedCallers: [pcm], wallet }),
+      ),
+      1,
+    )
+  const poolAddress = await deploy(
+    cct.deployMultiTokenPool({
+      type: 'BurnMintMultiTokenPool',
+      router: live.router,
+      rmnProxy: live.rmnProxy,
+      poolConfigManager: pcm,
+      wallet,
+    }),
+  )
+  for (const role of ['CONFIG_ROLE', 'PAUSER_ROLE', 'UNPAUSER_ROLE'] as const)
+    assert.equal(
+      await mined(
+        f.provider,
+        cct.grantMultiTokenPoolRole({ poolAddress, role, account: operator, wallet }),
+      ),
+      1,
+    )
+  return { cct, poolAddress, pcm, router: live.router, tar, operator, wallet }
+}
+
+/** Disabled buckets, every one (the chain's shared rate limits). */
+const OPEN_BUCKETS = Object.fromEntries(
+  ['outbound', 'inbound', 'fastFinalityOutbound', 'fastFinalityInbound'].map((b) => [
+    b,
+    { enabled: false, capacity: 0n, rate: 0n },
+  ]),
+) as unknown as EnableMultiTokenPoolChainParams['remoteChain']['rateLimits']
+
 describe('EVM shared planners (Sepolia and Fuji forks)', { skip, timeout: 1_800_000 }, () => {
   let sepolia: Fork
   let fuji: Fork
@@ -301,5 +366,70 @@ describe('EVM shared planners (Sepolia and Fuji forks)', { skip, timeout: 1_800_
       getChain,
     })
     assert.equal(lane.ok, true, lane.findings.map((x) => x.reason).join('; '))
+  })
+
+  it('enables a chain no token reaches yet: paused first, its records in the policy, its own pause lifted, then done', async () => {
+    const stack = await freshStack(sepolia, SEPOLIA_POOL)
+    const FUJI = fuji.chain.network.chainSelector
+    const params: EnableMultiTokenPoolChainParams = {
+      poolAddress: stack.poolAddress,
+      policy: 'e10-pol',
+      remoteChain: {
+        remoteChainSelector: FUJI,
+        remotePools: [{ address: FUJI_POOL, allowLegacyPoolData: false }],
+        rateLimits: OPEN_BUCKETS,
+        tokenTransferFeeConfig: {
+          destGasOverhead: 300_000,
+          destBytesOverhead: 192,
+          finalityFeeUSDCents: 0,
+          fastFinalityFeeUSDCents: 0,
+          finalityTransferFeeBps: 0,
+          fastFinalityTransferFeeBps: 0,
+          isEnabled: true,
+        },
+      },
+      tokenAddresses: [],
+      unpause: true,
+      evm: { rateLimitDecimals: 18 },
+      getChain,
+    }
+    // the first wave is the pause alone: every record write depends on it
+    const wave = await withForkRetry(() =>
+      stack.cct.generateUnsignedEnableMultiTokenPoolChain({ ...params, sender: stack.operator }),
+    )
+    assert.deepEqual(
+      wave.ready.map((r) => r.step.name),
+      ['pauseNewChain'],
+    )
+    assert.ok(wave.steps.some((st) => st.name === 'unpauseNewChain'))
+    const run = await settled(sepolia.provider, (r) =>
+      stack.cct.enableMultiTokenPoolChain({ ...params, ...r, wallet: stack.wallet }),
+    )
+    assert.equal(run.blockedBy, undefined, run.blockedBy?.reason ?? '')
+    const ops = opsOf(run.steps)
+    assert.equal(ops[0], 'pauseMultiTokenPoolChains')
+    assert.equal(ops.at(-1), 'unpauseMultiTokenPoolChains')
+    for (const op of [
+      'applyMultiTokenPoolRemotePoolPolicyConfigUpdates',
+      'applyMultiTokenPoolRateLimitPolicyConfigUpdates',
+      'applyMultiTokenPoolFeePolicyConfigUpdates',
+      'applyMultiTokenPoolDestOverheadPolicyConfigUpdates',
+      'applyMultiTokenPoolSecurityPolicyConfigUpdates',
+      'applyMultiTokenPoolConnectionPolicyConfigUpdates',
+    ])
+      assert.ok(ops.includes(op), `lands ${op}: ${ops.join(', ')}`)
+    // nothing left, and a new run plans nothing: a chain with nothing to write is never paused again
+    const { chains } = await stack.cct.getMultiTokenPoolChainPauses({
+      poolAddress: stack.poolAddress,
+    })
+    assert.ok(
+      !chains.some((c) => c.remoteChainSelector === FUJI && (c.outbound || c.inbound)),
+      'the chain is not left paused',
+    )
+    const again = await stack.cct.getMultiTokenPoolChainEnablementPlan({
+      ...params,
+      sender: stack.operator,
+    })
+    assert.deepEqual(again.steps, [])
   })
 })

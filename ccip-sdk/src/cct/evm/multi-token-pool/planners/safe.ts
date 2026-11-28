@@ -47,7 +47,15 @@ export type ToSafeTransactionsResult = {
   /** MultiSend batches, each one Safe transaction (one approval round). */
   batches: SafeTransactionBatch[]
   /** Ready steps for other actors, left out so one foreign call cannot revert an atomic batch. */
-  otherActorSteps: { address: string | undefined; stepIds: string[] }[]
+  otherActorSteps: SafeOtherActorSteps[]
+}
+
+/** Ready steps of one other actor, which a Safe batch never carries. */
+export type SafeOtherActorSteps = {
+  /** The actor (`undefined` when no actor is known for the steps). */
+  address: string | undefined
+  /** Its step ids. */
+  stepIds: string[]
 }
 
 /** Default gas cap of one MultiSend batch. */
