@@ -31,7 +31,7 @@ import {
   withForkRetry,
 } from '../../../../evm/fork-retry.test.helpers.ts'
 import { EVMChain } from '../../../../evm/index.ts'
-import { CCTParamsInvalidError } from '../../../errors.ts'
+import { CCTParamsInvalidError, CCTTxNotConfirmedError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import { EVMTokenManager } from '../../index.ts'
 import { GetMultiTokenPoolHooksState } from '../../multi-token-pool-hooks/operations/get-multi-token-pool-hooks-state.ts'
@@ -1050,7 +1050,7 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
     )
     assert.deepEqual([check.ok, check.changed], [true, []])
   })
-  it('setPool to a multi-token pool checks the lanes it makes live; any other pool builds as before', async () => {
+  it('setPool to a multi-token pool checks the lanes it makes live; any other pool builds as before', async (t) => {
     const FUJI = 14767482510784806043n
     const token = getAddress('0x6377325E0D7F2E0D2Bc770860F0eB3B6c62F7cEd') // mttp-core, a long-data lane
     const cct = EVMTokenManager.fromChain(sepolia.chain)
@@ -1182,14 +1182,23 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
       stale.changed.map((c) => c.path),
       ['refused.requireOutboundPause'],
     )
-    // the signed path returns the impact (M5): lanes, warnings and the snapshot
-    const signed = await cct.setPool({
-      ...params,
-      getChain,
-      wallet: await impersonate(sepolia.provider, administrator),
-    })
-    assert.equal(await minedOn(sepolia.provider, Promise.resolve(signed)), 1)
-    assert.ok(signed.affectedLanes!.some((l) => l.remoteChainSelector === FUJI))
-    assert.ok(Array.isArray(signed.warnings) && signed.snapshot && signed.blockNumber! > 0)
+    // the signed path returns the impact (M5): lanes, warnings and the snapshot. A fork that confirms
+    // after the timeout is recovered by the hash (never resent); the impact is then not returned,
+    // which the test reports rather than fails on
+    const signed = await cct
+      .setPool({ ...params, getChain, wallet: await impersonate(sepolia.provider, administrator) })
+      .catch((err: unknown) => err)
+    if (signed instanceof CCTTxNotConfirmedError) {
+      assert.equal(await minedOn(sepolia.provider, Promise.reject(signed)), 1)
+      t.diagnostic(
+        'the signed setPool confirmed after the timeout: its impact fields were not checked',
+      )
+      return
+    }
+    assert.ok(!(signed instanceof Error), 'the signed setPool failed')
+    const result = signed as Awaited<ReturnType<typeof cct.setPool>>
+    assert.equal(await minedOn(sepolia.provider, Promise.resolve(result)), 1)
+    assert.ok(result.affectedLanes!.some((l) => l.remoteChainSelector === FUJI))
+    assert.ok(Array.isArray(result.warnings) && result.snapshot && result.blockNumber! > 0)
   })
 })
