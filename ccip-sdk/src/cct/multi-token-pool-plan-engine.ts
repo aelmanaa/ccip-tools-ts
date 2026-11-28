@@ -14,6 +14,7 @@
 import { CCIPError } from '../errors/index.ts'
 import { sleep } from '../utils.ts'
 import { canonicalHash } from './canonical.ts'
+import { CCTParamsInvalidError } from './errors.ts'
 import type {
   MultiTokenPoolActors,
   MultiTokenPoolExecutedStep,
@@ -192,6 +193,30 @@ export function stableChunks<T>(
     if (left.length) chunks.push({ key, items: left })
   }
   return { chunks, chunkKeyOf }
+}
+
+/**
+ * Parses `runId`, or draws a new one: the runId a plan of this run returned (letters, digits, `_`
+ * and `-`, at most 64), the same rule on both families so one run spans them.
+ * @internal
+ */
+export function parseRunId(operation: string, value: unknown): string {
+  if (value === undefined) return newRunId()
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(value))
+    throw new CCTParamsInvalidError(
+      operation,
+      'runId',
+      'must be the runId a plan of this run returned (letters, digits, _ and -, at most 64)',
+    )
+  return value
+}
+
+/** Parses `landedStepIds`: an array of step ids, the same rule on both families. @internal */
+export function parseLandedStepIds(operation: string, value: unknown): Set<string> {
+  if (value === undefined) return new Set()
+  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string'))
+    throw new CCTParamsInvalidError(operation, 'landedStepIds', 'must be an array of step ids')
+  return new Set(value as string[])
 }
 
 /** A new run id: 16 random hex characters (a pause step id carries it, S6 review M2). @internal */

@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+
+import { getAddress } from 'ethers'
+
+import type { EVMChain } from '../../../../evm/index.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
+import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-engine.ts'
+import { type Expansion, type PlannerContext, type StepSpec, specOf, stepId } from './context.ts'
+import { executeFlow, generateFlow, planFlow } from './run.ts'
+import { toSafeTransactions } from './safe.ts'
+
+const SAFE = getAddress('0x' + '5a'.repeat(20))
+const EOA = getAddress('0x' + 'e0'.repeat(20))
+const PCM = getAddress('0x' + 'cc'.repeat(20))
+const TARGET = getAddress('0x' + '7a'.repeat(20))
+
+function context(actor = SAFE): PlannerContext {
+  return {
+    operation: 'testFlow',
+    chain: { network: { name: 'ethereum-testnet-sepolia' } } as unknown as EVMChain,
+    pool: getAddress('0x' + '91'.repeat(20)),
+    pcm: { address: PCM, version: '2.1.0-dev' as never },
+    actor,
+    thresholds: {},
+    landed: new Set(),
+    runId: 'abcdef0123456789',
+  }
+}
+
+/** A step that writes `key`, built as one call to TARGET, landing with a fixed hash. */
+function writeStep(
+  ctx: PlannerContext,
+  name: string,
+  key: string,
+  opts: { actor?: string; gas?: bigint; dependsOn?: string[] } = {},
+  landedLog: string[] = [],
+): StepSpec<string> {
+  const spec = specOf(ctx, {
+    id: stepId(ctx, name),
+    name,
+    operation: name,
+    summary: name,
+    inputs: { key },
+    writeSet: [key],
+    guardReads: [],
+    signer: { kind: 'pcm-role', on: PCM, ...(opts.actor && { address: opts.actor }) },
+    ...(opts.dependsOn && { dependsOn: opts.dependsOn }),
+    ...(opts.gas !== undefined && { estimate: { transactions: 1, gas: opts.gas } }),
+  })
+  spec.run = {
+    generate: async (sender) => ({
+      transaction: {
+        family: 'EVM',
+        transactions: [{ to: TARGET, data: '0x01', ...(sender && { from: sender }) }],
+      },
+      findings: [],
+    }),
+    execute: async () => {
+      landedLog.push(spec.step.id)
+      return { hashes: ['0x' + 'ab'.repeat(32)], findings: [] }
+    },
+  }
+  return spec
+}
+
+describe('EVM planners: the runner on the shared engine', () => {
+  it('parses runId and landedStepIds with the shared rules (one run spans both families)', () => {
+    assert.match(parseRunId('op', undefined), /^[0-9a-f]{16}$/)
+    assert.equal(parseRunId('op', 'run_1-a'), 'run_1-a')
+    assert.throws(() => parseRunId('op', 'not ok!'), CCTParamsInvalidError)
+    assert.deepEqual([...parseLandedStepIds('op', ['a', 'b'])], ['a', 'b'])
+    assert.throws(() => parseLandedStepIds('op', [1]), CCTParamsInvalidError)
+  })
+
+  it('plans and builds the ready wave: conflicting and dependent steps wait, each built as its actor', async () => {
+    const ctx = context()
+    const a = writeStep(ctx, 'a', 'k1')
+    const b = writeStep(ctx, 'b', 'k1') // conflicts with a
+    const c = writeStep(ctx, 'c', 'k2', { dependsOn: [a.step.id] })
+    const d = writeStep(ctx, 'd', 'k3', { actor: EOA })
+    const expand = async (): Promise<Expansion<string>> => ({
+      specs: [a, b, c, d],
+      findings: [],
+      observedAt: 7n,
+    })
+    const plan = await planFlow(ctx, expand, {})
+    assert.equal(plan.steps.length, 4)
+    assert.equal(plan.runId, 'abcdef0123456789')
+    const built = await generateFlow(ctx, expand, {})
+    assert.deepEqual(
+      built.ready.map((r) => [r.step.name, r.transaction.transactions[0]!.from]),
+      [
+        ['a', SAFE],
+        ['d', EOA],
+      ],
+    )
+    // maxReadySteps caps the wave and reports the rest
+    const one = await generateFlow(ctx, expand, { maxReadySteps: 1 })
+    assert.deepEqual([one.ready.length, one.moreReady], [1, 1])
+  })
+
+  it('runs the signed loop for the wallet, holding another actor’s steps with an actor block', async () => {
+    const ctx = context(EOA)
+    const log: string[] = []
+    let specs: StepSpec<string>[] | undefined
+    const expand = async (): Promise<Expansion<string>> => {
+      specs ??= [
+        writeStep(ctx, 'mine', 'k1', {}, log),
+        writeStep(ctx, 'theirs', 'k2', { actor: SAFE }, log),
+      ]
+      return { specs: specs.filter((s) => !log.includes(s.step.id)), findings: [], observedAt: 1n }
+    }
+    const wallet = { getAddress: async () => EOA }
+    const result = await executeFlow(ctx, expand, {}, wallet)
+    assert.deepEqual(
+      result.steps.map((s) => s.name),
+      ['mine'],
+    )
+    assert.ok(ctx.landed.has(stepId(ctx, 'mine')))
+    assert.equal(result.blockedBy?.actor?.address, SAFE)
+    await assert.rejects(executeFlow(ctx, expand, {}, {}), /wallet/i)
+  })
+})
+
+describe('toSafeTransactions', () => {
+  const ctx = context()
+  const built = async (specs: StepSpec<string>[]) =>
+    (await generateFlow(ctx, async () => ({ specs, findings: [], observedAt: 1n }), {})).ready
+
+  it('packs the Safe’s steps into MultiSend batches under the gas cap, and lists other actors', async () => {
+    const ready = await built([
+      writeStep(ctx, 'a', 'k1', { gas: 4_000_000n }),
+      writeStep(ctx, 'b', 'k2', { gas: 4_000_000n }),
+      writeStep(ctx, 'c', 'k3', { gas: 4_000_000n }),
+      writeStep(ctx, 'd', 'k4', { actor: EOA }),
+    ])
+    const { batches, otherActorSteps } = toSafeTransactions({ ready, safe: SAFE })
+    assert.deepEqual(
+      batches.map((b) => [b.stepIds.length, b.gas, b.calls[0]!.operation]),
+      [
+        [2, 8_000_000n, 0],
+        [1, 4_000_000n, 0],
+      ],
+    )
+    assert.deepEqual(otherActorSteps, [{ address: EOA, stepIds: [stepId(ctx, 'd')] }])
+  })
+
+  it('refuses a deploy step: a CREATE belongs to the deployer, never a Safe batch', async () => {
+    const [ready] = await built([writeStep(ctx, 'a', 'k1')])
+    ready!.transaction.transactions[0]!.to = undefined
+    assert.throws(
+      () => toSafeTransactions({ ready: [ready!], safe: SAFE }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && /deploys a contract/.test(String(e.context.reason)),
+    )
+  })
+})

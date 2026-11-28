@@ -7,6 +7,8 @@
  */
 
 import type { TokenTransferFeeConfig } from '../chain.ts'
+import type { ChainFamily } from '../networks.ts'
+import type { EVMMultiTokenPoolPlannerBindings } from './evm/multi-token-pool/planners/types.ts'
 import type {
   CheckMultiTokenPoolLaneParams,
   MultiTokenPoolPlanOptions,
@@ -160,3 +162,16 @@ export type RemoveMultiTokenPoolTokenInput<B extends MultiTokenPoolPlannerBindin
       /** The token. */
       tokenAddress: string
     } & MultiTokenPoolFamilyExtension<B['extensionKey'], B['tokenRemoval']['extension']>
+
+/**
+ * Each family's planner bindings, keyed by `ChainFamily` (as core's family-keyed `UnsignedTx` map).
+ * The EVM entry ships with the EVM planners; the Solana entry joins when the two tracks merge, and
+ * the cross-family test (addendum §5.1, X1) runs then.
+ * @internal
+ */
+export type MultiTokenPoolPlannerBindingsByFamily = {
+  [ChainFamily.EVM]: EVMMultiTokenPoolPlannerBindings
+}
+
+/** The families with shared planners. @internal */
+export type MultiTokenPoolFamily = keyof MultiTokenPoolPlannerBindingsByFamily
