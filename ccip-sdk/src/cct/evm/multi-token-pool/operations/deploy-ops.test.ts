@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { ZeroAddress, getAddress, getCreateAddress } from 'ethers'
+import { ZeroAddress, getAddress, getCreateAddress, id, makeError, zeroPadValue } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
@@ -117,7 +117,7 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
   })
 
   it('deployMultiTokenPoolProvider: SameAddress takes nothing, UID its factory', async () => {
-    const { chain } = stackChain()
+    const chain = withFactory(stackChain().chain, OTHER, 'answers')
     const op = new DeployMultiTokenPoolProvider()
     await assert.rejects(
       op.generate(chain, {
@@ -138,6 +138,19 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
     )
     const { bytecode, iface } = getMultiTokenPoolArtifact('FactoryTokenWithUIDPoolDataProvider')
     assert.equal(uid.slice(bytecode.length), iface.encodeDeploy([OTHER]).slice(2))
+  })
+
+  it('deployMultiTokenPoolProvider (UID): refuses a factory with no code, and one that does not answer tokenAddress (E9 review M3)', async () => {
+    const op = new DeployMultiTokenPoolProvider()
+    const uid = { type: 'FactoryTokenWithUIDPoolDataProvider', tokenFactory: OTHER } as const
+    await assert.rejects(
+      op.generate(withFactory(stackChain().chain, OTHER, 'no-code'), uid),
+      refusedAt('tokenFactory', /deployed token factory contract, not an EOA/),
+    )
+    await assert.rejects(
+      op.generate(withFactory(stackChain().chain, OTHER, 'reverts'), uid),
+      refusedAt('tokenFactory', /does not answer tokenAddress\(bytes32\)/),
+    )
   })
 
   it('deployMultiTokenPoolHooks: a blocklist on the base hooks and an EOA engine are refused', async () => {
@@ -197,6 +210,31 @@ function fakeSigner() {
 }
 
 /** The stack stub, with the nonce hooks `execute` uses. */
+/**
+ * The stub chain with a token factory at `factory`: it answers `tokenAddress(bytes32)` with the zero
+ * address, has no code, or has code and reverts.
+ */
+function withFactory<C extends EVMChain>(
+  chain: C,
+  factory: string,
+  mode: 'answers' | 'no-code' | 'reverts',
+): C {
+  const provider = chain.provider as unknown as {
+    getCode: (a: string, b?: number) => Promise<string>
+    call: (tx: { to: string; data: string }) => Promise<string>
+  }
+  const [getCode, call] = [provider.getCode.bind(provider), provider.call.bind(provider)]
+  const SELECTOR = id('tokenAddress(bytes32)').slice(0, 10)
+  provider.getCode = async (a, b) =>
+    getAddress(a) === factory ? (mode === 'no-code' ? '0x' : '0x6080') : getCode(a, b)
+  provider.call = async (tx) => {
+    if (getAddress(tx.to) !== factory || !tx.data.startsWith(SELECTOR)) return call(tx)
+    if (mode === 'reverts') throw makeError('execution reverted', 'CALL_EXCEPTION')
+    return zeroPadValue('0x', 32)
+  }
+  return chain
+}
+
 function executingChain() {
   const { chain } = stackChain(defaultStack())
   return Object.assign(chain, { nextNonce: async () => 0, rollbackNonce: () => {} })
@@ -246,7 +284,7 @@ describe('MTTP deploys: the verification field (contract name + encoded construc
     {
       name: 'deployMultiTokenPoolProvider (UID)',
       run: (c: EVMChain) =>
-        new DeployMultiTokenPoolProvider().execute(c, {
+        new DeployMultiTokenPoolProvider().execute(withFactory(c, OTHER, 'answers'), {
           type: 'FactoryTokenWithUIDPoolDataProvider',
           tokenFactory: OTHER,
           wallet,
