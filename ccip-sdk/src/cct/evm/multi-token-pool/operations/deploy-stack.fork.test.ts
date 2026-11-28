@@ -17,9 +17,11 @@ import { Instance } from 'prool'
 import { rpcEndpoint } from '../../../../../../scripts/test-endpoints.ts'
 import { forkProvider, withForkRetry } from '../../../../evm/fork-retry.test.helpers.ts'
 import { EVMChain } from '../../../../evm/index.ts'
+import { EVMTokenManager } from '../../index.ts'
 import { DeployMultiTokenPoolHooks } from '../../multi-token-pool-hooks/operations/deploy-multi-token-pool-hooks.ts'
 import { GetMultiTokenPoolHooksState } from '../../multi-token-pool-hooks/operations/get-multi-token-pool-hooks-state.ts'
 import { DeployMultiTokenPoolProvider } from '../../multi-token-pool-providers/operations/deploy-multi-token-pool-provider.ts'
+import { GetMultiTokenPoolProvider } from '../../multi-token-pool-providers/operations/get-multi-token-pool-provider.ts'
 import { DeployPolicyStore } from '../../policy-store/operations/deploy-policy-store.ts'
 import { UpdatePolicyStoreAuthorizedCallers } from '../../policy-store/operations/update-policy-store-authorized-callers.ts'
 import { DeployPoolConfigManager } from '../../pool-config-manager/operations/deploy-pool-config-manager.ts'
@@ -27,7 +29,7 @@ import {
   deployed,
   mined as minedOn,
 } from '../../pool-config-manager/operations/fork.test.helpers.ts'
-import { POLICY_STORE_TYPES } from '../contracts.ts'
+import { POLICY_STORE_TYPES, readProviderPoolData } from '../contracts.ts'
 import { DeployMultiTokenPool } from './deploy-multi-token-pool.ts'
 import { GetMultiTokenPoolStack } from './get-multi-token-pool-stack.ts'
 import { GetMultiTokenPoolState } from './get-multi-token-pool-state.ts'
@@ -52,6 +54,9 @@ function isAnvilAvailable(): boolean {
 const skip = !!process.env.SKIP_INTEGRATION_TESTS || !isAnvilAvailable()
 const testLogger = new Console(process.stdout, process.stderr)
 
+/** The v5v9 stack's PCM, whose tokens use a deployed UID provider (only its live state is read). */
+const UID_STACK_PCM = '0x8AEe4112612168c05db5Dc204E18dCa6b3aD8Cc6'
+const FUJI_SELECTOR = 14767482510784806043n
 const CORE_POOL = '0x91b33bfc6B7E4ee5511BB654e9f93b6d3e72671b' // mttp-core: only its Router is read
 
 describe('MTTP deploys: a stack from scratch (Sepolia fork)', { skip, timeout: 900_000 }, () => {
@@ -141,10 +146,30 @@ describe('MTTP deploys: a stack from scratch (Sepolia fork)', { skip, timeout: 9
         wallet,
       }),
     )
+    // a real token factory, read live: the one a deployed UID provider (on the v5v9 stack) serves,
+    // and one of that factory's tokens
+    const cct = EVMTokenManager.fromChain(chain)
+    const { tokens: uidStackTokens } = await withForkRetry(() =>
+      cct.getMultiTokenPoolConfiguredTokens({ poolConfigManager: UID_STACK_PCM }),
+    )
+    const profiles = await withForkRetry(() =>
+      cct.getMultiTokenPoolTokenProfiles({
+        poolConfigManager: UID_STACK_PCM,
+        tokenAddresses: uidStackTokens,
+      }),
+    )
+    const factoryTokenProfile = profiles.find((p) => p.additionalPoolDataProvider)!
+    const liveUid = await withForkRetry(() =>
+      new GetMultiTokenPoolProvider().query(chain, {
+        provider: factoryTokenProfile.additionalPoolDataProvider!,
+      }),
+    )
+    assert.equal(liveUid.type, 'FactoryTokenWithUIDPoolDataProvider')
+    const tokenFactory = (liveUid as { tokenFactory: string }).tokenFactory
     const uid = await deploy(
       new DeployMultiTokenPoolProvider().execute(chain, {
         type: 'FactoryTokenWithUIDPoolDataProvider',
-        tokenFactory: pcm,
+        tokenFactory,
         wallet,
       }),
     )
@@ -173,5 +198,10 @@ describe('MTTP deploys: a stack from scratch (Sepolia fork)', { skip, timeout: 9
       [uid, 'FactoryTokenWithUIDPoolDataProvider'],
     ] as const)
       assert.equal((await chain.typeAndVersion(address))[0], type)
+    // the new UID provider serves the factory's token: its pool data is the token's factory UID
+    const served = await withForkRetry(() =>
+      readProviderPoolData(chain, uid, factoryTokenProfile.tokenAddress, FUJI_SELECTOR),
+    )
+    assert.ok('data' in served && served.data.length > 2, JSON.stringify(served))
   })
 })
