@@ -10,10 +10,18 @@
 
 import { type Interface, getAddress } from 'ethers'
 
-import { CCTParamsInvalidError } from '../../../errors.ts'
+import type { EVMChain } from '../../../../evm/index.ts'
+import type { UnsignedEVMTx } from '../../../../evm/types.ts'
+import { CCTContractTypeInvalidError, CCTParamsInvalidError } from '../../../errors.ts'
+import { latestBlock } from '../../mined-block.ts'
 import type { DeployArtifact } from '../../operation.ts'
 import { validateNonZeroAddress } from '../../validate.ts'
-import { type MultiTokenPoolType, MULTI_TOKEN_POOL_TYPES } from '../contracts.ts'
+import {
+  type MultiTokenPoolType,
+  MULTI_TOKEN_POOL_TYPES,
+  POOL_CONFIG_MANAGER_TYPE,
+  resolveMultiTokenPoolContract,
+} from '../contracts.ts'
 import { getMultiTokenPoolArtifact } from '../deploy-artifacts.ts'
 import { MultiTokenPoolDeployOperation } from '../deploy-operation.ts'
 
@@ -47,6 +55,33 @@ export class DeployMultiTokenPool extends MultiTokenPoolDeployOperation<DeployMu
     validateNonZeroAddress(this.name, 'rmnProxy', params.rmnProxy)
     validateNonZeroAddress(this.name, 'poolConfigManager', params.poolConfigManager)
     return params
+  }
+
+  /**
+   * Builds, after the PCM is checked: it is immutable-wired into nothing yet, but every transfer
+   * calls it, so it must report `PoolConfigManager`.
+   * @throws {@link CCTParamsInvalidError} if `poolConfigManager` reports another type
+   */
+  override async generate(
+    chain: EVMChain,
+    params: DeployMultiTokenPoolParams,
+  ): Promise<UnsignedEVMTx> {
+    const unsigned = await super.generate(chain, params)
+    await latestBlock(chain)
+    try {
+      await resolveMultiTokenPoolContract(chain, params.poolConfigManager, [
+        POOL_CONFIG_MANAGER_TYPE,
+      ])
+    } catch (cause) {
+      if (!(cause instanceof CCTContractTypeInvalidError)) throw cause
+      throw new CCTParamsInvalidError(
+        this.name,
+        'poolConfigManager',
+        `${params.poolConfigManager} is not a PoolConfigManager`,
+        { cause },
+      )
+    }
+    return unsigned
   }
 
   protected artifact(p: DeployMultiTokenPoolParams): DeployArtifact {

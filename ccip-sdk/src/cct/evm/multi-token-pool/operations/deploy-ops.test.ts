@@ -286,16 +286,26 @@ function executingChain() {
 describe('MTTP deploys: the verification field (contract name + encoded constructor args)', () => {
   const wallet = fakeSigner()
   const cases = [
+    ...(['ConnectionPolicyStore', 'FeePolicyStore', 'SecurityPolicyStore'] as const).map(
+      (type) => ({
+        name: `deployPolicyStore (${type})`,
+        run: (c: EVMChain) =>
+          new DeployPolicyStore().execute(c, { type, authorizedCallers: [PCM], wallet }),
+        contract: type,
+        args: [[PCM]],
+      }),
+    ),
     {
-      name: 'deployPolicyStore',
+      name: 'deployMultiTokenPoolHooks (base)',
       run: (c: EVMChain) =>
-        new DeployPolicyStore().execute(c, {
-          type: 'SecurityPolicyStore',
+        new DeployMultiTokenPoolHooks().execute(c, {
+          type: 'MultiTokenPoolHooks',
+          allowlist: [OWNER],
           authorizedCallers: [PCM],
           wallet,
         }),
-      contract: 'SecurityPolicyStore',
-      args: [[PCM]],
+      contract: 'MultiTokenPoolHooks',
+      args: [[OWNER], ZeroAddress, [PCM]],
     },
     {
       name: 'deployPoolConfigManager',
@@ -496,6 +506,26 @@ describe('MTTP deploys: every guard refuses at its param (E9 review M5)', () => 
           policyEngine: '0x12',
         }),
       'policyEngine',
+    ],
+    [
+      'm4 PCM registry of another type',
+      () =>
+        new DeployPoolConfigManager().generate(stackChain(defaultStack()).chain, {
+          ...pcm,
+          tokenAdminRegistry: OTHER,
+        }),
+      'tokenAdminRegistry',
+      /is not a TokenAdminRegistry/,
+    ],
+    [
+      'm5 pool PCM of another type',
+      () =>
+        new DeployMultiTokenPool().generate(stackChain(defaultStack()).chain, {
+          ...pool,
+          poolConfigManager: CPS,
+        }),
+      'poolConfigManager',
+      /is not a PoolConfigManager/,
     ],
     [
       'V24 provider type',

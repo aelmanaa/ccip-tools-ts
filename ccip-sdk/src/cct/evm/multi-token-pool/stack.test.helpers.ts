@@ -228,7 +228,7 @@ export function defaultStack(): StackState {
     ],
     deploymentBlock: 100,
     latestBlock: 1_000,
-    others: {},
+    others: { [TAR]: 'TokenAdminRegistry 1.5.0' },
     views: {},
     auxOwners: {},
     logs: [],
