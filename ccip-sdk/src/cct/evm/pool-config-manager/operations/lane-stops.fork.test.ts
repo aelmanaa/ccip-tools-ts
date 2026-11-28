@@ -34,7 +34,7 @@ import { EVMTokenManager } from '../../index.ts'
 import { noteMinedBlock } from '../../mined-block.ts'
 import { ApplyMultiTokenPoolInlineRateLimitBucketUpdates } from './apply-multi-token-pool-inline-rate-limit-bucket-updates.ts'
 import { ApplyMultiTokenPoolRateLimitPolicyBucketUpdates } from './apply-multi-token-pool-rate-limit-policy-bucket-updates.ts'
-import { mined as minedOn, skipUnlessLaneHealthy } from './fork.test.helpers.ts'
+import { mined as minedOn, skipOnLaneDrift } from './fork.test.helpers.ts'
 import {
   LiftMultiTokenPoolLaneStops,
   StopMultiTokenPoolLanes,
@@ -133,7 +133,7 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
   it("restores an inline lane exactly from the stop's snapshot", async (t) => {
     if (!deployed) return t.skip('mttp-core not deployed')
     if (
-      await skipUnlessLaneHealthy(
+      await skipOnLaneDrift(
         t,
         chain,
         { poolAddress: CORE_POOL, tokenAddress: INLINE_TOKEN, remoteChainSelector: FUJI },
@@ -385,7 +385,7 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
   it('R3 M5 repro: a build right after a signed write sees the write (no sleep)', async (t) => {
     if (!deployed) return t.skip('mttp-core not deployed')
     if (
-      await skipUnlessLaneHealthy(
+      await skipOnLaneDrift(
         t,
         chain,
         { poolAddress: CORE_POOL, tokenAddress: INLINE_TOKEN, remoteChainSelector: FUJI },
@@ -481,7 +481,7 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
   it("refuses a restore from another pool's stop (R3 m1)", async (t) => {
     if (!deployed) return t.skip('mttp-core not deployed')
     if (
-      await skipUnlessLaneHealthy(
+      await skipOnLaneDrift(
         t,
         chain,
         { poolAddress: CORE_POOL, tokenAddress: INLINE_TOKEN, remoteChainSelector: FUJI },
@@ -550,7 +550,7 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
   it('a pending stop is not made stale by an unrelated edit on the chain (R3 m4)', async (t) => {
     if (!deployed) return t.skip('mttp-core not deployed')
     if (
-      await skipUnlessLaneHealthy(
+      await skipOnLaneDrift(
         t,
         chain,
         { poolAddress: CORE_POOL, tokenAddress: INLINE_TOKEN, remoteChainSelector: FUJI },

@@ -8,7 +8,7 @@ import type { ChainGetter } from '../../../../chain.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import { CCTTxNotConfirmedError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneKey } from '../../../multi-token-pool.ts'
-import { CheckMultiTokenPoolLane } from './check-multi-token-pool-lane.ts'
+import { EVMTokenManager } from '../../index.ts'
 
 /**
  * Awaits a signed write and returns its receipt's status (`1` for success; the test asserts it). A
@@ -32,24 +32,100 @@ export async function mined(
   return receipt?.status
 }
 
+/** Named drift checks a fixture lane is gated on: raw view reads, never the lane check. */
+export type LaneDrift =
+  | 'CLOSED'
+  | 'PAUSED'
+  | 'NO_REMOTE_POOL'
+  | 'REMOTE_POOL_NO_CODE'
+  | 'RECORD_GAS_BELOW_MARGIN'
+  | 'REMOTE_RECORD_GAS_BELOW_MARGIN'
+
 /**
- * Skips a test whose fixture lane is not healthy on the live chain (or the fork of it): the lane
- * check runs first, and any error finding is live drift, reported by name, not a failure of the
- * code under test. Returns `true` when it skipped.
+ * The live drift of a fixture lane, read from raw contract state (the PCM's lane views on both
+ * chains and the remote pool's code), never through the lane check or the guards: a regression in
+ * the code under test can never turn a test into a skip. Each drift is named with what was read.
  */
-export async function skipUnlessLaneHealthy(
+export async function readLaneDrift(
+  chain: EVMChain,
+  lane: MultiTokenPoolLaneKey & { poolAddress: string },
+  getChain: ChainGetter,
+): Promise<{ drift: LaneDrift; read: string }[]> {
+  const key = { tokenAddress: lane.tokenAddress, remoteChainSelector: lane.remoteChainSelector }
+  const at = { poolAddress: lane.poolAddress, lanes: [key] }
+  const local = EVMTokenManager.fromChain(chain)
+  const [[connection], [fee], [verification]] = await Promise.all([
+    local.getMultiTokenPoolLaneConnections(at),
+    local.getMultiTokenPoolLaneTokenTransferFeeConfigs(at),
+    local.getMultiTokenPoolLaneVerifications(at),
+  ])
+  const drift: { drift: LaneDrift; read: string }[] = []
+  if (!connection!.hasConnection) return [{ drift: 'CLOSED', read: 'hasConnection false' }]
+  if (connection!.isOutboundPaused || connection!.isInboundPaused)
+    drift.push({
+      drift: 'PAUSED',
+      read: `outbound paused ${connection!.isOutboundPaused}, inbound paused ${connection!.isInboundPaused}`,
+    })
+  const remotePool = connection!.remotePools[0]?.address
+  if (!remotePool) return [...drift, { drift: 'NO_REMOTE_POOL', read: 'remotePools []' }]
+  const remote = (await getChain(lane.remoteChainSelector)) as EVMChain
+  if ((await remote.provider.getCode(remotePool)) === '0x')
+    return [...drift, { drift: 'REMOTE_POOL_NO_CODE', read: `${remotePool} has no code` }]
+  // the remote lane back, when the remote pool is a multi-token pool
+  let back: { hook: string | null; destGasOverhead?: number } | undefined
+  const [remoteType] = await remote.typeAndVersion(remotePool).catch(() => [''])
+  if (remoteType.includes('MultiTokenPool') && connection!.remoteToken) {
+    const backAt = {
+      poolAddress: remotePool,
+      lanes: [
+        { tokenAddress: connection!.remoteToken, remoteChainSelector: chain.network.chainSelector },
+      ],
+    }
+    const remoteCct = EVMTokenManager.fromChain(remote)
+    const [[backFee], [backVerification]] = await Promise.all([
+      remoteCct.getMultiTokenPoolLaneTokenTransferFeeConfigs(backAt),
+      remoteCct.getMultiTokenPoolLaneVerifications(backAt),
+    ])
+    back = {
+      hook: backVerification!.hook,
+      ...(backFee!.isEnabled && { destGasOverhead: backFee!.destGasOverhead }),
+    }
+  }
+  const margin = (hook: unknown) => 200_000 + (hook ? 100_000 : 0)
+  if (fee!.isEnabled && fee!.destGasOverhead < margin(back?.hook))
+    drift.push({
+      drift: 'RECORD_GAS_BELOW_MARGIN',
+      read: `destGasOverhead ${fee!.destGasOverhead}, remote hook ${back?.hook ?? 'none'}`,
+    })
+  if (
+    verification!.hook &&
+    back?.destGasOverhead !== undefined &&
+    back.destGasOverhead < margin(true)
+  )
+    drift.push({
+      drift: 'REMOTE_RECORD_GAS_BELOW_MARGIN',
+      read: `remote destGasOverhead ${back.destGasOverhead}, local hook ${verification!.hook}`,
+    })
+  return drift
+}
+
+/**
+ * Skips a test whose fixture lane has drifted on the live chain (or the fork of it), by
+ * {@link readLaneDrift} only. Returns `true` when it skipped. Never gate a test of the lane check or
+ * the guards on anything but these raw reads.
+ */
+export async function skipOnLaneDrift(
   t: { skip(message?: string): void },
   chain: EVMChain,
   lane: MultiTokenPoolLaneKey & { poolAddress: string },
   getChain: ChainGetter,
 ): Promise<boolean> {
-  const { findings } = await new CheckMultiTokenPoolLane().query(chain, { ...lane, getChain })
-  const errors = findings.filter((f) => f.severity === 'error')
-  if (!errors.length) return false
+  const drift = await readLaneDrift(chain, lane, getChain)
+  if (!drift.length) return false
   t.skip(
-    `live drift: the fixture lane ${lane.tokenAddress} → ${lane.remoteChainSelector} on ${lane.poolAddress} is not healthy (${errors
-      .map((f) => `${f.check}: ${f.reason}`)
-      .join('; ')}); fix the live lane, or point the test at a healthy one`,
+    `live drift: the fixture lane ${lane.tokenAddress} → ${lane.remoteChainSelector} on ${lane.poolAddress}: ${drift
+      .map((d) => `${d.drift} (${d.read})`)
+      .join('; ')}; fix the live lane, or point the test at another`,
   )
   return true
 }
