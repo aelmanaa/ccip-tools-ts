@@ -15,7 +15,8 @@ import { type Interface, getAddress } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
-import { CCTParamsInvalidError } from '../../../errors.ts'
+import { CCTContractTypeInvalidError, CCTParamsInvalidError } from '../../../errors.ts'
+import { latestBlock } from '../../mined-block.ts'
 import {
   type PolicyStoreType,
   resolveMultiTokenPoolContract,
@@ -79,13 +80,18 @@ export class DeployPoolConfigManager extends MultiTokenPoolDeployOperation<Deplo
     params: DeployPoolConfigManagerParams,
   ): Promise<UnsignedEVMTx> {
     const unsigned = await super.generate(chain, params)
+    // read at or after the read-after-write floor: stores this SDK just deployed are seen
+    await latestBlock(chain)
     await Promise.all(
       STORE_SLOTS.map(async ([param, type]) => {
         try {
           await resolveMultiTokenPoolContract(chain, params[param]!, [type])
         } catch (cause) {
+          // only another type is the wrong store; an unsupported version and transport errors
+          // propagate as themselves (a 429 is never a permanent "not a store")
+          if (!(cause instanceof CCTContractTypeInvalidError)) throw cause
           throw new CCTParamsInvalidError(this.name, param, `${params[param]} is not a ${type}`, {
-            cause: cause instanceof Error ? cause : undefined,
+            cause,
           })
         }
       }),
