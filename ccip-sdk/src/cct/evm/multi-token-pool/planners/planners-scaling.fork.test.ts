@@ -7,7 +7,8 @@
  *    lift the pause;
  * 2. onboard the N on mttp-core toward Fuji (their Fuji counterparts onboarded first, unmeasured), to
  *    the lift of the run's token pause;
- * 3. remove the N (their Fuji counterparts paused outbound first, the drains confirmed).
+ * 3. remove the N in one batched run (`evm.tokenAddresses`; their Fuji counterparts paused outbound
+ *    first, the drains confirmed).
  * It prints, per flow and mode: steps, transactions, signatures and approval rounds (EOA: one
  * signature per transaction, no rounds; Safe: per batch one round, 2 owner signatures and the execute).
  *
@@ -230,44 +231,41 @@ describe(
             ),
             1,
           )
-          const removal: Row = {
-            flow: `remove (${mode === 'EOA' ? 'EOA' : 'Safe 2-of-3'})`,
-            steps: 0,
-            txs: 0,
-            signatures: 0,
-            rounds: 0,
+          const confirmClosing: MultiTokenPoolLaneKey[] = sTokens.map((tokenAddress) => ({
+            tokenAddress,
+            remoteChainSelector: FUJI,
+          }))
+          const removeParams = {
+            poolAddress: SEPOLIA_POOL,
+            tokenAddress: sTokens[0]!,
+            registryAddress: s.router,
+            getChain,
+            evm: { tokenAddresses: sTokens.slice(1), confirmClosing },
           }
-          for (const tokenAddress of sTokens) {
-            const confirmClosing: MultiTokenPoolLaneKey[] = [
-              { tokenAddress, remoteChainSelector: FUJI },
-            ]
-            const params = {
-              poolAddress: SEPOLIA_POOL,
-              tokenAddress,
-              registryAddress: s.router,
-              getChain,
-              evm: { confirmClosing },
-            }
-            const one =
-              mode === 'EOA'
-                ? await settled(sepolia.provider, (x) =>
-                    s.cct.removeMultiTokenPoolToken({ ...params, ...x, wallet: s.wallet }),
-                  ).then((r) => {
-                    assert.equal(r.blockedBy, undefined, r.blockedBy?.reason ?? '')
-                    return walletRow('remove', r.steps as { hashes: string[] }[])
-                  })
-                : await safeRun(sepolia.provider, s.operator, 'remove', (x) =>
-                    s.cct.generateUnsignedRemoveMultiTokenPoolToken({
-                      ...params,
-                      ...x,
-                      sender: s.operator,
-                    }),
-                  ).then(({ row, last }) => {
-                    assert.equal(last.blockedBy, undefined, last.blockedBy?.reason ?? '')
-                    return row
-                  })
-            for (const k of ['steps', 'txs', 'signatures', 'rounds'] as const) removal[k] += one[k]
+          let removal: Row
+          if (mode === 'EOA') {
+            const r = await settled(sepolia.provider, (x) =>
+              s.cct.removeMultiTokenPoolToken({ ...removeParams, ...x, wallet: s.wallet }),
+            )
+            assert.equal(r.blockedBy, undefined, r.blockedBy?.reason ?? '')
+            removal = walletRow('remove', r.steps as { hashes: string[] }[])
+          } else {
+            const { row, last } = await safeRun(sepolia.provider, s.operator, 'remove', (x) =>
+              s.cct.generateUnsignedRemoveMultiTokenPoolToken({
+                ...removeParams,
+                ...x,
+                sender: s.operator,
+              }),
+            )
+            assert.equal(last.blockedBy, undefined, last.blockedBy?.reason ?? '')
+            removal = row
           }
+          // every token left: no profile, no TAR entry naming the pool
+          const left = await s.cct.getMultiTokenPoolTokenRemovalPlan({
+            ...removeParams,
+            sender: s.operator,
+          })
+          assert.deepEqual(left.steps, [])
           rows.push(removal)
           console.log(`E10 scaling N=${N} ${mode}`, JSON.stringify(rows.slice(-3)))
         }
