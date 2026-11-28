@@ -456,7 +456,9 @@ export type EngineLanded = {
  * empty or blocked. A landed step that the next plan still needs (an RPC node behind, or an op that
  * left lanes out) is read again a few times, then ends the run with a block naming the op's
  * findings. Steps left and none ready is a block, never "done" (S6 review m3).
- * @throws {@link CCIPError} once steps have started, carrying `context.executedSteps`
+ * @throws {@link CCIPError} once steps have started, carrying `context.executedSteps`, and
+ *   `context.pendingStepId` when the error came while landing a step (its transaction may still land:
+ *   check it before resuming the run)
  * @internal
  */
 export async function runSignedPlan<
@@ -485,6 +487,7 @@ export async function runSignedPlan<
     steps: executed,
     ...(blockedBy && { blockedBy }),
   })
+  let pending: string | undefined
   try {
     let last: { id: string; progress: number; findings: MultiTokenPoolLaneFinding[] } | undefined
     for (;;) {
@@ -521,7 +524,9 @@ export async function runSignedPlan<
                 }
               : undefined),
         )
+      pending = spec.step.id
       const result = await input.land(spec)
+      pending = undefined
       input.landed.add(spec.step.id)
       input.onLanded?.(spec, result)
       const step = {
@@ -535,7 +540,10 @@ export async function runSignedPlan<
     }
   } catch (error) {
     const failure = CCIPError.isCCIPError(error) ? error : CCIPError.from(error)
-    Object.assign(failure.context, { executedSteps: executed })
+    Object.assign(failure.context, {
+      executedSteps: executed,
+      ...(pending !== undefined && { pendingStepId: pending }),
+    })
     throw failure
   }
 }

@@ -9,7 +9,7 @@
 
 import { getAddress } from 'ethers'
 
-import { CCIPWalletInvalidError } from '../../../../errors/index.ts'
+import { CCIPError, CCIPWalletInvalidError } from '../../../../errors/index.ts'
 import { evaluateExpansion, runSignedPlan } from '../../../multi-token-pool-plan-engine.ts'
 import type {
   MultiTokenPoolExecutedStep,
@@ -109,7 +109,8 @@ export async function walletAddressOf(wallet: unknown): Promise<string> {
 /**
  * The signed path: the engine's signed loop over this flow, with the wallet landing each step it is
  * the actor of; the findings and follow-ups are gathered here.
- * @throws {@link CCIPError} once steps have started, carrying `context.executedSteps`
+ * @throws {@link CCIPError} once steps have started, carrying `context.executedSteps`,
+ *   `context.pendingStepId` (a step whose transaction may still land) and `context.runId`
  * @internal
  */
 export async function executeFlow<Name extends string>(
@@ -121,7 +122,7 @@ export async function executeFlow<Name extends string>(
   const walletActor = await walletAddressOf(wallet)
   const findings: MultiTokenPoolLaneFinding[] = []
   const followUps: MultiTokenPoolFollowUp[] = []
-  const { steps, blockedBy } = await runSignedPlan<
+  const run = runSignedPlan<
     Name,
     StepSpec<Name>,
     LandedStep & { followUps: MultiTokenPoolFollowUp[] },
@@ -145,6 +146,11 @@ export async function executeFlow<Name extends string>(
     },
     ...(options.onStep && { onStep: options.onStep }),
     ...(options.signal && { signal: options.signal }),
+  })
+  const { steps, blockedBy } = await run.catch((err: unknown) => {
+    // the run to resume: pass this runId, and the landed ids, on the next call
+    if (CCIPError.isCCIPError(err)) Object.assign(err.context, { runId: ctx.runId })
+    throw err
   })
   return {
     runId: ctx.runId,
