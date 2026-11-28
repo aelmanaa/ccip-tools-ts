@@ -207,9 +207,8 @@ export function reportsMultiTokenPool(type: string): boolean {
 
 /** The op map's literal; exported as {@link MULTI_TOKEN_POOL_OPERATIONS}. */
 const OPERATIONS = {
-  deployConnectionPolicyStore: { contracts: ['ConnectionPolicyStore'], function: 'constructor' },
-  deployFeePolicyStore: { contracts: ['FeePolicyStore'], function: 'constructor' },
-  deploySecurityPolicyStore: { contracts: ['SecurityPolicyStore'], function: 'constructor' },
+  // one op for the three stores, `type` selecting the contract (A15)
+  deployPolicyStore: { contracts: POLICY_STORE_TYPES, function: 'constructor' },
   deployPoolConfigManager: { contracts: ['PoolConfigManager'], function: 'constructor' },
   deployMultiTokenPool: { contracts: ['BurnMintMultiTokenPool'], function: 'constructor' },
   deployMultiTokenPoolProvider: {
