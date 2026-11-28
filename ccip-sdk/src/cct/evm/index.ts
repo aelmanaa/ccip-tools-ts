@@ -119,6 +119,14 @@ import {
   TransferMultiTokenPoolOwnership,
   TransferPolicyStoreOwnership,
 } from './multi-token-pool/operations/index.ts'
+import {
+  type EVMMultiTokenPoolPlan,
+  type ExecuteMultiTokenPoolPlanResult,
+  type GenerateMultiTokenPoolPlanResult,
+  type MultiTokenPoolTokenOnboardingStepName,
+  type OnboardMultiTokenPoolTokensParams,
+  EVM_MULTI_TOKEN_POOL_PLANNERS,
+} from './multi-token-pool/planners/index.ts'
 import type {
   MultiTokenPoolUnsealedTransactionResult,
   MultiTokenPoolUnsealedUnsignedTx,
@@ -8771,6 +8779,75 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     return this.#withdrawMultiTokenPoolFeeTokens.execute(this.chain, opts)
   }
 
+  // ── Shared planners (onboard tokens, enable a chain, remove a token) ──
+  /**
+   * Plans onboarding tokens onto a multi-token pool from chain state: the remaining steps, which are
+   * ready, and what blocks the rest; builds nothing.
+   * @remarks Each step is an existing op (`pauseMultiTokenPoolTokens`, `grantMintAndBurnRoles`,
+   * `acceptAdmin`, `applyMultiTokenPoolTokenProfileUpdates`, the policy assignments and inline
+   * writes, `setPool`) with its guards. A token gets lanes only to the chains its `remoteTokens`
+   * list: a connection policy that opens another chain to every token is refused, a subset-only
+   * record gets the token added, and a provider answer that is not the counterpart gets an inline
+   * connection. New tokens are paused outbound first; `unpause: true` lifts that pause, and only
+   * when this run's pause step landed (`landedStepIds` and `runId` on the unsigned path), after every
+   * lane passes `checkMultiTokenPoolLane`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a token's lane
+   *   set after the plan would differ from its `remoteTokens`
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolTokenOnboardingPlan({
+   *   poolAddress: '0xMultiTokenPool...', registryAddress: '0xRouter...',
+   *   tokens: [{ tokenAddress: '0xToken...', policy: 'core',
+   *     remoteTokens: [{ remoteChainSelector: 14767482510784806043n, remoteTokenAddress: '0xRemote...', remoteTokenDecimals: 18 }],
+   *     evm: { lockOrBurnFlavor: 'burn', allowedFinality: { finalityDepth: 0 }, lockOrBurnAddress: null, additionalPoolDataProvider: null } }],
+   *   getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getMultiTokenPoolTokenOnboardingPlan(
+    opts: OnboardMultiTokenPoolTokensParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolTokenOnboardingStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.onboarding.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of token onboarding (up to `maxReadySteps`, default 20), each with its
+   * own op on current state, as the step's actor (`actors`, else `sender`). Ready steps commute: land
+   * them in any order, or as one Safe MultiSend ({@link toSafeTransactions}).
+   * @remarks Same plan as {@link getMultiTokenPoolTokenOnboardingPlan}. Pass `runId`,
+   * `landedStepIds` and `pendingStepHashes` from earlier calls of the run.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready, runId } = await cct.generateUnsignedOnboardMultiTokenPoolTokens({ ...params, sender: safe })
+   * const { batches } = toSafeTransactions({ ready, safe })
+   * ```
+   */
+  generateUnsignedOnboardMultiTokenPoolTokens(
+    opts: OnboardMultiTokenPoolTokensParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolTokenOnboardingStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.onboarding.generate(this.chain, opts)
+  }
+
+  /**
+   * Onboards tokens with `opts.wallet`: lands each ready step the wallet is the actor of, re-planning
+   * from chain state after each one, until the plan is done or blocked (a step for another actor, a
+   * lane check finding).
+   * @remarks Same plan as {@link getMultiTokenPoolTokenOnboardingPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.onboardMultiTokenPoolTokens({ ...params, unpause: true, wallet })
+   * ```
+   */
+  onboardMultiTokenPoolTokens(
+    opts: EVMExecuteParams<OnboardMultiTokenPoolTokensParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolTokenOnboardingStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.onboarding.execute(this.chain, opts)
+  }
+
   // ── Deploys ──
   /**
    * Builds an unsigned deployment of a multi-token pool policy store. `type` selects it (`ConnectionPolicyStore`, `FeePolicyStore` or `SecurityPolicyStore`); `authorizedCallers` (its PoolConfigManager) are a constructor argument. The deployed address is only known once mined; use
@@ -10379,6 +10456,13 @@ export type * from './policy-store/operations/index.ts'
 export type * from './multi-token-pool-hooks/operations/index.ts'
 export type * from './multi-token-pool-providers/operations/index.ts'
 export type * from './pool-config-manager/records.ts'
+export type * from './multi-token-pool/planners/index.ts'
+export {
+  MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS,
+  MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS,
+  MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS,
+  toSafeTransactions,
+} from './multi-token-pool/planners/index.ts'
 export type {
   MultiTokenPoolLaneDirections,
   PolicyName,
