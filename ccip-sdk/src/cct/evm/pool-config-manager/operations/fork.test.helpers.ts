@@ -2,7 +2,7 @@
  * Shared helpers for the PoolConfigManager fork tests (anvil forks of live testnets).
  */
 
-import { type JsonRpcProvider, getAddress } from 'ethers'
+import { type JsonRpcProvider, getAddress, isError } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
@@ -10,6 +10,20 @@ import { CCTTxNotConfirmedError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneKey } from '../../../multi-token-pool.ts'
 import { EVMTokenManager } from '../../index.ts'
 import { noteMinedBlock } from '../../mined-block.ts'
+
+/**
+ * `hash`'s receipt, waiting by hash (never resubmitting) through up to five 180 s waits: a fork
+ * fetching upstream state can take minutes to mine.
+ */
+export async function patientReceipt(provider: JsonRpcProvider, hash: string) {
+  for (let i = 0; ; i++) {
+    try {
+      return await provider.waitForTransaction(hash, 1, 180_000)
+    } catch (err) {
+      if (i >= 4 || !isError(err, 'TIMEOUT')) throw err
+    }
+  }
+}
 
 /**
  * Awaits a signed write and returns its receipt's status (`1` for success; the test asserts it). A
@@ -29,7 +43,7 @@ export async function mined(
     if (!(err instanceof CCTTxNotConfirmedError)) throw err
     hash = String(err.context.txHash)
   }
-  const receipt = await provider.waitForTransaction(hash, 1, 180_000)
+  const receipt = await patientReceipt(provider, hash)
   return receipt?.status
 }
 
@@ -47,7 +61,7 @@ export async function deployed(
     return (await deploy).contractAddress
   } catch (err) {
     if (!(err instanceof CCTTxNotConfirmedError)) throw err
-    const receipt = await provider.waitForTransaction(String(err.context.txHash), 1, 180_000)
+    const receipt = await patientReceipt(provider, String(err.context.txHash))
     if (receipt?.status !== 1 || !receipt.contractAddress) throw err
     noteMinedBlock(chain, receipt.blockNumber)
     return getAddress(receipt.contractAddress)

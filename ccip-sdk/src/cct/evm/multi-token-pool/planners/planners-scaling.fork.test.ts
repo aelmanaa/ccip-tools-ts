@@ -23,7 +23,7 @@ import type { JsonRpcProvider } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
 import type { MultiTokenPoolLaneKey } from '../../../multi-token-pool.ts'
-import { mined } from '../../pool-config-manager/operations/fork.test.helpers.ts'
+import { mined, patientReceipt } from '../../pool-config-manager/operations/fork.test.helpers.ts'
 import {
   type Fork,
   FUJI_POOL,
@@ -33,7 +33,6 @@ import {
   freshStack,
   impersonate,
   onboarding,
-  patientReceipt,
   settled,
   side,
   skip,
