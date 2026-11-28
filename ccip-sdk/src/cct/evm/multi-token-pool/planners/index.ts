@@ -17,6 +17,7 @@ import { validateAddress } from '../../validate.ts'
 import type { Expansion, PlannerContext } from './context.ts'
 import { expandEnablement, parseEnablement } from './enable-chain.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
+import { expandRemoval, parseRemoval } from './remove-token.ts'
 import { type RunOptions, executeFlow, generateFlow, planFlow, walletAddressOf } from './run.ts'
 import type {
   EVMMultiTokenPoolPlan,
@@ -25,7 +26,9 @@ import type {
   GenerateMultiTokenPoolPlanResult,
   MultiTokenPoolChainEnablementStepName,
   MultiTokenPoolTokenOnboardingStepName,
+  MultiTokenPoolTokenRemovalStepName,
   OnboardMultiTokenPoolTokensParams,
+  RemoveMultiTokenPoolTokenParams,
 } from './types.ts'
 
 /** The plan options and thresholds every EVM planner takes. */
@@ -138,10 +141,19 @@ const chainEnablement: Flow<
   },
 }
 
+const tokenRemoval: Flow<MultiTokenPoolTokenRemovalStepName, RemoveMultiTokenPoolTokenParams> = {
+  name: 'removeMultiTokenPoolToken',
+  parse(params) {
+    const parsed = parseRemoval(this.name, params)
+    return (ctx) => expandRemoval(ctx, parsed)
+  },
+}
+
 /** The shared planners, by flow; the facade on `EVMTokenManager` delegates here. @internal */
 export const EVM_MULTI_TOKEN_POOL_PLANNERS = {
   onboarding: forms(onboarding),
   chainEnablement: forms(chainEnablement),
+  tokenRemoval: forms(tokenRemoval),
 } as const
 
 export type * from './types.ts'

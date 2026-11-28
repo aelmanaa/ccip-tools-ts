@@ -432,4 +432,80 @@ describe('EVM shared planners (Sepolia and Fuji forks)', { skip, timeout: 1_800_
     })
     assert.deepEqual(again.steps, [])
   })
+
+  it('removes a token: stops sending, waits for the remote stop and the confirmed drain, then clears it to the delist', async () => {
+    const [s, f] = [await side(sepolia, SEPOLIA_POOL), await side(fuji, FUJI_POOL)]
+    const [sToken, fToken] = [await s.newToken(2), await f.newToken(2)]
+    const FUJI = fuji.chain.network.chainSelector
+    const SEPOLIA = sepolia.chain.network.chainSelector
+    // a live pair first (as the onboarding case)
+    const sParams = onboarding(s, [sToken], [fToken], FUJI, getChain)
+    const first = await settled(sepolia.provider, (r) =>
+      s.cct.onboardMultiTokenPoolTokens({ ...sParams, ...r, wallet: s.wallet }),
+    )
+    await settled(fuji.provider, (r) =>
+      f.cct.onboardMultiTokenPoolTokens({
+        ...onboarding(f, [fToken], [sToken], SEPOLIA, getChain),
+        ...r,
+        wallet: f.wallet,
+      }),
+    )
+    const live = await settled(
+      sepolia.provider,
+      (r) => s.cct.onboardMultiTokenPoolTokens({ ...sParams, ...r, wallet: s.wallet }),
+      { runId: first.runId, landedStepIds: first.steps.map((st) => st.id) },
+    )
+    assert.equal(live.blockedBy, undefined, live.blockedBy?.reason ?? '')
+
+    const removal = {
+      poolAddress: SEPOLIA_POOL,
+      tokenAddress: sToken,
+      registryAddress: s.router,
+      getChain,
+    }
+    // 1. it stops sending, then waits: Fuji still sends the counterpart here
+    const r1 = await settled(sepolia.provider, (r) =>
+      s.cct.removeMultiTokenPoolToken({ ...removal, ...r, wallet: s.wallet }),
+    )
+    assert.deepEqual(opsOf(r1.steps), ['pauseMultiTokenPoolTokens', 'stopMultiTokenPoolLanes'])
+    assert.match(r1.blockedBy?.reason ?? '', /still sends toward this chain/)
+    // 2. Fuji stops sending: the plan now waits for the drain, which only the caller can confirm
+    assert.equal(
+      await mined(
+        fuji.provider,
+        f.cct.pauseMultiTokenPoolTokens({
+          poolAddress: FUJI_POOL,
+          tokenAddresses: [fToken],
+          direction: 'outbound',
+          wallet: f.wallet,
+        }),
+      ),
+      1,
+    )
+    const r2 = await s.cct.getMultiTokenPoolTokenRemovalPlan({ ...removal, sender: s.operator })
+    assert.match(r2.blockedBy?.reason ?? '', /may still be in flight: .* evm\.confirmClosing/)
+    // 3. confirmed: the records go, connection first, then the profile and the registry entry
+    const confirmClosing = [{ tokenAddress: sToken, remoteChainSelector: FUJI }]
+    const r3 = await settled(sepolia.provider, (r) =>
+      s.cct.removeMultiTokenPoolToken({
+        ...removal,
+        evm: { confirmClosing },
+        ...r,
+        wallet: s.wallet,
+      }),
+    )
+    assert.equal(r3.blockedBy, undefined, r3.blockedBy?.reason ?? '')
+    const ops = opsOf(r3.steps)
+    assert.equal(ops[0], 'applyMultiTokenPoolTokenPolicyUpdates', ops.join(', '))
+    assert.ok(r3.steps[0]!.id.includes('/connection/'), 'the connection is cleared first')
+    assert.equal(ops.at(-2), 'applyMultiTokenPoolTokenProfileUpdates')
+    assert.equal(ops.at(-1), 'setPool')
+    const done = await s.cct.getMultiTokenPoolTokenRemovalPlan({
+      ...removal,
+      evm: { confirmClosing },
+    })
+    assert.deepEqual(done.steps, [])
+    const { tokens } = await s.cct.getMultiTokenPoolConfiguredTokens({ poolAddress: SEPOLIA_POOL })
+    assert.ok(!tokens.map((t) => getAddress(t)).includes(sToken), 'deregistered')
+  })
 })

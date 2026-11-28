@@ -126,7 +126,9 @@ import {
   type GenerateMultiTokenPoolPlanResult,
   type MultiTokenPoolChainEnablementStepName,
   type MultiTokenPoolTokenOnboardingStepName,
+  type MultiTokenPoolTokenRemovalStepName,
   type OnboardMultiTokenPoolTokensParams,
+  type RemoveMultiTokenPoolTokenParams,
   EVM_MULTI_TOKEN_POOL_PLANNERS,
 } from './multi-token-pool/planners/index.ts'
 import type {
@@ -8913,6 +8915,65 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     opts: EVMExecuteParams<EnableMultiTokenPoolChainParams>,
   ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolChainEnablementStepName>> {
     return EVM_MULTI_TOKEN_POOL_PLANNERS.chainEnablement.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans removing a token from a multi-token pool (destructive) from chain state; builds nothing.
+   * @remarks The token is paused outbound and its lanes' outbound buckets stopped; each lane then waits
+   * (`blockedBy`) until its remote side stops sending here (read through `getChain` for an EVM
+   * multi-token pool remote) and its in-flight messages drained, which the caller confirms by listing
+   * the lane in `evm.confirmClosing` (also the attestation of an unread remote's stop). Then the
+   * connection goes (subsets, the policy assignment, the inline connections), the other records, the
+   * profile, and with `registryAddress` the registry entry (`setPool` to zero). The pause is never
+   * lifted. Each step is an existing op with its guards.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolTokenRemovalPlan({
+   *   poolAddress: '0xMultiTokenPool...', tokenAddress: '0xToken...', registryAddress: '0xRouter...',
+   *   getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getMultiTokenPoolTokenRemovalPlan(
+    opts: RemoveMultiTokenPoolTokenParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolTokenRemovalStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.tokenRemoval.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of token removal (up to `maxReadySteps`, default 20), each with its own op
+   * on current state, as the step's actor.
+   * @remarks Same plan as {@link getMultiTokenPoolTokenRemovalPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready } = await cct.generateUnsignedRemoveMultiTokenPoolToken({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedRemoveMultiTokenPoolToken(
+    opts: RemoveMultiTokenPoolTokenParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.tokenRemoval.generate(this.chain, opts)
+  }
+
+  /**
+   * Removes a token with `opts.wallet` (destructive): lands each ready step the wallet is the actor of,
+   * re-planning after each one, until done or blocked (a remote side still sending, an unconfirmed
+   * drain, a step for another actor).
+   * @remarks Same plan as {@link getMultiTokenPoolTokenRemovalPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.removeMultiTokenPoolToken({ ...params, evm: { confirmClosing }, wallet })
+   * ```
+   */
+  removeMultiTokenPoolToken(
+    opts: EVMExecuteParams<RemoveMultiTokenPoolTokenParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.tokenRemoval.execute(this.chain, opts)
   }
 
   // ── Deploys ──
