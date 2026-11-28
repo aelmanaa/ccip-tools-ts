@@ -11,9 +11,11 @@ import {
   zeroPadValue,
 } from 'ethers'
 
+import { CCIPBlockNotFoundError } from '../../../../errors/index.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
 import { CCTContractVersionUnsupportedError, CCTParamsInvalidError } from '../../../errors.ts'
+import { latestBlock } from '../../mined-block.ts'
 import {
   type DeployMultiTokenPoolHooksParams,
   DeployMultiTokenPoolHooks,
@@ -366,4 +368,165 @@ describe('MTTP deploys: the verification field (contract name + encoded construc
       const encoded = iface.encodeDeploy(args as unknown as unknown[])
       assert.deepEqual(result.verification, { contract, encodedConstructorArgs: encoded })
     })
+})
+
+describe('MTTP deploys: every guard refuses at its param (E9 review M5)', () => {
+  const pool = {
+    type: 'BurnMintMultiTokenPool',
+    router: ROUTER,
+    rmnProxy: RMN,
+    poolConfigManager: PCM,
+  } as const
+  const pcm = {
+    tokenAdminRegistry: TAR,
+    connectionPolicyStore: CPS,
+    feePolicyStore: FPS,
+    securityPolicyStore: SPS,
+    sender: OWNER,
+  }
+  const hooks: DeployMultiTokenPoolHooksParams = {
+    type: 'MultiTokenPoolHooksExternalBlocklist',
+    allowlist: [],
+    authorizedCallers: [OTHER],
+  }
+  const cases: [string, () => Promise<unknown>, string, RegExp?][] = [
+    [
+      'V2 pool router zero',
+      () =>
+        new DeployMultiTokenPool().generate(stackChain().chain, { ...pool, router: ZeroAddress }),
+      'router',
+    ],
+    [
+      'V3 pool PCM zero',
+      () =>
+        new DeployMultiTokenPool().generate(stackChain().chain, {
+          ...pool,
+          poolConfigManager: ZeroAddress,
+        }),
+      'poolConfigManager',
+    ],
+    [
+      'V5 pool type',
+      () =>
+        new DeployMultiTokenPool().generate(stackChain().chain, {
+          ...pool,
+          type: 'LockReleaseMultiTokenPool' as never,
+        }),
+      'type',
+    ],
+    [
+      'V7 PCM last slot checked',
+      () =>
+        new DeployPoolConfigManager().generate(stackChain(defaultStack()).chain, {
+          ...pcm,
+          securityPolicyStore: FPS,
+        }),
+      'securityPolicyStore',
+      /is not a SecurityPolicyStore/,
+    ],
+    [
+      'V12 PCM registry zero',
+      () =>
+        new DeployPoolConfigManager().generate(stackChain().chain, {
+          ...pcm,
+          tokenAdminRegistry: ZeroAddress,
+        }),
+      'tokenAdminRegistry',
+    ],
+    [
+      'V13 PCM store zero, before any RPC',
+      async () => {
+        const { chain, calls } = stackChain()
+        await new DeployPoolConfigManager()
+          .generate(chain, { ...pcm, feePolicyStore: ZeroAddress })
+          .finally(() => assert.deepEqual(calls, [], 'refused before any RPC'))
+      },
+      'feePolicyStore',
+    ],
+    [
+      'V14 PCM admin zero',
+      () =>
+        new DeployPoolConfigManager().generate(stackChain().chain, { ...pcm, admin: ZeroAddress }),
+      'admin',
+    ],
+    [
+      'V16 hooks blocklist without code',
+      () => {
+        const state = defaultStack()
+        state.eoas = [EOA]
+        return new DeployMultiTokenPoolHooks().generate(stackChain(state).chain, {
+          ...hooks,
+          blocklist: EOA,
+        })
+      },
+      'blocklist',
+    ],
+    [
+      'V19 hooks allowlist duplicate',
+      () =>
+        new DeployMultiTokenPoolHooks().generate(stackChain().chain, {
+          ...hooks,
+          allowlist: [OTHER, OTHER],
+        }),
+      'allowlist',
+    ],
+    [
+      'V20 hooks callers zero',
+      () =>
+        new DeployMultiTokenPoolHooks().generate(stackChain().chain, {
+          ...hooks,
+          authorizedCallers: [ZeroAddress],
+        }),
+      'authorizedCallers',
+    ],
+    [
+      'V21 hooks type',
+      () =>
+        new DeployMultiTokenPoolHooks().generate(stackChain().chain, {
+          ...hooks,
+          type: 'Hooks' as never,
+        }),
+      'type',
+    ],
+    [
+      'V22 hooks policy engine address',
+      () =>
+        new DeployMultiTokenPoolHooks().generate(stackChain().chain, {
+          ...hooks,
+          policyEngine: '0x12',
+        }),
+      'policyEngine',
+    ],
+    [
+      'V24 provider type',
+      () =>
+        new DeployMultiTokenPoolProvider().generate(stackChain().chain, {
+          type: 'UIDProvider' as never,
+        }),
+      'type',
+    ],
+  ]
+  for (const [name, run, param, reason] of cases)
+    it(`${name}: refused at ${param}`, async () => {
+      await assert.rejects(run(), (e: unknown) => {
+        assert.ok(e instanceof CCTParamsInvalidError, String(e))
+        assert.match(String(e.context.param), new RegExp(`^${param}(\\[|$)`))
+        if (reason) assert.match(String(e.context.reason), reason)
+        return true
+      })
+    })
+
+  it('V27 a deploy records the block it mined in: a node behind it is refused after the deploy', async () => {
+    const chain = executingChain()
+    const provider = chain.provider as unknown as Record<string, unknown>
+    const head = Number(await (provider.getBlockNumber as () => Promise<number>)())
+    provider.getTransactionReceipt = async () => ({ blockNumber: head + 100 })
+    provider.send = async (method: string) =>
+      method === 'eth_blockNumber' ? '0x' + head.toString(16) : null
+    await new DeployMultiTokenPoolProvider().execute(chain, {
+      type: 'SameAddressRemoteTokenAddressProvider',
+      wallet: fakeSigner(),
+    })
+    await assert.rejects(latestBlock(chain), (e: unknown) => e instanceof CCIPBlockNotFoundError)
+  })
 })
