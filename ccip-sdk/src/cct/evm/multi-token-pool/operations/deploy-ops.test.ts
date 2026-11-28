@@ -15,7 +15,7 @@ import { CCIPBlockNotFoundError } from '../../../../errors/index.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
 import { CCTContractVersionUnsupportedError, CCTParamsInvalidError } from '../../../errors.ts'
-import { latestBlock } from '../../mined-block.ts'
+import { latestBlock, noteMinedBlock } from '../../mined-block.ts'
 import {
   type DeployMultiTokenPoolHooksParams,
   DeployMultiTokenPoolHooks,
@@ -94,15 +94,10 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
       (e: unknown) => e instanceof CCTContractVersionUnsupportedError,
     )
     // a transport error on one slot's read is the transport error, never "is not a store"
-    const { chain } = stackChain(defaultStack())
-    const typeAndVersion = chain.typeAndVersion.bind(chain)
-    Object.assign(chain, {
-      typeAndVersion: (address: string) =>
-        getAddress(address) === FPS
-          ? Promise.reject(makeError('rate limited', 'SERVER_ERROR'))
-          : typeAndVersion(address),
-    })
-    await assert.rejects(op.generate(chain, base), (e: unknown) => isError(e, 'SERVER_ERROR'))
+    await assert.rejects(
+      op.generate(transportError(stackChain(defaultStack()).chain, FPS), base),
+      (e: unknown) => isError(e, 'SERVER_ERROR'),
+    )
     // a store of another type in the slot is the wrong store
     await assert.rejects(
       op.generate(stackChain(defaultStack()).chain, { ...base, feePolicyStore: SPS }),
@@ -278,6 +273,36 @@ function withFactory<C extends EVMChain>(
   return chain
 }
 
+/** Runs `build` on a fresh stub and asserts it made no RPC, whatever it threw. */
+async function beforeAnyRpc(build: (chain: EVMChain) => Promise<unknown>): Promise<unknown> {
+  const { chain, calls } = stackChain()
+  try {
+    return await build(chain)
+  } finally {
+    assert.deepEqual(calls, [], 'refused before any RPC')
+  }
+}
+
+/** The stub with every read of `address` (a call, or `typeAndVersion`) failing on transport. */
+function transportError<C extends EVMChain>(chain: C, address: string): C {
+  const provider = chain.provider as unknown as {
+    call: (tx: { to: string; data: string }) => Promise<string>
+  }
+  const call = provider.call.bind(provider)
+  provider.call = async (tx) =>
+    getAddress(tx.to) === address
+      ? Promise.reject(makeError('rate limited', 'SERVER_ERROR'))
+      : call(tx)
+  const typeAndVersion = chain.typeAndVersion.bind(chain)
+  Object.assign(chain, {
+    typeAndVersion: (a: string) =>
+      getAddress(a) === address
+        ? Promise.reject(makeError('rate limited', 'SERVER_ERROR'))
+        : typeAndVersion(a),
+  })
+  return chain
+}
+
 function executingChain() {
   const { chain } = stackChain(defaultStack())
   return Object.assign(chain, { nextNonce: async () => 0, rollbackNonce: () => {} })
@@ -407,12 +432,11 @@ describe('MTTP deploys: every guard refuses at its param (E9 review M5)', () => 
       'router',
     ],
     [
-      'V3 pool PCM zero',
+      'V3 pool PCM zero, before any RPC',
       () =>
-        new DeployMultiTokenPool().generate(stackChain().chain, {
-          ...pool,
-          poolConfigManager: ZeroAddress,
-        }),
+        beforeAnyRpc((chain) =>
+          new DeployMultiTokenPool().generate(chain, { ...pool, poolConfigManager: ZeroAddress }),
+        ),
       'poolConfigManager',
     ],
     [
@@ -435,12 +459,14 @@ describe('MTTP deploys: every guard refuses at its param (E9 review M5)', () => 
       /is not a SecurityPolicyStore/,
     ],
     [
-      'V12 PCM registry zero',
+      'V12 PCM registry zero, before any RPC',
       () =>
-        new DeployPoolConfigManager().generate(stackChain().chain, {
-          ...pcm,
-          tokenAdminRegistry: ZeroAddress,
-        }),
+        beforeAnyRpc((chain) =>
+          new DeployPoolConfigManager().generate(chain, {
+            ...pcm,
+            tokenAdminRegistry: ZeroAddress,
+          }),
+        ),
       'tokenAdminRegistry',
     ],
     [
@@ -558,5 +584,63 @@ describe('MTTP deploys: every guard refuses at its param (E9 review M5)', () => 
       wallet: fakeSigner(),
     })
     await assert.rejects(latestBlock(chain), (e: unknown) => e instanceof CCIPBlockNotFoundError)
+  })
+
+  it('N3/N7 a transport error on the factory probe or the pool PCM read is itself, never a params refusal', async () => {
+    const isTransport = (e: unknown) =>
+      isError(e, 'SERVER_ERROR') && !(e instanceof CCTParamsInvalidError)
+    // N3: the factory has code, and its tokenAddress probe fails on transport
+    const probe = withFactory(stackChain().chain, OTHER, 'answers')
+    await assert.rejects(
+      new DeployMultiTokenPoolProvider().generate(transportError(probe, OTHER), {
+        type: 'FactoryTokenWithUIDPoolDataProvider',
+        tokenFactory: OTHER,
+      }),
+      isTransport,
+    )
+    // N7: the pool's PCM type read fails on transport
+    await assert.rejects(
+      new DeployMultiTokenPool().generate(
+        transportError(stackChain(defaultStack()).chain, PCM),
+        pool,
+      ),
+      isTransport,
+    )
+  })
+
+  it('N6 the PCM deploy waits for the read-after-write floor: a node behind it is refused', async () => {
+    const { chain } = stackChain(defaultStack())
+    const provider = chain.provider as unknown as Record<string, unknown>
+    const head = Number(await (provider.getBlockNumber as () => Promise<number>)())
+    provider.send = async (method: string) =>
+      method === 'eth_blockNumber' ? '0x' + head.toString(16) : null
+    noteMinedBlock(chain, head + 100)
+    await assert.rejects(
+      new DeployPoolConfigManager().generate(chain, pcm),
+      (e: unknown) => e instanceof CCIPBlockNotFoundError,
+    )
+  })
+
+  it('the PCM and pool type reads go to the read-after-write floor block, not latest', async () => {
+    for (const [build, at] of [
+      [(c: EVMChain) => new DeployPoolConfigManager().generate(c, pcm), [TAR, FPS, CPS, SPS]],
+      [(c: EVMChain) => new DeployMultiTokenPool().generate(c, pool), [PCM]],
+    ] as const) {
+      const { chain } = stackChain(defaultStack())
+      const provider = chain.provider as unknown as {
+        call: (tx: { to: string; data: string; blockTag?: unknown }) => Promise<string>
+        getBlockNumber: () => Promise<number>
+      }
+      const floor = await provider.getBlockNumber()
+      const tags = new Map<string, unknown>()
+      const call = provider.call.bind(provider)
+      provider.call = (tx) => {
+        if (tx.data === id('typeAndVersion()').slice(0, 10))
+          tags.set(getAddress(tx.to), tx.blockTag)
+        return call(tx)
+      }
+      await build(chain)
+      for (const a of at) assert.equal(tags.get(getAddress(a)), floor, `${a} read at the floor`)
+    }
   })
 })

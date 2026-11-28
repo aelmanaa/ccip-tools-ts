@@ -9,7 +9,7 @@
  * @packageDocumentation
  */
 
-import { Interface, ZeroAddress, getAddress, id, makeError, zeroPadValue } from 'ethers'
+import { AbiCoder, Interface, ZeroAddress, getAddress, id, makeError, zeroPadValue } from 'ethers'
 
 import type { EVMChain } from '../../../evm/index.ts'
 import { parseTypeAndVersion } from '../../../utils.ts'
@@ -109,6 +109,9 @@ export const WRITE_IFACE = new Interface([
   'function unpauseGlobally()',
 ])
 /** The TokenAdminRegistry view the registry reads use. */
+/** `typeAndVersion()` calldata. */
+const TYPE_AND_VERSION_DATA = id('typeAndVersion()').slice(0, 10)
+
 export const TAR_IFACE = new Interface([
   'function getTokenConfig(address token) view returns ((address administrator, address pendingAdministrator, address tokenPool))',
 ])
@@ -298,6 +301,12 @@ export function stackChain(state: StackState = defaultStack()) {
     }) => {
       const addr = getAddress(to)
       calls.push(`call:${addr}:${data.slice(0, 10)}`)
+      // a `typeAndVersion()` read at a block (uncached): the same answer as `chain.typeAndVersion`
+      if (data === TYPE_AND_VERSION_DATA) {
+        const tv = typeAndVersionOf(addr)
+        if (!tv) throw callException()
+        return AbiCoder.defaultAbiCoder().encode(['string'], [tv])
+      }
       const write = WRITE_IFACE.parseTransaction({ data })
       if (write) {
         callBlocks.push({ name: write.name, blockTag })

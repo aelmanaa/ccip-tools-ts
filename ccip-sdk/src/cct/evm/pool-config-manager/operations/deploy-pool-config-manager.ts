@@ -83,11 +83,11 @@ export class DeployPoolConfigManager extends MultiTokenPoolDeployOperation<Deplo
   ): Promise<UnsignedEVMTx> {
     const unsigned = await super.generate(chain, params)
     // read at or after the read-after-write floor: stores this SDK just deployed are seen
-    await latestBlock(chain)
+    const blockTag = await latestBlock(chain)
     await Promise.all(
       STORE_SLOTS.map(async ([param, type]) => {
         try {
-          await resolveMultiTokenPoolContract(chain, params[param]!, [type])
+          await resolveMultiTokenPoolContract(chain, params[param]!, [type], blockTag)
         } catch (cause) {
           // only another type is the wrong store; an unsupported version and transport errors
           // propagate as themselves (a 429 is never a permanent "not a store")
@@ -108,7 +108,7 @@ export class DeployPoolConfigManager extends MultiTokenPoolDeployOperation<Deplo
         )
     }
     // the registry is immutable too: it must be one (any version)
-    const registryType = await readContractTypeOrNull(chain, params.tokenAdminRegistry)
+    const registryType = await readContractTypeOrNull(chain, params.tokenAdminRegistry, blockTag)
     if (registryType !== 'TokenAdminRegistry')
       throw new CCTParamsInvalidError(
         this.name,
