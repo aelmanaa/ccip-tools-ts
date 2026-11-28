@@ -411,7 +411,17 @@ export async function expandEnablement(
   // ── 3. subset adds of the listed tokens ──
   if (!openToAll) {
     const subset = (connectionNow?.subsetTokens ?? []).map((t) => getAddress(t))
-    const add = admitted.filter((t) => !subset.includes(t))
+    // the store adds only a token assigned the connection policy (TokenNotInPolicy): a listed token
+    // not assigned yet is admitted when it is onboarded with the policy (its subset add)
+    const add = admitted.filter((t) => !subset.includes(t) && assigned.includes(t))
+    for (const t of admitted.filter((x) => !subset.includes(x) && !assigned.includes(x)))
+      findings.push({
+        check: 'TOKEN_NOT_REGISTERED',
+        severity: 'warning',
+        tokenAddress: t,
+        remoteChainSelector: C,
+        reason: `${t} is not assigned connection policy ${P.connection} yet: it is admitted to chain ${C} when onboarded with that policy (onboardMultiTokenPoolTokens adds it to the subset)`,
+      })
     if (add.length) {
       const inputs = {
         ...base,
