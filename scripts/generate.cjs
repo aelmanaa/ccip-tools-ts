@@ -36,7 +36,8 @@ async function generate(filepath) {
   for (let i = 0; i < lines.length; i++) {
     let line = lines[i]
     if (!/\s*\/\/ generate:(?:nofail)?$/.test(line)) continue
-    noFail ||= line.endsWith('nofail')
+    const blockNoFail = line.endsWith('nofail')
+    noFail ||= blockNoFail
 
     let expr = []
     for (++i; i < lines.length; i++) {
@@ -51,7 +52,14 @@ async function generate(filepath) {
     // whose only injected binding is the root-relative `require` above.
     // oxlint-disable-next-line typescript/no-implied-eval
     const runExpr = new Function('require', `return eval(${JSON.stringify(expr)})`)
-    let res = await runExpr(rootRequire)
+    let res
+    try {
+      res = await runExpr(rootRequire)
+    } catch (err) {
+      // a refusal (a provenance check) or a fetch failure fails the run, never a silent pass;
+      // only a `generate:nofail` block may fail without failing it
+      throw Object.assign(err instanceof Error ? err : new Error(String(err)), { noFail: blockNoFail })
+    }
     if (typeof res === 'string') res = [res]
 
     const endIdx = lines.findIndex(
@@ -77,7 +85,10 @@ process.argv
           if (changed == -1) process.exitCode = 1
           console.info(changed ? 'generated' : 'up-to-date', filepath)
         },
-        (err) => console.error(`generate error on "${filepath}":`, err),
+        (err) => {
+          if (!err?.noFail) process.exitCode = 1
+          console.error(`generate error on "${filepath}":`, err)
+        },
       )
     }
   })

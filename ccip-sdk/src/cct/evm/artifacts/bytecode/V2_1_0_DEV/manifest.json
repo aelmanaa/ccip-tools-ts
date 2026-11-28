@@ -1,0 +1,60 @@
+{
+  "_comment": "Provenance of the vendored 2.1.0-dev bytecode: each file, the gobinding it comes from at chainlink-ccip c950d9bcab28ec9f6d52c4e38919c81a45deb8ca, that source's git blob id (git rev-parse c950d9bc:<source>) and the sha256 of its Bin. Reviewed once; a change here is a change of provenance.",
+  "commit": "c950d9bcab28ec9f6d52c4e38919c81a45deb8ca",
+  "files": {
+    "burn-mint-multi-token-pool.ts": {
+      "contract": "BurnMintMultiTokenPool",
+      "source": "chains/evm/gobindings/generated/latest/burn_mint_multi_token_pool/burn_mint_multi_token_pool.go",
+      "blob": "a0072bd1bf210d71aa3bfb7b05593fcca37f6cd7",
+      "sha256": "39ea23446391bdba2a468a71609a4bedfd50606bda0171f94ddcecfb731eb1bd"
+    },
+    "connection-policy-store.ts": {
+      "contract": "ConnectionPolicyStore",
+      "source": "chains/evm/gobindings/generated/latest/connection_policy_store/connection_policy_store.go",
+      "blob": "7200909406a13c5075d210242afd3c38b2db40e4",
+      "sha256": "2f2215f75804dcfa129cb5ec38fd7868b55cdbe985a698163f06520ce207c75e"
+    },
+    "factory-token-with-uid-pool-data-provider.ts": {
+      "contract": "FactoryTokenWithUIDPoolDataProvider",
+      "source": "chains/evm/gobindings/generated/latest/factory_token_with_uid_pool_data_provider/factory_token_with_uid_pool_data_provider.go",
+      "blob": "4923a45cae7e69c284c0a1063ede9e3b5a3191e2",
+      "sha256": "63abf0e00de74ddd27c0d78a8bc65e080ebc5979a798fc01ca7c81af91cb36e6"
+    },
+    "fee-policy-store.ts": {
+      "contract": "FeePolicyStore",
+      "source": "chains/evm/gobindings/generated/latest/fee_policy_store/fee_policy_store.go",
+      "blob": "1ebf507ac6151c97d2252206098a64821de29d91",
+      "sha256": "bd23b4510e61d1edc52d8bc482abca8983a8d98e51429d0e450827f0d354ac35"
+    },
+    "multi-token-pool-hooks-external-blocklist.ts": {
+      "contract": "MultiTokenPoolHooksExternalBlocklist",
+      "source": "chains/evm/gobindings/generated/latest/multi_token_pool_hooks_external_blocklist/multi_token_pool_hooks_external_blocklist.go",
+      "blob": "bf1bf1299f2a9b1af0652b35f04484a92369c775",
+      "sha256": "2259b85ef203d93c5a5eb5330f5d1dc1a4386e3252537050ee039e3543636108"
+    },
+    "multi-token-pool-hooks.ts": {
+      "contract": "MultiTokenPoolHooks",
+      "source": "chains/evm/gobindings/generated/latest/multi_token_pool_hooks/multi_token_pool_hooks.go",
+      "blob": "c5ddafe372b10ba73dffeb173769c2eb8aad5d00",
+      "sha256": "eba70edefb618b3239dbfa45fa7c26d7696edb9866db2f68b8bacb73a67daaa3"
+    },
+    "pool-config-manager.ts": {
+      "contract": "PoolConfigManager",
+      "source": "chains/evm/gobindings/generated/latest/pool_config_manager/pool_config_manager.go",
+      "blob": "832968cba4fe14a2fc6530c0e0b916e4386752a3",
+      "sha256": "54511526d85c72f9cf69c409fe1a85caf7a74c1d594f3958168d34726f32bbae"
+    },
+    "same-address-remote-token-address-provider.ts": {
+      "contract": "SameAddressRemoteTokenAddressProvider",
+      "source": "chains/evm/gobindings/generated/latest/same_address_remote_token_address_provider/same_address_remote_token_address_provider.go",
+      "blob": "7c6d6043651b37fd6b7f73db0aa14d13e6e873ff",
+      "sha256": "9620b7432b181473d7ab2e1ebfedc3045911a802aaad556ae36ac0badde9c1d6"
+    },
+    "security-policy-store.ts": {
+      "contract": "SecurityPolicyStore",
+      "source": "chains/evm/gobindings/generated/latest/security_policy_store/security_policy_store.go",
+      "blob": "89e5f04558737bacbf3659d3df7510ef9c8495f8",
+      "sha256": "bd3b39016960ecf993403875dececdcef3d746679ec6f9b1afd54a5e4d518b82"
+    }
+  }
+}

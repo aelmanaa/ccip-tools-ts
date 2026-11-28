@@ -8,6 +8,8 @@
  * source: chains/evm/gobindings/generated/latest/multi_token_pool_hooks/multi_token_pool_hooks.go
  * blob: c5ddafe372b10ba73dffeb173769c2eb8aad5d00
  * sha256: eba70edefb618b3239dbfa45fa7c26d7696edb9866db2f68b8bacb73a67daaa3
+ * compiler: solc 0.8.26, evm paris, via_ir, optimizer runs 50,000, bytecode_hash none (chainlink-ccip
+ *   `compile_all` with the `ccip-compile` profile, at the pinned commit): an explorer verifies with these
  */
 // The versions file's hashes (`generated-wrapper-dependency-versions-do-not-edit.txt`) do not
 // reproduce from here: they hash the solc `.abi.json` and `.bin` build outputs, which are not

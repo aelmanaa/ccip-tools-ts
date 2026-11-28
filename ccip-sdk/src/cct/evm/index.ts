@@ -8920,7 +8920,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Builds an unsigned deployment of a multi-token pool policy store. `type` selects it (`ConnectionPolicyStore`, `FeePolicyStore` or `SecurityPolicyStore`); `authorizedCallers` (its PoolConfigManager) are a constructor argument. The deployed address is only known once mined; use
    * {@link deployPolicyStore} to receive `{ hash, contractAddress, verification }`.
    * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. The PCM takes the stores' addresses, so a store deployed first authorizes its PCM afterwards with {@link updatePolicyStoreAuthorizedCallers}. The sequence: three stores → {@link deployPoolConfigManager} → authorize the PCM on each store → {@link deployMultiTokenPool}.
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). The PCM takes the stores' addresses, so a store deployed first authorizes its PCM afterwards with {@link updatePolicyStoreAuthorizedCallers}. The sequence: three stores → {@link deployPoolConfigManager} → authorize the PCM on each store → {@link deployMultiTokenPool}.
    * @throws {@link CCTParamsInvalidError} if `type` is not a store type, or a caller is invalid or duplicated
    * @example
    * ```typescript
@@ -8939,7 +8940,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Deploys a multi-token pool policy store. `type` selects it (`ConnectionPolicyStore`, `FeePolicyStore` or `SecurityPolicyStore`); `authorizedCallers` (its PoolConfigManager) are a constructor argument. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
    * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
    * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. The PCM takes the stores' addresses, so a store deployed first authorizes its PCM afterwards with {@link updatePolicyStoreAuthorizedCallers}. The sequence: three stores → {@link deployPoolConfigManager} → authorize the PCM on each store → {@link deployMultiTokenPool}.
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). The PCM takes the stores' addresses, so a store deployed first authorizes its PCM afterwards with {@link updatePolicyStoreAuthorizedCallers}. The sequence: three stores → {@link deployPoolConfigManager} → authorize the PCM on each store → {@link deployMultiTokenPool}.
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
    * @throws {@link CCTTxFailedError} if the tx reverts, fails, or mines with no, invalid, or unexpected contract address
@@ -8961,7 +8963,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Builds an unsigned deployment of a PoolConfigManager over three policy stores and a TokenAdminRegistry (all immutable). `admin` (`DEFAULT_ADMIN_ROLE`) defaults to `sender`. The deployed address is only known once mined; use
    * {@link deployPoolConfigManager} to receive `{ hash, contractAddress, verification }`.
    * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. Each store is checked against its slot (`typeAndVersion`) before the build; a given `router` must resolve to `tokenAdminRegistry`. The stores must then authorize the PCM ({@link updatePolicyStoreAuthorizedCallers}).
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). Each store is checked against its slot (`typeAndVersion`) before the build; a given `router` must resolve to `tokenAdminRegistry`. The stores must then authorize the PCM ({@link updatePolicyStoreAuthorizedCallers}).
    * @throws {@link CCTParamsInvalidError} if an address is invalid, a store is not of its slot's type, `router` uses another registry, or neither `admin` nor `sender` is given
    * @example
    * ```typescript
@@ -8985,7 +8988,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Deploys a PoolConfigManager over three policy stores and a TokenAdminRegistry (all immutable). `admin` (`DEFAULT_ADMIN_ROLE`) defaults to `sender`. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
    * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
    * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. Each store is checked against its slot (`typeAndVersion`) before the build; a given `router` must resolve to `tokenAdminRegistry`. The stores must then authorize the PCM ({@link updatePolicyStoreAuthorizedCallers}).
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). Each store is checked against its slot (`typeAndVersion`) before the build; a given `router` must resolve to `tokenAdminRegistry`. The stores must then authorize the PCM ({@link updatePolicyStoreAuthorizedCallers}).
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
    * @throws {@link CCTTxFailedError} if the tx reverts, fails, or mines with no, invalid, or unexpected contract address
@@ -9012,7 +9016,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Builds an unsigned deployment of a multi-token pool (`type: 'BurnMintMultiTokenPool'`) on its PoolConfigManager. As {@link deployTokenPool}, `router` and `rmnProxy` are required and non-zero. The deployed address is only known once mined; use
    * {@link deployMultiTokenPool} to receive `{ hash, contractAddress, verification }`.
    * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. The pool serves no token until its PCM registers one and {@link setPool} points the token at it (which runs the lane check).
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). The pool serves no token until its PCM registers one and {@link setPool} points the token at it (which runs the lane check).
    * @throws {@link CCTParamsInvalidError} if `type` is unsupported or an address is invalid or zero
    * @example
    * ```typescript
@@ -9033,7 +9038,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Deploys a multi-token pool (`type: 'BurnMintMultiTokenPool'`) on its PoolConfigManager. As {@link deployTokenPool}, `router` and `rmnProxy` are required and non-zero. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
    * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
    * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. The pool serves no token until its PCM registers one and {@link setPool} points the token at it (which runs the lane check).
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). The pool serves no token until its PCM registers one and {@link setPool} points the token at it (which runs the lane check).
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
    * @throws {@link CCTTxFailedError} if the tx reverts, fails, or mines with no, invalid, or unexpected contract address
@@ -9057,7 +9063,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Builds an unsigned deployment of a multi-token pool provider: `type` selects `SameAddressRemoteTokenAddressProvider` (no args) or `FactoryTokenWithUIDPoolDataProvider` (`tokenFactory`). The deployed address is only known once mined; use
    * {@link deployMultiTokenPoolProvider} to receive `{ hash, contractAddress, verification }`.
    * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. Attach it per token through the PCM's token config.
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). Attach it per token through the PCM's token config.
    * @throws {@link CCTParamsInvalidError} if `type` is unsupported or `tokenFactory` is invalid or zero
    * @example
    * ```typescript
@@ -9078,7 +9085,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Deploys a multi-token pool provider: `type` selects `SameAddressRemoteTokenAddressProvider` (no args) or `FactoryTokenWithUIDPoolDataProvider` (`tokenFactory`). Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
    * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
    * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. Attach it per token through the PCM's token config.
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). Attach it per token through the PCM's token config.
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
    * @throws {@link CCTTxFailedError} if the tx reverts, fails, or mines with no, invalid, or unexpected contract address
@@ -9102,7 +9110,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Builds an unsigned deployment of multi-token pool hooks (`MultiTokenPoolHooks`, or `MultiTokenPoolHooksExternalBlocklist` with a `blocklist`). `authorizedCallers` are the pools that call them. The deployed address is only known once mined; use
    * {@link deployMultiTokenPoolHooks} to receive `{ hash, contractAddress, verification }`.
    * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An empty `allowlist` disables the allowlist for the contract's life. A non-zero `policyEngine` (and `blocklist`) must have code: the constructor calls it.
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). An empty `allowlist` disables the allowlist for the contract's life. A non-zero `policyEngine` (and `blocklist`) must have code: the constructor calls it.
    * @throws {@link CCTParamsInvalidError} if `type` is unsupported, a list is invalid or duplicated, `blocklist` is given for the base hooks, or a non-zero `policyEngine`/`blocklist` has no code
    * @example
    * ```typescript
@@ -9124,7 +9133,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Deploys multi-token pool hooks (`MultiTokenPoolHooks`, or `MultiTokenPoolHooksExternalBlocklist` with a `blocklist`). `authorizedCallers` are the pools that call them. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
    * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
    * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An empty `allowlist` disables the allowlist for the contract's life. A non-zero `policyEngine` (and `blocklist`) must have code: the constructor calls it.
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). An empty `allowlist` disables the allowlist for the contract's life. A non-zero `policyEngine` (and `blocklist`) must have code: the constructor calls it.
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
    * @throws {@link CCTTxFailedError} if the tx reverts, fails, or mines with no, invalid, or unexpected contract address
