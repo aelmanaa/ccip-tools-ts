@@ -19,7 +19,7 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
-import { type JsonRpcProvider, isError } from 'ethers'
+import type { JsonRpcProvider } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
 import type { MultiTokenPoolLaneKey } from '../../../multi-token-pool.ts'
@@ -33,6 +33,7 @@ import {
   freshStack,
   impersonate,
   onboarding,
+  patientReceipt,
   settled,
   side,
   skip,
@@ -49,20 +50,6 @@ const walletRow = (flow: string, steps: { hashes?: string[] }[]): Row => {
   // a step recovered after a confirmation timeout carries no hashes: it landed one transaction
   const txs = steps.reduce((n, s) => n + Math.max(s.hashes?.length ?? 1, 1), 0)
   return { flow: `${flow} (EOA)`, steps: steps.length, txs, signatures: txs, rounds: 0 }
-}
-
-/**
- * The status of `hash`'s receipt, waiting by hash (never resubmitting): a fork fetching upstream
- * state can take minutes to mine, longer than one wait's timeout.
- */
-async function receiptStatus(provider: JsonRpcProvider, hash: string): Promise<number | null> {
-  for (let i = 0; ; i++) {
-    try {
-      return (await provider.waitForTransaction(hash, 1, 180_000))?.status ?? null
-    } catch (err) {
-      if (i >= 4 || !isError(err, 'TIMEOUT')) throw err
-    }
-  }
 }
 
 /**
@@ -92,7 +79,7 @@ async function safeRun<Nm extends string>(
     for (const b of batches) {
       for (const call of b.calls) {
         const { hash } = await signer.sendTransaction({ to: call.to, data: call.data })
-        assert.equal(await receiptStatus(provider, hash), 1)
+        assert.equal((await patientReceipt(provider, hash))?.status, 1)
       }
       landedStepIds.push(...b.stepIds)
       row.rounds++
