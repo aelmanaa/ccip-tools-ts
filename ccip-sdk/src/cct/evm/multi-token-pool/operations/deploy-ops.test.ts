@@ -94,15 +94,10 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
       (e: unknown) => e instanceof CCTContractVersionUnsupportedError,
     )
     // a transport error on one slot's read is the transport error, never "is not a store"
-    const { chain } = stackChain(defaultStack())
-    const typeAndVersion = chain.typeAndVersion.bind(chain)
-    Object.assign(chain, {
-      typeAndVersion: (address: string) =>
-        getAddress(address) === FPS
-          ? Promise.reject(makeError('rate limited', 'SERVER_ERROR'))
-          : typeAndVersion(address),
-    })
-    await assert.rejects(op.generate(chain, base), (e: unknown) => isError(e, 'SERVER_ERROR'))
+    await assert.rejects(
+      op.generate(transportError(stackChain(defaultStack()).chain, FPS), base),
+      (e: unknown) => isError(e, 'SERVER_ERROR'),
+    )
     // a store of another type in the slot is the wrong store
     await assert.rejects(
       op.generate(stackChain(defaultStack()).chain, { ...base, feePolicyStore: SPS }),
@@ -275,6 +270,26 @@ function withFactory<C extends EVMChain>(
     if (mode === 'reverts') throw makeError('execution reverted', 'CALL_EXCEPTION')
     return zeroPadValue('0x', 32)
   }
+  return chain
+}
+
+/** The stub with every read of `address` (a call, or `typeAndVersion`) failing on transport. */
+function transportError<C extends EVMChain>(chain: C, address: string): C {
+  const provider = chain.provider as unknown as {
+    call: (tx: { to: string; data: string }) => Promise<string>
+  }
+  const call = provider.call.bind(provider)
+  provider.call = async (tx) =>
+    getAddress(tx.to) === address
+      ? Promise.reject(makeError('rate limited', 'SERVER_ERROR'))
+      : call(tx)
+  const typeAndVersion = chain.typeAndVersion.bind(chain)
+  Object.assign(chain, {
+    typeAndVersion: (a: string) =>
+      getAddress(a) === address
+        ? Promise.reject(makeError('rate limited', 'SERVER_ERROR'))
+        : typeAndVersion(a),
+  })
   return chain
 }
 
@@ -558,5 +573,28 @@ describe('MTTP deploys: every guard refuses at its param (E9 review M5)', () => 
       wallet: fakeSigner(),
     })
     await assert.rejects(latestBlock(chain), (e: unknown) => e instanceof CCIPBlockNotFoundError)
+  })
+
+  it('the PCM and pool type reads go to the read-after-write floor block, not latest', async () => {
+    for (const [build, at] of [
+      [(c: EVMChain) => new DeployPoolConfigManager().generate(c, pcm), [TAR, FPS, CPS, SPS]],
+      [(c: EVMChain) => new DeployMultiTokenPool().generate(c, pool), [PCM]],
+    ] as const) {
+      const { chain } = stackChain(defaultStack())
+      const provider = chain.provider as unknown as {
+        call: (tx: { to: string; data: string; blockTag?: unknown }) => Promise<string>
+        getBlockNumber: () => Promise<number>
+      }
+      const floor = await provider.getBlockNumber()
+      const tags = new Map<string, unknown>()
+      const call = provider.call.bind(provider)
+      provider.call = (tx) => {
+        if (tx.data === id('typeAndVersion()').slice(0, 10))
+          tags.set(getAddress(tx.to), tx.blockTag)
+        return call(tx)
+      }
+      await build(chain)
+      for (const a of at) assert.equal(tags.get(getAddress(a)), floor, `${a} read at the floor`)
+    }
   })
 })

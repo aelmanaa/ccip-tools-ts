@@ -70,11 +70,14 @@ export class DeployMultiTokenPool extends MultiTokenPoolDeployOperation<DeployMu
     params: DeployMultiTokenPoolParams,
   ): Promise<UnsignedEVMTx> {
     const unsigned = await super.generate(chain, params)
-    await latestBlock(chain)
+    const blockTag = await latestBlock(chain)
     try {
-      await resolveMultiTokenPoolContract(chain, params.poolConfigManager, [
-        POOL_CONFIG_MANAGER_TYPE,
-      ])
+      await resolveMultiTokenPoolContract(
+        chain,
+        params.poolConfigManager,
+        [POOL_CONFIG_MANAGER_TYPE],
+        blockTag,
+      )
     } catch (cause) {
       if (!(cause instanceof CCTContractTypeInvalidError)) throw cause
       throw new CCTParamsInvalidError(
