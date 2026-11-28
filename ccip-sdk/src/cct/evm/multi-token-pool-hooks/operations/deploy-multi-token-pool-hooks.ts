@@ -1,5 +1,6 @@
 /**
- * deployMultiTokenPoolHooks — deploys a multi-token pool hook contract. Deploys `2.1.0-dev` bytecode, pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships multi-token pools.
+ * deployMultiTokenPoolHooks — deploys a multi-token pool hook contract. Deploys `2.1.0-dev`
+ * bytecode, pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships multi-token pools.
  *
  * @remarks An empty `allowlist` disables the allowlist for the contract's life (it is enabled at
  * construction only, by a non-empty list). A non-zero `policyEngine` is attached at construction
@@ -37,11 +38,15 @@ export type DeployMultiTokenPoolHooksParams = {
   allowlist: string[]
   /** A policy engine to attach (must have code), or omitted / `ZeroAddress` for none. */
   policyEngine?: string
-  /** `MultiTokenPoolHooksExternalBlocklist` only: the blocklist contract, or `ZeroAddress` for none. */
+  /**
+   * `MultiTokenPoolHooksExternalBlocklist` only: the blocklist contract, or `ZeroAddress` for none.
+   */
   blocklist?: string
   /** The pools that may call the hooks. */
   authorizedCallers: string[]
-  /** The deployer (it becomes the hooks owner); optional when generating an unsigned transaction. */
+  /**
+   * The deployer (it becomes the hooks owner); optional when generating an unsigned transaction.
+   */
   sender?: string
 }
 
@@ -79,7 +84,10 @@ export class DeployMultiTokenPoolHooks extends MultiTokenPoolDeployOperation<Dep
     return { ...params, allowlist, authorizedCallers }
   }
 
-  /** Builds, then requires a non-zero policy engine and blocklist to have code (the constructor calls them). */
+  /**
+   * Builds, then requires a non-zero policy engine and blocklist to have code (the constructor
+   * calls them).
+   */
   override async generate(
     chain: EVMChain,
     params: DeployMultiTokenPoolHooksParams,

@@ -7,6 +7,8 @@ import type { EVMChain } from '../../../evm/index.ts'
 import { LANE_RECORD_TYPES } from '../../../evm/multi-token-pool.ts'
 import { parseTypeAndVersion } from '../../../utils.ts'
 import { CCTContractTypeInvalidError, CCTContractVersionUnsupportedError } from '../../errors.ts'
+import { EVMTokenManager } from '../index.ts'
+import { EVMOperation } from '../operation.ts'
 import {
   LOCK_OR_BURN_FLAVORS,
   MULTI_TOKEN_POOL_OPERATIONS,
@@ -189,7 +191,33 @@ describe('MULTI_TOKEN_POOL_OPERATIONS', () => {
   })
 
   it('maps every op of the agreed interface exactly once', () => {
-    // 61, minus the 6 per-type assignments merged into one (A15)
-    assert.equal(Object.keys(MULTI_TOKEN_POOL_OPERATIONS).length, 56)
+    // 61, minus the 6 per-type assignments and the 3 store deploys merged into one each (A15)
+    assert.equal(Object.keys(MULTI_TOKEN_POOL_OPERATIONS).length, 54)
+  })
+
+  it('names only manager methods, and every MTTP write and deploy op by its name (E9 review M1)', async () => {
+    const methods = new Set(Object.getOwnPropertyNames(EVMTokenManager.prototype))
+    const missing = Object.keys(MULTI_TOKEN_POOL_OPERATIONS).filter((op) => !methods.has(op))
+    assert.deepEqual(missing, [], 'op map keys with no EVMTokenManager method')
+    const barrels = await Promise.all([
+      import('../pool-config-manager/operations/index.ts'),
+      import('./operations/index.ts'),
+      import('../policy-store/operations/index.ts'),
+      import('../multi-token-pool-hooks/operations/index.ts'),
+      import('../multi-token-pool-providers/operations/index.ts'),
+    ])
+    const names = barrels
+      .flatMap((b) => Object.values(b))
+      .filter(
+        (v): v is new () => EVMOperation<never> =>
+          typeof v === 'function' && v.prototype instanceof EVMOperation,
+      )
+      .map((Op) => new Op().name)
+    assert.ok(names.length > 40, `found ${names.length} op classes`)
+    assert.deepEqual(
+      names.filter((n) => !(n in MULTI_TOKEN_POOL_OPERATIONS)),
+      [],
+      'MTTP write and deploy ops the op map does not name',
+    )
   })
 })

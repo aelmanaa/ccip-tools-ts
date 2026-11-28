@@ -1,11 +1,21 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { ZeroAddress, getAddress, getCreateAddress } from 'ethers'
+import {
+  ZeroAddress,
+  getAddress,
+  getCreateAddress,
+  id,
+  isError,
+  makeError,
+  zeroPadValue,
+} from 'ethers'
 
+import { CCIPBlockNotFoundError } from '../../../../errors/index.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
-import { CCTParamsInvalidError } from '../../../errors.ts'
+import { CCTContractVersionUnsupportedError, CCTParamsInvalidError } from '../../../errors.ts'
+import { latestBlock } from '../../mined-block.ts'
 import {
   type DeployMultiTokenPoolHooksParams,
   DeployMultiTokenPoolHooks,
@@ -67,6 +77,39 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
     }
   })
 
+  it('deployPoolConfigManager: only another type is the wrong store; a version or a transport error is itself (E9 review M4)', async () => {
+    const base = {
+      tokenAdminRegistry: TAR,
+      connectionPolicyStore: CPS,
+      feePolicyStore: FPS,
+      securityPolicyStore: SPS,
+      sender: OWNER,
+    }
+    const op = new DeployPoolConfigManager()
+    // the right store at a version the SDK does not support
+    const versioned = defaultStack()
+    versioned.stores[CPS]!.typeAndVersion = 'ConnectionPolicyStore 9.9.9'
+    await assert.rejects(
+      op.generate(stackChain(versioned).chain, base),
+      (e: unknown) => e instanceof CCTContractVersionUnsupportedError,
+    )
+    // a transport error on one slot's read is the transport error, never "is not a store"
+    const { chain } = stackChain(defaultStack())
+    const typeAndVersion = chain.typeAndVersion.bind(chain)
+    Object.assign(chain, {
+      typeAndVersion: (address: string) =>
+        getAddress(address) === FPS
+          ? Promise.reject(makeError('rate limited', 'SERVER_ERROR'))
+          : typeAndVersion(address),
+    })
+    await assert.rejects(op.generate(chain, base), (e: unknown) => isError(e, 'SERVER_ERROR'))
+    // a store of another type in the slot is the wrong store
+    await assert.rejects(
+      op.generate(stackChain(defaultStack()).chain, { ...base, feePolicyStore: SPS }),
+      refusedAt('feePolicyStore', /is not a FeePolicyStore/),
+    )
+  })
+
   it('deployPoolConfigManager: checks each store slot and the Router registry; admin defaults to sender', async () => {
     const { chain, calls } = stackChain(defaultStack())
     const op = new DeployPoolConfigManager()
@@ -117,7 +160,7 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
   })
 
   it('deployMultiTokenPoolProvider: SameAddress takes nothing, UID its factory', async () => {
-    const { chain } = stackChain()
+    const chain = withFactory(stackChain().chain, OTHER, 'answers')
     const op = new DeployMultiTokenPoolProvider()
     await assert.rejects(
       op.generate(chain, {
@@ -138,6 +181,19 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
     )
     const { bytecode, iface } = getMultiTokenPoolArtifact('FactoryTokenWithUIDPoolDataProvider')
     assert.equal(uid.slice(bytecode.length), iface.encodeDeploy([OTHER]).slice(2))
+  })
+
+  it('deployMultiTokenPoolProvider (UID): refuses a factory with no code, and one that does not answer tokenAddress (E9 review M3)', async () => {
+    const op = new DeployMultiTokenPoolProvider()
+    const uid = { type: 'FactoryTokenWithUIDPoolDataProvider', tokenFactory: OTHER } as const
+    await assert.rejects(
+      op.generate(withFactory(stackChain().chain, OTHER, 'no-code'), uid),
+      refusedAt('tokenFactory', /deployed token factory contract, not an EOA/),
+    )
+    await assert.rejects(
+      op.generate(withFactory(stackChain().chain, OTHER, 'reverts'), uid),
+      refusedAt('tokenFactory', /does not answer tokenAddress\(bytes32\)/),
+    )
   })
 
   it('deployMultiTokenPoolHooks: a blocklist on the base hooks and an EOA engine are refused', async () => {
@@ -197,6 +253,31 @@ function fakeSigner() {
 }
 
 /** The stack stub, with the nonce hooks `execute` uses. */
+/**
+ * The stub chain with a token factory at `factory`: it answers `tokenAddress(bytes32)` with the zero
+ * address, has no code, or has code and reverts.
+ */
+function withFactory<C extends EVMChain>(
+  chain: C,
+  factory: string,
+  mode: 'answers' | 'no-code' | 'reverts',
+): C {
+  const provider = chain.provider as unknown as {
+    getCode: (a: string, b?: number) => Promise<string>
+    call: (tx: { to: string; data: string }) => Promise<string>
+  }
+  const [getCode, call] = [provider.getCode.bind(provider), provider.call.bind(provider)]
+  const SELECTOR = id('tokenAddress(bytes32)').slice(0, 10)
+  provider.getCode = async (a, b) =>
+    getAddress(a) === factory ? (mode === 'no-code' ? '0x' : '0x6080') : getCode(a, b)
+  provider.call = async (tx) => {
+    if (getAddress(tx.to) !== factory || !tx.data.startsWith(SELECTOR)) return call(tx)
+    if (mode === 'reverts') throw makeError('execution reverted', 'CALL_EXCEPTION')
+    return zeroPadValue('0x', 32)
+  }
+  return chain
+}
+
 function executingChain() {
   const { chain } = stackChain(defaultStack())
   return Object.assign(chain, { nextNonce: async () => 0, rollbackNonce: () => {} })
@@ -205,16 +286,26 @@ function executingChain() {
 describe('MTTP deploys: the verification field (contract name + encoded constructor args)', () => {
   const wallet = fakeSigner()
   const cases = [
+    ...(['ConnectionPolicyStore', 'FeePolicyStore', 'SecurityPolicyStore'] as const).map(
+      (type) => ({
+        name: `deployPolicyStore (${type})`,
+        run: (c: EVMChain) =>
+          new DeployPolicyStore().execute(c, { type, authorizedCallers: [PCM], wallet }),
+        contract: type,
+        args: [[PCM]],
+      }),
+    ),
     {
-      name: 'deployPolicyStore',
+      name: 'deployMultiTokenPoolHooks (base)',
       run: (c: EVMChain) =>
-        new DeployPolicyStore().execute(c, {
-          type: 'SecurityPolicyStore',
+        new DeployMultiTokenPoolHooks().execute(c, {
+          type: 'MultiTokenPoolHooks',
+          allowlist: [OWNER],
           authorizedCallers: [PCM],
           wallet,
         }),
-      contract: 'SecurityPolicyStore',
-      args: [[PCM]],
+      contract: 'MultiTokenPoolHooks',
+      args: [[OWNER], ZeroAddress, [PCM]],
     },
     {
       name: 'deployPoolConfigManager',
@@ -246,7 +337,7 @@ describe('MTTP deploys: the verification field (contract name + encoded construc
     {
       name: 'deployMultiTokenPoolProvider (UID)',
       run: (c: EVMChain) =>
-        new DeployMultiTokenPoolProvider().execute(c, {
+        new DeployMultiTokenPoolProvider().execute(withFactory(c, OTHER, 'answers'), {
           type: 'FactoryTokenWithUIDPoolDataProvider',
           tokenFactory: OTHER,
           wallet,
@@ -287,4 +378,185 @@ describe('MTTP deploys: the verification field (contract name + encoded construc
       const encoded = iface.encodeDeploy(args as unknown as unknown[])
       assert.deepEqual(result.verification, { contract, encodedConstructorArgs: encoded })
     })
+})
+
+describe('MTTP deploys: every guard refuses at its param (E9 review M5)', () => {
+  const pool = {
+    type: 'BurnMintMultiTokenPool',
+    router: ROUTER,
+    rmnProxy: RMN,
+    poolConfigManager: PCM,
+  } as const
+  const pcm = {
+    tokenAdminRegistry: TAR,
+    connectionPolicyStore: CPS,
+    feePolicyStore: FPS,
+    securityPolicyStore: SPS,
+    sender: OWNER,
+  }
+  const hooks: DeployMultiTokenPoolHooksParams = {
+    type: 'MultiTokenPoolHooksExternalBlocklist',
+    allowlist: [],
+    authorizedCallers: [OTHER],
+  }
+  const cases: [string, () => Promise<unknown>, string, RegExp?][] = [
+    [
+      'V2 pool router zero',
+      () =>
+        new DeployMultiTokenPool().generate(stackChain().chain, { ...pool, router: ZeroAddress }),
+      'router',
+    ],
+    [
+      'V3 pool PCM zero',
+      () =>
+        new DeployMultiTokenPool().generate(stackChain().chain, {
+          ...pool,
+          poolConfigManager: ZeroAddress,
+        }),
+      'poolConfigManager',
+    ],
+    [
+      'V5 pool type',
+      () =>
+        new DeployMultiTokenPool().generate(stackChain().chain, {
+          ...pool,
+          type: 'LockReleaseMultiTokenPool' as never,
+        }),
+      'type',
+    ],
+    [
+      'V7 PCM last slot checked',
+      () =>
+        new DeployPoolConfigManager().generate(stackChain(defaultStack()).chain, {
+          ...pcm,
+          securityPolicyStore: FPS,
+        }),
+      'securityPolicyStore',
+      /is not a SecurityPolicyStore/,
+    ],
+    [
+      'V12 PCM registry zero',
+      () =>
+        new DeployPoolConfigManager().generate(stackChain().chain, {
+          ...pcm,
+          tokenAdminRegistry: ZeroAddress,
+        }),
+      'tokenAdminRegistry',
+    ],
+    [
+      'V13 PCM store zero, before any RPC',
+      async () => {
+        const { chain, calls } = stackChain()
+        await new DeployPoolConfigManager()
+          .generate(chain, { ...pcm, feePolicyStore: ZeroAddress })
+          .finally(() => assert.deepEqual(calls, [], 'refused before any RPC'))
+      },
+      'feePolicyStore',
+    ],
+    [
+      'V14 PCM admin zero',
+      () =>
+        new DeployPoolConfigManager().generate(stackChain().chain, { ...pcm, admin: ZeroAddress }),
+      'admin',
+    ],
+    [
+      'V16 hooks blocklist without code',
+      () => {
+        const state = defaultStack()
+        state.eoas = [EOA]
+        return new DeployMultiTokenPoolHooks().generate(stackChain(state).chain, {
+          ...hooks,
+          blocklist: EOA,
+        })
+      },
+      'blocklist',
+    ],
+    [
+      'V19 hooks allowlist duplicate',
+      () =>
+        new DeployMultiTokenPoolHooks().generate(stackChain().chain, {
+          ...hooks,
+          allowlist: [OTHER, OTHER],
+        }),
+      'allowlist',
+    ],
+    [
+      'V20 hooks callers zero',
+      () =>
+        new DeployMultiTokenPoolHooks().generate(stackChain().chain, {
+          ...hooks,
+          authorizedCallers: [ZeroAddress],
+        }),
+      'authorizedCallers',
+    ],
+    [
+      'V21 hooks type',
+      () =>
+        new DeployMultiTokenPoolHooks().generate(stackChain().chain, {
+          ...hooks,
+          type: 'Hooks' as never,
+        }),
+      'type',
+    ],
+    [
+      'V22 hooks policy engine address',
+      () =>
+        new DeployMultiTokenPoolHooks().generate(stackChain().chain, {
+          ...hooks,
+          policyEngine: '0x12',
+        }),
+      'policyEngine',
+    ],
+    [
+      'm4 PCM registry of another type',
+      () =>
+        new DeployPoolConfigManager().generate(stackChain(defaultStack()).chain, {
+          ...pcm,
+          tokenAdminRegistry: OTHER,
+        }),
+      'tokenAdminRegistry',
+      /is not a TokenAdminRegistry/,
+    ],
+    [
+      'm5 pool PCM of another type',
+      () =>
+        new DeployMultiTokenPool().generate(stackChain(defaultStack()).chain, {
+          ...pool,
+          poolConfigManager: CPS,
+        }),
+      'poolConfigManager',
+      /is not a PoolConfigManager/,
+    ],
+    [
+      'V24 provider type',
+      () =>
+        new DeployMultiTokenPoolProvider().generate(stackChain().chain, {
+          type: 'UIDProvider' as never,
+        }),
+      'type',
+    ],
+  ]
+  for (const [name, run, param, reason] of cases)
+    it(`${name}: refused at ${param}`, async () => {
+      await assert.rejects(run(), (e: unknown) => {
+        assert.ok(e instanceof CCTParamsInvalidError, String(e))
+        assert.match(String(e.context.param), new RegExp(`^${param}(\\[|$)`))
+        if (reason) assert.match(String(e.context.reason), reason)
+        return true
+      })
+    })
+
+  it('V27 a deploy records the block it mined in: a node behind it is refused after the deploy', async () => {
+    const chain = executingChain()
+    const provider = chain.provider as unknown as Record<string, unknown>
+    const head = Number(await (provider.getBlockNumber as () => Promise<number>)())
+    provider.getTransactionReceipt = async () => ({ blockNumber: head + 100 })
+    provider.send = async (method: string) =>
+      method === 'eth_blockNumber' ? '0x' + head.toString(16) : null
+    await new DeployMultiTokenPoolProvider().execute(chain, {
+      type: 'SameAddressRemoteTokenAddressProvider',
+      wallet: fakeSigner(),
+    })
+    await assert.rejects(latestBlock(chain), (e: unknown) => e instanceof CCIPBlockNotFoundError)
+  })
 })

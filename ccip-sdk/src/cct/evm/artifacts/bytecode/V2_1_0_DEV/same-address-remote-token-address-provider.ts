@@ -8,6 +8,8 @@
  * source: chains/evm/gobindings/generated/latest/same_address_remote_token_address_provider/same_address_remote_token_address_provider.go
  * blob: 7c6d6043651b37fd6b7f73db0aa14d13e6e873ff
  * sha256: 9620b7432b181473d7ab2e1ebfedc3045911a802aaad556ae36ac0badde9c1d6
+ * compiler: solc 0.8.26, evm paris, via_ir, optimizer runs 50,000, bytecode_hash none (chainlink-ccip
+ *   `compile_all` with the `ccip-compile` profile, at the pinned commit): an explorer verifies with these
  */
 // The versions file's hashes (`generated-wrapper-dependency-versions-do-not-edit.txt`) do not
 // reproduce from here: they hash the solc `.abi.json` and `.bin` build outputs, which are not

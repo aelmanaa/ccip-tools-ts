@@ -8,6 +8,8 @@
  * source: chains/evm/gobindings/generated/latest/fee_policy_store/fee_policy_store.go
  * blob: 1ebf507ac6151c97d2252206098a64821de29d91
  * sha256: bd23b4510e61d1edc52d8bc482abca8983a8d98e51429d0e450827f0d354ac35
+ * compiler: solc 0.8.26, evm paris, via_ir, optimizer runs 50,000, bytecode_hash none (chainlink-ccip
+ *   `compile_all` with the `ccip-compile` profile, at the pinned commit): an explorer verifies with these
  */
 // The versions file's hashes (`generated-wrapper-dependency-versions-do-not-edit.txt`) do not
 // reproduce from here: they hash the solc `.abi.json` and `.bin` build outputs, which are not
