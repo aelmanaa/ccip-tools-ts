@@ -162,18 +162,30 @@ export type EVMMultiTokenPoolPlannerExecutionOptions = {
   confirmClosing?: MultiTokenPoolLaneKey[]
 }
 
+/** A remote pool of a chain-level record: it holds an address only, never legacy pool data. */
+export type EVMMultiTokenPoolChainRemotePool = MultiTokenPoolRemotePool & {
+  /** Always `false`: a remote pool policy record holds addresses only and always sends long data. */
+  allowLegacyPoolData: false
+}
+
+/** A chain's fee and destination overheads: a fee policy record has no disabled state. */
+export type EVMMultiTokenPoolChainFeeConfig = TokenTransferFeeConfig & {
+  /** Always `true`. */
+  isEnabled: true
+}
+
 /** `remoteChain` on EVM: chain-level records hold addresses only and always send long data. */
 export type EVMMultiTokenPoolRemoteChainConfig = {
   /** CCIP selector of the remote chain. */
   remoteChainSelector: bigint
   /** Trusted remote pools; a policy record cannot allow legacy pool data. */
-  remotePools: (MultiTokenPoolRemotePool & { allowLegacyPoolData: false })[]
+  remotePools: EVMMultiTokenPoolChainRemotePool[]
   /** Chain-level records always send long pool data. */
   poolDataFormat?: 'long'
   /** The four buckets, in local token units. */
   rateLimits: MultiTokenPoolRateLimits
   /** The chain's fee and destination overheads; a fee record has no disabled state. */
-  tokenTransferFeeConfig: TokenTransferFeeConfig & { isEnabled: true }
+  tokenTransferFeeConfig: EVMMultiTokenPoolChainFeeConfig
 }
 
 /** Per-chain inline records of one onboarded token. */

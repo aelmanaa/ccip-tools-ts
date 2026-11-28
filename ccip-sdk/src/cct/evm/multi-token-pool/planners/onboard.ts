@@ -33,7 +33,6 @@ import {
   ApplyMultiTokenPoolSubsetTokenUpdates,
   ApplyMultiTokenPoolTokenPolicyUpdates,
   ApplyMultiTokenPoolTokenProfileUpdates,
-  CheckMultiTokenPoolLane,
   PauseMultiTokenPoolTokens,
   UnpauseMultiTokenPoolTokens,
 } from '../../pool-config-manager/operations/index.ts'
@@ -60,6 +59,7 @@ import {
   specOf,
   stepId,
 } from './context.ts'
+import { checkThenGoingLive, mergeAll, sameRemote } from './flow-common.ts'
 import type {
   MultiTokenPoolTokenChainOverrides,
   MultiTokenPoolTokenOnboardingStepName,
@@ -517,7 +517,7 @@ export async function expandOnboarding(
   )
   const profileIdOf = new Map<string, string>()
   for (const chunk of profileChunks.chunks) {
-    const id = stepId(ctx, 'registerProfiles', chunk.key)
+    const id = stepId(ctx, 'applyMultiTokenPoolTokenProfileUpdates', chunk.key)
     for (const t of chunk.items) profileIdOf.set(t.tokenAddress, id)
     const inputs = { ...base, profilesToSet: chunk.items.map((t) => t.profile) }
     specs.push(
@@ -561,7 +561,7 @@ export async function expandOnboarding(
       (t) => t.tokenAddress,
     )
     for (const chunk of chunks.chunks) {
-      const id = stepId(ctx, ASSIGN_STEP[type], chunk.key)
+      const id = stepId(ctx, 'applyMultiTokenPoolTokenPolicyUpdates', type, chunk.key)
       const inputs = {
         ...base,
         recordType: type,
@@ -623,7 +623,7 @@ export async function expandOnboarding(
       () => true,
       (r) => `${r.tokenAddress}:${r.remoteChainSelector}`,
     ).chunks) {
-      const id = stepId(ctx, INLINE_STEP[type], chunk.key)
+      const id = stepId(ctx, INLINE_OPS[type].name, chunk.key)
       const inputs = { ...base, set: chunk.items }
       specs.push(
         specOf(
@@ -690,7 +690,7 @@ export async function expandOnboarding(
     () => true,
     (r) => `${r.tokenAddress}:${r.remoteChainSelector}`,
   ).chunks) {
-    const id = stepId(ctx, 'setInlineConnections', chunk.key)
+    const id = stepId(ctx, 'applyMultiTokenPoolInlineConnectionConfigUpdates', chunk.key)
     const tokensIn = [...new Set(chunk.items.map((r) => r.tokenAddress))]
     const inputs = {
       ...base,
@@ -737,7 +737,7 @@ export async function expandOnboarding(
     (t) => connecting.includes(t),
     (t) => t.tokenAddress,
   ).chunks) {
-    const id = stepId(ctx, 'assignConnectionPolicy', chunk.key)
+    const id = stepId(ctx, 'applyMultiTokenPoolTokenPolicyUpdates', 'connection', chunk.key)
     const inputs = {
       ...base,
       recordType: 'connection' as const,
@@ -789,7 +789,7 @@ export async function expandOnboarding(
     () => true,
     (s) => `${s.tokenAddress}:${s.remoteChainSelector}`,
   ).chunks) {
-    const id = stepId(ctx, 'addSubsetTokens', chunk.key)
+    const id = stepId(ctx, 'applyMultiTokenPoolSubsetTokenUpdates', chunk.key)
     const tokensIn = [...new Set(chunk.items.map((s) => s.tokenAddress))]
     const inputs = {
       ...base,
@@ -909,8 +909,7 @@ export async function expandOnboarding(
       {
         // the lanes as configured, then as they go live: each planned unpause is built (its op's
         // guard judges the lanes it makes live outbound, with no onboarding exception)
-        evaluate: async () =>
-          (await checkLanesBlock(ctx, parsed.pool, lanes)) ?? goingLiveBlock(unpauseRuns),
+        evaluate: () => checkThenGoingLive(ctx, lanes, unpauseRuns),
       },
     ),
   )
@@ -969,77 +968,6 @@ export async function expandOnboarding(
     ...(blocks.length && { blockedBy: mergeAll(blocks) }),
     findings,
     observedAt: BigInt(blockTag),
-  }
-}
-
-/**
- * The planned unpauses, built without sending: a refusal of an unpause's guard (a lane it would make
- * live outbound with a finding) is the check's block, before the run attempts it.
- */
-async function goingLiveBlock(runs: readonly StepRun[]): Promise<MultiTokenPoolPlanBlock | null> {
-  for (const run of runs)
-    try {
-      await run.generate(undefined)
-    } catch (err) {
-      if (!(err instanceof CCTParamsInvalidError)) throw err
-      return {
-        reason: `lifting this run's pause would refuse: ${String(err.context.reason)}`,
-      }
-    }
-  return null
-}
-
-/** Two remote token spellings of the same address (EVM remotes compare checksummed). */
-function sameRemote(a: string, b: string): boolean {
-  try {
-    return getAddress(a) === getAddress(b)
-  } catch {
-    return a === b
-  }
-}
-
-/** All blocks as one (the engine merges the rest). */
-function mergeAll(blocks: MultiTokenPoolPlanBlock[]): MultiTokenPoolPlanBlock {
-  return blocks.length === 1
-    ? blocks[0]!
-    : {
-        reason: blocks.map((b) => b.reason).join(' | '),
-        steps: blocks.flatMap((b) => b.steps ?? []),
-      }
-}
-
-/**
- * The lane check of every listed lane (paused directions are the unpause's to open: only
- * configuration errors count here); any error blocks, naming the findings.
- */
-async function checkLanesBlock(
-  ctx: PlannerContext,
-  pool: string,
-  lanes: { tokenAddress: string; remoteChainSelector: bigint }[],
-): Promise<MultiTokenPoolPlanBlock | null> {
-  const check = new CheckMultiTokenPoolLane()
-  const failed: MultiTokenPoolLaneFinding[] = []
-  for (const l of lanes) {
-    const r = await check.query(ctx.chain, {
-      poolAddress: pool,
-      ...l,
-      expectOpen: [],
-      ...(ctx.getChain && { getChain: ctx.getChain }),
-      ...(ctx.remoteAttestations && { remoteAttestations: ctx.remoteAttestations }),
-      ...(ctx.thresholds.minDestGasOverhead !== undefined && {
-        minDestGasOverhead: ctx.thresholds.minDestGasOverhead,
-      }),
-      ...(ctx.thresholds.maxTransferFeeBps !== undefined && {
-        maxTransferFeeBps: ctx.thresholds.maxTransferFeeBps,
-      }),
-    })
-    failed.push(...r.findings.filter((f) => f.severity === 'error'))
-  }
-  if (!failed.length) return null
-  return {
-    reason: `the lane check refuses ${failed.length} finding(s): ${failed
-      .map((f) => `${f.check} on ${f.tokenAddress} → ${f.remoteChainSelector}: ${f.reason}`)
-      .join('; ')}`,
   }
 }
 

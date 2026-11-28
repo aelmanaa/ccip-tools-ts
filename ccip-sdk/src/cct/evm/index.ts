@@ -121,8 +121,10 @@ import {
 } from './multi-token-pool/operations/index.ts'
 import {
   type EVMMultiTokenPoolPlan,
+  type EnableMultiTokenPoolChainParams,
   type ExecuteMultiTokenPoolPlanResult,
   type GenerateMultiTokenPoolPlanResult,
+  type MultiTokenPoolChainEnablementStepName,
   type MultiTokenPoolTokenOnboardingStepName,
   type OnboardMultiTokenPoolTokensParams,
   EVM_MULTI_TOKEN_POOL_PLANNERS,
@@ -8846,6 +8848,71 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     opts: EVMExecuteParams<OnboardMultiTokenPoolTokensParams>,
   ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolTokenOnboardingStepName>> {
     return EVM_MULTI_TOKEN_POOL_PLANNERS.onboarding.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans enabling a remote chain on a multi-token pool from chain state: its records in the named
+   * `policy`, the admitted tokens, and the lane checks; builds nothing.
+   * @remarks Each step is an existing op: the chain's remote pool, rate limit (`evm.rateLimitDecimals`),
+   * fee, destination overhead and security records in `policy` (per-type names in `evm.policies`), the
+   * remote token address provider, then the connection record: open to every token of the policy
+   * (`tokenAddresses: 'all-policy-tokens'`) or subset-only with the listed tokens added. Only records
+   * that differ are written. `remoteTokens` set inline connections, for admitted tokens only. A chain
+   * no token reaches yet is paused first (both ways); `unpause: true` lifts that pause only when this
+   * run's pause step landed, after every lane passes `checkMultiTokenPoolLane`. The remote pools must
+   * read long pool data (pass `getChain`).
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), a counterpart's
+   *   token is not admitted, the rate limit decimals differ from the policy's or a token's, or a
+   *   remote pool is not known to read long pool data
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolChainEnablementPlan({
+   *   poolAddress: '0xMultiTokenPool...', policy: 'core', tokenAddresses: 'all-policy-tokens',
+   *   remoteChain: { remoteChainSelector: 14767482510784806043n, remotePools: [{ address: '0xRemotePool...', allowLegacyPoolData: false }],
+   *     rateLimits, tokenTransferFeeConfig: { ...fees, isEnabled: true } },
+   *   evm: { rateLimitDecimals: 18 }, getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getMultiTokenPoolChainEnablementPlan(
+    opts: EnableMultiTokenPoolChainParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolChainEnablementStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.chainEnablement.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of chain enablement (up to `maxReadySteps`, default 20), each with its own
+   * op on current state, as the step's actor. Land them in any order, or as one Safe MultiSend
+   * ({@link toSafeTransactions}).
+   * @remarks Same plan as {@link getMultiTokenPoolChainEnablementPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready, runId } = await cct.generateUnsignedEnableMultiTokenPoolChain({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedEnableMultiTokenPoolChain(
+    opts: EnableMultiTokenPoolChainParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolChainEnablementStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.chainEnablement.generate(this.chain, opts)
+  }
+
+  /**
+   * Enables a remote chain with `opts.wallet`: lands each ready step the wallet is the actor of,
+   * re-planning after each one, until done or blocked.
+   * @remarks Same plan as {@link getMultiTokenPoolChainEnablementPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.enableMultiTokenPoolChain({ ...params, unpause: true, wallet })
+   * ```
+   */
+  enableMultiTokenPoolChain(
+    opts: EVMExecuteParams<EnableMultiTokenPoolChainParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolChainEnablementStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.chainEnablement.execute(this.chain, opts)
   }
 
   // ── Deploys ──

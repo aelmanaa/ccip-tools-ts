@@ -15,12 +15,15 @@ import type { EVMExecuteParams } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
 import { validateAddress } from '../../validate.ts'
 import type { Expansion, PlannerContext } from './context.ts'
+import { expandEnablement, parseEnablement } from './enable-chain.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
 import { type RunOptions, executeFlow, generateFlow, planFlow, walletAddressOf } from './run.ts'
 import type {
   EVMMultiTokenPoolPlan,
+  EnableMultiTokenPoolChainParams,
   ExecuteMultiTokenPoolPlanResult,
   GenerateMultiTokenPoolPlanResult,
+  MultiTokenPoolChainEnablementStepName,
   MultiTokenPoolTokenOnboardingStepName,
   OnboardMultiTokenPoolTokensParams,
 } from './types.ts'
@@ -124,9 +127,21 @@ const onboarding: Flow<MultiTokenPoolTokenOnboardingStepName, OnboardMultiTokenP
   },
 }
 
+const chainEnablement: Flow<
+  MultiTokenPoolChainEnablementStepName,
+  EnableMultiTokenPoolChainParams
+> = {
+  name: 'enableMultiTokenPoolChain',
+  parse(params) {
+    const parsed = parseEnablement(this.name, params)
+    return (ctx) => expandEnablement(ctx, parsed)
+  },
+}
+
 /** The shared planners, by flow; the facade on `EVMTokenManager` delegates here. @internal */
 export const EVM_MULTI_TOKEN_POOL_PLANNERS = {
   onboarding: forms(onboarding),
+  chainEnablement: forms(chainEnablement),
 } as const
 
 export type * from './types.ts'
@@ -136,6 +151,7 @@ export {
   MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS,
 } from './types.ts'
 export {
+  type SafeOtherActorSteps,
   type SafeTransactionBatch,
   type SafeTransactionCall,
   type ToSafeTransactionsParams,
