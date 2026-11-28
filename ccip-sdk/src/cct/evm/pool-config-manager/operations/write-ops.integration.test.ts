@@ -41,7 +41,7 @@ const UID_PROVIDER = '0x9359b78A22AE3Aa7EEfa4AB69A530B9afB20b5dC'
 /** A v5v9 token whose connection comes from policy v5 (its Fuji side has no code). */
 const TOKEN = '0x0a75baaC1fC96Af3F91c3e4a364Fd81e7B4dCf49'
 
-import { skipUnlessLaneHealthy } from './fork.test.helpers.ts'
+import { skipOnLaneDrift } from './fork.test.helpers.ts'
 
 describe('MTTP write ops, built read-only (Sepolia)', { skip, timeout: 600_000 }, () => {
   let cct: EVMTokenManager
@@ -140,7 +140,7 @@ describe('MTTP write ops, built read-only (Sepolia)', { skip, timeout: 600_000 }
   it("builds a profile update and judges the token's lanes again", async (t) => {
     if (!deployed) return t.skip('v5v9 not deployed')
     if (
-      await skipUnlessLaneHealthy(
+      await skipOnLaneDrift(
         t,
         cct.chain,
         { poolAddress: CORE_POOL, tokenAddress: CORE_TOKEN, remoteChainSelector: FUJI },
@@ -240,7 +240,7 @@ describe('MTTP write ops, built read-only (Sepolia)', { skip, timeout: 600_000 }
   it('without a sender, simulates the store calls from the PoolConfigManager (A20)', async (t) => {
     if (!deployed) return t.skip('v5v9 not deployed')
     if (
-      await skipUnlessLaneHealthy(
+      await skipOnLaneDrift(
         t,
         cct.chain,
         { poolAddress: CORE_POOL, tokenAddress: CORE_TOKEN, remoteChainSelector: FUJI },
@@ -288,7 +288,7 @@ describe('MTTP write ops, built read-only (Sepolia)', { skip, timeout: 600_000 }
   it('reads the PoolConfigManager state once per build (D38)', async (t) => {
     if (!deployed) return t.skip('v5v9 not deployed')
     if (
-      await skipUnlessLaneHealthy(
+      await skipOnLaneDrift(
         t,
         cct.chain,
         { poolAddress: CORE_POOL, tokenAddress: CORE_TOKEN, remoteChainSelector: FUJI },
