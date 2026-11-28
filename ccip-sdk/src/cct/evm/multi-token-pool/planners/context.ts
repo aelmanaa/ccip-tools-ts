@@ -1,0 +1,203 @@
+/**
+ * What the three EVM planners share: the parsed run context, the step spec (a plan step bound to
+ * the existing op that builds it, so its guards and sealed re-checks run), the EVM resource keys of
+ * `MultiTokenPoolPlanOptions`, and the step id scheme.
+ *
+ * @packageDocumentation
+ */
+
+import { getAddress } from 'ethers'
+
+import type { ChainGetter } from '../../../../chain.ts'
+import type { EVMChain } from '../../../../evm/index.ts'
+import type { UnsignedEVMTx } from '../../../../evm/types.ts'
+import {
+  type PlannedStepFields,
+  planStep,
+  resolveActor,
+} from '../../../multi-token-pool-plan-engine.ts'
+import type {
+  MultiTokenPoolActors,
+  MultiTokenPoolLaneFinding,
+  MultiTokenPoolPlanBlock,
+  MultiTokenPoolRemoteAttestation,
+  MultiTokenPoolStepSigner,
+} from '../../../multi-token-pool.ts'
+import type { EVMExecuteParams } from '../../operation.ts'
+import type { MultiTokenPoolVersion } from '../contracts.ts'
+import type { MultiTokenPoolFollowUp } from '../write-operation.ts'
+import type { EVMMultiTokenPoolPlanStep, MultiTokenPoolPlannerTx } from './types.ts'
+
+/** The parsed context of one planner call. @internal */
+export type PlannerContext = {
+  /** The planner's public name (error `operation`). */
+  operation: string
+  chain: EVMChain
+  /** The multi-token pool. */
+  pool: string
+  /** Its PoolConfigManager. */
+  pcm: { address: string; version: MultiTokenPoolVersion }
+  /** The default actor: `sender` (unsigned) or the wallet (signed); `''` when neither is known. */
+  actor: string
+  actors?: MultiTokenPoolActors
+  getChain?: ChainGetter
+  remoteAttestations?: MultiTokenPoolRemoteAttestation[]
+  /** Lane check thresholds every step's guards and the check step take. */
+  thresholds: { minDestGasOverhead?: number; maxTransferFeeBps?: number }
+  /** This run's landed step ids (`landedStepIds`, plus what the signed run landed). */
+  landed: Set<string>
+  /** This run's id: every pause step id carries it, so a landed list never crosses runs. */
+  runId: string
+}
+
+/** A built step, unsigned. @internal */
+export type BuiltStep = {
+  transaction: MultiTokenPoolPlannerTx
+  findings: MultiTokenPoolLaneFinding[]
+  followUps?: MultiTokenPoolFollowUp[]
+}
+
+/** A landed step, signed. @internal */
+export type LandedStep = {
+  hashes: string[]
+  findings: MultiTokenPoolLaneFinding[]
+  followUps?: MultiTokenPoolFollowUp[]
+  created?: Record<string, string>
+}
+
+/** How a step is built (unsigned, as `sender`) and landed (signed, with `wallet`). @internal */
+export type StepRun = {
+  generate(sender: string | undefined): Promise<BuiltStep>
+  execute(wallet: unknown): Promise<LandedStep>
+}
+
+/** A plan step and how it runs; `run` is absent on a virtual step (`checkLanes`, the awaits). @internal */
+export type StepSpec<Name extends string> = {
+  step: EVMMultiTokenPoolPlanStep<Name>
+  run?: StepRun
+  /** Virtual steps: the block they give while their condition does not hold. */
+  evaluate?: () => Promise<MultiTokenPoolPlanBlock | null>
+}
+
+/** What a flow's expansion returns from one state read. @internal */
+export type Expansion<Name extends string> = {
+  specs: StepSpec<Name>[]
+  blockedBy?: MultiTokenPoolPlanBlock
+  findings: MultiTokenPoolLaneFinding[]
+  /** The block the state was read at. */
+  observedAt: bigint
+}
+
+/** The step id scheme `<network>/<pool>/<op>[/<remote>][/<chunk>]`. @internal */
+export function stepId(
+  ctx: PlannerContext,
+  operation: string,
+  ...rest: (string | bigint | number | undefined)[]
+): string {
+  return [
+    ctx.chain.network.name,
+    ctx.pool,
+    operation,
+    ...rest.filter((r) => r !== undefined).map(String),
+  ].join('/')
+}
+
+/**
+ * A step id bound to this run (`…/run-<runId>`): every step that pauses, and the unpause of that
+ * pause, so `landedStepIds` kept from another run never lifts this run's pauses or theirs.
+ * @internal
+ */
+export function runScopedId(
+  ctx: PlannerContext,
+  operation: string,
+  ...rest: (string | bigint | number | undefined)[]
+): string {
+  return stepId(ctx, operation, ...rest, `run-${ctx.runId}`)
+}
+
+/** Resource keys of the EVM key scheme (`MultiTokenPoolPlanOptions`). @internal */
+export const keys = {
+  profile: (pcm: string, t: string) => `pcm:${pcm}:profile:${t}`,
+  assign: (pcm: string, type: string, t: string) => `pcm:${pcm}:assign:${type}:${t}`,
+  members: (pcm: string, type: string, policy: string) => `pcm:${pcm}:members:${type}:${policy}`,
+  inline: (pcm: string, type: string, t: string, c: bigint) =>
+    `pcm:${pcm}:inline:${type}:${t}:${c}`,
+  policy: (pcm: string, type: string, policy: string, c: bigint) =>
+    `pcm:${pcm}:policy:${type}:${policy}:${c}`,
+  subset: (pcm: string, policy: string, c: bigint) => `pcm:${pcm}:subset:${policy}:${c}`,
+  provider: (pcm: string, policy: string) => `pcm:${pcm}:provider:${policy}`,
+  pauseToken: (pcm: string, t: string) => `pcm:${pcm}:pause:token:${t}`,
+  pauseChain: (pcm: string, c: bigint) => `pcm:${pcm}:pause:chain:${c}`,
+  tar: (tar: string, t: string) => `tar:${tar}:${t}`,
+  tokenRoles: (t: string) => `token:${t}:roles`,
+  tokenAdmin: (t: string) => `token:${t}:admin`,
+  remote: (c: bigint, t: string) => `remote:${c}:${t}`,
+} as const
+
+/**
+ * A step with its signer resolved: an `actors` entry, else the run's actor.
+ * @internal
+ */
+export function specOf<Name extends string>(
+  ctx: PlannerContext,
+  fields: Omit<PlannedStepFields<Name>, 'signer'> & { signer: MultiTokenPoolStepSigner },
+  extra: Omit<StepSpec<Name>, 'step'> = {},
+): StepSpec<Name> {
+  const address = resolveActor(ctx.actors, fields.signer, ctx.actor)
+  return {
+    step: planStep({
+      ...fields,
+      signer: { ...fields.signer, ...(address && { address: getAddress(address) }) },
+    }) as EVMMultiTokenPoolPlanStep<Name>,
+    ...extra,
+  }
+}
+
+/** The generate and execute surface of an existing EVM op. @internal */
+export type EVMOpLike<P extends { sender?: string }> = {
+  generate(chain: EVMChain, params: P): Promise<UnsignedEVMTx>
+  execute(chain: EVMChain, params: EVMExecuteParams<P>): Promise<{ hash: string }>
+}
+
+/** The impact fields an MTTP op's unsigned or signed result may carry. */
+type ImpactOf = {
+  warnings?: MultiTokenPoolLaneFinding[]
+  followUps?: MultiTokenPoolFollowUp[]
+}
+
+/**
+ * Binds an existing op to its params: the unsigned build runs as the step's actor (`sender`, so its
+ * role pre-flight runs for the right account), the signed one with the wallet. Every guard and
+ * sealed re-check of the op runs on current state; nothing is encoded against projected state.
+ * @internal
+ */
+export function bindOp<P extends { sender?: string }>(
+  chain: EVMChain,
+  op: EVMOpLike<P>,
+  params: Omit<P, 'sender'>,
+): StepRun {
+  return {
+    generate: async (sender) => {
+      const tx = (await op.generate(chain, {
+        ...params,
+        ...(sender && { sender }),
+      } as P)) as MultiTokenPoolPlannerTx & ImpactOf
+      return {
+        transaction: tx,
+        findings: tx.warnings ?? [],
+        ...(tx.followUps?.length && { followUps: tx.followUps }),
+      }
+    },
+    execute: async (wallet) => {
+      const r = (await op.execute(chain, {
+        ...params,
+        wallet,
+      } as EVMExecuteParams<P>)) as { hash: string } & ImpactOf
+      return {
+        hashes: [r.hash],
+        findings: r.warnings ?? [],
+        ...(r.followUps?.length && { followUps: r.followUps }),
+      }
+    },
+  }
+}
