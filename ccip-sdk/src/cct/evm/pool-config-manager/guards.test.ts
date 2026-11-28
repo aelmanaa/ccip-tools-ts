@@ -215,6 +215,19 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
       judge(inlineLane(T1, { gas: 150_000 }), { options: { minDestGasOverhead: 100_000 } }).errors,
       [],
     )
+    // an unread remote hook is never taken as none: below the hook floor it is a warning
+    const gasWarnings = (r: ReturnType<typeof judge>) =>
+      r.findings.filter((f) => f.check === 'DEST_GAS_OVERHEAD_TOO_LOW' && f.severity === 'warning')
+    const unread = judge(inlineLane(T1, { gas: 250_000 }))
+    assert.deepEqual(unread.errors, [])
+    assert.match(gasWarnings(unread)[0]?.reason ?? '', /remote lane's hook could not be read/)
+    assert.deepEqual(gasWarnings(judge(inlineLane(T1, { gas: 300_000 }))), [])
+    assert.deepEqual(
+      gasWarnings(
+        judge(inlineLane(T1, { gas: 250_000 }), { facts: remote({ remoteHasHook: false }) }),
+      ),
+      [],
+    )
   })
 
   it('refuses a resolved transfer fee above the cap, both tiers (F6)', () => {

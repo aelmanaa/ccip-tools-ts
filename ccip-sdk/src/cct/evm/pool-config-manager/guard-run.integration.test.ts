@@ -55,7 +55,7 @@ const PCM_IFACE = getMultiTokenPoolInterface(POOL_CONFIG_MANAGER_TYPE, V)
 const OUTBOUND = 0
 const INBOUND = 1
 
-import { skipUnlessLaneHealthy } from './operations/fork.test.helpers.ts'
+import { skipOnLaneDrift } from './operations/fork.test.helpers.ts'
 
 describe('MTTP post-state guard (Sepolia v5v9, read-only)', { skip, timeout: 600_000 }, () => {
   let base: Omit<RunMultiTokenPoolGuardsInput, 'operation' | 'data'>
@@ -204,7 +204,7 @@ describe('MTTP post-state guard (Sepolia v5v9, read-only)', { skip, timeout: 600
     if (!(await EVMTokenManager.fromChain(base.chain).isMultiTokenPool({ poolAddress: CORE_POOL })))
       return t.skip('mttp-core multi-token pool not deployed')
     if (
-      await skipUnlessLaneHealthy(
+      await skipOnLaneDrift(
         t,
         base.chain,
         { poolAddress: CORE_POOL, tokenAddress: CORE_TOKEN, remoteChainSelector: FUJI },
