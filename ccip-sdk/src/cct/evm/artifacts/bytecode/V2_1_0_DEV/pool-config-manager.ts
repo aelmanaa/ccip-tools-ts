@@ -8,6 +8,8 @@
  * source: chains/evm/gobindings/generated/latest/pool_config_manager/pool_config_manager.go
  * blob: 832968cba4fe14a2fc6530c0e0b916e4386752a3
  * sha256: 54511526d85c72f9cf69c409fe1a85caf7a74c1d594f3958168d34726f32bbae
+ * compiler: solc 0.8.26, evm paris, via_ir, optimizer runs 50, bytecode_hash none (chainlink-ccip
+ *   `compile_all` with the `ccip-compile` profile, at the pinned commit): an explorer verifies with these
  */
 // The versions file's hashes (`generated-wrapper-dependency-versions-do-not-edit.txt`) do not
 // reproduce from here: they hash the solc `.abi.json` and `.bin` build outputs, which are not

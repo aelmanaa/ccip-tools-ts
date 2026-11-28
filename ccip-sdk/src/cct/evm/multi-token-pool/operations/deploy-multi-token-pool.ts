@@ -1,5 +1,6 @@
 /**
- * deployMultiTokenPool — deploys a multi-token pool on its PoolConfigManager. Deploys `2.1.0-dev` bytecode, pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships multi-token pools.
+ * deployMultiTokenPool — deploys a multi-token pool on its PoolConfigManager. Deploys `2.1.0-dev`
+ * bytecode, pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships multi-token pools.
  *
  * @remarks As main's `deployTokenPool`: `router` and `rmnProxy` are given (non-zero), with no
  * default read from the Router. The pool then serves no token until its PCM registers one and the
@@ -43,7 +44,9 @@ export type DeployMultiTokenPoolParams = {
 export class DeployMultiTokenPool extends MultiTokenPoolDeployOperation<DeployMultiTokenPoolParams> {
   readonly name = 'deployMultiTokenPool'
 
-  /** Validates the type and every address before building init-code, as main's `deployTokenPool`. */
+  /**
+   * Validates the type and every address before building init-code, as main's `deployTokenPool`.
+   */
   protected override prepare(params: DeployMultiTokenPoolParams): DeployMultiTokenPoolParams {
     if (!(MULTI_TOKEN_POOL_TYPES as readonly string[]).includes(params.type))
       throw new CCTParamsInvalidError(

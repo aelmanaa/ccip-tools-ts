@@ -1,11 +1,12 @@
 /**
- * deployPoolConfigManager — deploys the PoolConfigManager of a multi-token pool stack over its three
- * stores. Deploys `2.1.0-dev` bytecode, pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships multi-token pools.
+ * deployPoolConfigManager — deploys the PoolConfigManager of a multi-token pool stack over its
+ * three stores. Deploys `2.1.0-dev` bytecode, pinned to chainlink-ccip `c950d9bc` until
+ * contracts-ccip ships multi-token pools.
  *
  * @remarks The registry and the three stores are immutables: each store's `typeAndVersion` is
  * checked against its slot before the build (a store in the wrong slot could never be corrected).
- * `router`, when given, must resolve to `tokenAdminRegistry`. `admin` (the
- * `DEFAULT_ADMIN_ROLE`) defaults to `sender`. The stores must then authorize the PCM
+ * `router`, when given, must resolve to `tokenAdminRegistry`. `admin` (the `DEFAULT_ADMIN_ROLE`)
+ * defaults to `sender`. The stores must then authorize the PCM
  * (`updatePolicyStoreAuthorizedCallers`).
  *
  * @packageDocumentation
