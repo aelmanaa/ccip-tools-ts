@@ -1,10 +1,11 @@
 /**
  * deployPolicyStore — deploys one of the three policy stores of a multi-token pool stack (A15: one
- * op, `type` selects the store). Deploys `2.1.0-dev` bytecode, pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships multi-token pools.
+ * op, `type` selects the store). Deploys `2.1.0-dev` bytecode, pinned to chainlink-ccip `c950d9bc`
+ * until contracts-ccip ships multi-token pools.
  *
  * @remarks An authorized caller writes the store with no PCM role (F5): the initial
- * `authorizedCallers` are the PoolConfigManager(s) over this store, typically added once the PCM
- * is deployed (`updatePolicyStoreAuthorizedCallers`), since the PCM takes the stores' addresses.
+ * `authorizedCallers` are the PoolConfigManager(s) over this store, typically added once the PCM is
+ * deployed (`updatePolicyStoreAuthorizedCallers`), since the PCM takes the stores' addresses.
  *
  * @packageDocumentation
  */
@@ -22,9 +23,13 @@ import type { DeployArtifact } from '../../operation.ts'
 export type DeployPolicyStoreParams = {
   /** Which store: `ConnectionPolicyStore`, `FeePolicyStore` or `SecurityPolicyStore`. */
   type: PolicyStoreType
-  /** Callers that may write the store (its PoolConfigManager); distinct, non-zero. Defaults to none. */
+  /**
+   * Callers that may write the store (its PoolConfigManager); distinct, non-zero. Defaults to none.
+   */
   authorizedCallers?: string[]
-  /** The deployer (it becomes the store owner); optional when generating an unsigned transaction. */
+  /**
+   * The deployer (it becomes the store owner); optional when generating an unsigned transaction.
+   */
   sender?: string
 }
 

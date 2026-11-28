@@ -32,7 +32,10 @@ const FACTORY_IFACE = new AbiInterface([
 /** Parameters for `deployMultiTokenPoolProvider`. */
 export type DeployMultiTokenPoolProviderParams =
   | {
-      /** Answers each local token's own address as its remote token, on every chain (EVM remotes only). */
+      /**
+       * Answers each local token's own address as its remote token, on every chain (EVM remotes
+       * only).
+       */
       type: 'SameAddressRemoteTokenAddressProvider'
       /** The deployer; optional when generating an unsigned transaction. */
       sender?: string
@@ -65,7 +68,8 @@ export class DeployMultiTokenPoolProvider extends MultiTokenPoolDeployOperation<
   }
 
   /**
-   * Builds, after a UID provider's factory is checked: deployed, and answering `tokenAddress(bytes32)`.
+   * Builds, after a UID provider's factory is checked: deployed, and answering
+   * `tokenAddress(bytes32)`.
    * @throws {@link CCTParamsInvalidError} if `tokenFactory` has no code or does not answer it
    */
   override async generate(

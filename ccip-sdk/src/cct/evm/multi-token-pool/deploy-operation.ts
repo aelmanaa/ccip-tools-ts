@@ -1,6 +1,6 @@
 /**
- * The base of the multi-token pool deploys: main's `EVMDeployOperation` (same artifact, encoding and
- * `{ hash, contractAddress, verification }` result), plus the read-after-write floor every MTTP
+ * The base of the multi-token pool deploys: main's `EVMDeployOperation` (same artifact, encoding
+ * and `{ hash, contractAddress, verification }` result), plus the read-after-write floor every MTTP
  * write sets, so the next MTTP read or build never pins to a block before the contract existed.
  *
  * @packageDocumentation

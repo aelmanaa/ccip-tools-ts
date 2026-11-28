@@ -8,6 +8,8 @@
  * source: chains/evm/gobindings/generated/latest/burn_mint_multi_token_pool/burn_mint_multi_token_pool.go
  * blob: a0072bd1bf210d71aa3bfb7b05593fcca37f6cd7
  * sha256: 39ea23446391bdba2a468a71609a4bedfd50606bda0171f94ddcecfb731eb1bd
+ * compiler: solc 0.8.26, evm paris, via_ir, optimizer runs 50,000, bytecode_hash none (chainlink-ccip
+ *   `compile_all` with the `ccip-compile` profile, at the pinned commit): an explorer verifies with these
  */
 // The versions file's hashes (`generated-wrapper-dependency-versions-do-not-edit.txt`) do not
 // reproduce from here: they hash the solc `.abi.json` and `.bin` build outputs, which are not
