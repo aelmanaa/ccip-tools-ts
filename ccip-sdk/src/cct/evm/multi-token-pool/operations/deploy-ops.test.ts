@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { ZeroAddress, getAddress, getCreateAddress, id, makeError, zeroPadValue } from 'ethers'
+import {
+  ZeroAddress,
+  getAddress,
+  getCreateAddress,
+  id,
+  isError,
+  makeError,
+  zeroPadValue,
+} from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
-import { CCTParamsInvalidError } from '../../../errors.ts'
+import { CCTContractVersionUnsupportedError, CCTParamsInvalidError } from '../../../errors.ts'
 import {
   type DeployMultiTokenPoolHooksParams,
   DeployMultiTokenPoolHooks,
@@ -65,6 +73,39 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
       assert.ok(data.startsWith(bytecode))
       assert.equal(data.slice(bytecode.length), iface.encodeDeploy([[PCM]]).slice(2))
     }
+  })
+
+  it('deployPoolConfigManager: only another type is the wrong store; a version or a transport error is itself (E9 review M4)', async () => {
+    const base = {
+      tokenAdminRegistry: TAR,
+      connectionPolicyStore: CPS,
+      feePolicyStore: FPS,
+      securityPolicyStore: SPS,
+      sender: OWNER,
+    }
+    const op = new DeployPoolConfigManager()
+    // the right store at a version the SDK does not support
+    const versioned = defaultStack()
+    versioned.stores[CPS]!.typeAndVersion = 'ConnectionPolicyStore 9.9.9'
+    await assert.rejects(
+      op.generate(stackChain(versioned).chain, base),
+      (e: unknown) => e instanceof CCTContractVersionUnsupportedError,
+    )
+    // a transport error on one slot's read is the transport error, never "is not a store"
+    const { chain } = stackChain(defaultStack())
+    const typeAndVersion = chain.typeAndVersion.bind(chain)
+    Object.assign(chain, {
+      typeAndVersion: (address: string) =>
+        getAddress(address) === FPS
+          ? Promise.reject(makeError('rate limited', 'SERVER_ERROR'))
+          : typeAndVersion(address),
+    })
+    await assert.rejects(op.generate(chain, base), (e: unknown) => isError(e, 'SERVER_ERROR'))
+    // a store of another type in the slot is the wrong store
+    await assert.rejects(
+      op.generate(stackChain(defaultStack()).chain, { ...base, feePolicyStore: SPS }),
+      refusedAt('feePolicyStore', /is not a FeePolicyStore/),
+    )
   })
 
   it('deployPoolConfigManager: checks each store slot and the Router registry; admin defaults to sender', async () => {
