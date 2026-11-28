@@ -8795,6 +8795,13 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * connection. New tokens are paused outbound first; `unpause: true` lifts that pause, and only
    * when this run's pause step landed (`landedStepIds` and `runId` on the unsigned path), after every
    * lane passes `checkMultiTokenPoolLane`.
+   *
+   * Cost: every PoolConfigManager write is one call per chunk of tokens (`evm.chunkSize`, default
+   * 50), so it does not grow with N. Each token still costs three writes that take one token and
+   * its own administrator: its mint and burn roles, the TokenAdminRegistry accept and `setPool`
+   * (an EOA run is 10 + 3N transactions). When one Safe or multisig is every token's
+   * administrator, those land in its MultiSend batches with the rest
+   * ({@link generateUnsignedOnboardMultiTokenPoolTokens}).
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a token's lane
    *   set after the plan would differ from its `remoteTokens`
    * @example
@@ -8819,7 +8826,9 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * own op on current state, as the step's actor (`actors`, else `sender`). Ready steps commute: land
    * them in any order, or as one Safe MultiSend ({@link toSafeTransactions}).
    * @remarks Same plan as {@link getMultiTokenPoolTokenOnboardingPlan}. Pass `runId`,
-   * `landedStepIds` and `pendingStepHashes` from earlier calls of the run.
+   * `landedStepIds` and `pendingStepHashes` from earlier calls of the run. The three per-token
+   * steps count toward `maxReadySteps`: past about 6 tokens they need an extra wave (one more Safe
+   * approval round); a `maxReadySteps` above 20 keeps them in fewer waves.
    * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
    * @example
    * ```typescript
