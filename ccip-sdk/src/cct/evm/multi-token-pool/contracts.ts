@@ -207,9 +207,8 @@ export function reportsMultiTokenPool(type: string): boolean {
 
 /** The op map's literal; exported as {@link MULTI_TOKEN_POOL_OPERATIONS}. */
 const OPERATIONS = {
-  deployConnectionPolicyStore: { contracts: ['ConnectionPolicyStore'], function: 'constructor' },
-  deployFeePolicyStore: { contracts: ['FeePolicyStore'], function: 'constructor' },
-  deploySecurityPolicyStore: { contracts: ['SecurityPolicyStore'], function: 'constructor' },
+  // one op for the three stores, `type` selecting the contract (A15)
+  deployPolicyStore: { contracts: POLICY_STORE_TYPES, function: 'constructor' },
   deployPoolConfigManager: { contracts: ['PoolConfigManager'], function: 'constructor' },
   deployMultiTokenPool: { contracts: ['BurnMintMultiTokenPool'], function: 'constructor' },
   deployMultiTokenPoolProvider: {
@@ -484,11 +483,13 @@ async function readReportedContract(
   chain: EVMChain,
   address: string,
   expected: readonly string[],
+  blockTag?: number,
 ): Promise<{ contractType: string; version: string }> {
   const [contractType, version, , suffix] = await readContractType(
     chain,
     address,
     expected.join(', '),
+    blockTag,
   )
   return { contractType, version: version + (suffix ?? '') }
 }
@@ -522,6 +523,7 @@ function wrongTypeReason(contractType: string, expected: readonly string[]): str
  * @param chain - Chain to read on.
  * @param address - Contract address.
  * @param expected - Accepted contract types.
+ * @param blockTag - Read at this block (uncached), e.g. the read-after-write floor; latest otherwise.
  * @returns The reported type and the joined version.
  * @throws {@link CCTContractTypeInvalidError} if the address reports no `typeAndVersion`, or a type
  * not in `expected`
@@ -532,8 +534,9 @@ export async function resolveMultiTokenPoolContract<T extends MultiTokenPoolCont
   chain: EVMChain,
   address: string,
   expected: readonly T[],
+  blockTag?: number,
 ): Promise<{ type: T; version: MultiTokenPoolVersion }> {
-  const { contractType, version } = await readReportedContract(chain, address, expected)
+  const { contractType, version } = await readReportedContract(chain, address, expected, blockTag)
   const type = expected.find((t) => t === contractType)
   if (!type)
     throw new CCTContractTypeInvalidError(

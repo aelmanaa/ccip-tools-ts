@@ -1,0 +1,119 @@
+/**
+ * `toSafeTransactions`: turns the ready steps a Safe must sign into MultiSend batches. Ready steps
+ * commute (the ready-step rule), so batching and the order within a batch do not change the result.
+ *
+ * @packageDocumentation
+ */
+
+import { getAddress } from 'ethers'
+
+import { CCTParamsInvalidError } from '../../../errors.ts'
+import type { GenerateMultiTokenPoolPlanResult } from './types.ts'
+
+/** One Safe MultiSend call. `operation` is `0` (call). */
+export type SafeTransactionCall = {
+  /** The target. */
+  to: string
+  /** Wei sent, as a decimal string. */
+  value: string
+  /** Calldata. */
+  data: string
+  /** `0`: a call (never a delegatecall). */
+  operation: 0
+}
+
+/** Params of {@link toSafeTransactions}. */
+export type ToSafeTransactionsParams = {
+  /** The ready steps of a `generateUnsigned…` result. */
+  ready: GenerateMultiTokenPoolPlanResult<string>['ready']
+  /** The Safe that will execute; only steps whose `signer.address` is this Safe go into batches. */
+  safe: string
+  /** Gas cap per MultiSend, from each call's estimate; defaults to 10,000,000. */
+  maxGasPerBatch?: bigint
+}
+
+/** One MultiSend batch: its calls and the step ids it carries. */
+export type SafeTransactionBatch = {
+  /** Step ids, for `pendingStepHashes` and rejections. */
+  stepIds: string[]
+  /** The calls, in step order. */
+  calls: SafeTransactionCall[]
+  /** The estimated gas of the batch (the sum of its calls' estimates). */
+  gas: bigint
+}
+
+/** Result of {@link toSafeTransactions}. */
+export type ToSafeTransactionsResult = {
+  /** MultiSend batches, each one Safe transaction (one approval round). */
+  batches: SafeTransactionBatch[]
+  /** Ready steps for other actors, left out so one foreign call cannot revert an atomic batch. */
+  otherActorSteps: SafeOtherActorSteps[]
+}
+
+/** Ready steps of one other actor, which a Safe batch never carries. */
+export type SafeOtherActorSteps = {
+  /** The actor (`undefined` when no actor is known for the steps). */
+  address: string | undefined
+  /** Its step ids. */
+  stepIds: string[]
+}
+
+/** Default gas cap of one MultiSend batch. */
+export const DEFAULT_SAFE_BATCH_GAS = 10_000_000n
+/** Estimate of one call when its step carries none (a PCM write with its guards' store calls). */
+export const DEFAULT_CALL_GAS = 1_000_000n
+
+/**
+ * Pure helper: the ready steps the Safe signs, as MultiSend batches under `maxGasPerBatch` (a call
+ * above the cap gets a batch of its own); steps of other actors are listed, never batched.
+ * @throws {@link CCTParamsInvalidError} for a deploy step: deploys are EOA `CREATE` and belong to the
+ *   `deployer` actor, never a Safe batch
+ */
+export function toSafeTransactions({
+  ready,
+  safe,
+  maxGasPerBatch = DEFAULT_SAFE_BATCH_GAS,
+}: ToSafeTransactionsParams): ToSafeTransactionsResult {
+  const owner = getAddress(safe)
+  const batches: SafeTransactionBatch[] = []
+  const others = new Map<string | undefined, string[]>()
+  let open: SafeTransactionBatch | undefined
+  for (const { step, transaction } of ready) {
+    const signer = step.signer.address && getAddress(step.signer.address)
+    if (signer !== owner) {
+      others.set(signer, [...(others.get(signer) ?? []), step.id])
+      continue
+    }
+    const calls = transaction.transactions.map((tx): SafeTransactionCall => {
+      if (!tx.to)
+        throw new CCTParamsInvalidError(
+          'toSafeTransactions',
+          'ready',
+          `step ${step.id} deploys a contract: a deploy is an EOA CREATE for the deployer, never a Safe batch`,
+        )
+      return {
+        to: getAddress(tx.to as string),
+        value: String(tx.value ?? 0),
+        data: String(tx.data),
+        operation: 0,
+      }
+    })
+    const gas =
+      step.estimate?.gas ??
+      transaction.transactions.reduce(
+        (sum, tx) => sum + (tx.gasLimit != null ? BigInt(tx.gasLimit) : DEFAULT_CALL_GAS),
+        0n,
+      )
+    if (!open || open.gas + gas > maxGasPerBatch) {
+      open = { stepIds: [], calls: [], gas: 0n }
+      batches.push(open)
+    }
+    open.stepIds.push(step.id)
+    open.calls.push(...calls)
+    open.gas += gas
+  }
+  return {
+    batches,
+    otherActorSteps: [...others].map(([address, stepIds]) => ({ address, stepIds })),
+  }
+}

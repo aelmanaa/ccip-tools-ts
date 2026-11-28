@@ -262,7 +262,13 @@ export type MultiTokenPoolLane = {
  * - `LEGACY_RECEIVE_FROM_MULTI_TOKEN_POOL`: the lane accepts legacy pool data, which names no source
  *   token, from a remote multi-token pool.
  * - `DEST_BYTES_OVERHEAD_TOO_LOW` / `DEST_GAS_OVERHEAD_TOO_LOW`: the destination overheads cannot carry
- *   the pool data, or the release.
+ *   the pool data, or fall below the SDK's safety minimum for the release (200,000 gas, +100,000 when
+ *   a hook resolves; a margin, not the release's need, A27). The release runs on the receiving side, with that side's hook: a
+ *   lane's `destGasOverhead` must carry the remote lane's hook, and the remote lane's record must
+ *   carry this lane's hook (A26). Both sides judge both, so a record is fixed in order: the side
+ *   whose record is too low raises it first (its own rule checks it against the other side's hook),
+ *   then any write on the other side passes. Raising only the side that reports the finding on the
+ *   remote record does not clear it.
  * - `NO_FEE_RECORD`: no fee record resolves; a send reverts.
  * - `TRANSFER_FEE_ABOVE_CAP`: the resolved basis-point fee is above the caller's cap.
  * - `INBOUND_BELOW_REMOTE_OUTBOUND`: the inbound rate limit is below the remote outbound one.
@@ -287,6 +293,8 @@ export type MultiTokenPoolLane = {
  *   the write is refused. It is about the token: its `remoteChainSelector` is `0n`.
  * - `LANE_UNREADABLE`: a local fact of the lane could not be read (e.g. a hook's authorized callers,
  *   or a pool-group account), so the check fails closed. `REMOTE_UNREADABLE` is the remote side.
+ * - `RAMP_CHANGED`: a Router change swaps a live lane's OnRamp for another one (a ramp version
+ *   change): a warning, the lane stays open through the new ramp.
  */
 export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TOKEN_NOT_REGISTERED',
@@ -317,6 +325,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'REMOTE_ATTESTED',
   'UID_MIGRATION_UNCHECKED',
   'LANE_UNREADABLE',
+  'RAMP_CHANGED',
 ] as const
 
 /** One lane check code. */
@@ -863,7 +872,11 @@ export type MultiTokenPoolExecutedStep = MultiTokenPoolPlanStep<string> & {
 
 /** Default `maxTransferFeeBps` of the post-state guards (the token fee cap, both tiers). @internal */
 export const DEFAULT_MAX_TRANSFER_FEE_BPS = 1_000
-/** Default `minDestGasOverhead` of the post-state guards (destination gas). @internal */
+/**
+ * Default `minDestGasOverhead` of the post-state guards (destination gas): an SDK safety minimum
+ * with a margin over the measured release, not a threshold below which a release fails (A27).
+ * @internal
+ */
 export const DEFAULT_MIN_DEST_GAS_OVERHEAD = 200_000
 /** Gas a resolved hook adds to the default minimum destination gas. @internal */
 export const HOOK_DEST_GAS_OVERHEAD = 100_000

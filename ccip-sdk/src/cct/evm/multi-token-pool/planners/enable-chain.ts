@@ -1,0 +1,641 @@
+/**
+ * `enableMultiTokenPoolChain` on EVM: one remote chain's records in a named policy (remote pools,
+ * rate limits, fee, destination overheads, security, the connection last), the admitted tokens'
+ * subset adds and inline connections, the lane check, and the lift of this run's new-chain pause.
+ * A chain no token reaches yet is paused first (spec:1688); a live chain never is (spec:1723).
+ *
+ * @packageDocumentation
+ */
+
+import { ZeroAddress, getAddress } from 'ethers'
+
+import { EVMChain } from '../../../../evm/index.ts'
+import { ChainFamily } from '../../../../networks.ts'
+import { canonicalHash } from '../../../canonical.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
+import { unpauseDecision } from '../../../multi-token-pool-plan-engine.ts'
+import type {
+  MultiTokenPoolLaneFinding,
+  MultiTokenPoolPlanBlock,
+} from '../../../multi-token-pool.ts'
+import { laneFamilyOf } from '../../../remote-address.ts'
+import { latestBlock } from '../../mined-block.ts'
+import { encodePolicyName } from '../../pool-config-manager/contracts.ts'
+import {
+  ApplyMultiTokenPoolConnectionPolicyConfigUpdates,
+  ApplyMultiTokenPoolDestOverheadPolicyConfigUpdates,
+  ApplyMultiTokenPoolFeePolicyConfigUpdates,
+  ApplyMultiTokenPoolInlineConnectionConfigUpdates,
+  ApplyMultiTokenPoolRateLimitPolicyConfigUpdates,
+  ApplyMultiTokenPoolRemotePoolPolicyConfigUpdates,
+  ApplyMultiTokenPoolRemoteTokenAddressProviderUpdates,
+  ApplyMultiTokenPoolSecurityPolicyConfigUpdates,
+  ApplyMultiTokenPoolSubsetTokenUpdates,
+  PauseMultiTokenPoolChains,
+  UnpauseMultiTokenPoolChains,
+} from '../../pool-config-manager/operations/index.ts'
+import { multiTokenPoolSupportedChains } from '../../pool-config-manager/projection.ts'
+import { readMultiTokenPoolRecordState } from '../../pool-config-manager/record-state.ts'
+import type { MultiTokenPoolSecurityConfig } from '../../pool-config-manager/records.ts'
+import { readContractTypeOrNull } from '../../query.ts'
+import { validateArray, validateNonZeroAddress } from '../../validate.ts'
+import {
+  SAME_ADDRESS_PROVIDER_TYPE,
+  policyRolesGate,
+  reportsMultiTokenPool,
+  tokenRolesGate,
+} from '../contracts.ts'
+import {
+  type Expansion,
+  type PlannerContext,
+  type StepRun,
+  type StepSpec,
+  bindOp,
+  keys,
+  runScopedId,
+  specOf,
+  stepId,
+} from './context.ts'
+import { checkThenGoingLive, guardsOf, mergeAll, pcmSigner, sameRemote } from './flow-common.ts'
+import type {
+  EVMMultiTokenPoolRemoteChainConfig,
+  EnableMultiTokenPoolChainParams,
+  MultiTokenPoolChainEnablementStepName,
+} from './types.ts'
+
+type Name = MultiTokenPoolChainEnablementStepName
+type ChainRecordType = 'remotePool' | 'rateLimit' | 'fee' | 'destOverhead' | 'security'
+
+const OPS = {
+  pause: new PauseMultiTokenPoolChains(),
+  unpause: new UnpauseMultiTokenPoolChains(),
+  remotePool: new ApplyMultiTokenPoolRemotePoolPolicyConfigUpdates(),
+  rateLimit: new ApplyMultiTokenPoolRateLimitPolicyConfigUpdates(),
+  fee: new ApplyMultiTokenPoolFeePolicyConfigUpdates(),
+  destOverhead: new ApplyMultiTokenPoolDestOverheadPolicyConfigUpdates(),
+  security: new ApplyMultiTokenPoolSecurityPolicyConfigUpdates(),
+  provider: new ApplyMultiTokenPoolRemoteTokenAddressProviderUpdates(),
+  connection: new ApplyMultiTokenPoolConnectionPolicyConfigUpdates(),
+  subset: new ApplyMultiTokenPoolSubsetTokenUpdates(),
+  inline: new ApplyMultiTokenPoolInlineConnectionConfigUpdates(),
+} as const
+
+/** The ramps' default CCVs (`address(0)`), no hook: the default chain security record. */
+const DEFAULT_SECURITY: MultiTokenPoolSecurityConfig = {
+  outboundCCVs: [ZeroAddress],
+  inboundCCVs: [ZeroAddress],
+  hook: null,
+}
+
+/** Parsed `enableMultiTokenPoolChain` params. @internal */
+export type ParsedEnablement = {
+  pool: string
+  policies: Record<ChainRecordType | 'connection', string>
+  chain: EVMMultiTokenPoolRemoteChainConfig
+  admitted: string[] | 'all-policy-tokens'
+  remoteTokens: { tokenAddress: string; remoteTokenAddress: string; remoteTokenDecimals: number }[]
+  rateLimitDecimals: number
+  security: MultiTokenPoolSecurityConfig
+  /** An address, `null`, or `'stack-same-address'`. */
+  provider?: string | null
+  unpause: boolean
+  allowDroppingDefaultCCVs?: boolean
+}
+
+/**
+ * Validates the input before any RPC: what EVM refuses (legacy pool data, a disabled fee record),
+ * the policy names, the admitted tokens and the counterparts (each admitted, §3.3).
+ * @throws {@link CCTParamsInvalidError} naming the dotted path
+ * @internal
+ */
+export function parseEnablement(
+  operation: string,
+  params: EnableMultiTokenPoolChainParams,
+): ParsedEnablement {
+  validateNonZeroAddress(operation, 'poolAddress', params.poolAddress)
+  if ((params as { solana?: unknown }).solana !== undefined)
+    throw new CCTParamsInvalidError(operation, 'solana', 'is a Solana option: use evm on EVM')
+  if (!(params.evm as unknown) || typeof params.evm !== 'object')
+    throw new CCTParamsInvalidError(operation, 'evm', 'is required: its rateLimitDecimals')
+  encodePolicyName(operation, 'policy', params.policy)
+  const policies = { connection: params.policy } as ParsedEnablement['policies']
+  for (const type of ['remotePool', 'rateLimit', 'fee', 'destOverhead', 'security'] as const) {
+    const name = params.evm.policies?.[type] ?? params.policy
+    encodePolicyName(operation, `evm.policies.${type}`, name)
+    policies[type] = name
+  }
+  const chain = params.remoteChain
+  if (typeof (chain as unknown) !== 'object' || typeof chain.remoteChainSelector !== 'bigint')
+    throw new CCTParamsInvalidError(
+      operation,
+      'remoteChain.remoteChainSelector',
+      'must be a bigint chain selector',
+    )
+  validateArray(operation, 'remoteChain.remotePools', chain.remotePools)
+  if (!chain.remotePools.length)
+    throw new CCTParamsInvalidError(
+      operation,
+      'remoteChain.remotePools',
+      'must list the remote pool(s) to trust',
+    )
+  chain.remotePools.forEach((p, i) => {
+    validateNonZeroAddress(operation, `remoteChain.remotePools[${i}].address`, p.address)
+    if ((p.allowLegacyPoolData as boolean) !== false)
+      throw new CCTParamsInvalidError(
+        operation,
+        `remoteChain.remotePools[${i}].allowLegacyPoolData`,
+        'must be false: a remote pool policy record holds addresses only and always sends long data; trust a legacy pool per token (evm.chains[].remotePool)',
+      )
+  })
+  if (chain.poolDataFormat !== undefined && (chain.poolDataFormat as string) !== 'long')
+    throw new CCTParamsInvalidError(
+      operation,
+      'remoteChain.poolDataFormat',
+      "must be 'long': chain-level records always send long pool data (F14)",
+    )
+  if ((chain.tokenTransferFeeConfig.isEnabled as boolean) !== true)
+    throw new CCTParamsInvalidError(
+      operation,
+      'remoteChain.tokenTransferFeeConfig.isEnabled',
+      'must be true: a fee policy record has no disabled state',
+    )
+  const decimals = params.evm.rateLimitDecimals
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255)
+    throw new CCTParamsInvalidError(operation, 'evm.rateLimitDecimals', 'must be an integer 0-255')
+  let admitted: ParsedEnablement['admitted']
+  if (params.tokenAddresses === 'all-policy-tokens') admitted = 'all-policy-tokens'
+  else {
+    validateArray(operation, 'tokenAddresses', params.tokenAddresses)
+    const seen = new Set<string>()
+    admitted = params.tokenAddresses.map((t, i) => {
+      validateNonZeroAddress(operation, `tokenAddresses[${i}]`, t)
+      const a = getAddress(t)
+      if (seen.has(a))
+        throw new CCTParamsInvalidError(operation, `tokenAddresses[${i}]`, `${a} is listed twice`)
+      seen.add(a)
+      return a
+    })
+  }
+  const remoteTokens = (params.remoteTokens ?? []).map((r, i) => {
+    validateNonZeroAddress(operation, `remoteTokens[${i}].tokenAddress`, r.tokenAddress)
+    const tokenAddress = getAddress(r.tokenAddress)
+    if (Array.isArray(admitted) && !admitted.includes(tokenAddress))
+      throw new CCTParamsInvalidError(
+        operation,
+        `remoteTokens[${i}].tokenAddress`,
+        'not admitted by tokenAddresses',
+      )
+    if (
+      !Number.isInteger(r.remoteTokenDecimals) ||
+      r.remoteTokenDecimals < 0 ||
+      r.remoteTokenDecimals > 255
+    )
+      throw new CCTParamsInvalidError(
+        operation,
+        `remoteTokens[${i}].remoteTokenDecimals`,
+        'must be an integer 0-255',
+      )
+    return { ...r, tokenAddress }
+  })
+  return {
+    pool: getAddress(params.poolAddress),
+    policies,
+    chain,
+    admitted,
+    remoteTokens,
+    rateLimitDecimals: decimals,
+    security: params.evm.securityConfig ?? DEFAULT_SECURITY,
+    ...(params.evm.remoteTokenAddressProvider !== undefined && {
+      provider: params.evm.remoteTokenAddressProvider,
+    }),
+    unpause: !!params.unpause,
+    ...(params.evm.allowDroppingDefaultCCVs && { allowDroppingDefaultCCVs: true }),
+  }
+}
+
+/**
+ * The chain enablement expansion from one state read.
+ * @throws {@link CCTParamsInvalidError} if a counterpart's token is not admitted (§3.3), the rate
+ *   limit decimals differ from the policy's or an admitted token's (B8), or a remote pool is not
+ *   known to read long pool data (F14)
+ * @internal
+ */
+export async function expandEnablement(
+  ctx: PlannerContext,
+  parsed: ParsedEnablement,
+): Promise<Expansion<Name>> {
+  const { chain, pcm } = ctx
+  const C = parsed.chain.remoteChainSelector
+  const blockTag = await latestBlock(chain)
+  const { state } = await readMultiTokenPoolRecordState(chain, pcm.address, pcm.version, {
+    blockTag,
+    extraChains: [C],
+  })
+  const specs: StepSpec<Name>[] = []
+  const blocks: MultiTokenPoolPlanBlock[] = []
+  const findings: MultiTokenPoolLaneFinding[] = []
+  const base = { poolAddress: parsed.pool }
+  const guards = guardsOf(ctx, parsed.allowDroppingDefaultCCVs)
+  const P = parsed.policies
+
+  // ── the admitted tokens, and what they must agree on ──
+  const assigned = state.tokens
+    .filter((t) => t.policies.connection === P.connection)
+    .map((t) => getAddress(t.tokenAddress))
+  const admitted = parsed.admitted === 'all-policy-tokens' ? assigned : parsed.admitted
+  parsed.remoteTokens.forEach((r, i) => {
+    if (!admitted.includes(r.tokenAddress))
+      throw new CCTParamsInvalidError(
+        ctx.operation,
+        `remoteTokens[${i}].tokenAddress`,
+        'not admitted by tokenAddresses',
+      )
+  })
+  const fixed = state.policies.rateLimit.find((r) => r.policyName === P.rateLimit)
+  if (fixed && fixed.localDecimals !== parsed.rateLimitDecimals)
+    throw new CCTParamsInvalidError(
+      ctx.operation,
+      'evm.rateLimitDecimals',
+      `is ${parsed.rateLimitDecimals}, but rate limit policy ${P.rateLimit} holds ${fixed.localDecimals}-decimal records (its first record fixes its decimals)`,
+    )
+  for (const t of state.tokens)
+    if (
+      admitted.includes(getAddress(t.tokenAddress)) &&
+      t.profile?.localDecimals !== undefined &&
+      t.profile.localDecimals !== parsed.rateLimitDecimals
+    )
+      throw new CCTParamsInvalidError(
+        ctx.operation,
+        'evm.rateLimitDecimals',
+        `is ${parsed.rateLimitDecimals}, but admitted token ${t.tokenAddress} has ${t.profile.localDecimals} decimals: the shared rate limits would be in the wrong unit`,
+      )
+  await checkRemoteReadsLong(ctx, parsed)
+
+  // ── 1. pause the chain when no token reaches it yet (run-scoped) ──
+  const reached = state.tokens.some((t) =>
+    multiTokenPoolSupportedChains(state, t.tokenAddress).includes(C),
+  )
+  const pauseNow = state.chainPauses.find((p) => p.remoteChainSelector === C)
+  const chainPaused = !!pauseNow?.outbound && !!pauseNow.inbound
+  const pauseId = runScopedId(ctx, 'pauseMultiTokenPoolChains', C)
+  const unpauseId = runScopedId(ctx, 'unpauseMultiTokenPoolChains', C)
+  // the pause goes first, only when this plan writes something to a chain no token reaches yet; the
+  // writes depend on its id either way (an id not in the plan counts as landed)
+  const canPause = !reached && !chainPaused && !ctx.landed.has(unpauseId)
+  const afterPause = [pauseId]
+
+  // ── 2. the chain's records in the policy, each only when it differs; the connection last ──
+  const desired = {
+    remotePool: { remotePoolAddresses: parsed.chain.remotePools.map((p) => getAddress(p.address)) },
+    rateLimit: { localDecimals: parsed.rateLimitDecimals, rateLimits: parsed.chain.rateLimits },
+    fee: {
+      feeConfig: {
+        finalityFeeUSDCents: parsed.chain.tokenTransferFeeConfig.finalityFeeUSDCents,
+        fastFinalityFeeUSDCents: parsed.chain.tokenTransferFeeConfig.fastFinalityFeeUSDCents,
+        finalityTransferFeeBps: parsed.chain.tokenTransferFeeConfig.finalityTransferFeeBps,
+        fastFinalityTransferFeeBps: parsed.chain.tokenTransferFeeConfig.fastFinalityTransferFeeBps,
+      },
+    },
+    destOverhead: {
+      destOverheadConfig: {
+        destGasOverhead: parsed.chain.tokenTransferFeeConfig.destGasOverhead,
+        destBytesOverhead: parsed.chain.tokenTransferFeeConfig.destBytesOverhead,
+      },
+    },
+    security: { securityConfig: parsed.security },
+  } as const
+  const recordIds: string[] = []
+  for (const type of ['remotePool', 'rateLimit', 'fee', 'destOverhead', 'security'] as const) {
+    const now = (
+      state.policies[type] as { policyName: string; remoteChainSelector: bigint }[]
+    ).find((r) => r.policyName === P[type] && r.remoteChainSelector === C)
+    const record = { policyName: P[type], remoteChainSelector: C, ...desired[type] }
+    if (now && canonicalHash(now) === canonicalHash(record)) continue
+    const id = stepId(ctx, OPS[type].name, C)
+    const inputs = { ...base, recordsToSet: [record] }
+    specs.push(
+      specOf(
+        ctx,
+        {
+          id,
+          name: 'configureChainPolicies',
+          operation: OPS[type].name,
+          dependsOn: afterPause,
+          summary: `set the ${type} record of policy ${P[type]} for chain ${C}`,
+          inputs,
+          writeSet: [keys.policy(pcm.address, type, P[type], C)],
+          guardReads: [keys.members(pcm.address, type, P[type])],
+          signer: pcmSigner(ctx, policyRolesGate(type)),
+        },
+        { run: bindOp(chain, OPS[type] as never, { ...inputs, ...guards }) },
+      ),
+    )
+    recordIds.push(id)
+  }
+  const provider = await resolveProvider(ctx, parsed, state.policies.remoteTokenAddressProviders)
+  const providerNow =
+    state.policies.remoteTokenAddressProviders.find((p) => p.policyName === P.connection)
+      ?.provider ?? null
+  if (
+    provider !== undefined &&
+    (provider === null
+      ? providerNow !== null
+      : !providerNow || getAddress(providerNow) !== provider)
+  ) {
+    const id = stepId(ctx, 'applyMultiTokenPoolRemoteTokenAddressProviderUpdates', P.connection)
+    const inputs = {
+      ...base,
+      updates: [{ policyName: P.connection, remoteTokenAddressProvider: provider }],
+    }
+    specs.push(
+      specOf(
+        ctx,
+        {
+          id,
+          name: 'configureChainPolicies',
+          operation: 'applyMultiTokenPoolRemoteTokenAddressProviderUpdates',
+          dependsOn: afterPause,
+          summary: `set the remote token address provider of policy ${P.connection}`,
+          inputs,
+          writeSet: [keys.provider(pcm.address, P.connection)],
+          guardReads: [keys.members(pcm.address, 'connection', P.connection)],
+          signer: pcmSigner(ctx, policyRolesGate('connection')),
+        },
+        { run: bindOp(chain, OPS.provider, { ...inputs, ...guards } as never) },
+      ),
+    )
+    recordIds.push(id)
+  }
+  const openToAll = parsed.admitted === 'all-policy-tokens'
+  const connectionNow = state.policies.connection.find(
+    (r) => r.policyName === P.connection && r.remoteChainSelector === C,
+  )
+  const opening = (tokens: string[]) =>
+    tokens.map((tokenAddress) => ({
+      tokenAddress,
+      remoteChainSelector: C,
+      directions: ['outbound', 'inbound'],
+    }))
+  let connectionId: string | undefined
+  if (!connectionNow || connectionNow.onlySubsetTokens !== !openToAll) {
+    connectionId = stepId(ctx, 'applyMultiTokenPoolConnectionPolicyConfigUpdates', C)
+    const inputs = {
+      ...base,
+      recordsToSet: [
+        { policyName: P.connection, remoteChainSelector: C, onlySubsetTokens: !openToAll },
+      ],
+      ...(openToAll && { openToAllPolicyTokens: true }),
+      // a subset-only record opens no lane until a token is added; one open to all opens every assigned token's
+      confirmOpening: opening(openToAll ? assigned : []),
+    }
+    specs.push(
+      specOf(
+        ctx,
+        {
+          id: connectionId,
+          name: 'configureChainPolicies',
+          operation: 'applyMultiTokenPoolConnectionPolicyConfigUpdates',
+          dependsOn: [...afterPause, ...recordIds],
+          summary: `set the connection record of policy ${P.connection} for chain ${C} (${openToAll ? 'open to every policy token' : 'subset-only'})`,
+          inputs,
+          writeSet: [keys.policy(pcm.address, 'connection', P.connection, C)],
+          guardReads: [keys.members(pcm.address, 'connection', P.connection)],
+          signer: pcmSigner(ctx, policyRolesGate('connection')),
+        },
+        { run: bindOp(chain, OPS.connection, { ...inputs, ...guards } as never) },
+      ),
+    )
+  }
+  const afterRecords = [...afterPause, ...recordIds, ...(connectionId ? [connectionId] : [])]
+
+  // ── 3. subset adds of the listed tokens ──
+  if (!openToAll) {
+    const subset = (connectionNow?.subsetTokens ?? []).map((t) => getAddress(t))
+    // the store adds only a token assigned the connection policy (TokenNotInPolicy): a listed token
+    // not assigned yet is admitted when it is onboarded with the policy (its subset add)
+    const add = admitted.filter((t) => !subset.includes(t) && assigned.includes(t))
+    for (const t of admitted.filter((x) => !subset.includes(x) && !assigned.includes(x)))
+      findings.push({
+        check: 'TOKEN_NOT_REGISTERED',
+        severity: 'warning',
+        tokenAddress: t,
+        remoteChainSelector: C,
+        reason: `${t} is not assigned connection policy ${P.connection} yet: it is admitted to chain ${C} when onboarded with that policy (onboardMultiTokenPoolTokens adds it to the subset)`,
+      })
+    if (add.length) {
+      const inputs = {
+        ...base,
+        add: add.map((tokenAddress) => ({
+          policyName: P.connection,
+          remoteChainSelector: C,
+          tokenAddress,
+        })),
+        confirmOpening: opening(add.filter((t) => assigned.includes(t))),
+      }
+      specs.push(
+        specOf(
+          ctx,
+          {
+            id: stepId(ctx, 'applyMultiTokenPoolSubsetTokenUpdates', C),
+            name: 'addSubsetTokens',
+            operation: 'applyMultiTokenPoolSubsetTokenUpdates',
+            dependsOn: afterRecords,
+            summary: `admit ${add.length} token(s) to chain ${C}`,
+            inputs,
+            writeSet: [keys.subset(pcm.address, P.connection, C)],
+            guardReads: add.map((t) => keys.assign(pcm.address, 'connection', t)),
+            signer: pcmSigner(ctx, policyRolesGate('connection')),
+            progress: add.length,
+          },
+          { run: bindOp(chain, OPS.subset, { ...inputs, ...guards } as never) },
+        ),
+      )
+    }
+  }
+
+  // ── 4. inline connections for counterparts the provider does not answer ──
+  const inline = parsed.remoteTokens.filter((r) => {
+    const now = state.tokens
+      .find((t) => getAddress(t.tokenAddress) === r.tokenAddress)
+      ?.inline.connection?.find((c) => c.remoteChainSelector === C)
+    return !now || !sameRemote(now.remoteToken, r.remoteTokenAddress)
+  })
+  if (inline.length) {
+    const inputs = {
+      ...base,
+      set: inline.map((r) => ({
+        tokenAddress: r.tokenAddress,
+        remoteChainSelector: C,
+        remoteToken: r.remoteTokenAddress,
+      })),
+      confirmOpening: opening(inline.map((r) => r.tokenAddress)),
+    }
+    specs.push(
+      specOf(
+        ctx,
+        {
+          id: stepId(ctx, 'applyMultiTokenPoolInlineConnectionConfigUpdates', C),
+          name: 'setInlineConnections',
+          operation: 'applyMultiTokenPoolInlineConnectionConfigUpdates',
+          dependsOn: afterRecords,
+          summary: `set ${inline.length} inline connection(s) to chain ${C}`,
+          inputs,
+          writeSet: inline.map((r) => keys.inline(pcm.address, 'connection', r.tokenAddress, C)),
+          guardReads: [],
+          signer: pcmSigner(ctx, tokenRolesGate('connection')),
+          progress: inline.length,
+        },
+        { run: bindOp(chain, OPS.inline, { ...inputs, ...guards } as never) },
+      ),
+    )
+  }
+
+  // ── 1. (now that the writes are known) pause the chain first ──
+  const pausing = canPause && specs.length > 0
+  if (pausing) {
+    const inputs = { ...base, remoteChainSelectors: [C], direction: 'both' as const }
+    specs.unshift(
+      specOf(
+        ctx,
+        {
+          id: pauseId,
+          name: 'pauseNewChain',
+          operation: 'pauseMultiTokenPoolChains',
+          summary: `pause chain ${C} both ways before its lanes open (no token reaches it yet)`,
+          inputs,
+          writeSet: [keys.pauseChain(pcm.address, C)],
+          guardReads: [],
+          signer: pcmSigner(ctx, ['DEFAULT_ADMIN_ROLE', 'PAUSER_ROLE']),
+        },
+        { run: bindOp(chain, OPS.pause, inputs) },
+      ),
+    )
+  }
+
+  // ── 5. check the lanes that exist (an admitted token not yet assigned gets its lane at onboarding) ──
+  const lanes = admitted
+    .filter((t) => assigned.includes(t) || inline.some((r) => r.tokenAddress === t))
+    .map((tokenAddress) => ({ tokenAddress, remoteChainSelector: C }))
+  const checkId = stepId(ctx, 'checkLanes', C)
+  const unpauses: StepRun[] = []
+  specs.push(
+    specOf(
+      ctx,
+      {
+        id: checkId,
+        name: 'checkLanes',
+        operation: 'checkMultiTokenPoolLane',
+        dependsOn: specs.map((s) => s.step.id),
+        summary: `check ${lanes.length} lane(s) to chain ${C} before they go live`,
+        inputs: { lanes: lanes.map((l) => [l.tokenAddress, l.remoteChainSelector]) },
+        writeSet: [],
+        guardReads: [keys.policy(pcm.address, 'connection', P.connection, C)],
+        signer: { kind: 'anyone' },
+        progress: Math.max(lanes.length, 1),
+      },
+      { evaluate: () => checkThenGoingLive(ctx, lanes, unpauses) },
+    ),
+  )
+
+  // ── 6. lift this run's new-chain pause ──
+  if (parsed.unpause && (pausing || chainPaused)) {
+    const decision = unpauseDecision({
+      pauseStepIds: [pauseId],
+      pausePlanned: pausing ? [pauseId] : [],
+      unpauseStepId: unpauseId,
+      landed: ctx.landed,
+      what: `chain ${C}`,
+    })
+    if (!decision.lift) blocks.push(decision.block)
+    else {
+      const inputs = { ...base, remoteChainSelectors: [C], direction: 'both' as const }
+      const spec = specOf(
+        ctx,
+        {
+          id: unpauseId,
+          name: 'unpauseNewChain',
+          operation: 'unpauseMultiTokenPoolChains',
+          dependsOn: [checkId, ...decision.dependsOn],
+          summary: `lift this run's pause of chain ${C}`,
+          inputs,
+          writeSet: [keys.pauseChain(pcm.address, C)],
+          guardReads: [],
+          signer: pcmSigner(ctx, ['DEFAULT_ADMIN_ROLE', 'UNPAUSER_ROLE']),
+        },
+        { run: bindOp(chain, OPS.unpause, { ...inputs, ...guards }) },
+      )
+      specs.push(spec)
+      unpauses.push(spec.run!)
+    }
+  }
+
+  return {
+    specs,
+    ...(blocks.length && { blockedBy: mergeAll(blocks) }),
+    findings,
+    observedAt: BigInt(blockTag),
+  }
+}
+
+/**
+ * Every remote pool must be known to read long pool data (F14), which every chain-level record
+ * sends: an EVM remote is read through `getChain` and must report a multi-token pool; a Solana
+ * remote is judged lane by lane by the lane check (its reader is per lane); a family the SDK cannot
+ * read needs an attestation that accepts long data (never for EVM or Solana).
+ * @throws {@link CCTParamsInvalidError} pointing at the per-token inline remote pool
+ */
+async function checkRemoteReadsLong(ctx: PlannerContext, parsed: ParsedEnablement): Promise<void> {
+  const C = parsed.chain.remoteChainSelector
+  const family = laneFamilyOf(C)
+  if (family === ChainFamily.Solana) return
+  const remote =
+    family === ChainFamily.EVM && ctx.getChain
+      ? await ctx.getChain(C).catch(() => undefined)
+      : undefined
+  for (const [i, p] of parsed.chain.remotePools.entries()) {
+    if (family === ChainFamily.EVM) {
+      const type =
+        remote instanceof EVMChain ? await readContractTypeOrNull(remote, p.address) : null
+      if (type !== null && reportsMultiTokenPool(type)) continue
+    } else if (
+      ctx.remoteAttestations?.some(
+        (a) =>
+          a.remoteChainSelector === C &&
+          sameRemote(a.remotePoolAddress, p.address) &&
+          a.acceptsLongPoolData,
+      )
+    )
+      continue
+    throw new CCTParamsInvalidError(
+      ctx.operation,
+      `remoteChain.remotePools[${i}].address`,
+      `${p.address} on ${C} is not known to read long pool data, which every chain-level record sends (F14): ${
+        family === ChainFamily.EVM
+          ? 'pass getChain for the EVM remote (it must be a multi-token pool)'
+          : 'pass an attestation with acceptsLongPoolData'
+      }, or trust a legacy pool per token (evm.chains[].remotePool on onboarding)`,
+    )
+  }
+}
+
+/** The provider to set: an address, `null`, or the stack's SameAddress provider found on the PCM. */
+async function resolveProvider(
+  ctx: PlannerContext,
+  parsed: ParsedEnablement,
+  current: { policyName: string; provider: string }[],
+): Promise<string | null | undefined> {
+  if (parsed.provider === undefined || parsed.provider === null) return parsed.provider
+  if (parsed.provider !== 'stack-same-address') {
+    validateNonZeroAddress(ctx.operation, 'evm.remoteTokenAddressProvider', parsed.provider)
+    return getAddress(parsed.provider)
+  }
+  for (const { provider } of current) {
+    const type = await readContractTypeOrNull(ctx.chain, provider)
+    if (type === SAME_ADDRESS_PROVIDER_TYPE) return getAddress(provider)
+  }
+  throw new CCTParamsInvalidError(
+    ctx.operation,
+    'evm.remoteTokenAddressProvider',
+    "'stack-same-address': no policy of this PoolConfigManager uses a SameAddressRemoteTokenAddressProvider yet; deploy one (deployMultiTokenPoolProvider) and pass its address",
+  )
+}

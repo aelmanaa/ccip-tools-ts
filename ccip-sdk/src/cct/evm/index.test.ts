@@ -1129,11 +1129,14 @@ describe('cct/evm entry point', () => {
       'EVMTokenManager',
       'LOCK_OR_BURN_FLAVORS',
       'LegacyUSDCTokenPoolVersion',
+      'MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS',
       'MULTI_TOKEN_POOL_HOOKS_TYPES',
       'MULTI_TOKEN_POOL_LANE_CHECKS',
       'MULTI_TOKEN_POOL_OPERATIONS',
       'MULTI_TOKEN_POOL_PROVIDER_TYPES',
       'MULTI_TOKEN_POOL_STEP_SIGNER_KINDS',
+      'MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS',
+      'MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS',
       'MULTI_TOKEN_POOL_TYPES',
       'MultiTokenPoolVersion',
       'POLICY_STORE_TYPES',
@@ -1156,6 +1159,7 @@ describe('cct/evm entry point', () => {
       'parseMultiTokenPoolSnapshot',
       'serializeMultiTokenPoolSnapshot',
       'simulateEVMTx',
+      'toSafeTransactions',
     ])
   })
 

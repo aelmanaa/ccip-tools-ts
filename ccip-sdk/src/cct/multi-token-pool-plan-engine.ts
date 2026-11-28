@@ -14,6 +14,7 @@
 import { CCIPError } from '../errors/index.ts'
 import { sleep } from '../utils.ts'
 import { canonicalHash } from './canonical.ts'
+import { CCTParamsInvalidError } from './errors.ts'
 import type {
   MultiTokenPoolActors,
   MultiTokenPoolExecutedStep,
@@ -192,6 +193,30 @@ export function stableChunks<T>(
     if (left.length) chunks.push({ key, items: left })
   }
   return { chunks, chunkKeyOf }
+}
+
+/**
+ * Parses `runId`, or draws a new one: the runId a plan of this run returned (letters, digits, `_`
+ * and `-`, at most 64), the same rule on both families so one run spans them.
+ * @internal
+ */
+export function parseRunId(operation: string, value: unknown): string {
+  if (value === undefined) return newRunId()
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(value))
+    throw new CCTParamsInvalidError(
+      operation,
+      'runId',
+      'must be the runId a plan of this run returned (letters, digits, _ and -, at most 64)',
+    )
+  return value
+}
+
+/** Parses `landedStepIds`: an array of step ids, the same rule on both families. @internal */
+export function parseLandedStepIds(operation: string, value: unknown): Set<string> {
+  if (value === undefined) return new Set()
+  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string'))
+    throw new CCTParamsInvalidError(operation, 'landedStepIds', 'must be an array of step ids')
+  return new Set(value as string[])
 }
 
 /** A new run id: 16 random hex characters (a pause step id carries it, S6 review M2). @internal */
@@ -431,7 +456,9 @@ export type EngineLanded = {
  * empty or blocked. A landed step that the next plan still needs (an RPC node behind, or an op that
  * left lanes out) is read again a few times, then ends the run with a block naming the op's
  * findings. Steps left and none ready is a block, never "done" (S6 review m3).
- * @throws {@link CCIPError} once steps have started, carrying `context.executedSteps`
+ * @throws {@link CCIPError} once steps have started, carrying `context.executedSteps`, and
+ *   `context.pendingStepId` when the error came while landing a step (its transaction may still land:
+ *   check it before resuming the run)
  * @internal
  */
 export async function runSignedPlan<
@@ -460,6 +487,7 @@ export async function runSignedPlan<
     steps: executed,
     ...(blockedBy && { blockedBy }),
   })
+  let pending: string | undefined
   try {
     let last: { id: string; progress: number; findings: MultiTokenPoolLaneFinding[] } | undefined
     for (;;) {
@@ -496,7 +524,9 @@ export async function runSignedPlan<
                 }
               : undefined),
         )
+      pending = spec.step.id
       const result = await input.land(spec)
+      pending = undefined
       input.landed.add(spec.step.id)
       input.onLanded?.(spec, result)
       const step = {
@@ -510,7 +540,10 @@ export async function runSignedPlan<
     }
   } catch (error) {
     const failure = CCIPError.isCCIPError(error) ? error : CCIPError.from(error)
-    Object.assign(failure.context, { executedSteps: executed })
+    Object.assign(failure.context, {
+      executedSteps: executed,
+      ...(pending !== undefined && { pendingStepId: pending }),
+    })
     throw failure
   }
 }

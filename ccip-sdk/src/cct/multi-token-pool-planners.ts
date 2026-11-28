@@ -7,6 +7,8 @@
  */
 
 import type { TokenTransferFeeConfig } from '../chain.ts'
+import type { ChainFamily } from '../networks.ts'
+import type { EVMMultiTokenPoolPlannerBindings } from './evm/multi-token-pool/planners/types.ts'
 import type {
   CheckMultiTokenPoolLaneParams,
   MultiTokenPoolPlanOptions,
@@ -160,3 +162,57 @@ export type RemoveMultiTokenPoolTokenInput<B extends MultiTokenPoolPlannerBindin
       /** The token. */
       tokenAddress: string
     } & MultiTokenPoolFamilyExtension<B['extensionKey'], B['tokenRemoval']['extension']>
+
+/**
+ * Each family's planner bindings, keyed by `ChainFamily` (as core's family-keyed `UnsignedTx` map).
+ * The EVM entry ships with the EVM planners; the Solana entry joins when the two tracks merge, and
+ * the cross-family test (addendum §5.1, X1) runs then.
+ * @internal
+ */
+export type MultiTokenPoolPlannerBindingsByFamily = {
+  [ChainFamily.EVM]: EVMMultiTokenPoolPlannerBindings
+}
+
+/** The families with shared planners. @internal */
+export type MultiTokenPoolFamily = keyof MultiTokenPoolPlannerBindingsByFamily
+
+/** A family's bindings. @internal */
+type BindingsOf<F extends MultiTokenPoolFamily> = MultiTokenPoolPlannerBindingsByFamily[F]
+
+/**
+ * The planner surface every MTTP manager implements (addendum §2.4): used for the cross-family
+ * `implements` check and for generic code. Its method signatures are pinned by the mutual
+ * assignability test (`multi-token-pool-planners.types.test.ts`), since `implements` checks method
+ * params bivariantly.
+ * @internal
+ */
+export interface MultiTokenPoolPlanners<F extends MultiTokenPoolFamily> {
+  readonly family: F
+  getMultiTokenPoolTokenOnboardingPlan(
+    opts: OnboardMultiTokenPoolTokensInput<BindingsOf<F>> & BindingsOf<F>['unsignedSigner'],
+  ): Promise<BindingsOf<F>['onboarding']['plan']>
+  generateUnsignedOnboardMultiTokenPoolTokens(
+    opts: OnboardMultiTokenPoolTokensInput<BindingsOf<F>> & BindingsOf<F>['unsignedSigner'],
+  ): Promise<BindingsOf<F>['onboarding']['generated']>
+  onboardMultiTokenPoolTokens(
+    opts: OnboardMultiTokenPoolTokensInput<BindingsOf<F>> & BindingsOf<F>['signedSigner'],
+  ): Promise<BindingsOf<F>['onboarding']['executed']>
+  getMultiTokenPoolChainEnablementPlan(
+    opts: EnableMultiTokenPoolChainInput<BindingsOf<F>> & BindingsOf<F>['unsignedSigner'],
+  ): Promise<BindingsOf<F>['chainEnablement']['plan']>
+  generateUnsignedEnableMultiTokenPoolChain(
+    opts: EnableMultiTokenPoolChainInput<BindingsOf<F>> & BindingsOf<F>['unsignedSigner'],
+  ): Promise<BindingsOf<F>['chainEnablement']['generated']>
+  enableMultiTokenPoolChain(
+    opts: EnableMultiTokenPoolChainInput<BindingsOf<F>> & BindingsOf<F>['signedSigner'],
+  ): Promise<BindingsOf<F>['chainEnablement']['executed']>
+  getMultiTokenPoolTokenRemovalPlan(
+    opts: RemoveMultiTokenPoolTokenInput<BindingsOf<F>> & BindingsOf<F>['unsignedSigner'],
+  ): Promise<BindingsOf<F>['tokenRemoval']['plan']>
+  generateUnsignedRemoveMultiTokenPoolToken(
+    opts: RemoveMultiTokenPoolTokenInput<BindingsOf<F>> & BindingsOf<F>['unsignedSigner'],
+  ): Promise<BindingsOf<F>['tokenRemoval']['generated']>
+  removeMultiTokenPoolToken(
+    opts: RemoveMultiTokenPoolTokenInput<BindingsOf<F>> & BindingsOf<F>['signedSigner'],
+  ): Promise<BindingsOf<F>['tokenRemoval']['executed']>
+}

@@ -71,29 +71,79 @@ import {
   WithdrawFromLockbox,
 } from './lockbox/operations/index.ts'
 import {
+  type ApplyMultiTokenPoolHooksAllowlistUpdatesParams,
+  type DeployMultiTokenPoolHooksParams,
   type GetMultiTokenPoolHooksStateParams,
   type GetMultiTokenPoolHooksStateResult,
+  type SetMultiTokenPoolHooksBlocklistParams,
+  type SetMultiTokenPoolHooksPolicyEngineParams,
+  type UpdateMultiTokenPoolHooksAuthorizedCallersParams,
+  ApplyMultiTokenPoolHooksAllowlistUpdates,
+  DeployMultiTokenPoolHooks,
   GetMultiTokenPoolHooksState,
+  SetMultiTokenPoolHooksBlocklist,
+  SetMultiTokenPoolHooksPolicyEngine,
+  UpdateMultiTokenPoolHooksAuthorizedCallers,
 } from './multi-token-pool-hooks/operations/index.ts'
 import {
+  type DeployMultiTokenPoolProviderParams,
   type GetMultiTokenPoolProviderParams,
   type GetMultiTokenPoolProviderResult,
+  DeployMultiTokenPoolProvider,
   GetMultiTokenPoolProvider,
 } from './multi-token-pool-providers/operations/index.ts'
 import {
+  type AcceptMultiTokenPoolHooksOwnershipParams,
+  type AcceptMultiTokenPoolOwnershipParams,
+  type AcceptPolicyStoreOwnershipParams,
+  type DeployMultiTokenPoolParams,
   type GetMultiTokenPoolStackResult,
   type GetMultiTokenPoolStateResult,
   type MultiTokenPoolReadParams,
+  type SetMultiTokenPoolRouterParams,
+  type SetPoolConfigManagerParams,
+  type TransferMultiTokenPoolHooksOwnershipParams,
+  type TransferMultiTokenPoolOwnershipParams,
+  type TransferPolicyStoreOwnershipParams,
+  AcceptMultiTokenPoolHooksOwnership,
+  AcceptMultiTokenPoolOwnership,
+  AcceptPolicyStoreOwnership,
+  DeployMultiTokenPool,
   GetMultiTokenPoolStack,
   GetMultiTokenPoolState,
   GetMultiTokenPoolTransferQuote,
   IsMultiTokenPool,
+  SetMultiTokenPoolRouter,
+  SetPoolConfigManager,
+  TransferMultiTokenPoolHooksOwnership,
+  TransferMultiTokenPoolOwnership,
+  TransferPolicyStoreOwnership,
 } from './multi-token-pool/operations/index.ts'
+import {
+  type EVMMultiTokenPoolPlan,
+  type EnableMultiTokenPoolChainParams,
+  type ExecuteMultiTokenPoolPlanResult,
+  type GenerateMultiTokenPoolPlanResult,
+  type MultiTokenPoolChainEnablementStepName,
+  type MultiTokenPoolTokenOnboardingStepName,
+  type MultiTokenPoolTokenRemovalStepName,
+  type OnboardMultiTokenPoolTokensParams,
+  type RemoveMultiTokenPoolTokenParams,
+  EVM_MULTI_TOKEN_POOL_PLANNERS,
+} from './multi-token-pool/planners/index.ts'
+import type {
+  MultiTokenPoolUnsealedTransactionResult,
+  MultiTokenPoolUnsealedUnsignedTx,
+} from './multi-token-pool/write-operation.ts'
 import type { DeployResult, EVMExecuteParams } from './operation.ts'
 import {
+  type DeployPolicyStoreParams,
   type GetPolicyStoreStateParams,
   type GetPolicyStoreStateResult,
+  type UpdatePolicyStoreAuthorizedCallersParams,
+  DeployPolicyStore,
   GetPolicyStoreState,
+  UpdatePolicyStoreAuthorizedCallers,
 } from './policy-store/operations/index.ts'
 import type { PoolConfigManagerTarget } from './pool-config-manager/contracts.ts'
 import {
@@ -120,6 +170,7 @@ import {
   type CancelMultiTokenPoolDefaultAdminTransferParams,
   type ChangeMultiTokenPoolDefaultAdminDelayParams,
   type CheckMultiTokenPoolSnapshotParams,
+  type DeployPoolConfigManagerParams,
   type GetMultiTokenPoolChainPausesParams,
   type GetMultiTokenPoolChainPausesResult,
   type GetMultiTokenPoolConfiguredTokensParams,
@@ -192,6 +243,7 @@ import {
   ChangeMultiTokenPoolDefaultAdminDelay,
   CheckMultiTokenPoolLane,
   CheckMultiTokenPoolSnapshot,
+  DeployPoolConfigManager,
   GetMultiTokenPoolChainPauses,
   GetMultiTokenPoolConfiguredTokens,
   GetMultiTokenPoolConnectionPolicy,
@@ -242,6 +294,8 @@ import {
   type GetTokenAdminRegistryResult,
   type RegisterAdminParams,
   type SetPoolParams,
+  type SetPoolResult,
+  type SetPoolUnsignedTx,
   type TransferAdminParams,
   AcceptAdmin,
   GetSupportedTokens,
@@ -615,6 +669,26 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   readonly #changeMultiTokenPoolDefaultAdminDelay = new ChangeMultiTokenPoolDefaultAdminDelay()
   readonly #rollbackMultiTokenPoolDefaultAdminDelay = new RollbackMultiTokenPoolDefaultAdminDelay()
   readonly #withdrawMultiTokenPoolFeeTokens = new WithdrawMultiTokenPoolFeeTokens()
+  readonly #deployPolicyStore = new DeployPolicyStore()
+  readonly #deployPoolConfigManager = new DeployPoolConfigManager()
+  readonly #deployMultiTokenPool = new DeployMultiTokenPool()
+  readonly #deployMultiTokenPoolProvider = new DeployMultiTokenPoolProvider()
+  readonly #deployMultiTokenPoolHooks = new DeployMultiTokenPoolHooks()
+  readonly #setMultiTokenPoolRouter = new SetMultiTokenPoolRouter()
+  readonly #setPoolConfigManager = new SetPoolConfigManager()
+  readonly #transferMultiTokenPoolOwnership = new TransferMultiTokenPoolOwnership()
+  readonly #acceptMultiTokenPoolOwnership = new AcceptMultiTokenPoolOwnership()
+  readonly #updatePolicyStoreAuthorizedCallers = new UpdatePolicyStoreAuthorizedCallers()
+  readonly #transferPolicyStoreOwnership = new TransferPolicyStoreOwnership()
+  readonly #acceptPolicyStoreOwnership = new AcceptPolicyStoreOwnership()
+  readonly #updateMultiTokenPoolHooksAuthorizedCallers =
+    new UpdateMultiTokenPoolHooksAuthorizedCallers()
+  readonly #applyMultiTokenPoolHooksAllowlistUpdates =
+    new ApplyMultiTokenPoolHooksAllowlistUpdates()
+  readonly #setMultiTokenPoolHooksPolicyEngine = new SetMultiTokenPoolHooksPolicyEngine()
+  readonly #setMultiTokenPoolHooksBlocklist = new SetMultiTokenPoolHooksBlocklist()
+  readonly #transferMultiTokenPoolHooksOwnership = new TransferMultiTokenPoolHooksOwnership()
+  readonly #acceptMultiTokenPoolHooksOwnership = new AcceptMultiTokenPoolHooksOwnership()
   readonly #getMultiTokenPoolHooksState = new GetMultiTokenPoolHooksState()
   readonly #getMultiTokenPoolProvider = new GetMultiTokenPoolProvider()
   readonly #getMultiTokenPoolPolicyNames = new GetMultiTokenPoolPolicyNames()
@@ -721,9 +795,22 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Builds an unsigned `setPool` tx (for multisig / offline signing).
-   * A zero/empty `poolAddress` delists the token from the registry.
-   * @throws {@link CCTParamsInvalidError} if any param is invalid
+   * Builds an unsigned `setPool` tx (for multisig / offline signing). A zero/empty `poolAddress`
+   * delists the token from the registry.
+   *
+   * @remarks Unchanged for any pool that does not report a multi-token pool. For a multi-token
+   * pool, each lane its PoolConfigManager has for the token runs the lane check: `checkLanes:
+   * 'fund-loss'` (default) refuses only findings that lose funds and returns the rest in
+   * `warnings`; `'all'` refuses every error finding. A long-data lane not paused outbound needs
+   * `getChain` (its remote format decides whether a send mints); a legacy one builds without it.
+   * `requireOutboundPause` also requires the token served by the pool and paused outbound. A
+   * direction held by a pause or a stop does not go live, so `LANE_PAUSED` / `LANE_STOPPED` never
+   * refuse; a token the PCM does not register is `TOKEN_NOT_REGISTERED` (refused under `'all'`).
+   * The result carries a `snapshot`: a Safe re-checks the proposal with
+   * {@link checkMultiTokenPoolSnapshot} before executing it.
+   * @throws {@link CCTParamsInvalidError} if any param is invalid; for a multi-token pool, if a
+   * lane the switch makes live has a refused finding, or `requireOutboundPause` is set and the
+   * token is not served or not paused
    * @example
    * ```typescript
    * // build only — sign later (multisig / offline). `sender` must be the token's current admin.
@@ -735,16 +822,24 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * })
    * ```
    */
-  generateUnsignedSetPool(opts: SetPoolParams): Promise<UnsignedEVMTx> {
+  generateUnsignedSetPool(opts: SetPoolParams): Promise<SetPoolUnsignedTx> {
     return this.#setPool.generate(this.chain, opts)
   }
 
   /**
-   * Registers a pool, signing + submitting with `opts.wallet` (the token admin).
-   * A zero/empty `poolAddress` delists the token from the registry.
+   * Registers a pool, signing + submitting with `opts.wallet` (the token admin). A zero/empty
+   * `poolAddress` delists the token from the registry.
+   * @remarks For a multi-token pool, every lane its PCM has for the token goes live through it: each
+   * runs the lane check, `checkLanes` decides which findings refuse (see
+   * {@link generateUnsignedSetPool}), the switch is rebuilt right before the send and refused if
+   * what it was judged on moved, and the result carries `affectedLanes`, `warnings` and `snapshot`.
+   * Any other pool behaves as before and resolves to `{ hash }`.
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTParamsInvalidError} if any param is invalid
+   * @throws {@link CCTParamsInvalidError} if any param is invalid, or a lane of a multi-token pool has
+   *   a refused finding (`context.findings`)
+   * @throws {@link CCTStateChangedError} if, for a multi-token pool, what the switch was judged on
+   *   moved between the build and the send
    * @throws {@link CCTTxFailedError} if the tx reverts or fails
    * @example
    * ```typescript
@@ -757,7 +852,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * })
    * ```
    */
-  setPool(opts: EVMExecuteParams<SetPoolParams>): Promise<TransactionResult> {
+  setPool(opts: EVMExecuteParams<SetPoolParams>): Promise<SetPoolResult> {
     return this.#setPool.execute(this.chain, opts)
   }
 
@@ -7809,13 +7904,14 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` was given and the state it records
    * has moved
    * @example
@@ -7840,9 +7936,10 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Signs and submits `grantRole` with `opts.wallet`, which grants a PoolConfigManager role. `sender` defaults to the
-   * wallet and, when supplied, must equal it, so the gate always runs; the state is re-read right
-   * before sending. Use {@link generateUnsignedGrantMultiTokenPoolRole} for multisig or offline signing.
+   * Signs and submits `grantRole` with `opts.wallet`, which grants a PoolConfigManager role.
+   * `sender` defaults to the wallet and, when supplied, must equal it, so the gate always runs; the
+   * state is re-read right before sending. Use {@link generateUnsignedGrantMultiTokenPoolRole} for
+   * multisig or offline signing.
    *
    * @remarks
    * `DEFAULT_ADMIN_ROLE` moves only by the two-step admin transfer. As main's token role ops,
@@ -7850,20 +7947,22 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved, or the state changed between
    * the build and the send
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without effect
-   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not resubmit
-   * before checking the hash)
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not
+   * resubmit before checking the hash)
    * @throws {@link CCIPExecTxRevertedError} if it reverts on chain
    * @example
    * ```typescript
@@ -7892,13 +7991,14 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` was given and the state it records
    * has moved
    * @example
@@ -7923,29 +8023,32 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Signs and submits `revokeRole` with `opts.wallet`, which revokes a PoolConfigManager role. `sender` defaults to the
-   * wallet and, when supplied, must equal it, so the gate always runs; the state is re-read right
-   * before sending. Use {@link generateUnsignedRevokeMultiTokenPoolRole} for multisig or offline signing.
+   * Signs and submits `revokeRole` with `opts.wallet`, which revokes a PoolConfigManager role.
+   * `sender` defaults to the wallet and, when supplied, must equal it, so the gate always runs; the
+   * state is re-read right before sending. Use {@link generateUnsignedRevokeMultiTokenPoolRole} for
+   * multisig or offline signing.
    *
    * @remarks
    * Revoking a role the account does not hold is refused (it changes nothing).
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved, or the state changed between
    * the build and the send
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without effect
-   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not resubmit
-   * before checking the hash)
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not
+   * resubmit before checking the hash)
    * @throws {@link CCIPExecTxRevertedError} if it reverts on chain
    * @example
    * ```typescript
@@ -7971,13 +8074,14 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: the role's holder.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` was given and the state it records
    * has moved
    * @example
@@ -8002,9 +8106,10 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Signs and submits `renounceRole` with `opts.wallet`, which drops one of `sender`'s own roles. `sender` defaults to the
-   * wallet and, when supplied, must equal it, so the gate always runs; the state is re-read right
-   * before sending. Use {@link generateUnsignedRenounceMultiTokenPoolRole} for multisig or offline signing.
+   * Signs and submits `renounceRole` with `opts.wallet`, which drops one of `sender`'s own roles.
+   * `sender` defaults to the wallet and, when supplied, must equal it, so the gate always runs; the
+   * state is re-read right before sending. Use {@link generateUnsignedRenounceMultiTokenPoolRole}
+   * for multisig or offline signing.
    *
    * @remarks
    * `sender` is required: OpenZeppelin checks `callerConfirmation == msg.sender`. For the default
@@ -8012,20 +8117,22 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: the role's holder.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved, or the state changed between
    * the build and the send
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without effect
-   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not resubmit
-   * before checking the hash)
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not
+   * resubmit before checking the hash)
    * @throws {@link CCIPExecTxRevertedError} if it reverts on chain
    * @example
    * ```typescript
@@ -8047,27 +8154,29 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Builds an unsigned `renounceRole` transaction, which gives up the default admin for good.
    *
    * @remarks
-   * Refused unless `confirmPermanentFreeze` is `true`, `sender` is the default admin, and a renounce
-   * is scheduled ({@link generateUnsignedBeginMultiTokenPoolDefaultAdminTransfer} with `ZeroAddress`)
-   * and its delay passed. Role management and admin-only actions then freeze forever: the current
-   * holders of each role keep it. A `PAUSER_ROLE` holder with no `UNPAUSER_ROLE` holder (the next
-   * pause would be permanent), or holders that cannot be read in full, need `confirmPermanentPauses`.
-   * A cancel invalidates a prepared renounce only until someone schedules another: the old calldata
-   * is valid again once the new one matures, so re-check a held proposal with
-   * {@link checkMultiTokenPoolSnapshot} (it reports `admin.pending` as moved) before signing.
+   * Refused unless `confirmPermanentFreeze` is `true`, `sender` is the default admin, and a
+   * renounce is scheduled ({@link generateUnsignedBeginMultiTokenPoolDefaultAdminTransfer} with
+   * `ZeroAddress`) and its delay passed. Role management and admin-only actions then freeze
+   * forever: the current holders of each role keep it. A `PAUSER_ROLE` holder with no
+   * `UNPAUSER_ROLE` holder (the next pause would be permanent), or holders that cannot be read in
+   * full, need `confirmPermanentPauses`. A cancel invalidates a prepared renounce only until
+   * someone schedules another: the old calldata is valid again once the new one matures, so
+   * re-check a held proposal with {@link checkMultiTokenPoolSnapshot} (it reports `admin.pending`
+   * as moved) before signing.
    *
    * `sender` is required (OpenZeppelin checks `callerConfirmation == msg.sender`): the gate is
    * pre-flighted and the write simulated from it.
    *
    * Gate: the default admin, after a scheduled renounce matured.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` was given and the state it records
    * has moved
    * @example
@@ -8092,36 +8201,40 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Signs and submits `renounceRole` with `opts.wallet`, which gives up the default admin for good. `sender` defaults to the
-   * wallet and, when supplied, must equal it, so the gate always runs; the state is re-read right
-   * before sending. Use {@link generateUnsignedRenounceMultiTokenPoolDefaultAdmin} for multisig or offline signing.
+   * Signs and submits `renounceRole` with `opts.wallet`, which gives up the default admin for good.
+   * `sender` defaults to the wallet and, when supplied, must equal it, so the gate always runs; the
+   * state is re-read right before sending. Use {@link
+   * generateUnsignedRenounceMultiTokenPoolDefaultAdmin} for multisig or offline signing.
    *
    * @remarks
-   * Refused unless `confirmPermanentFreeze` is `true`, `sender` is the default admin, and a renounce
-   * is scheduled ({@link generateUnsignedBeginMultiTokenPoolDefaultAdminTransfer} with `ZeroAddress`)
-   * and its delay passed. Role management and admin-only actions then freeze forever: the current
-   * holders of each role keep it. A `PAUSER_ROLE` holder with no `UNPAUSER_ROLE` holder (the next
-   * pause would be permanent), or holders that cannot be read in full, need `confirmPermanentPauses`.
-   * A cancel invalidates a prepared renounce only until someone schedules another: the old calldata
-   * is valid again once the new one matures, so re-check a held proposal with
-   * {@link checkMultiTokenPoolSnapshot} (it reports `admin.pending` as moved) before signing.
+   * Refused unless `confirmPermanentFreeze` is `true`, `sender` is the default admin, and a
+   * renounce is scheduled ({@link generateUnsignedBeginMultiTokenPoolDefaultAdminTransfer} with
+   * `ZeroAddress`) and its delay passed. Role management and admin-only actions then freeze
+   * forever: the current holders of each role keep it. A `PAUSER_ROLE` holder with no
+   * `UNPAUSER_ROLE` holder (the next pause would be permanent), or holders that cannot be read in
+   * full, need `confirmPermanentPauses`. A cancel invalidates a prepared renounce only until
+   * someone schedules another: the old calldata is valid again once the new one matures, so
+   * re-check a held proposal with {@link checkMultiTokenPoolSnapshot} (it reports `admin.pending`
+   * as moved) before signing.
    *
    * Gate: the default admin, after a scheduled renounce matured.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved, or the state changed between
    * the build and the send
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without effect
-   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not resubmit
-   * before checking the hash)
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not
+   * resubmit before checking the hash)
    * @throws {@link CCIPExecTxRevertedError} if it reverts on chain
    * @example
    * ```typescript
@@ -8140,7 +8253,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Builds an unsigned `beginDefaultAdminTransfer` transaction, which schedules a default admin transfer.
+   * Builds an unsigned `beginDefaultAdminTransfer` transaction, which schedules a default admin
+   * transfer.
    *
    * @remarks
    * `ZeroAddress` schedules a renounce. The pending admin accepts once the delay
@@ -8152,13 +8266,14 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` was given and the state it records
    * has moved
    * @example
@@ -8183,9 +8298,10 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Signs and submits `beginDefaultAdminTransfer` with `opts.wallet`, which schedules a default admin transfer. `sender` defaults to the
-   * wallet and, when supplied, must equal it, so the gate always runs; the state is re-read right
-   * before sending. Use {@link generateUnsignedBeginMultiTokenPoolDefaultAdminTransfer} for multisig or offline signing.
+   * Signs and submits `beginDefaultAdminTransfer` with `opts.wallet`, which schedules a default
+   * admin transfer. `sender` defaults to the wallet and, when supplied, must equal it, so the gate
+   * always runs; the state is re-read right before sending. Use {@link
+   * generateUnsignedBeginMultiTokenPoolDefaultAdminTransfer} for multisig or offline signing.
    *
    * @remarks
    * `ZeroAddress` schedules a renounce. The pending admin accepts once the delay
@@ -8193,20 +8309,22 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved, or the state changed between
    * the build and the send
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without effect
-   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not resubmit
-   * before checking the hash)
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not
+   * resubmit before checking the hash)
    * @throws {@link CCIPExecTxRevertedError} if it reverts on chain
    * @example
    * ```typescript
@@ -8224,7 +8342,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Builds an unsigned `acceptDefaultAdminTransfer` transaction, which accepts a default admin transfer.
+   * Builds an unsigned `acceptDefaultAdminTransfer` transaction, which accepts a default admin
+   * transfer.
    *
    * @remarks
    * As main's token op: refused when no transfer is pending, when it is a renounce (completed with
@@ -8238,13 +8357,14 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: the pending admin, after the delay.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` was given and the state it records
    * has moved
    * @example
@@ -8268,9 +8388,10 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Signs and submits `acceptDefaultAdminTransfer` with `opts.wallet`, which accepts a default admin transfer. `sender` defaults to the
-   * wallet and, when supplied, must equal it, so the gate always runs; the state is re-read right
-   * before sending. Use {@link generateUnsignedAcceptMultiTokenPoolDefaultAdminTransfer} for multisig or offline signing.
+   * Signs and submits `acceptDefaultAdminTransfer` with `opts.wallet`, which accepts a default
+   * admin transfer. `sender` defaults to the wallet and, when supplied, must equal it, so the gate
+   * always runs; the state is re-read right before sending. Use {@link
+   * generateUnsignedAcceptMultiTokenPoolDefaultAdminTransfer} for multisig or offline signing.
    *
    * @remarks
    * As main's token op: refused when no transfer is pending, when it is a renounce (completed with
@@ -8280,20 +8401,22 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: the pending admin, after the delay.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved, or the state changed between
    * the build and the send
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without effect
-   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not resubmit
-   * before checking the hash)
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not
+   * resubmit before checking the hash)
    * @throws {@link CCIPExecTxRevertedError} if it reverts on chain
    * @example
    * ```typescript
@@ -8310,7 +8433,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Builds an unsigned `cancelDefaultAdminTransfer` transaction, which cancels a scheduled default admin transfer (or renounce).
+   * Builds an unsigned `cancelDefaultAdminTransfer` transaction, which cancels a scheduled default
+   * admin transfer (or renounce).
    *
    * @remarks
    * Refused when none is scheduled.
@@ -8321,13 +8445,14 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` was given and the state it records
    * has moved
    * @example
@@ -8351,29 +8476,32 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Signs and submits `cancelDefaultAdminTransfer` with `opts.wallet`, which cancels a scheduled default admin transfer (or renounce). `sender` defaults to the
-   * wallet and, when supplied, must equal it, so the gate always runs; the state is re-read right
-   * before sending. Use {@link generateUnsignedCancelMultiTokenPoolDefaultAdminTransfer} for multisig or offline signing.
+   * Signs and submits `cancelDefaultAdminTransfer` with `opts.wallet`, which cancels a scheduled
+   * default admin transfer (or renounce). `sender` defaults to the wallet and, when supplied, must
+   * equal it, so the gate always runs; the state is re-read right before sending. Use {@link
+   * generateUnsignedCancelMultiTokenPoolDefaultAdminTransfer} for multisig or offline signing.
    *
    * @remarks
    * Refused when none is scheduled.
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved, or the state changed between
    * the build and the send
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without effect
-   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not resubmit
-   * before checking the hash)
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not
+   * resubmit before checking the hash)
    * @throws {@link CCIPExecTxRevertedError} if it reverts on chain
    * @example
    * ```typescript
@@ -8390,7 +8518,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Builds an unsigned `changeDefaultAdminDelay` transaction, which schedules a default admin delay change.
+   * Builds an unsigned `changeDefaultAdminDelay` transaction, which schedules a default admin delay
+   * change.
    *
    * @remarks
    * The delay governs the admin transfer only, not `grantRole`. A longer delay applies after
@@ -8402,13 +8531,14 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` was given and the state it records
    * has moved
    * @example
@@ -8433,9 +8563,10 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Signs and submits `changeDefaultAdminDelay` with `opts.wallet`, which schedules a default admin delay change. `sender` defaults to the
-   * wallet and, when supplied, must equal it, so the gate always runs; the state is re-read right
-   * before sending. Use {@link generateUnsignedChangeMultiTokenPoolDefaultAdminDelay} for multisig or offline signing.
+   * Signs and submits `changeDefaultAdminDelay` with `opts.wallet`, which schedules a default admin
+   * delay change. `sender` defaults to the wallet and, when supplied, must equal it, so the gate
+   * always runs; the state is re-read right before sending. Use {@link
+   * generateUnsignedChangeMultiTokenPoolDefaultAdminDelay} for multisig or offline signing.
    *
    * @remarks
    * The delay governs the admin transfer only, not `grantRole`. A longer delay applies after
@@ -8443,20 +8574,22 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved, or the state changed between
    * the build and the send
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without effect
-   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not resubmit
-   * before checking the hash)
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not
+   * resubmit before checking the hash)
    * @throws {@link CCIPExecTxRevertedError} if it reverts on chain
    * @example
    * ```typescript
@@ -8474,7 +8607,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Builds an unsigned `rollbackDefaultAdminDelay` transaction, which rolls back a scheduled default admin delay change.
+   * Builds an unsigned `rollbackDefaultAdminDelay` transaction, which rolls back a scheduled
+   * default admin delay change.
    *
    * @remarks
    * Refused when none is scheduled.
@@ -8485,13 +8619,14 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` was given and the state it records
    * has moved
    * @example
@@ -8515,29 +8650,32 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Signs and submits `rollbackDefaultAdminDelay` with `opts.wallet`, which rolls back a scheduled default admin delay change. `sender` defaults to the
-   * wallet and, when supplied, must equal it, so the gate always runs; the state is re-read right
-   * before sending. Use {@link generateUnsignedRollbackMultiTokenPoolDefaultAdminDelay} for multisig or offline signing.
+   * Signs and submits `rollbackDefaultAdminDelay` with `opts.wallet`, which rolls back a scheduled
+   * default admin delay change. `sender` defaults to the wallet and, when supplied, must equal it,
+   * so the gate always runs; the state is re-read right before sending. Use {@link
+   * generateUnsignedRollbackMultiTokenPoolDefaultAdminDelay} for multisig or offline signing.
    *
    * @remarks
    * Refused when none is scheduled.
    *
    * Gate: `DEFAULT_ADMIN_ROLE`.
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved, or the state changed between
    * the build and the send
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without effect
-   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not resubmit
-   * before checking the hash)
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not
+   * resubmit before checking the hash)
    * @throws {@link CCIPExecTxRevertedError} if it reverts on chain
    * @example
    * ```typescript
@@ -8554,7 +8692,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Builds an unsigned `withdrawFeeTokens` transaction, which withdraws a multi-token pool's whole balance of each fee token through its PoolConfigManager.
+   * Builds an unsigned `withdrawFeeTokens` transaction, which withdraws a multi-token pool's whole
+   * balance of each fee token through its PoolConfigManager.
    *
    * @remarks
    * Names the pool; `poolConfigManager` may be given and must be the pool's. The signed call
@@ -8567,13 +8706,14 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `FEE_COLLECTOR_ROLE` (not `DEFAULT_ADMIN_ROLE`).
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` was given and the state it records
    * has moved
    * @example
@@ -8598,9 +8738,11 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
-   * Signs and submits `withdrawFeeTokens` with `opts.wallet`, which withdraws a multi-token pool's whole balance of each fee token through its PoolConfigManager. `sender` defaults to the
-   * wallet and, when supplied, must equal it, so the gate always runs; the state is re-read right
-   * before sending. Use {@link generateUnsignedWithdrawMultiTokenPoolFeeTokens} for multisig or offline signing.
+   * Signs and submits `withdrawFeeTokens` with `opts.wallet`, which withdraws a multi-token pool's
+   * whole balance of each fee token through its PoolConfigManager. `sender` defaults to the wallet
+   * and, when supplied, must equal it, so the gate always runs; the state is re-read right before
+   * sending. Use {@link generateUnsignedWithdrawMultiTokenPoolFeeTokens} for multisig or offline
+   * signing.
    *
    * @remarks
    * Names the pool; `poolConfigManager` may be given and must be the pool's. The signed call
@@ -8609,20 +8751,22 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *
    * Gate: `FEE_COLLECTOR_ROLE` (not `DEFAULT_ADMIN_ROLE`).
    *
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the PoolConfigManager's
-   * state refuses it (`reason` names the fix), `sender` lacks the gate, or the write reverts when
-   * simulated from `sender`; `context.param` names the field
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the
+   * PoolConfigManager's state refuses it (`reason` names the fix), `sender` lacks the gate, or the
+   * write reverts when simulated from `sender`; `context.param` names the field
    * @throws {@link CCTContractTypeInvalidError} if the target is not a PoolConfigManager (or a
    * multi-token pool with one)
    * @throws {@link CCTContractVersionUnsupportedError} if the target reports an unknown version
-   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK bug)
+   * @throws {@link CCTDataDecodeError} if `eth_simulateV1` disagrees with the projection (an SDK
+   * bug)
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved, or the state changed between
    * the build and the send
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
-   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without effect
-   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not resubmit
-   * before checking the hash)
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCTTxNotConfirmedError} if it is broadcast but not confirmed in time (do not
+   * resubmit before checking the hash)
    * @throws {@link CCIPExecTxRevertedError} if it reverts on chain
    * @example
    * ```typescript
@@ -8637,6 +8781,1188 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     opts: EVMExecuteParams<WithdrawMultiTokenPoolFeeTokensParams>,
   ): Promise<WithdrawMultiTokenPoolFeeTokensResult> {
     return this.#withdrawMultiTokenPoolFeeTokens.execute(this.chain, opts)
+  }
+
+  // ── Shared planners (onboard tokens, enable a chain, remove a token) ──
+  /**
+   * Plans onboarding tokens onto a multi-token pool from chain state: the remaining steps, which are
+   * ready, and what blocks the rest; builds nothing.
+   * @remarks Each step is an existing op (`pauseMultiTokenPoolTokens`, `grantMintAndBurnRoles`,
+   * `acceptAdmin`, `applyMultiTokenPoolTokenProfileUpdates`, the policy assignments and inline
+   * writes, `setPool`) with its guards. A token gets lanes only to the chains its `remoteTokens`
+   * list: a connection policy that opens another chain to every token is refused, a subset-only
+   * record gets the token added, and a provider answer that is not the counterpart gets an inline
+   * connection. New tokens are paused outbound first; `unpause: true` lifts that pause, and only
+   * when this run's pause step landed (`landedStepIds` and `runId` on the unsigned path), after every
+   * lane passes `checkMultiTokenPoolLane`.
+   *
+   * Cost: every PoolConfigManager write is one call per chunk of tokens (`evm.chunkSize`, default
+   * 50), so it does not grow with N. Each token still costs three writes that take one token and
+   * its own administrator: its mint and burn roles, the TokenAdminRegistry accept and `setPool`
+   * (an EOA run is 10 + 3N transactions). When one Safe or multisig is every token's
+   * administrator, those land in its MultiSend batches with the rest
+   * ({@link generateUnsignedOnboardMultiTokenPoolTokens}).
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a token's lane
+   *   set after the plan would differ from its `remoteTokens`
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolTokenOnboardingPlan({
+   *   poolAddress: '0xMultiTokenPool...', registryAddress: '0xRouter...',
+   *   tokens: [{ tokenAddress: '0xToken...', policy: 'core',
+   *     remoteTokens: [{ remoteChainSelector: 14767482510784806043n, remoteTokenAddress: '0xRemote...', remoteTokenDecimals: 18 }],
+   *     evm: { lockOrBurnFlavor: 'burn', allowedFinality: { finalityDepth: 0 }, lockOrBurnAddress: null, additionalPoolDataProvider: null } }],
+   *   getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getMultiTokenPoolTokenOnboardingPlan(
+    opts: OnboardMultiTokenPoolTokensParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolTokenOnboardingStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.onboarding.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of token onboarding (up to `maxReadySteps`, default 20), each with its
+   * own op on current state, as the step's actor (`actors`, else `sender`). Ready steps commute: land
+   * them in any order, or as one Safe MultiSend ({@link toSafeTransactions}).
+   * @remarks Same plan as {@link getMultiTokenPoolTokenOnboardingPlan}. Pass `runId`,
+   * `landedStepIds` and `pendingStepHashes` from earlier calls of the run. The three per-token
+   * steps count toward `maxReadySteps`: past about 6 tokens they need an extra wave (one more Safe
+   * approval round); a `maxReadySteps` above 20 keeps them in fewer waves.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready, runId } = await cct.generateUnsignedOnboardMultiTokenPoolTokens({ ...params, sender: safe })
+   * const { batches } = toSafeTransactions({ ready, safe })
+   * ```
+   */
+  generateUnsignedOnboardMultiTokenPoolTokens(
+    opts: OnboardMultiTokenPoolTokensParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolTokenOnboardingStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.onboarding.generate(this.chain, opts)
+  }
+
+  /**
+   * Onboards tokens with `opts.wallet`: lands each ready step the wallet is the actor of, re-planning
+   * from chain state after each one, until the plan is done or blocked (a step for another actor, a
+   * lane check finding).
+   * @remarks Same plan as {@link getMultiTokenPoolTokenOnboardingPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.onboardMultiTokenPoolTokens({ ...params, unpause: true, wallet })
+   * ```
+   */
+  onboardMultiTokenPoolTokens(
+    opts: EVMExecuteParams<OnboardMultiTokenPoolTokensParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolTokenOnboardingStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.onboarding.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans enabling a remote chain on a multi-token pool from chain state: its records in the named
+   * `policy`, the admitted tokens, and the lane checks; builds nothing.
+   * @remarks Each step is an existing op: the chain's remote pool, rate limit (`evm.rateLimitDecimals`),
+   * fee, destination overhead and security records in `policy` (per-type names in `evm.policies`), the
+   * remote token address provider, then the connection record: open to every token of the policy
+   * (`tokenAddresses: 'all-policy-tokens'`) or subset-only with the listed tokens added. Only records
+   * that differ are written. `remoteTokens` set inline connections, for admitted tokens only. A chain
+   * no token reaches yet is paused first (both ways); `unpause: true` lifts that pause only when this
+   * run's pause step landed, after every lane passes `checkMultiTokenPoolLane`. The remote pools must
+   * read long pool data (pass `getChain`).
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), a counterpart's
+   *   token is not admitted, the rate limit decimals differ from the policy's or a token's, or a
+   *   remote pool is not known to read long pool data
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolChainEnablementPlan({
+   *   poolAddress: '0xMultiTokenPool...', policy: 'core', tokenAddresses: 'all-policy-tokens',
+   *   remoteChain: { remoteChainSelector: 14767482510784806043n, remotePools: [{ address: '0xRemotePool...', allowLegacyPoolData: false }],
+   *     rateLimits, tokenTransferFeeConfig: { ...fees, isEnabled: true } },
+   *   evm: { rateLimitDecimals: 18 }, getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getMultiTokenPoolChainEnablementPlan(
+    opts: EnableMultiTokenPoolChainParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolChainEnablementStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.chainEnablement.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of chain enablement (up to `maxReadySteps`, default 20), each with its own
+   * op on current state, as the step's actor. Land them in any order, or as one Safe MultiSend
+   * ({@link toSafeTransactions}).
+   * @remarks Same plan as {@link getMultiTokenPoolChainEnablementPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready, runId } = await cct.generateUnsignedEnableMultiTokenPoolChain({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedEnableMultiTokenPoolChain(
+    opts: EnableMultiTokenPoolChainParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolChainEnablementStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.chainEnablement.generate(this.chain, opts)
+  }
+
+  /**
+   * Enables a remote chain with `opts.wallet`: lands each ready step the wallet is the actor of,
+   * re-planning after each one, until done or blocked.
+   * @remarks Same plan as {@link getMultiTokenPoolChainEnablementPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.enableMultiTokenPoolChain({ ...params, unpause: true, wallet })
+   * ```
+   */
+  enableMultiTokenPoolChain(
+    opts: EVMExecuteParams<EnableMultiTokenPoolChainParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolChainEnablementStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.chainEnablement.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans removing a token from a multi-token pool (destructive) from chain state; builds nothing.
+   * @remarks The token is paused outbound and its lanes' outbound buckets stopped; each lane then waits
+   * (`blockedBy`) until its remote side stops sending here (read through `getChain` for an EVM
+   * multi-token pool remote) and its in-flight messages drained, which the caller confirms by listing
+   * the lane in `evm.confirmClosing` (also the attestation of an unread remote's stop). Then the
+   * connection goes (subsets, the policy assignment, the inline connections), the other records, the
+   * profile, and with `registryAddress` the registry entry (`setPool` to zero). The pause is never
+   * lifted. Each step is an existing op with its guards.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolTokenRemovalPlan({
+   *   poolAddress: '0xMultiTokenPool...', tokenAddress: '0xToken...', registryAddress: '0xRouter...',
+   *   getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getMultiTokenPoolTokenRemovalPlan(
+    opts: RemoveMultiTokenPoolTokenParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolTokenRemovalStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.tokenRemoval.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of token removal (up to `maxReadySteps`, default 20), each with its own op
+   * on current state, as the step's actor.
+   * @remarks Same plan as {@link getMultiTokenPoolTokenRemovalPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready } = await cct.generateUnsignedRemoveMultiTokenPoolToken({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedRemoveMultiTokenPoolToken(
+    opts: RemoveMultiTokenPoolTokenParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.tokenRemoval.generate(this.chain, opts)
+  }
+
+  /**
+   * Removes a token with `opts.wallet` (destructive): lands each ready step the wallet is the actor of,
+   * re-planning after each one, until done or blocked (a remote side still sending, an unconfirmed
+   * drain, a step for another actor).
+   * @remarks Same plan as {@link getMultiTokenPoolTokenRemovalPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.removeMultiTokenPoolToken({ ...params, evm: { confirmClosing }, wallet })
+   * ```
+   */
+  removeMultiTokenPoolToken(
+    opts: EVMExecuteParams<RemoveMultiTokenPoolTokenParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>> {
+    return EVM_MULTI_TOKEN_POOL_PLANNERS.tokenRemoval.execute(this.chain, opts)
+  }
+
+  // ── Deploys ──
+  /**
+   * Builds an unsigned deployment of a multi-token pool policy store. `type` selects it (`ConnectionPolicyStore`, `FeePolicyStore` or `SecurityPolicyStore`); `authorizedCallers` (its PoolConfigManager) are a constructor argument. The deployed address is only known once mined; use
+   * {@link deployPolicyStore} to receive `{ hash, contractAddress, verification }`.
+   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). The PCM takes the stores' addresses, so a store deployed first authorizes its PCM afterwards with {@link updatePolicyStoreAuthorizedCallers}. The sequence: three stores → {@link deployPoolConfigManager} → authorize the PCM on each store → {@link deployMultiTokenPool}.
+   * @throws {@link CCTParamsInvalidError} if `type` is not a store type, or a caller is invalid or duplicated
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedDeployPolicyStore({
+   *   type: 'FeePolicyStore',
+   *   authorizedCallers: [],
+   *   sender: '0xDeployer...',
+   * })
+   * ```
+   */
+  generateUnsignedDeployPolicyStore(opts: DeployPolicyStoreParams): Promise<UnsignedEVMTx> {
+    return this.#deployPolicyStore.generate(this.chain, opts)
+  }
+
+  /**
+   * Deploys a multi-token pool policy store. `type` selects it (`ConnectionPolicyStore`, `FeePolicyStore` or `SecurityPolicyStore`); `authorizedCallers` (its PoolConfigManager) are a constructor argument. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
+   * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
+   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). The PCM takes the stores' addresses, so a store deployed first authorizes its PCM afterwards with {@link updatePolicyStoreAuthorizedCallers}. The sequence: three stores → {@link deployPoolConfigManager} → authorize the PCM on each store → {@link deployMultiTokenPool}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
+   * @throws {@link CCTTxFailedError} if the tx reverts, fails, or mines with no, invalid, or unexpected contract address
+   * @throws {@link CCTParamsInvalidError} if `type` is not a store type, or a caller is invalid or duplicated
+   * @example
+   * ```typescript
+   * const { hash, contractAddress, verification } = await cct.deployPolicyStore({
+   *   type: 'FeePolicyStore',
+   *   authorizedCallers: [],
+   *   wallet,
+   * })
+   * ```
+   */
+  deployPolicyStore(opts: EVMExecuteParams<DeployPolicyStoreParams>): Promise<DeployResult> {
+    return this.#deployPolicyStore.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned deployment of a PoolConfigManager over three policy stores and a TokenAdminRegistry (all immutable). `admin` (`DEFAULT_ADMIN_ROLE`) defaults to `sender`. The deployed address is only known once mined; use
+   * {@link deployPoolConfigManager} to receive `{ hash, contractAddress, verification }`.
+   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). Each store is checked against its slot (`typeAndVersion`) before the build; a given `router` must resolve to `tokenAdminRegistry`. The stores must then authorize the PCM ({@link updatePolicyStoreAuthorizedCallers}).
+   * @throws {@link CCTParamsInvalidError} if an address is invalid, a store is not of its slot's type, `router` uses another registry, or neither `admin` nor `sender` is given
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedDeployPoolConfigManager({
+   *   tokenAdminRegistry: '0xTokenAdminRegistry...',
+   *   connectionPolicyStore: '0xConnectionPolicyStore...',
+   *   feePolicyStore: '0xFeePolicyStore...',
+   *   securityPolicyStore: '0xSecurityPolicyStore...',
+   *   router: '0xRouter...', // optional cross-check
+   *   sender: '0xDeployer...',
+   * })
+   * ```
+   */
+  generateUnsignedDeployPoolConfigManager(
+    opts: DeployPoolConfigManagerParams,
+  ): Promise<UnsignedEVMTx> {
+    return this.#deployPoolConfigManager.generate(this.chain, opts)
+  }
+
+  /**
+   * Deploys a PoolConfigManager over three policy stores and a TokenAdminRegistry (all immutable). `admin` (`DEFAULT_ADMIN_ROLE`) defaults to `sender`. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
+   * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
+   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). Each store is checked against its slot (`typeAndVersion`) before the build; a given `router` must resolve to `tokenAdminRegistry`. The stores must then authorize the PCM ({@link updatePolicyStoreAuthorizedCallers}).
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
+   * @throws {@link CCTTxFailedError} if the tx reverts, fails, or mines with no, invalid, or unexpected contract address
+   * @throws {@link CCTParamsInvalidError} if an address is invalid, a store is not of its slot's type, `router` uses another registry, or neither `admin` nor `sender` is given
+   * @example
+   * ```typescript
+   * const { hash, contractAddress, verification } = await cct.deployPoolConfigManager({
+   *   tokenAdminRegistry: '0xTokenAdminRegistry...',
+   *   connectionPolicyStore: '0xConnectionPolicyStore...',
+   *   feePolicyStore: '0xFeePolicyStore...',
+   *   securityPolicyStore: '0xSecurityPolicyStore...',
+   *   router: '0xRouter...', // optional cross-check
+   *   wallet,
+   * })
+   * ```
+   */
+  deployPoolConfigManager(
+    opts: EVMExecuteParams<DeployPoolConfigManagerParams>,
+  ): Promise<DeployResult> {
+    return this.#deployPoolConfigManager.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned deployment of a multi-token pool (`type: 'BurnMintMultiTokenPool'`) on its PoolConfigManager. As {@link deployTokenPool}, `router` and `rmnProxy` are required and non-zero. The deployed address is only known once mined; use
+   * {@link deployMultiTokenPool} to receive `{ hash, contractAddress, verification }`.
+   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). The pool serves no token until its PCM registers one and {@link setPool} points the token at it (which runs the lane check).
+   * @throws {@link CCTParamsInvalidError} if `type` is unsupported or an address is invalid or zero
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedDeployMultiTokenPool({
+   *   type: 'BurnMintMultiTokenPool',
+   *   router: '0xRouter...',
+   *   rmnProxy: '0xRmnProxy...',
+   *   poolConfigManager: '0xPoolConfigManager...',
+   *   sender: '0xDeployer...',
+   * })
+   * ```
+   */
+  generateUnsignedDeployMultiTokenPool(opts: DeployMultiTokenPoolParams): Promise<UnsignedEVMTx> {
+    return this.#deployMultiTokenPool.generate(this.chain, opts)
+  }
+
+  /**
+   * Deploys a multi-token pool (`type: 'BurnMintMultiTokenPool'`) on its PoolConfigManager. As {@link deployTokenPool}, `router` and `rmnProxy` are required and non-zero. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
+   * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
+   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). The pool serves no token until its PCM registers one and {@link setPool} points the token at it (which runs the lane check).
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
+   * @throws {@link CCTTxFailedError} if the tx reverts, fails, or mines with no, invalid, or unexpected contract address
+   * @throws {@link CCTParamsInvalidError} if `type` is unsupported or an address is invalid or zero
+   * @example
+   * ```typescript
+   * const { hash, contractAddress, verification } = await cct.deployMultiTokenPool({
+   *   type: 'BurnMintMultiTokenPool',
+   *   router: '0xRouter...',
+   *   rmnProxy: '0xRmnProxy...',
+   *   poolConfigManager: '0xPoolConfigManager...',
+   *   wallet,
+   * })
+   * ```
+   */
+  deployMultiTokenPool(opts: EVMExecuteParams<DeployMultiTokenPoolParams>): Promise<DeployResult> {
+    return this.#deployMultiTokenPool.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned deployment of a multi-token pool provider: `type` selects `SameAddressRemoteTokenAddressProvider` (no args) or `FactoryTokenWithUIDPoolDataProvider` (`tokenFactory`). The deployed address is only known once mined; use
+   * {@link deployMultiTokenPoolProvider} to receive `{ hash, contractAddress, verification }`.
+   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). Attach it per token through the PCM's token config.
+   * @throws {@link CCTParamsInvalidError} if `type` is unsupported or `tokenFactory` is invalid or zero
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedDeployMultiTokenPoolProvider({
+   *   type: 'FactoryTokenWithUIDPoolDataProvider',
+   *   tokenFactory: '0xTokenFactory...',
+   *   sender: '0xDeployer...',
+   * })
+   * ```
+   */
+  generateUnsignedDeployMultiTokenPoolProvider(
+    opts: DeployMultiTokenPoolProviderParams,
+  ): Promise<UnsignedEVMTx> {
+    return this.#deployMultiTokenPoolProvider.generate(this.chain, opts)
+  }
+
+  /**
+   * Deploys a multi-token pool provider: `type` selects `SameAddressRemoteTokenAddressProvider` (no args) or `FactoryTokenWithUIDPoolDataProvider` (`tokenFactory`). Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
+   * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
+   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). Attach it per token through the PCM's token config.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
+   * @throws {@link CCTTxFailedError} if the tx reverts, fails, or mines with no, invalid, or unexpected contract address
+   * @throws {@link CCTParamsInvalidError} if `type` is unsupported or `tokenFactory` is invalid or zero
+   * @example
+   * ```typescript
+   * const { hash, contractAddress, verification } = await cct.deployMultiTokenPoolProvider({
+   *   type: 'FactoryTokenWithUIDPoolDataProvider',
+   *   tokenFactory: '0xTokenFactory...',
+   *   wallet,
+   * })
+   * ```
+   */
+  deployMultiTokenPoolProvider(
+    opts: EVMExecuteParams<DeployMultiTokenPoolProviderParams>,
+  ): Promise<DeployResult> {
+    return this.#deployMultiTokenPoolProvider.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned deployment of multi-token pool hooks (`MultiTokenPoolHooks`, or `MultiTokenPoolHooksExternalBlocklist` with a `blocklist`). `authorizedCallers` are the pools that call them. The deployed address is only known once mined; use
+   * {@link deployMultiTokenPoolHooks} to receive `{ hash, contractAddress, verification }`.
+   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). An empty `allowlist` disables the allowlist for the contract's life. A non-zero `policyEngine` (and `blocklist`) must have code: the constructor calls it.
+   * @throws {@link CCTParamsInvalidError} if `type` is unsupported, a list is invalid or duplicated, `blocklist` is given for the base hooks, or a non-zero `policyEngine`/`blocklist` has no code
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedDeployMultiTokenPoolHooks({
+   *   type: 'MultiTokenPoolHooks',
+   *   allowlist: [], // empty: disabled for the contract's life
+   *   authorizedCallers: ['0xMultiTokenPool...'],
+   *   sender: '0xDeployer...',
+   * })
+   * ```
+   */
+  generateUnsignedDeployMultiTokenPoolHooks(
+    opts: DeployMultiTokenPoolHooksParams,
+  ): Promise<UnsignedEVMTx> {
+    return this.#deployMultiTokenPoolHooks.generate(this.chain, opts)
+  }
+
+  /**
+   * Deploys multi-token pool hooks (`MultiTokenPoolHooks`, or `MultiTokenPoolHooksExternalBlocklist` with a `blocklist`). `authorizedCallers` are the pools that call them. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
+   * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
+   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
+   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * paris, via_ir, the contract's optimizer runs). An empty `allowlist` disables the allowlist for the contract's life. A non-zero `policyEngine` (and `blocklist`) must have code: the constructor calls it.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
+   * @throws {@link CCTTxFailedError} if the tx reverts, fails, or mines with no, invalid, or unexpected contract address
+   * @throws {@link CCTParamsInvalidError} if `type` is unsupported, a list is invalid or duplicated, `blocklist` is given for the base hooks, or a non-zero `policyEngine`/`blocklist` has no code
+   * @example
+   * ```typescript
+   * const { hash, contractAddress, verification } = await cct.deployMultiTokenPoolHooks({
+   *   type: 'MultiTokenPoolHooks',
+   *   allowlist: [], // empty: disabled for the contract's life
+   *   authorizedCallers: ['0xMultiTokenPool...'],
+   *   wallet,
+   * })
+   * ```
+   */
+  deployMultiTokenPoolHooks(
+    opts: EVMExecuteParams<DeployMultiTokenPoolHooksParams>,
+  ): Promise<DeployResult> {
+    return this.#deployMultiTokenPoolHooks.execute(this.chain, opts)
+  }
+
+  // ── Pool, store and hook writes ──
+  /**
+   * Builds an unsigned `setRouter` transaction: points the pool at a new Router.
+   * @remarks Refused unless the new Router lists every OffRamp the old one lists for the pool's
+   * configured chains (pending messages must still execute). A new OnRamp (or new OffRamps) makes
+   * that chain's lanes live outbound (or inbound), so the lane check runs on the directions the
+   * records keep live (no attestations; a paused or stopped one is a warning). A dropped OnRamp
+   * closes the chain's lanes outbound: refused unless each is in `confirmClosing`, and listed in
+   * `closing`. The new Router must report `Router`; pass `getChain` for the chains it opens. Takes
+   * effect at once (F8). Signer: the pool owner. `sender` is optional here (multisig and offline
+   * signing); when given, the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pool owner), or a guard refuses the state after the write; `reason`
+   * names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a `BurnMintMultiTokenPool`
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedSetMultiTokenPoolRouter({
+   *   poolAddress: '0xMultiTokenPool...', router: '0xNewRouter...', getChain,
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedSetMultiTokenPoolRouter(
+    opts: SetMultiTokenPoolRouterParams,
+  ): Promise<MultiTokenPoolUnsignedTx> {
+    return this.#setMultiTokenPoolRouter.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `setRouter` with `opts.wallet`: points the pool at a new Router.
+   * @remarks Refused unless the new Router lists every OffRamp the old one lists for the pool's
+   * configured chains (pending messages must still execute). A new OnRamp (or new OffRamps) makes
+   * that chain's lanes live outbound (or inbound), so the lane check runs on the directions the
+   * records keep live (no attestations; a paused or stopped one is a warning). A dropped OnRamp
+   * closes the chain's lanes outbound: refused unless each is in `confirmClosing`, and listed in
+   * `closing`. The new Router must report `Router`; pass `getChain` for the chains it opens. Takes
+   * effect at once (F8). `sender` defaults to the wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pool owner), or a guard refuses the state after the write; `reason`
+   * names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a `BurnMintMultiTokenPool`
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.setMultiTokenPoolRouter({
+   *   poolAddress: '0xMultiTokenPool...', router: '0xNewRouter...', getChain,
+   *   wallet,
+   * })
+   * ```
+   */
+  setMultiTokenPoolRouter(
+    opts: EVMExecuteParams<SetMultiTokenPoolRouterParams>,
+  ): Promise<MultiTokenPoolTransactionResult> {
+    return this.#setMultiTokenPoolRouter.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `setPoolConfigManager` transaction: points the pool at another PCM.
+   * @remarks The new PCM's TAR must equal the old one's, and it must use the same stores unless the
+   * pool serves no token with lanes; over other stores, the lane check runs on every lane the new PCM
+   * resolves for the pool that goes live (a paused or stopped one is a warning), and the new PCM must
+   * be an authorized caller of its stores
+   * (a new PCM over other stores means another configuration and no pauses). The old PCM keeps
+   * write access to its stores until removed (F4): `followUps` lists each store still authorizing
+   * it, unless another pool still uses the old PCM. Signer: the
+   * pool owner. `sender` is optional here (multisig and offline signing); when given, the gate is
+   * pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pool owner), or a guard refuses the state after the write; `reason`
+   * names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a `BurnMintMultiTokenPool`
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedSetPoolConfigManager({
+   *   poolAddress: '0xMultiTokenPool...', poolConfigManager: '0xNewPcm...',
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedSetPoolConfigManager(
+    opts: SetPoolConfigManagerParams,
+  ): Promise<MultiTokenPoolUnsignedTx> {
+    return this.#setPoolConfigManager.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `setPoolConfigManager` with `opts.wallet`: points the pool at another PCM.
+   * @remarks The new PCM's TAR must equal the old one's, and it must use the same stores unless the
+   * pool serves no token with lanes; over other stores, the lane check runs on every lane the new PCM
+   * resolves for the pool that goes live (a paused or stopped one is a warning), and the new PCM must
+   * be an authorized caller of its stores
+   * (a new PCM over other stores means another configuration and no pauses). The old PCM keeps
+   * write access to its stores until removed (F4): `followUps` lists each store still authorizing
+   * it, unless another pool still uses the old PCM. `sender`
+   * defaults to the wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pool owner), or a guard refuses the state after the write; `reason`
+   * names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a `BurnMintMultiTokenPool`
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.setPoolConfigManager({
+   *   poolAddress: '0xMultiTokenPool...', poolConfigManager: '0xNewPcm...',
+   *   wallet,
+   * })
+   * ```
+   */
+  setPoolConfigManager(
+    opts: EVMExecuteParams<SetPoolConfigManagerParams>,
+  ): Promise<MultiTokenPoolTransactionResult> {
+    return this.#setPoolConfigManager.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `transferOwnership` transaction: proposes a new pool owner (Ownable2Step).
+   * @remarks The single-token `transferPoolOwnership` refuses a multi-token pool and names this op.
+   * Signer: the pool owner. `sender` is optional here (multisig and offline signing); when given,
+   * the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pool owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a `BurnMintMultiTokenPool`
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedTransferMultiTokenPoolOwnership({
+   *   poolAddress: '0xMultiTokenPool...', newOwner: '0xSafe...',
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedTransferMultiTokenPoolOwnership(
+    opts: TransferMultiTokenPoolOwnershipParams,
+  ): Promise<MultiTokenPoolUnsealedUnsignedTx> {
+    return this.#transferMultiTokenPoolOwnership.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `transferOwnership` with `opts.wallet`: proposes a new pool owner
+   * (Ownable2Step).
+   * @remarks The single-token `transferPoolOwnership` refuses a multi-token pool and names this op.
+   * `sender` defaults to the wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pool owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a `BurnMintMultiTokenPool`
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.transferMultiTokenPoolOwnership({
+   *   poolAddress: '0xMultiTokenPool...', newOwner: '0xSafe...',
+   *   wallet,
+   * })
+   * ```
+   */
+  transferMultiTokenPoolOwnership(
+    opts: EVMExecuteParams<TransferMultiTokenPoolOwnershipParams>,
+  ): Promise<MultiTokenPoolUnsealedTransactionResult> {
+    return this.#transferMultiTokenPoolOwnership.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `acceptOwnership` transaction: accepts pool ownership.
+   * @remarks Refused unless `sender` is the pending owner. Signer: the pending owner. `sender` is
+   * optional here (multisig and offline signing); when given, the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pending owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a `BurnMintMultiTokenPool`
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedAcceptMultiTokenPoolOwnership({
+   *   poolAddress: '0xMultiTokenPool...',
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedAcceptMultiTokenPoolOwnership(
+    opts: AcceptMultiTokenPoolOwnershipParams,
+  ): Promise<MultiTokenPoolUnsealedUnsignedTx> {
+    return this.#acceptMultiTokenPoolOwnership.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `acceptOwnership` with `opts.wallet`: accepts pool ownership.
+   * @remarks Refused unless `sender` is the pending owner. `sender` defaults to the wallet, so the
+   * gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pending owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a `BurnMintMultiTokenPool`
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.acceptMultiTokenPoolOwnership({
+   *   poolAddress: '0xMultiTokenPool...',
+   *   wallet,
+   * })
+   * ```
+   */
+  acceptMultiTokenPoolOwnership(
+    opts: EVMExecuteParams<AcceptMultiTokenPoolOwnershipParams>,
+  ): Promise<MultiTokenPoolUnsealedTransactionResult> {
+    return this.#acceptMultiTokenPoolOwnership.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `applyAuthorizedCallerUpdates` transaction: adds or removes a store's
+   * authorized callers.
+   * @remarks An authorized caller writes the store with no PCM role and can consume buckets (F5):
+   * adding anything but a PCM over this store is refused. Removing a PCM that a pool still names
+   * (found through `TAR.getPool` of registered tokens) stops that pool's transfers and fails
+   * in-flight inbound messages, so it needs `confirmRemovingServingCallers`. Signer: the store
+   * owner. `sender` is optional here (multisig and offline signing); when given, the gate is
+   * pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the store owner), or a guard refuses the state after the write; `reason`
+   * names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a policy store
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedUpdatePolicyStoreAuthorizedCallers({
+   *   policyStore: '0xStore...', addedCallers: ['0xPoolConfigManager...'],
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedUpdatePolicyStoreAuthorizedCallers(
+    opts: UpdatePolicyStoreAuthorizedCallersParams,
+  ): Promise<MultiTokenPoolUnsignedTx> {
+    return this.#updatePolicyStoreAuthorizedCallers.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `applyAuthorizedCallerUpdates` with `opts.wallet`: adds or removes a store's
+   * authorized callers.
+   * @remarks An authorized caller writes the store with no PCM role and can consume buckets (F5):
+   * adding anything but a PCM over this store is refused. Removing a PCM that a pool still names
+   * (found through `TAR.getPool` of registered tokens) stops that pool's transfers and fails
+   * in-flight inbound messages, so it needs `confirmRemovingServingCallers`. `sender` defaults to
+   * the wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the store owner), or a guard refuses the state after the write; `reason`
+   * names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a policy store
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.updatePolicyStoreAuthorizedCallers({
+   *   policyStore: '0xStore...', addedCallers: ['0xPoolConfigManager...'],
+   *   wallet,
+   * })
+   * ```
+   */
+  updatePolicyStoreAuthorizedCallers(
+    opts: EVMExecuteParams<UpdatePolicyStoreAuthorizedCallersParams>,
+  ): Promise<MultiTokenPoolTransactionResult> {
+    return this.#updatePolicyStoreAuthorizedCallers.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `transferOwnership` transaction: proposes a new store owner.
+   * @remarks Signer: the store owner. `sender` is optional here (multisig and offline signing);
+   * when given, the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the store owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a policy store
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedTransferPolicyStoreOwnership({
+   *   policyStore: '0xStore...', newOwner: '0xSafe...',
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedTransferPolicyStoreOwnership(
+    opts: TransferPolicyStoreOwnershipParams,
+  ): Promise<MultiTokenPoolUnsealedUnsignedTx> {
+    return this.#transferPolicyStoreOwnership.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `transferOwnership` with `opts.wallet`: proposes a new store owner.
+   * @remarks `sender` defaults to the wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the store owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a policy store
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.transferPolicyStoreOwnership({
+   *   policyStore: '0xStore...', newOwner: '0xSafe...',
+   *   wallet,
+   * })
+   * ```
+   */
+  transferPolicyStoreOwnership(
+    opts: EVMExecuteParams<TransferPolicyStoreOwnershipParams>,
+  ): Promise<MultiTokenPoolUnsealedTransactionResult> {
+    return this.#transferPolicyStoreOwnership.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `acceptOwnership` transaction: accepts store ownership.
+   * @remarks Signer: the pending owner. `sender` is optional here (multisig and offline signing);
+   * when given, the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pending owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a policy store
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedAcceptPolicyStoreOwnership({
+   *   policyStore: '0xStore...',
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedAcceptPolicyStoreOwnership(
+    opts: AcceptPolicyStoreOwnershipParams,
+  ): Promise<MultiTokenPoolUnsealedUnsignedTx> {
+    return this.#acceptPolicyStoreOwnership.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `acceptOwnership` with `opts.wallet`: accepts store ownership.
+   * @remarks `sender` defaults to the wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pending owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a policy store
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.acceptPolicyStoreOwnership({
+   *   policyStore: '0xStore...',
+   *   wallet,
+   * })
+   * ```
+   */
+  acceptPolicyStoreOwnership(
+    opts: EVMExecuteParams<AcceptPolicyStoreOwnershipParams>,
+  ): Promise<MultiTokenPoolUnsealedTransactionResult> {
+    return this.#acceptPolicyStoreOwnership.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `applyAuthorizedCallerUpdates` transaction: adds or removes the pools
+   * allowed to call the hooks.
+   * @remarks Removing a pool is refused while any lane of the given `poolConfigManagers` resolves
+   * its hook to this contract and is served by that pool, unless the lanes are listed in
+   * `confirmClosing`: `preflightCheck`/`postflightCheck` would revert and in-flight inbound
+   * messages fail. Signer: the hooks owner. `sender` is optional here (multisig and offline
+   * signing); when given, the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the hooks owner), or a guard refuses the state after the write; `reason`
+   * names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a multi-token pool hook
+   * contract
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedUpdateMultiTokenPoolHooksAuthorizedCallers({
+   *   hooks: '0xHooks...', addedCallers: ['0xMultiTokenPool...'],
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedUpdateMultiTokenPoolHooksAuthorizedCallers(
+    opts: UpdateMultiTokenPoolHooksAuthorizedCallersParams,
+  ): Promise<MultiTokenPoolUnsignedTx> {
+    return this.#updateMultiTokenPoolHooksAuthorizedCallers.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `applyAuthorizedCallerUpdates` with `opts.wallet`: adds or removes the pools
+   * allowed to call the hooks.
+   * @remarks Removing a pool is refused while any lane of the given `poolConfigManagers` resolves
+   * its hook to this contract and is served by that pool, unless the lanes are listed in
+   * `confirmClosing`: `preflightCheck`/`postflightCheck` would revert and in-flight inbound
+   * messages fail. `sender` defaults to the wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the hooks owner), or a guard refuses the state after the write; `reason`
+   * names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a multi-token pool hook
+   * contract
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.updateMultiTokenPoolHooksAuthorizedCallers({
+   *   hooks: '0xHooks...', addedCallers: ['0xMultiTokenPool...'],
+   *   wallet,
+   * })
+   * ```
+   */
+  updateMultiTokenPoolHooksAuthorizedCallers(
+    opts: EVMExecuteParams<UpdateMultiTokenPoolHooksAuthorizedCallersParams>,
+  ): Promise<MultiTokenPoolTransactionResult> {
+    return this.#updateMultiTokenPoolHooksAuthorizedCallers.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `applyAllowListUpdates` transaction: adds or removes allowlisted senders.
+   * @remarks Contract function `applyAllowListUpdates`; the SDK spells `Allowlist` as in
+   * `applyAllowlistUpdates`. Refused on hooks built with an empty allowlist
+   * (`AllowListNotEnabled`). Shared by every token on the hooks. Signer: the hooks owner. `sender`
+   * is optional here (multisig and offline signing); when given, the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the hooks owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a multi-token pool hook
+   * contract
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedApplyMultiTokenPoolHooksAllowlistUpdates({
+   *   hooks: '0xHooks...', adds: ['0xSender...'],
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedApplyMultiTokenPoolHooksAllowlistUpdates(
+    opts: ApplyMultiTokenPoolHooksAllowlistUpdatesParams,
+  ): Promise<MultiTokenPoolUnsealedUnsignedTx> {
+    return this.#applyMultiTokenPoolHooksAllowlistUpdates.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `applyAllowListUpdates` with `opts.wallet`: adds or removes allowlisted
+   * senders.
+   * @remarks Contract function `applyAllowListUpdates`; the SDK spells `Allowlist` as in
+   * `applyAllowlistUpdates`. Refused on hooks built with an empty allowlist
+   * (`AllowListNotEnabled`). Shared by every token on the hooks. `sender` defaults to the wallet,
+   * so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the hooks owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a multi-token pool hook
+   * contract
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.applyMultiTokenPoolHooksAllowlistUpdates({
+   *   hooks: '0xHooks...', adds: ['0xSender...'],
+   *   wallet,
+   * })
+   * ```
+   */
+  applyMultiTokenPoolHooksAllowlistUpdates(
+    opts: EVMExecuteParams<ApplyMultiTokenPoolHooksAllowlistUpdatesParams>,
+  ): Promise<MultiTokenPoolUnsealedTransactionResult> {
+    return this.#applyMultiTokenPoolHooksAllowlistUpdates.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `setPolicyEngine` transaction: attaches or detaches a policy engine.
+   * @remarks `allowFailedDetach` uses `setPolicyEngineAllowFailedDetach`. Signer: the hooks owner.
+   * `sender` is optional here (multisig and offline signing); when given, the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the hooks owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a multi-token pool hook
+   * contract
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedSetMultiTokenPoolHooksPolicyEngine({
+   *   hooks: '0xHooks...', newPolicyEngine: '0xEngine...',
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedSetMultiTokenPoolHooksPolicyEngine(
+    opts: SetMultiTokenPoolHooksPolicyEngineParams,
+  ): Promise<MultiTokenPoolUnsealedUnsignedTx> {
+    return this.#setMultiTokenPoolHooksPolicyEngine.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `setPolicyEngine` with `opts.wallet`: attaches or detaches a policy engine.
+   * @remarks `allowFailedDetach` uses `setPolicyEngineAllowFailedDetach`. `sender` defaults to the
+   * wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the hooks owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a multi-token pool hook
+   * contract
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.setMultiTokenPoolHooksPolicyEngine({
+   *   hooks: '0xHooks...', newPolicyEngine: '0xEngine...',
+   *   wallet,
+   * })
+   * ```
+   */
+  setMultiTokenPoolHooksPolicyEngine(
+    opts: EVMExecuteParams<SetMultiTokenPoolHooksPolicyEngineParams>,
+  ): Promise<MultiTokenPoolUnsealedTransactionResult> {
+    return this.#setMultiTokenPoolHooksPolicyEngine.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `setBlocklist` transaction: sets or clears the external blocklist.
+   * @remarks `ZeroAddress` turns it off; any other value must have code. Signer: the hooks owner.
+   * `sender` is optional here (multisig and offline signing); when given, the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the hooks owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a
+   * `MultiTokenPoolHooksExternalBlocklist`
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedSetMultiTokenPoolHooksBlocklist({
+   *   hooks: '0xHooks...', blocklist: '0xBlocklist...',
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedSetMultiTokenPoolHooksBlocklist(
+    opts: SetMultiTokenPoolHooksBlocklistParams,
+  ): Promise<MultiTokenPoolUnsealedUnsignedTx> {
+    return this.#setMultiTokenPoolHooksBlocklist.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `setBlocklist` with `opts.wallet`: sets or clears the external blocklist.
+   * @remarks `ZeroAddress` turns it off; any other value must have code. `sender` defaults to the
+   * wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the hooks owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a
+   * `MultiTokenPoolHooksExternalBlocklist`
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.setMultiTokenPoolHooksBlocklist({
+   *   hooks: '0xHooks...', blocklist: '0xBlocklist...',
+   *   wallet,
+   * })
+   * ```
+   */
+  setMultiTokenPoolHooksBlocklist(
+    opts: EVMExecuteParams<SetMultiTokenPoolHooksBlocklistParams>,
+  ): Promise<MultiTokenPoolUnsealedTransactionResult> {
+    return this.#setMultiTokenPoolHooksBlocklist.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `transferOwnership` transaction: proposes a new hooks owner.
+   * @remarks Signer: the hooks owner. `sender` is optional here (multisig and offline signing);
+   * when given, the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the hooks owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a multi-token pool hook
+   * contract
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedTransferMultiTokenPoolHooksOwnership({
+   *   hooks: '0xHooks...', newOwner: '0xSafe...',
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedTransferMultiTokenPoolHooksOwnership(
+    opts: TransferMultiTokenPoolHooksOwnershipParams,
+  ): Promise<MultiTokenPoolUnsealedUnsignedTx> {
+    return this.#transferMultiTokenPoolHooksOwnership.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `transferOwnership` with `opts.wallet`: proposes a new hooks owner.
+   * @remarks `sender` defaults to the wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the hooks owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a multi-token pool hook
+   * contract
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.transferMultiTokenPoolHooksOwnership({
+   *   hooks: '0xHooks...', newOwner: '0xSafe...',
+   *   wallet,
+   * })
+   * ```
+   */
+  transferMultiTokenPoolHooksOwnership(
+    opts: EVMExecuteParams<TransferMultiTokenPoolHooksOwnershipParams>,
+  ): Promise<MultiTokenPoolUnsealedTransactionResult> {
+    return this.#transferMultiTokenPoolHooksOwnership.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds an unsigned `acceptOwnership` transaction: accepts hooks ownership.
+   * @remarks Signer: the pending owner. `sender` is optional here (multisig and offline signing);
+   * when given, the gate is pre-flighted.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pending owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a multi-token pool hook
+   * contract
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @example
+   * ```typescript
+   * const unsigned = await cct.generateUnsignedAcceptMultiTokenPoolHooksOwnership({
+   *   hooks: '0xHooks...',
+   *   sender: '0xSigner...',
+   * })
+   * ```
+   */
+  generateUnsignedAcceptMultiTokenPoolHooksOwnership(
+    opts: AcceptMultiTokenPoolHooksOwnershipParams,
+  ): Promise<MultiTokenPoolUnsealedUnsignedTx> {
+    return this.#acceptMultiTokenPoolHooksOwnership.generate(this.chain, opts)
+  }
+
+  /**
+   * Signs and submits `acceptOwnership` with `opts.wallet`: accepts hooks ownership.
+   * @remarks `sender` defaults to the wallet, so the gate always runs.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is given
+   * and lacks the gate (the pending owner); `reason` names the fix
+   * @throws {@link CCTContractTypeInvalidError} if the target is not a multi-token pool hook
+   * contract
+   * @throws {@link CCTContractVersionUnsupportedError} if the target reports a version not in
+   * `MultiTokenPoolVersion`
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to another chain
+   * @throws {@link CCTTxFailedError} if the transaction fails before broadcast or mines without
+   * effect
+   * @throws {@link CCIPExecTxRevertedError} if it reverts on chain (decoded through the PCM, store,
+   * `PolicyConfig`, OZ and hook errors; `context.operation` set)
+   * @example
+   * ```typescript
+   * const { hash } = await cct.acceptMultiTokenPoolHooksOwnership({
+   *   hooks: '0xHooks...',
+   *   wallet,
+   * })
+   * ```
+   */
+  acceptMultiTokenPoolHooksOwnership(
+    opts: EVMExecuteParams<AcceptMultiTokenPoolHooksOwnershipParams>,
+  ): Promise<MultiTokenPoolUnsealedTransactionResult> {
+    return this.#acceptMultiTokenPoolHooksOwnership.execute(this.chain, opts)
   }
 
   /**
@@ -9266,10 +10592,24 @@ export type {
   MultiTokenPoolWriteGuards,
   PoolConfigManagerWriteParams,
 } from './pool-config-manager/write-operation.ts'
+// the shapes every multi-token pool write shares, whatever its target
+export type {
+  MultiTokenPoolFollowUp,
+  MultiTokenPoolUnsealedTransactionResult,
+  MultiTokenPoolUnsealedUnsignedTx,
+  MultiTokenPoolWriteImpact,
+} from './multi-token-pool/write-operation.ts'
 export type * from './policy-store/operations/index.ts'
 export type * from './multi-token-pool-hooks/operations/index.ts'
 export type * from './multi-token-pool-providers/operations/index.ts'
 export type * from './pool-config-manager/records.ts'
+export type * from './multi-token-pool/planners/index.ts'
+export {
+  MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS,
+  MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS,
+  MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS,
+  toSafeTransactions,
+} from './multi-token-pool/planners/index.ts'
 export type {
   MultiTokenPoolLaneDirections,
   PolicyName,

@@ -17,6 +17,8 @@ import { EVMChain } from '../../../../evm/index.ts'
 import { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { EVMTokenManager } from '../../index.ts'
+import { CheckMultiTokenPoolLane } from './check-multi-token-pool-lane.ts'
+import { skipOnLaneDrift } from './fork.test.helpers.ts'
 
 const skip = !!process.env.SKIP_INTEGRATION_TESTS
 
@@ -84,6 +86,44 @@ describe('MTTP lane view and lane check (Sepolia, read-only)', { skip, timeout: 
     assert.deepEqual(core.outboundStatus, { status: 'ok' })
     const v5 = await cct.getMultiTokenPoolLane(V5V9_FUJI)
     assert.deepEqual(v5.sources.connection, { kind: 'policy', policy: { name: 'v5' } })
+  })
+
+  it('a lane check that flags a healthy lane fails, never skips: the drift gate never calls it', async (t) => {
+    if (!deployed) return t.skip('stacks not deployed')
+    // the mutant: every lane check flags the lane (a guard regression)
+    const proto = CheckMultiTokenPoolLane.prototype
+    // oxlint-disable-next-line typescript/unbound-method -- restored in finally; called with apply
+    const checkWith = proto.checkWith
+    let calls = 0
+    proto.checkWith = async function (this: CheckMultiTokenPoolLane, ...args) {
+      calls++
+      const result = await checkWith.apply(this, args)
+      const flagged = {
+        check: 'DEST_GAS_OVERHEAD_TOO_LOW' as const,
+        severity: 'error' as const,
+        tokenAddress: result.lane.tokenAddress,
+        remoteChainSelector: result.lane.remoteChainSelector,
+        reason: 'mutant',
+      }
+      return { ...result, ok: false, findings: [...result.findings, flagged] }
+    }
+    try {
+      // the gate reads raw state only: the healthy lane is not skipped, and no lane check ran
+      const skips: string[] = []
+      const skipped = await skipOnLaneDrift(
+        { skip: (m) => skips.push(m ?? '') },
+        cct.chain,
+        CORE,
+        getChain,
+      )
+      assert.deepEqual([skipped, skips, calls], [false, [], 0])
+      // so the healthy-lane test runs its assertions, which the mutant fails
+      const r = await cct.checkMultiTokenPoolLane({ ...CORE, getChain })
+      assert.equal(calls, 1)
+      assert.equal(r.ok, false)
+    } finally {
+      proto.checkWith = checkWith
+    }
   })
 
   it('passes a healthy lane end to end', async (t) => {
