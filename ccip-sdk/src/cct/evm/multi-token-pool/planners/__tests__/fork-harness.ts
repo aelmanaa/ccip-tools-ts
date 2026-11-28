@@ -8,7 +8,7 @@ import { execSync } from 'node:child_process'
 import { Console } from 'node:console'
 import { type AddressInfo, createServer } from 'node:net'
 
-import { type JsonRpcProvider, Contract, Interface, Wallet, getAddress, isError } from 'ethers'
+import { type JsonRpcProvider, Contract, Interface, Wallet, getAddress } from 'ethers'
 import { Instance } from 'prool'
 
 import { type RpcEnvName, rpcEndpoint } from '../../../../../../../scripts/test-endpoints.ts'
@@ -17,7 +17,11 @@ import { forkProvider, withForkRetry } from '../../../../../evm/fork-retry.test.
 import { EVMChain } from '../../../../../evm/index.ts'
 import { CCTTxNotConfirmedError } from '../../../../errors.ts'
 import { EVMTokenManager } from '../../../index.ts'
-import { deployed, mined } from '../../../pool-config-manager/operations/fork.test.helpers.ts'
+import {
+  deployed,
+  mined,
+  patientReceipt,
+} from '../../../pool-config-manager/operations/fork.test.helpers.ts'
 import { POLICY_STORE_TYPES } from '../../contracts.ts'
 import { GetMultiTokenPoolStack } from '../../operations/get-multi-token-pool-stack.ts'
 import { GetMultiTokenPoolState } from '../../operations/get-multi-token-pool-state.ts'
@@ -84,20 +88,6 @@ export type SignedRun = {
   runId: string
   steps: { id: string; name: string }[]
   blockedBy?: { reason: string }
-}
-
-/**
- * `hash`'s receipt, waiting by hash (never resubmitting) through up to five 180 s waits: a fork
- * fetching upstream state can take minutes to mine.
- */
-export async function patientReceipt(provider: JsonRpcProvider, hash: string) {
-  for (let i = 0; ; i++) {
-    try {
-      return await provider.waitForTransaction(hash, 1, 180_000)
-    } catch (err) {
-      if (i >= 4 || !isError(err, 'TIMEOUT')) throw err
-    }
-  }
 }
 
 /**
