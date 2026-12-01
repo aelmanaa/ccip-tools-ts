@@ -31,6 +31,8 @@ import {
   type MultiTokenPoolLaneFinding,
   type MultiTokenPoolPlanBlock,
   type MultiTokenPoolRateLimits,
+  DEFAULT_MIN_DEST_GAS_OVERHEAD,
+  HOOK_DEST_GAS_OVERHEAD,
   LEGACY_POOL_DATA_BYTES,
   longPoolDataBytes,
 } from '../../../multi-token-pool.ts'
@@ -132,6 +134,7 @@ export type ParsedMigration = {
   hooks?: string
   confirmRemoteReady: Set<bigint>
   confirmRemoteSwitched: Set<bigint>
+  confirmRemoteGasBudget: Set<bigint>
   confirmLegacyDrained: Set<bigint>
   confirmThresholdFoldDrained: Set<bigint>
   base: Pick<OnboardMultiTokenPoolTokensParams, 'minDestGasOverhead' | 'maxTransferFeeBps' | 'evm'>
@@ -263,6 +266,7 @@ export function parseMigration(
   const {
     confirmRemoteReady,
     confirmRemoteSwitched,
+    confirmRemoteGasBudget,
     confirmLegacyDrained,
     confirmThresholdFoldDrained,
     ...evm
@@ -300,6 +304,7 @@ export function parseMigration(
     // any legacy lane, a migrated one or one that stays legacy: checked against the lanes when read
     confirmRemoteReady: anyChains(confirmRemoteReady, 'evm.confirmRemoteReady'),
     confirmRemoteSwitched: chains(confirmRemoteSwitched, 'evm.confirmRemoteSwitched'),
+    confirmRemoteGasBudget: anyChains(confirmRemoteGasBudget, 'evm.confirmRemoteGasBudget'),
     confirmLegacyDrained: chains(confirmLegacyDrained, 'evm.confirmLegacyDrained'),
     confirmThresholdFoldDrained: new Set(confirmThresholdFoldDrained ?? []),
     base: {
@@ -952,6 +957,7 @@ export async function expandMigration(
           evaluate: async () =>
             unfolded ??
             orderBlock(parsed, remoteState) ??
+            (await budgetBlock(ctx, parsed, legacyRemotes, hook)) ??
             (await verificationBlock(
               ctx,
               pool,
@@ -1106,6 +1112,48 @@ function spec(
     },
     { ...(run && { run }) },
   )
+}
+
+/**
+ * The gas-budget wait (spec "Setting transfer budgets", step 2; D10): every remote side prices its
+ * transfers to this chain with a `destGasOverhead` that covers the multi-token pool's release (the
+ * A27 floor: 200,000, plus 100,000 where this side's lane resolves a hook, or `minDestGasOverhead`).
+ * A side that sends through a lower budget runs out of gas here after the switch and needs manual
+ * execution. An unreadable side is attested (`evm.confirmRemoteGasBudget`).
+ */
+async function budgetBlock(
+  ctx: PlannerContext,
+  parsed: ParsedMigration,
+  legacyRemotes: Record<string, { remoteToken: string; remotePools: string[] }>,
+  hook: string | null,
+): Promise<MultiTokenPoolPlanBlock | null> {
+  const floor =
+    ctx.thresholds.minDestGasOverhead ??
+    DEFAULT_MIN_DEST_GAS_OVERHEAD + (hook ? HOOK_DEST_GAS_OVERHEAD : 0)
+  for (const [key, lr] of Object.entries(legacyRemotes)) {
+    const c = BigInt(key)
+    const remotePool = parsed.remotes.find((r) => r.chain === c)?.pool ?? lr.remotePools[0]
+    if (!remotePool) continue
+    const budget = await readsOf(ctx).remoteGasBudget(ctx.chain, ctx.getChain, {
+      remoteChainSelector: c,
+      remoteToken: lr.remoteToken,
+      remotePool,
+    })
+    if ('none' in budget) continue
+    if ('unread' in budget) {
+      if (budget.attestable && parsed.confirmRemoteGasBudget.has(c)) continue
+      return {
+        reason: `${c}'s gas budget toward this chain cannot be read (${budget.unread})${budget.attestable ? `: once its destGasOverhead for this token is at least ${floor}, list ${c} in evm.confirmRemoteGasBudget` : ''}`,
+        remoteChainSelector: c,
+      }
+    }
+    if (budget.gas < floor)
+      return {
+        reason: `${c} prices transfers of this token to this chain with destGasOverhead ${budget.gas} (${budget.source}), below the multi-token pool's ${floor}: after the switch they run out of gas here and need manual execution; raise it on ${c} first`,
+        remoteChainSelector: c,
+      }
+  }
+  return null
 }
 
 /** The switch-order wait: where this chain switches second, the first switcher goes first. */

@@ -24,6 +24,7 @@ import {
   side,
   skip,
 } from './__tests__/fork-harness.ts'
+import { readRemoteGasBudget } from './remote-reads.ts'
 import type { MigrateTokenPoolToMultiTokenPoolParams } from './types.ts'
 
 const off = { enabled: false, capacity: 0n, rate: 0n }
@@ -385,6 +386,46 @@ describe(
       )
       assert.deepEqual(done.thresholdInboundCCVs, [])
       assert.equal(await s.cct.getThresholdAmount({ advancedPoolHooks: hooks }), 0n)
+    })
+
+    it('D10: reads the gas a remote legacy side budgets toward this chain, from its pool or its FeeQuoter', async () => {
+      const { F, f, fToken, fLegacy, SEP, FUJI } = await legacyPair(41)
+      const S = sepolia!
+      const read = () =>
+        readRemoteGasBudget(S.chain, getChain, {
+          remoteChainSelector: FUJI,
+          remoteToken: fToken,
+          remotePool: fLegacy,
+        })
+      // no fee config on the pool: the FeeQuoter prices it
+      const before = await read()
+      assert.ok('gas' in before && before.source.startsWith('fee-quoter'), JSON.stringify(before))
+      // the pool's enabled fee config takes over: 90,000 is what a legacy release needs, not this one
+      assert.equal(
+        await mined(
+          F.provider,
+          f.cct.applyTokenTransferFeeConfigUpdates({
+            poolAddress: fLegacy,
+            updates: [
+              {
+                remoteChainSelector: SEP,
+                tokenTransferFeeConfig: {
+                  destGasOverhead: 90_000,
+                  destBytesOverhead: 32,
+                  finalityFeeUSDCents: 0,
+                  fastFinalityFeeUSDCents: 0,
+                  finalityTransferFeeBps: 0,
+                  fastFinalityTransferFeeBps: 0,
+                  isEnabled: true,
+                },
+              },
+            ],
+            wallet: f.wallet,
+          }),
+        ),
+        1,
+      )
+      assert.deepEqual(await read(), { gas: 90_000, source: 'pool' })
     })
   },
 )
