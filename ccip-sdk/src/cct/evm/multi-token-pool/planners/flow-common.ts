@@ -20,16 +20,13 @@ import {
 } from '../../../multi-token-pool.ts'
 import { laneFamilyOf } from '../../../remote-address.ts'
 import { locateRemoteRegistry, remoteChainOf } from '../../pool-config-manager/guard-facts.ts'
-import {
-  CheckMultiTokenPoolLane,
-  GetMultiTokenPoolLane,
-} from '../../pool-config-manager/operations/index.ts'
+import { CheckMultiTokenPoolLane } from '../../pool-config-manager/operations/index.ts'
 import { laneKey } from '../../pool-config-manager/projection.ts'
 import { readRegistryPool } from '../../pool-config-manager/serving-pools.ts'
 import { readContractTypeOrNull } from '../../query.ts'
 import { validateNonZeroAddress } from '../../validate.ts'
 import { reportsMultiTokenPool } from '../contracts.ts'
-import type { PlannerContext, StepRun } from './context.ts'
+import { type PlannerContext, type StepRun, readsOf } from './context.ts'
 
 /** The guard options every step's op takes, from the run's context. @internal */
 export function guardsOf(ctx: PlannerContext, allowDroppingDefaultCCVs?: boolean) {
@@ -214,7 +211,7 @@ export async function readRemoteStop(
     return { unread: `the remote registry's pool ${pool} answers no CCIP read`, attestable: true }
   const self = ctx.chain.network.chainSelector
   if (reportsMultiTokenPool(type)) {
-    const view = await new GetMultiTokenPoolLane().query(remote, {
+    const view = await readsOf(ctx).remoteLane(remote, {
       poolAddress: pool,
       tokenAddress: lane.remoteToken,
       remoteChainSelector: self,

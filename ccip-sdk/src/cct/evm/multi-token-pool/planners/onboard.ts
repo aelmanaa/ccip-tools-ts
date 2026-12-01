@@ -984,11 +984,13 @@ export async function expandOnboarding(
             ...(subsetStepOf.get(t.tokenAddress) ?? []),
           ],
           summary: `point the TokenAdminRegistry entry of ${t.tokenAddress} at the pool`,
+          // what the op runs with, but its getChain
           inputs: {
-            tokenAddress: t.tokenAddress,
-            poolAddress: parsed.pool,
-            address: tar,
-            checkLanes: 'all',
+            tokenAddress: inputs.tokenAddress,
+            poolAddress: inputs.poolAddress,
+            address: inputs.address,
+            checkLanes: inputs.checkLanes,
+            requireOutboundPause: inputs.requireOutboundPause,
           },
           writeSet: [keys.tar(tar, t.tokenAddress)],
           guardReads: t.remoteTokens.map((r) =>
