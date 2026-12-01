@@ -35,7 +35,7 @@ import {
 } from '../../pool-config-manager/record-state.ts'
 import { readTokenAdminRegistryConfig } from '../../token-admin-registry/contracts.ts'
 import { IsBurner, IsMinter } from '../../token/operations/index.ts'
-import type { MultiTokenPoolVersion } from '../contracts.ts'
+import { type MultiTokenPoolVersion, readProviderPoolData } from '../contracts.ts'
 import type { MultiTokenPoolFollowUp } from '../write-operation.ts'
 import type { EVMMultiTokenPoolPlanStep, MultiTokenPoolPlannerTx } from './types.ts'
 
@@ -95,6 +95,11 @@ export type PlannerReads = {
     token: string,
     blockTag: number,
   ) => Promise<{ administrator?: string; pendingAdministrator?: string; tokenPool?: string }>
+  /**
+   * The pool data a token's provider adds to a send toward a chain, or why it refuses (the lane
+   * guard's provider read, foreseen at plan time).
+   */
+  providerData: typeof readProviderPoolData
   /** A remote multi-token pool's lane (the remote-stop read). */
   remoteLane: (
     remote: EVMChain,
@@ -108,6 +113,7 @@ export const PLANNER_READS: PlannerReads = {
   recordState: readMultiTokenPoolRecordState,
   fillProviderAnswers,
   readProviderAnswers,
+  providerData: readProviderPoolData,
   isMinter: (chain, tokenAddress, account) =>
     new IsMinter().query(chain, { tokenAddress, account }),
   isBurner: (chain, tokenAddress, account) =>

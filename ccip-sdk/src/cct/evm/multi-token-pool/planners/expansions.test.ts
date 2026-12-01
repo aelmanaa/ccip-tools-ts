@@ -91,6 +91,7 @@ function ctxOf(
     registryPool?: string
     pendingAdmin?: string
     getChain?: PlannerContext['getChain']
+    providerData?: string
   } = {},
 ): PlannerContext {
   const chain = {
@@ -114,6 +115,7 @@ function ctxOf(
         ({ state: structuredClone(state), staticConfig: {} as never }) as never,
       fillProviderAnswers: async () => {},
       readProviderAnswers: async () => [],
+      providerData: async () => ({ data: o.providerData ?? '0x' }),
       isMinter: async () => true,
       isBurner: async () => true,
       registryEntry: async () => ({
@@ -294,6 +296,46 @@ describe('onboarding expansion goldens', () => {
     const other = getAddress('0x' + 'e1'.repeat(20))
     const r = await onboard(stateOf([openC1]), [token()], { pendingAdmin: other })
     assert.equal(byName(r.specs, 'acceptAdmin')[0]?.step.signer.address, other)
+  })
+
+  it('UID bytes: refuses a lane whose provider data will not fit its destBytesOverhead (224 > 192)', async () => {
+    const priced = (destBytesOverhead: number): MultiTokenPoolRecordChange[] => [
+      openC1,
+      {
+        kind: 'setPolicyRecord',
+        type: 'fee',
+        record: {
+          policyName: 'p',
+          remoteChainSelector: C1,
+          feeConfig: {
+            finalityFeeUSDCents: 0,
+            fastFinalityFeeUSDCents: 0,
+            finalityTransferFeeBps: 0,
+            fastFinalityTransferFeeBps: 0,
+          },
+        },
+      },
+      {
+        kind: 'setPolicyRecord',
+        type: 'destOverhead',
+        record: {
+          policyName: 'p',
+          remoteChainSelector: C1,
+          destOverheadConfig: { destGasOverhead: 300_000, destBytesOverhead },
+        },
+      },
+    ]
+    const uid = token()
+    uid.evm!.additionalPoolDataProvider = getAddress('0x' + 'd1'.repeat(20))
+    const word = '0x' + '11'.repeat(32)
+    await assert.rejects(
+      onboard(stateOf(priced(192)), [uid], { providerData: word }),
+      (e: unknown) =>
+        refusedAt(/^tokens\[0\]$/)(e) && /224 bytes.*destBytesOverhead is 192/.test(String(e)),
+    )
+    // room for the 32 bytes, or a provider adding none: planned
+    await onboard(stateOf(priced(224)), [uid], { providerData: word })
+    await onboard(stateOf(priced(192)), [uid], { providerData: '0x' })
   })
 
   it('M1b: the switch requires the outbound pause (setPool requireOutboundPause)', async () => {
