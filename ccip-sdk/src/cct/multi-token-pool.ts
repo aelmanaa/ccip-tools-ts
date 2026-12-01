@@ -399,6 +399,11 @@ export type CheckMultiTokenPoolLaneParams = MultiTokenPoolLaneParams &
     minDestGasOverhead?: number
     /** Highest acceptable transfer fee in bps, both tiers; defaults to 1,000. */
     maxTransferFeeBps?: number
+    /**
+     * EVM only: remote chains where the lane may accept legacy pool data from a remote multi-token
+     * pool (a migration window; `migrateTokenPoolToMultiTokenPool` sets it for its own lanes).
+     */
+    migrationWindowChains?: bigint[]
     /** Solana only: extra accounts a program caller adds, for the send lock budget. */
     lockBudget?: {
       /** Accounts the calling program adds to the send. */

@@ -44,6 +44,11 @@ export type PlannerContext = {
   remoteAttestations?: MultiTokenPoolRemoteAttestation[]
   /** Lane check thresholds every step's guards and the check step take. */
   thresholds: { minDestGasOverhead?: number; maxTransferFeeBps?: number }
+  /**
+   * Remote chains whose lanes may accept legacy pool data from a remote multi-token pool: set only
+   * by the migration planner, for its own lanes (every step's guards and the check step take it).
+   */
+  migrationWindowChains?: bigint[]
   /** This run's landed step ids (`landedStepIds`, plus what the signed run landed). */
   landed: Set<string>
   /** This run's id: every pause step id carries it, so a landed list never crosses runs. */
