@@ -1,7 +1,7 @@
 /**
  * The multi-token pool deploys end to end on an anvil fork of Sepolia: a fresh account builds a
  * whole stack from scratch (three stores, the PCM, the pool, hooks, both providers) with the
- * `2.1.0-dev` bytecode, wires the stores to the PCM, and the stack read finds it all. The Router, RMN
+ * release `2.1.0` bytecode (beside the live `2.1.0-dev` UID stack it reads), wires the stores to the PCM, and the stack read finds it all. The Router, RMN
  * proxy and registry are read from the live mttp-core pool, not hardcoded.
  */
 
@@ -177,7 +177,7 @@ describe('MTTP deploys: a stack from scratch (Sepolia fork)', { skip, timeout: 9
     const stack = await withForkRetry(() =>
       new GetMultiTokenPoolStack().query(chain, { poolAddress: pool }),
     )
-    assert.equal(stack.pool.typeAndVersion, 'BurnMintMultiTokenPool 2.1.0-dev')
+    assert.equal(stack.pool.typeAndVersion, 'BurnMintMultiTokenPool 2.1.0')
     assert.equal(stack.pool.owner, getAddress(deployer))
     assert.equal(stack.pool.poolConfigManager, pcm)
     assert.equal(stack.pool.router, getAddress(live.router))
