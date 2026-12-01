@@ -4,10 +4,11 @@
  * the role grants, and the hand-over to `newOwner` (pool and stores two-step, the PCM default admin
  * after its delay), the deployer renouncing its PCM roles last. Each step is an existing E7–E9 op.
  *
- * It resumes without saved addresses: every expansion looks at the deployer's last `nonceWindow`
- * CREATE addresses for contracts of each type whose wiring matches (the PCM names the stores, the pool
- * names the PCM); `deployed` anchors are type- and wiring-checked. The TAR and the RMN proxy come from
- * the Router unless given; nothing is hardcoded.
+ * A run builds on what it deploys (`ctx.created`); a later call resumes from `deployed`, or with
+ * `resume` from the deployer's last `nonceWindow` CREATE addresses (`stack-reads.ts`). Every contract
+ * taken over is held to the request: type, vendored code, wiring, Router, RMN proxy, registry, provider
+ * factory and owner. The TAR and the RMN proxy come from the Router unless given; nothing is
+ * hardcoded.
  *
  * @packageDocumentation
  */
