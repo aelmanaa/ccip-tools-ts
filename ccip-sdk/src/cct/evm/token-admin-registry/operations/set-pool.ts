@@ -37,6 +37,7 @@ import { CCTParamsInvalidError, CCTStateChangedError } from '../../../errors.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolLaneKey,
+  MultiTokenPoolRemoteAttestation,
   MultiTokenPoolSnapshot,
   MultiTokenPoolSnapshotCheck,
 } from '../../../multi-token-pool.ts'
@@ -47,6 +48,7 @@ import { recheckSealedFacts, refusedRecheck } from '../../multi-token-pool/write
 import { type EVMExecuteParams, EVMOperation, callTx } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
 import { snapshotChanges } from '../../pool-config-manager/guard-run.ts'
+import { validateMultiTokenPoolGuardOptions } from '../../pool-config-manager/guards.ts'
 import { CheckMultiTokenPoolLane } from '../../pool-config-manager/operations/check-multi-token-pool-lane.ts'
 import {
   laneKey,
@@ -81,6 +83,12 @@ export type SetPoolParams = {
   requireOutboundPause?: boolean
   /** Multi-token pools only: resolves the remote chains the lane check reads. */
   getChain?: ChainGetter
+  /** Multi-token pools only: the lane check's attestations, where the family has no reader. */
+  remoteAttestations?: MultiTokenPoolRemoteAttestation[]
+  /** Multi-token pools only: lowest resolved `destGasOverhead` the lane check accepts (EVM destinations). */
+  minDestGasOverhead?: number
+  /** Multi-token pools only: highest resolved transfer fee the lane check accepts, in bps. */
+  maxTransferFeeBps?: number
 }
 
 /** Unsigned `setPool`; for a multi-token pool, the lanes it makes live and the non-refused findings. */
@@ -164,6 +172,11 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
       validateOneOf(this.name, 'checkLanes', p.checkLanes, ['fund-loss', 'all'] as const)
     if (p.requireOutboundPause !== undefined)
       validateBoolean(this.name, 'requireOutboundPause', p.requireOutboundPause)
+    // the lane check's thresholds, as every MTTP write takes them (E10 review m8)
+    validateMultiTokenPoolGuardOptions(this.name, '', {
+      minDestGasOverhead: p.minDestGasOverhead,
+      maxTransferFeeBps: p.maxTransferFeeBps,
+    })
     return p
   }
 
@@ -198,6 +211,9 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
         ...facts,
         'confirm.checkLanes': p.checkLanes ?? 'fund-loss',
         'confirm.requireOutboundPause': !!p.requireOutboundPause,
+        // the thresholds judged with: a re-check rebuilds with them (attestations expire: passed fresh)
+        'confirm.minDestGasOverhead': p.minDestGasOverhead ?? null,
+        'confirm.maxTransferFeeBps': p.maxTransferFeeBps ?? null,
       },
     })
     return { ...unsigned, ...judged, snapshot }
@@ -283,6 +299,12 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
       ...((checkLanes === 'all' || checkLanes === 'fund-loss') && { checkLanes }),
       ...(snapshot.expected['confirm.requireOutboundPause'] === true && {
         requireOutboundPause: true,
+      }),
+      ...(typeof snapshot.expected['confirm.minDestGasOverhead'] === 'number' && {
+        minDestGasOverhead: snapshot.expected['confirm.minDestGasOverhead'],
+      }),
+      ...(typeof snapshot.expected['confirm.maxTransferFeeBps'] === 'number' && {
+        maxTransferFeeBps: snapshot.expected['confirm.maxTransferFeeBps'],
       }),
       ...(getChain && { getChain }),
     }
@@ -370,7 +392,14 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
     for (const lane of lanes) {
       const { lane: read, findings } = await this.#laneCheck.checkWith(
         chain,
-        { ...lane, poolAddress: pool, ...(p.getChain && { getChain: p.getChain }) },
+        {
+          ...lane,
+          poolAddress: pool,
+          ...(p.getChain && { getChain: p.getChain }),
+          ...(p.remoteAttestations && { remoteAttestations: p.remoteAttestations }),
+          ...(p.minDestGasOverhead !== undefined && { minDestGasOverhead: p.minDestGasOverhead }),
+          ...(p.maxTransferFeeBps !== undefined && { maxTransferFeeBps: p.maxTransferFeeBps }),
+        },
         pool,
         pcm,
       )
