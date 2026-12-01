@@ -11,10 +11,6 @@
 import { ZeroAddress, getAddress, id as keccakId } from 'ethers'
 
 import type { LaneRecordType } from '../../../../chain.ts'
-import {
-  CCIPTokenNotConfiguredError,
-  CCIPTokenNotInRegistryError,
-} from '../../../../errors/index.ts'
 import { EVMChain } from '../../../../evm/index.ts'
 import { encodeFinality } from '../../../../extra-args.ts'
 import { canonicalHash } from '../../../canonical.ts'
@@ -318,15 +314,10 @@ export async function expandOnboarding(
         async (t) =>
           [
             t.tokenAddress,
-            // no entry is no administrator; any other failure propagates (m10)
-            await chain.getRegistryTokenConfig(tar, t.tokenAddress).catch((err: unknown) => {
-              if (
-                err instanceof CCIPTokenNotConfiguredError ||
-                err instanceof CCIPTokenNotInRegistryError
-              )
-                return undefined
-              throw err
-            }),
+            // the TAR entry read directly, so a proposed administrator who has not accepted yet is
+            // visible (core's getRegistryTokenConfig throws while the administrator is zero: P4-B1);
+            // a zero field is unset; any read failure propagates (m10)
+            await reads.registryEntry(chain, tar, t.tokenAddress, blockTag),
           ] as const,
       ),
     ),
