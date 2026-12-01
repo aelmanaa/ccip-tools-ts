@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { getAddress } from 'ethers'
+import { getAddress, isError, makeError } from 'ethers'
 
+import { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
-import { parseOnboarding } from './onboard.ts'
+import type { PlannerContext } from './context.ts'
+import { type ParsedOnboarding, checkRemoteDecimals, parseOnboarding } from './onboard.ts'
 import type { OnboardMultiTokenPoolTokensParams } from './types.ts'
 
 const POOL = getAddress('0x' + '91'.repeat(20))
@@ -105,6 +107,58 @@ describe('onboardMultiTokenPoolTokens: the input, refused before any RPC', () =>
     assert.throws(
       () => parseOnboarding('op', params([{ ...token(), policy: '' }])),
       (e: unknown) => e instanceof CCTParamsInvalidError,
+    )
+  })
+
+  it('refuses a remote token with no code as the input, never a raw ethers error (F2)', async () => {
+    const FUJI = 14767482510784806043n
+    const remote = Object.assign(Object.create(EVMChain.prototype) as EVMChain, {
+      getTokenInfo: () =>
+        Promise.reject(makeError('could not decode result data', 'BAD_DATA', { value: '0x' })),
+    })
+    const remoteToken = getAddress('0x' + 'b2'.repeat(20))
+    const parsed = {
+      tokens: [
+        {
+          tokenAddress: getAddress('0x' + 'a1'.repeat(20)),
+          remoteTokens: [
+            { remoteChainSelector: FUJI, remoteTokenAddress: remoteToken, remoteTokenDecimals: 18 },
+          ],
+        },
+      ],
+    } as unknown as ParsedOnboarding
+    const ctx = {
+      operation: 'op',
+      getChain: () => Promise.resolve(remote),
+    } as unknown as PlannerContext
+    await assert.rejects(
+      checkRemoteDecimals(ctx, parsed, []),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        e.context.param === 'tokens[0].remoteTokens[0].remoteTokenAddress',
+    )
+    // a transport error is itself
+    const down = Object.assign(Object.create(EVMChain.prototype) as EVMChain, {
+      getTokenInfo: () => Promise.reject(makeError('rate limited', 'SERVER_ERROR')),
+    })
+    await assert.rejects(
+      checkRemoteDecimals(
+        { ...ctx, getChain: () => Promise.resolve(down) } as PlannerContext,
+        parsed,
+        [],
+      ),
+      (e: unknown) => isError(e, 'SERVER_ERROR'),
+    )
+  })
+
+  it('refuses the Solana fee payer and a per-token Solana block on EVM (m5)', () => {
+    assert.throws(
+      () => parseOnboarding('op', { ...params(), payer: '0x1' } as never),
+      refusedAt('payer'),
+    )
+    assert.throws(
+      () => parseOnboarding('op', params([{ ...token(), solana: {} } as never])),
+      refusedAt('tokens[0].solana'),
     )
   })
 })
