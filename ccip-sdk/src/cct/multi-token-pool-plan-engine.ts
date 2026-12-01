@@ -448,6 +448,10 @@ export type EngineLanded = {
   findings: MultiTokenPoolLaneFinding[]
   /** Accounts the step created, by name. */
   created?: Record<string, string>
+  /** An EVM deploy's address. */
+  contractAddress?: string
+  /** An EVM deploy's explorer verification input (E9, A28). */
+  verification?: object
 }
 
 /**
@@ -533,6 +537,8 @@ export async function runSignedPlan<
         ...spec.step,
         hashes: result.hashes,
         ...(result.created && { created: result.created }),
+        ...(result.contractAddress && { contractAddress: result.contractAddress }),
+        ...(result.verification && { verification: result.verification }),
       }
       executed.push(step)
       last = { id: spec.step.id, progress: spec.step.progress, findings: result.findings }
