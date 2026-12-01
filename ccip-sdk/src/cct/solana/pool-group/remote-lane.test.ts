@@ -254,6 +254,24 @@ describe('readSolanaRemoteLaneFacts', () => {
     }
   })
 
+  it('campaign F3: a pool on the lane and on its record is listed once (canonical address)', async () => {
+    const facts = await known(
+      lane({
+        cc: chainConfigData(LANE_LINKED_MARKER),
+        v2: chainConfigV2Data({ group: GROUP, sources: [1, 0, 1, 0], format: 0 }),
+        // the record trusts the lane's own pool (spelled in lower case) and another one
+        extra: [[GCP, groupChainData({ remotePools: [EVM_POOL.toLowerCase(), POLICY_POOL] })]],
+      }),
+    )
+    assert.deepEqual(
+      facts.back?.remotePools.map((p) => [p.address, p.source, p.allowLegacyPoolData]),
+      [
+        [getAddress(EVM_POOL), 'own', true],
+        [getAddress(POLICY_POOL), 'policy', false],
+      ],
+    )
+  })
+
   it("resolves CONNECTION from a named policy record and checks it is the lane's", async () => {
     const tail: Tail = { sources: [2, 0, 0, 0], slots: [POLICY] }
     assert.equal(
