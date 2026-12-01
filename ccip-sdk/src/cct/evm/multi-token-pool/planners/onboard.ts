@@ -25,7 +25,6 @@ import type {
   MultiTokenPoolPlanBlock,
   MultiTokenPoolRemoteToken,
 } from '../../../multi-token-pool.ts'
-import { latestBlock } from '../../mined-block.ts'
 import { encodePolicyName } from '../../pool-config-manager/contracts.ts'
 import type { MultiTokenPoolTokenProfile } from '../../pool-config-manager/operations/apply-multi-token-pool-token-profile-updates.ts'
 import {
@@ -42,10 +41,6 @@ import {
   UnpauseMultiTokenPoolTokens,
 } from '../../pool-config-manager/operations/index.ts'
 import { tokenRecordsOf } from '../../pool-config-manager/projection.ts'
-import {
-  readMultiTokenPoolRecordState,
-  readProviderAnswers,
-} from '../../pool-config-manager/record-state.ts'
 import { readRegistryPool } from '../../pool-config-manager/serving-pools.ts'
 import { isMissingFunction } from '../../query.ts'
 import { AcceptAdmin, RegisterAdmin, SetPool } from '../../token-admin-registry/operations/index.ts'
@@ -61,6 +56,7 @@ import {
   type StepSpec,
   bindOp,
   keys,
+  readsOf,
   runScopedId,
   specOf,
   stepId,
@@ -279,10 +275,11 @@ export async function expandOnboarding(
   parsed: ParsedOnboarding,
 ): Promise<Expansion<Name>> {
   const { chain, pcm } = ctx
-  const blockTag = await latestBlock(chain)
+  const reads = readsOf(ctx)
+  const blockTag = await reads.latestBlock(chain)
   const tokenAddresses = parsed.tokens.map((t) => t.tokenAddress)
   const [{ state }, tar] = await Promise.all([
-    readMultiTokenPoolRecordState(chain, pcm.address, pcm.version, { blockTag, tokenAddresses }),
+    reads.recordState(chain, pcm.address, pcm.version, { blockTag, tokenAddresses }),
     chain.getTokenAdminRegistryFor(parsed.registryAddress),
   ])
   const specs: StepSpec<Name>[] = []
@@ -467,14 +464,10 @@ export async function expandOnboarding(
     const flavor = t.profile.lockOrBurnFlavor
     if (flavor !== 'lock') {
       const [minter, burner] = await Promise.all([
-        OPS.isMinter
-          .query(chain, { tokenAddress: t.tokenAddress, account: parsed.pool })
-          .catch(missingAsFalse),
+        reads.isMinter(chain, t.tokenAddress, parsed.pool).catch(missingAsFalse),
         flavor === 'burn-to-address'
           ? true
-          : OPS.isBurner
-              .query(chain, { tokenAddress: t.tokenAddress, account: parsed.pool })
-              .catch(missingAsFalse),
+          : reads.isBurner(chain, t.tokenAddress, parsed.pool).catch(missingAsFalse),
       ])
       if (!minter || !burner) {
         const inputs = { tokenAddress: t.tokenAddress, burnAndMinter: parsed.pool }
@@ -755,7 +748,7 @@ export async function expandOnboarding(
         }))
       : []
   })
-  const answers = queries.length ? await readProviderAnswers(chain, queries, blockTag) : []
+  const answers = queries.length ? await reads.readProviderAnswers(chain, queries, blockTag) : []
   const connections = parsed.tokens.flatMap((t) => {
     const current = records.get(t.tokenAddress)?.inline.connection ?? []
     return t.remoteTokens

@@ -19,7 +19,6 @@ import {
   type MultiTokenPoolPlanBlock,
   isLaneStopped,
 } from '../../../multi-token-pool.ts'
-import { latestBlock } from '../../mined-block.ts'
 import {
   ApplyMultiTokenPoolInlineConnectionConfigUpdates,
   ApplyMultiTokenPoolInlineDestOverheadConfigUpdates,
@@ -39,10 +38,6 @@ import {
   resolveMultiTokenPoolLanes,
   tokenRecordsOf,
 } from '../../pool-config-manager/projection.ts'
-import {
-  fillProviderAnswers,
-  readMultiTokenPoolRecordState,
-} from '../../pool-config-manager/record-state.ts'
 import { readRegistryPool } from '../../pool-config-manager/serving-pools.ts'
 import { SetPool } from '../../token-admin-registry/operations/index.ts'
 import { validateAddress, validateNonZeroAddress } from '../../validate.ts'
@@ -53,6 +48,7 @@ import {
   type StepSpec,
   bindOp,
   keys,
+  readsOf,
   specOf,
   stepId,
 } from './context.ts'
@@ -177,8 +173,9 @@ export async function expandRemoval(
 ): Promise<Expansion<Name>> {
   const { chain, pcm } = ctx
   const tokens = parsed.tokens
-  const blockTag = await latestBlock(chain)
-  const { state } = await readMultiTokenPoolRecordState(chain, pcm.address, pcm.version, {
+  const reads = readsOf(ctx)
+  const blockTag = await reads.latestBlock(chain)
+  const { state } = await reads.recordState(chain, pcm.address, pcm.version, {
     blockTag,
   })
   const specs: StepSpec<Name>[] = []
@@ -193,7 +190,7 @@ export async function expandRemoval(
       remoteChainSelector,
     })),
   )
-  await fillProviderAnswers(chain, state, laneKeys, blockTag)
+  await reads.fillProviderAnswers(chain, state, laneKeys, blockTag)
   const resolved = resolveMultiTokenPoolLanes(state, laneKeys)
   const lanesOf = (t: string) =>
     laneKeys.flatMap((k, i) => (k.tokenAddress === t ? [resolved[i]!] : []))
