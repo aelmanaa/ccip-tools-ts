@@ -605,6 +605,18 @@ export async function expandEnablement(
     : landedDirection && !(ctx.landed.has(unpauseId) && !stillPaused(landedDirection))
       ? landedDirection
       : undefined
+  // the chain is paused, by no pause this call knows of: this run's, if landedStepIds were not
+  // passed, or someone else's; never a silent end (R-M1)
+  if (
+    parsed.unpause &&
+    !lifting &&
+    !landedDirection &&
+    (isPausedNow('outbound') || isPausedNow('inbound'))
+  )
+    blocks.push({
+      reason: `chain ${C} is paused (${['outbound', 'inbound'].filter((d) => isPausedNow(d as 'outbound')).join(', ')}), by no pause this call knows of: if this run paused it, pass its runId and landedStepIds to lift it; a pause this run did not set is never lifted`,
+      remoteChainSelector: C,
+    })
   if (parsed.unpause && lifting) {
     const still = stillPaused(lifting)
     const decision = unpauseDecision({
