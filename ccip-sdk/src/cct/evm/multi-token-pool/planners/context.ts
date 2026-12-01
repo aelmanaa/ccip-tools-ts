@@ -23,7 +23,14 @@ import type {
   MultiTokenPoolRemoteAttestation,
   MultiTokenPoolStepSigner,
 } from '../../../multi-token-pool.ts'
+import { latestBlock } from '../../mined-block.ts'
 import type { EVMExecuteParams } from '../../operation.ts'
+import {
+  fillProviderAnswers,
+  readMultiTokenPoolRecordState,
+  readProviderAnswers,
+} from '../../pool-config-manager/record-state.ts'
+import { IsBurner, IsMinter } from '../../token/operations/index.ts'
 import type { MultiTokenPoolVersion } from '../contracts.ts'
 import type { MultiTokenPoolFollowUp } from '../write-operation.ts'
 import type { EVMMultiTokenPoolPlanStep, MultiTokenPoolPlannerTx } from './types.ts'
@@ -53,7 +60,41 @@ export type PlannerContext = {
   landed: Set<string>
   /** This run's id: every pause step id carries it, so a landed list never crosses runs. */
   runId: string
+  /** The expansions' reads, each overridable (the expansion goldens inject a record state). */
+  reads?: Partial<PlannerReads>
 }
+
+/**
+ * The chain reads the planner expansions make beyond the chain's own methods: one table, so the
+ * expansion goldens (E10 review M5) run every rule on an injected record state.
+ * @internal
+ */
+export type PlannerReads = {
+  latestBlock: (chain: EVMChain) => Promise<number>
+  recordState: typeof readMultiTokenPoolRecordState
+  fillProviderAnswers: typeof fillProviderAnswers
+  readProviderAnswers: typeof readProviderAnswers
+  isMinter: (chain: EVMChain, tokenAddress: string, account: string) => Promise<boolean>
+  isBurner: (chain: EVMChain, tokenAddress: string, account: string) => Promise<boolean>
+}
+
+/** The live reads. @internal */
+export const PLANNER_READS: PlannerReads = {
+  latestBlock,
+  recordState: readMultiTokenPoolRecordState,
+  fillProviderAnswers,
+  readProviderAnswers,
+  isMinter: (chain, tokenAddress, account) =>
+    new IsMinter().query(chain, { tokenAddress, account }),
+  isBurner: (chain, tokenAddress, account) =>
+    new IsBurner().query(chain, { tokenAddress, account }),
+}
+
+/** A run's reads: the live ones, with the context's overrides. @internal */
+export const readsOf = (ctx: Pick<PlannerContext, 'reads'>): PlannerReads => ({
+  ...PLANNER_READS,
+  ...ctx.reads,
+})
 
 /** A built step, unsigned. @internal */
 export type BuiltStep = {
