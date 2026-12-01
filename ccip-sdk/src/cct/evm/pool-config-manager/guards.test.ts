@@ -925,6 +925,73 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     )
   })
 
+  it('A31: a confirmed provider transition is a warning only on that lane, in a direction read stopped', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const UID = '0x' + 'ab'.repeat(32)
+    const pausedOut: MultiTokenPoolRecordChange = {
+      kind: 'setTokenPause',
+      tokenAddress: T1,
+      outbound: true,
+    }
+    const confirm = (
+      directions: ('inbound' | 'outbound')[],
+      tokenAddress = T1,
+    ): MultiTokenPoolGuardOptions => ({
+      confirmProviderTransition: [{ tokenAddress, remoteChainSelector: C1, directions }],
+    })
+    const run = (
+      mismatch: 'inbound' | 'outbound',
+      o: { options?: MultiTokenPoolGuardOptions; stopped?: boolean; paused?: boolean } = {},
+    ) =>
+      judge(o.paused ? [...inlineLane(T1), pausedOut] : inlineLane(T1), {
+        facts: goodFacts({
+          remoteLanes: new Map([
+            [
+              lane,
+              {
+                ...knownRemote(),
+                remoteSendsData: mismatch === 'inbound' ? '0x' : UID,
+                remoteAcceptsOutbound: mismatch === 'outbound' ? false : true,
+              } as MultiTokenPoolRemoteLaneFacts,
+            ],
+          ]),
+          additionalPoolData: new Map([[lane, UID]]),
+          additionalPoolDataBytes: new Map([[lane, 32]]),
+          localAcceptsInbound: new Map([[lane, mismatch !== 'inbound']]),
+          ...(o.stopped !== undefined && {
+            transitionInboundStopped: new Map([[lane, o.stopped]]),
+          }),
+        }),
+        ...(o.options && { options: o.options }),
+      })
+    const warned = (r: ReturnType<typeof run>) =>
+      r.errors.length === 0 &&
+      r.findings.some(
+        (f) =>
+          f.check === 'UID_MISMATCH' && f.severity === 'warning' && /stays paused/.test(f.reason),
+      )
+    // inbound: confirmed and the remote read stopped → a warning that says the lane stays paused
+    assert.ok(warned(run('inbound', { options: confirm(['inbound']), stopped: true })))
+    // the remote still sends, or could not be read (no stop fact): an error
+    assert.deepEqual(run('inbound', { options: confirm(['inbound']), stopped: false }).errors, [
+      'UID_MISMATCH',
+    ])
+    assert.deepEqual(run('inbound', { options: confirm(['inbound']) }).errors, ['UID_MISMATCH'])
+    // another lane's confirmation, or the other direction's, never downgrades
+    const T9 = getAddress('0x' + '99'.repeat(20))
+    assert.deepEqual(run('inbound', { options: confirm(['inbound'], T9), stopped: true }).errors, [
+      'UID_MISMATCH',
+    ])
+    assert.deepEqual(run('inbound', { options: confirm(['outbound']), stopped: true }).errors, [
+      'UID_MISMATCH',
+    ])
+    // outbound: only while this token's outbound is paused
+    assert.ok(warned(run('outbound', { options: confirm(['outbound']), paused: true })))
+    assert.deepEqual(run('outbound', { options: confirm(['outbound']) }).errors, ['UID_MISMATCH'])
+    // unconfirmed: an error, paused or not
+    assert.deepEqual(run('outbound', { paused: true }).errors, ['UID_MISMATCH'])
+  })
+
   it('refuses legacy data from a remote pool this lane does not accept it from', () => {
     const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
     const withRemote = (pools: { address: string; allowLegacyPoolData: boolean }[]) =>
