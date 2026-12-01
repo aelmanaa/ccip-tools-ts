@@ -390,18 +390,11 @@ export function lanePauses(state: PoolGroupLaneState): {
   }
 }
 
-/**
- * The lane's outbound bucket as transfers consume it: the stored bucket under the stored config, or,
- * with RATE_LIMIT from a policy record, under that record's config (`consume_under`, which caps the
- * stored tokens at the record's capacity without refilling).
- * @internal
- */
-export function laneOutboundRateLimiter(state: PoolGroupLaneState): RateLimiterState | Unread {
-  const stored = state.chainConfig.base.outboundRateLimit
-  const rateLimit = laneSectionsFor(state, 'rateLimit')
-  if (isUnread(rateLimit)) return rateLimit
-  if (!rateLimit) return convertRateLimiter(stored)
-  const cfg = rateLimit.rateLimit.outbound
+/** A stored bucket under `cfg` (`consume_under`: the tokens capped at its capacity, no refill). */
+function bucketUnder(
+  stored: TokenPoolChainConfig['outboundRateLimit'],
+  cfg: TokenPoolChainConfig['outboundRateLimit']['cfg'],
+): RateLimiterState {
   const tokens = BigInt(stored.tokens.toString())
   const capacity = BigInt(cfg.capacity.toString())
   return convertRateLimiter({
@@ -409,6 +402,89 @@ export function laneOutboundRateLimiter(state: PoolGroupLaneState): RateLimiterS
     lastUpdated: stored.lastUpdated,
     cfg,
   })
+}
+
+/**
+ * The lane's outbound bucket as transfers consume it: the stored bucket under the stored config, or,
+ * with RATE_LIMIT from a policy record, under that record's config (`consume_under`, which caps the
+ * stored tokens at the record's capacity without refilling).
+ * @internal
+ */
+export function laneOutboundRateLimiter(state: PoolGroupLaneState): RateLimiterState | Unread {
+  const resolved = laneRateLimiters(state, null)
+  if (isUnread(resolved)) return resolved
+  return resolved ? resolved.outbound : convertRateLimiter(state.chainConfig.base.outboundRateLimit)
+}
+
+/**
+ * Every bucket a transfer of the lane consumes when RATE_LIMIT comes from a policy record
+ * (`consume_rate_limit_in_group`): the stored default buckets under the record's default configs,
+ * and the lane's fast-finality override buckets (`override`, when it exists) under the record's FTF
+ * configs. A record whose FTF config is disabled, or a lane with no override, falls back to the
+ * default bucket (`null` fast buckets). `null` when RATE_LIMIT is inline (the lane's own buckets
+ * apply, as core reads them).
+ * @internal
+ */
+export function laneRateLimiters(
+  state: PoolGroupLaneState,
+  override: Pick<TokenPoolChainConfig, 'outboundRateLimit' | 'inboundRateLimit'> | null,
+):
+  | {
+      outbound: RateLimiterState
+      inbound: RateLimiterState
+      fastOutbound: RateLimiterState
+      fastInbound: RateLimiterState
+    }
+  | null
+  | Unread {
+  const rateLimit = laneSectionsFor(state, 'rateLimit')
+  if (isUnread(rateLimit)) return rateLimit
+  if (!rateLimit) return null
+  const { base } = state.chainConfig
+  const r = rateLimit.rateLimit
+  return {
+    outbound: bucketUnder(base.outboundRateLimit, r.outbound),
+    inbound: bucketUnder(base.inboundRateLimit, r.inbound),
+    fastOutbound:
+      override && r.ftfOutbound.enabled
+        ? bucketUnder(override.outboundRateLimit, r.ftfOutbound)
+        : null,
+    fastInbound:
+      override && r.ftfInbound.enabled
+        ? bucketUnder(override.inboundRateLimit, r.ftfInbound)
+        : null,
+  }
+}
+
+/**
+ * The buckets core's send pre-flight reads for a pool-group lane (live P5-S2): for each lane whose
+ * `ChainConfig` carries a pool-group marker and whose RATE_LIMIT comes from a policy record, the
+ * buckets transfers consume ({@link laneRateLimiters}); inline and standard lanes are left out (core
+ * reads their own buckets). A lane that cannot be read is left out too (the simulation judges it).
+ * @internal
+ */
+export async function poolGroupRemoteBuckets(
+  connection: Connection,
+  program: PublicKey,
+  mint: PublicKey,
+  lanes: readonly {
+    selector: bigint
+    /** The lane's `ChainConfig` data, as core read it (a standard lane costs no read). */
+    chainConfig: Buffer
+    override: Pick<TokenPoolChainConfig, 'outboundRateLimit' | 'inboundRateLimit'> | null
+  }[],
+): Promise<Map<bigint, NonNullable<Exclude<ReturnType<typeof laneRateLimiters>, Unread>>>> {
+  const out = new Map<bigint, NonNullable<Exclude<ReturnType<typeof laneRateLimiters>, Unread>>>()
+  for (const { selector, chainConfig, override } of lanes) {
+    const address = deriveTokenPoolChainConfigPda(program, selector, mint)
+    const base = decodeLaneChainConfig(chainConfig, address)
+    if (isUnread(base) || decodePoolGroupLaneMarker(chainConfig, base) === 'standard') continue
+    const state = await readPoolGroupLaneState(connection, program, mint, selector)
+    if (!state || isUnread(state) || !state.ext?.poolGroupAddress) continue
+    const resolved = laneRateLimiters(state, override)
+    if (resolved && !isUnread(resolved)) out.set(selector, resolved)
+  }
+  return out
 }
 
 const sameList = (a: readonly string[], b: readonly string[]) =>

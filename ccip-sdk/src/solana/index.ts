@@ -158,6 +158,7 @@ import {
   getTokenAdminRegistryConfig,
 } from './token-admin-registry.ts'
 import {
+  type TokenPoolChainConfigOverride,
   decodeCctpVerifierFastFinalityBps,
   decodeTokenPoolChainConfig,
   decodeTokenPoolChainConfigOverride,
@@ -2435,6 +2436,7 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
       ]
     })
     const pdaAccounts = await this._getMultipleAccountsInfo(pdas)
+    const overrides = new Map<string, TokenPoolChainConfigOverride | null>()
     for (const [i, name] of names.entries()) {
       const [override, chainConfigV2] = pdaAccounts.slice(2 * i, 2 * i + 2)
       laneAccounts[name]!.chainConfigV2 = chainConfigV2 ?? null
@@ -2456,6 +2458,34 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
         fastOutboundRateLimiterState: fast ? convertRateLimiter(fast.outboundRateLimit) : null,
         fastInboundRateLimiterState: fast ? convertRateLimiter(fast.inboundRateLimit) : null,
         ...decodeTokenPoolFinality(finality),
+      }
+      overrides.set(name, fast || null)
+    }
+
+    // a pool-group lane whose RATE_LIMIT comes from a policy record consumes its buckets under the
+    // record's configs, not its own (live P5-S2): the buckets the send pre-flight checks
+    if (overrides.size) {
+      const { poolGroupRemoteBuckets } = await import('../cct/solana/pool-group/lane.ts')
+      const resolved = await poolGroupRemoteBuckets(
+        this.connection,
+        tokenPoolProgram,
+        config.mint,
+        [...overrides].map(([name, override]) => ({
+          selector: networkInfo(name).chainSelector,
+          chainConfig: laneAccounts[name]!.chainConfig.data,
+          override,
+        })),
+      )
+      for (const [name] of overrides) {
+        const r = resolved.get(networkInfo(name).chainSelector)
+        if (!r) continue
+        remotes[name] = {
+          ...remotes[name]!,
+          outboundRateLimiterState: r.outbound,
+          inboundRateLimiterState: r.inbound,
+          fastOutboundRateLimiterState: r.fastOutbound,
+          fastInboundRateLimiterState: r.fastInbound,
+        }
       }
     }
 
