@@ -1,6 +1,6 @@
 /**
  * Pool-group pauses, SECURITY, hooks and `freezeLookupTable` (S4) on a Surfpool fork of Solana
- * Devnet, against the pool-groups program of record (22P6h4…, fork 7558722) as deployed there.
+ * Devnet, against the pool-groups program of record (22P6h4…, fork 61671e4, stage 2g) as deployed there.
  * Every write lands on the local fork.
  *
  * A fresh group goes through the pause and CCV ops (gates, merges, F2, the notice, the inheritance
@@ -36,6 +36,7 @@ import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
+import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
 const LINKED_GROUP = 'BDiSFAren1qkqK5BjT3JpFNbbTbawoC6YxVghrAwDGbt'
@@ -96,13 +97,22 @@ describe(
         const sig = await started.connection.requestAirdrop(key.publicKey, 10 * LAMPORTS_PER_SOL)
         await started.connection.confirmTransaction(sig)
       }
-      const r = await cct.createPoolGroup({
-        ...ref,
-        initialChains: [SEPOLIA, FUJI],
-        minCCVActivationDelay: 60,
-        wallet: wallet(),
-      })
+      // a new 2g group has no role holder: create it bare, give the test key every role on the
+      // fork, then add the chains as CONFIG
+      const r = await cct.createPoolGroup({ ...ref, minCCVActivationDelay: 60, wallet: wallet() })
       poolGroupAddress = r.poolGroupAddress
+      await setGroupRolesOnFork(
+        started.connection,
+        new PublicKey(poolGroupAddress),
+        allRoles(owner.publicKey),
+      )
+      for (const remoteChainSelector of [SEPOLIA, FUJI])
+        await cct.addPoolGroupChain({
+          ...ref,
+          poolGroupAddress,
+          remoteChainSelector,
+          wallet: wallet(),
+        })
     })
     after(() => stopFork(fork))
 
@@ -183,7 +193,7 @@ describe(
       assert.ok(!record.inheritsDefault.includes('security'))
       await cct.setPoolGroupAllowDroppingDefaultCCVs({ ...g, allow: true, wallet: wallet() })
       assert.equal((await cct.getPoolGroupChain(g)).policy.security.allowDroppingDefaultCCVs, true)
-      // the emergency path on the group default, owner only
+      // the emergency path on the group default: a SECURITY writer (CONFIG, POLICY or SECURITY)
       await assert.rejects(
         cct.generateUnsignedActivatePoolGroupCCVsNow({
           ...ref,
@@ -206,7 +216,7 @@ describe(
       assert.deepEqual(sync.transactions, [])
     })
 
-    it('a named SECURITY policy is reset by the owner', async () => {
+    it('a named SECURITY policy is reset by a SECURITY writer', async () => {
       const g = { ...ref, poolGroupAddress }
       const { policyId } = await cct.createPoolGroupPolicy({
         ...g,
@@ -437,7 +447,7 @@ describe(
         )
       })
 
-      it('a lane pause by the pool owner lands; lifting it runs the lane check', async (t) => {
+      it('a lane pause: the pool owner is refused (2g), a PAUSER sets it, only the owner or UNPAUSER lifts it', async (t) => {
         const lane = lanes.find((l) => l.remoteChainSelector === SEPOLIA)
         if (!lane) return t.skip('no lane toward Sepolia')
         const state = deriveTokenPoolConfigPda(
@@ -446,15 +456,32 @@ describe(
         )
         await rewrite(state.toBase58(), STATE_OWNER_OFFSET, other.publicKey)
         const l = { ...g, tokenAddress: lane.tokenAddress, remoteChainSelectors: [SEPOLIA] }
+        // the token owner holds no group role: refused
+        await assert.rejects(
+          cct.generateUnsignedSetPoolGroupLanePause({
+            ...l,
+            pausedInbound: true,
+            payer: other.publicKey.toBase58(),
+          }),
+          isParam('authority'),
+        )
+        // `other` becomes PAUSER (the test key keeps the owner's powers)
+        await setGroupRolesOnFork(fork.connection!, new PublicKey(LINKED_GROUP), {
+          PAUSER_ROLE: [other.publicKey],
+        })
         await cct.setPoolGroupLanePause({ ...l, pausedInbound: true, wallet: wallet(other) })
         assert.equal((await cct.getPoolGroupLane({ ...ref, ...lane })).pausedInbound, true)
-        await liftOrRefused(lane, () =>
-          cct.setPoolGroupLanePause({
+        await assert.rejects(
+          cct.generateUnsignedSetPoolGroupLanePause({
             ...l,
             pausedInbound: false,
             getChain,
-            wallet: wallet(other),
+            payer: other.publicKey.toBase58(),
           }),
+          isParam('authority'),
+        )
+        await liftOrRefused(lane, () =>
+          cct.setPoolGroupLanePause({ ...l, pausedInbound: false, getChain, wallet: wallet() }),
         )
       })
     })

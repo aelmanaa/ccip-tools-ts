@@ -1,9 +1,11 @@
 /**
- * Pool-group lifecycle and roles (S3a) on a Surfpool fork of Solana Devnet, against the pool-groups
- * program of record (22P6h4…, fork 7558722) as deployed there. Every write lands on the local fork.
+ * Pool-group lifecycle and roles (S3a, S7) on a Surfpool fork of Solana Devnet, against the
+ * pool-groups program of record (22P6h4…, 2g 61671e4) as deployed there. Every write lands on the
+ * local fork.
  *
- * A fresh group goes through create (roles and chains), the squatting refusal, merged roles,
- * settings, a stale snapshot, the snapshot check, and a transfer and accept. The Devnet group
+ * A fresh group goes through create (grants and chains), the squatting refusal, grant, revoke and
+ * renounce, settings, a stale snapshot, the snapshot check, a transfer and accept after the delay,
+ * cancel, the delay change and rollback, a two-step renounce, and a migration of a version-1 copy. The Devnet group
  * BDiS… (two linked lanes) is handed to a test key on the fork (its owner bytes rewritten), so the
  * lane guard runs on real lanes: a lower cap and an accept change their chain record.
  *
@@ -40,7 +42,7 @@ import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { deriveEventAuthorityPda } from '../programs/token-pool.ts'
-import { poolGroupPdas } from './accounts.ts'
+import { poolGroupPdas, poolGroupsCoder } from './accounts.ts'
 import { readPoolState } from './multi-token-pool-lane.ts'
 import { createPoolGroupProgram } from './program.ts'
 
@@ -51,6 +53,51 @@ const FUJI = networkInfo('avalanche-testnet-fuji').chainSelector
 const PORT = 18_941
 /** `Group.owner`: after the discriminator, version, bump and group id. */
 const GROUP_OWNER_OFFSET = 8 + 1 + 1 + 32
+/** `Group.legacy_roles`: after the owner and proposed owner. */
+const LEGACY_ROLES_OFFSET = GROUP_OWNER_OFFSET + 64
+/** `GroupRoleTable` + `GroupAdminRules`: what version 2 appends after `chain_selectors`. */
+const V2_TAIL = 12 * (1 + 4 * 32) + 64
+
+/**
+ * Waits until the fork's cluster time is strictly after the group's pending transfer schedule (OZ
+ * `_hasSchedulePassed`), read back from the group.
+ */
+async function clockPast(
+  connection: SolanaChain['connection'],
+  cct: SolanaTokenManager,
+  poolGroupAddress: string,
+): Promise<void> {
+  const { admin } = await cct.getPoolGroup({ poolProgramAddress: PROGRAM, poolGroupAddress })
+  const at = admin.transferSchedule ?? 0n
+  for (let i = 0; i < 60; i++) {
+    const clock = await connection.getAccountInfo(SYSVAR_CLOCK_PUBKEY)
+    if (clock && clock.data.readBigInt64LE(32) > at) return
+    await new Promise((r) => setTimeout(r, 500))
+  }
+  throw new Error(`the fork clock did not pass ${at}`)
+}
+
+/**
+ * A version-2 `Group`'s bytes as the version-1 (2f) layout: version 1, `legacy_roles` set (policy
+ * admin, connection admin), the role table and admin rules zeroed; the account keeps its size.
+ */
+function toVersion1(data: Buffer, [policyAdmin, connectionAdmin]: PublicKey[]): Buffer {
+  const out = Buffer.from(data)
+  out[8] = 1
+  policyAdmin!.toBuffer().copy(out, LEGACY_ROLES_OFFSET)
+  connectionAdmin!.toBuffer().copy(out, LEGACY_ROLES_OFFSET + 32)
+  // the body ends with chain_selectors: find its end from the decoded length of the version-2 tail
+  const end = v2BodyEnd(data)
+  out.fill(0, end, end + V2_TAIL)
+  return out
+}
+
+/** The end of a version-2 group's body (where its role table starts). */
+function v2BodyEnd(data: Buffer): number {
+  const group = poolGroupsCoder.accounts.decode('group', data)
+  const sections = poolGroupsCoder.types.encode('PolicySections', group.defaultPolicy)
+  return 8 + 334 + sections.length + 64 + 4 + 8 * group.chainSelectors.length
+}
 
 describe(
   'pool-group lifecycle and roles (Devnet fork)',
@@ -81,10 +128,22 @@ describe(
     })
     after(() => stopFork(fork))
 
-    it('creates a group with roles and two chains in one transaction', async () => {
+    it('creates a group with role grants and two chains in one transaction', async () => {
+      // chains need a CONFIG_ROLE or POLICY_ROLE holder: a new group's owner holds no role
+      await assert.rejects(
+        cct.generateUnsignedCreatePoolGroup({
+          ...ref,
+          initialChains: [SEPOLIA],
+          payer: owner.publicKey.toBase58(),
+        }),
+        (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'initialRoles',
+      )
       const r = await cct.createPoolGroup({
         ...ref,
-        initialRoles: { feeAdmin: ops.publicKey.toBase58(), pauser: null },
+        initialRoles: {
+          CONFIG_ROLE: [owner.publicKey.toBase58()],
+          FEE_ROLE: [ops.publicKey.toBase58()],
+        },
         initialChains: [SEPOLIA, FUJI],
         wallet: new AnchorWallet(owner),
       })
@@ -92,10 +151,18 @@ describe(
       assert.equal(r.transactions.length, 1)
       assert.deepEqual(r.affectedLanes, [])
       const g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
+      assert.equal(g.version, 2)
       assert.equal(g.owner, owner.publicKey.toBase58())
-      assert.equal(g.roles.feeAdmin, ops.publicKey.toBase58())
-      assert.equal(g.roles.pauser, null)
-      assert.equal(g.roles.policyAdmin, owner.publicKey.toBase58())
+      assert.deepEqual(g.roles.FEE_ROLE, [ops.publicKey.toBase58()])
+      assert.deepEqual(g.roles.CONFIG_ROLE, [owner.publicKey.toBase58()])
+      assert.deepEqual(g.roles.PAUSER_ROLE, [])
+      assert.equal(g.legacyRoles, null)
+      assert.deepEqual(g.admin, {
+        delay: 0n,
+        pendingDelay: null,
+        transferSchedule: null,
+        feeRecipient: null,
+      })
       assert.deepEqual(g.remoteChainSelectors, [SEPOLIA, FUJI])
       assert.equal(g.maxBpsFee, 1_000)
       assert.equal(g.minCCVActivationDelay, 86_400n)
@@ -111,38 +178,81 @@ describe(
         ...ref,
         poolGroupId,
         initialChains: [SEPOLIA, FUJI],
+        initialRoles: { CONFIG_ROLE: [owner.publicKey.toBase58()] },
         payer: owner.publicKey.toBase58(),
       })
       assert.equal(unsigned.transactions.length, 0)
     })
 
-    it('merges roles; a non-owner is refused before simulation', async () => {
-      const r = await cct.setPoolGroupRoles({
+    it('grant, revoke and renounce; a non-owner and a no-op are refused before simulation', async () => {
+      const r = await cct.grantPoolGroupRole({
         ...ref,
         poolGroupAddress,
-        roles: { pauser: ops.publicKey.toBase58() },
+        role: 'PAUSER_ROLE',
+        account: ops.publicKey.toBase58(),
         wallet: new AnchorWallet(owner),
       })
       assert.ok(r.snapshot)
-      const g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
-      assert.equal(g.roles.pauser, ops.publicKey.toBase58())
-      assert.equal(g.roles.feeAdmin, ops.publicKey.toBase58())
+      let g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
+      assert.deepEqual(g.roles.PAUSER_ROLE, [ops.publicKey.toBase58()])
+      const refused = (param: string) => (e: unknown) =>
+        e instanceof CCTParamsInvalidError && e.context.param === param
       await assert.rejects(
-        cct.setPoolGroupRoles({
+        cct.grantPoolGroupRole({
           ...ref,
           poolGroupAddress,
-          roles: { pauser: null },
+          role: 'PAUSER_ROLE',
+          account: other.publicKey.toBase58(),
           wallet: new AnchorWallet(other),
         }),
-        (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'authority',
+        refused('authority'),
+      )
+      await assert.rejects(
+        cct.generateUnsignedGrantPoolGroupRole({
+          ...ref,
+          poolGroupAddress,
+          role: 'PAUSER_ROLE',
+          account: ops.publicKey.toBase58(),
+          payer: owner.publicKey.toBase58(),
+        }),
+        refused('account'),
+      )
+      // the holder renounces; then the owner revokes FEE_ROLE
+      const fund = await fork.connection!.requestAirdrop(ops.publicKey, LAMPORTS_PER_SOL)
+      await fork.connection!.confirmTransaction(fund)
+      await cct.renouncePoolGroupRole({
+        ...ref,
+        poolGroupAddress,
+        role: 'PAUSER_ROLE',
+        wallet: new AnchorWallet(ops),
+      })
+      await cct.revokePoolGroupRole({
+        ...ref,
+        poolGroupAddress,
+        role: 'FEE_ROLE',
+        account: ops.publicKey.toBase58(),
+        wallet: new AnchorWallet(owner),
+      })
+      g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
+      assert.deepEqual(g.roles.PAUSER_ROLE, [])
+      assert.deepEqual(g.roles.FEE_ROLE, [])
+      await assert.rejects(
+        cct.generateUnsignedRenouncePoolGroupRole({
+          ...ref,
+          poolGroupAddress,
+          role: 'PAUSER_ROLE',
+          payer: ops.publicKey.toBase58(),
+        }),
+        refused('authority'),
       )
     })
 
     it('a stale snapshot is refused; the snapshot check reports what moved', async () => {
-      const unsigned = await cct.generateUnsignedSetPoolGroupRoles({
+      const unsigned = await cct.generateUnsignedGrantPoolGroupRole({
         ...ref,
         poolGroupAddress,
-        roles: { unpauser: ops.publicKey.toBase58() },
+        role: 'UNPAUSER_ROLE',
+        account: ops.publicKey.toBase58(),
         payer: owner.publicKey.toBase58(),
       })
       const check = await cct.checkPoolGroupSnapshot({
@@ -152,11 +262,12 @@ describe(
         transaction: unsigned.transactions[0]!,
       })
       assert.equal(check.ok, true, JSON.stringify(check.changed))
-      // someone changes the roles meanwhile
-      await cct.setPoolGroupRoles({
+      // someone changes the UNPAUSER_ROLE holders meanwhile
+      await cct.grantPoolGroupRole({
         ...ref,
         poolGroupAddress,
-        roles: { rateLimitAdmin: ops.publicKey.toBase58() },
+        role: 'UNPAUSER_ROLE',
+        account: other.publicKey.toBase58(),
         wallet: new AnchorWallet(owner),
       })
       const moved = await cct.checkPoolGroupSnapshot({
@@ -168,13 +279,14 @@ describe(
       assert.equal(moved.ok, false)
       assert.deepEqual(
         moved.changed.map((c) => c.path),
-        ['group.roles'],
+        ['group.roles.UNPAUSER_ROLE'],
       )
       await assert.rejects(
-        cct.setPoolGroupRoles({
+        cct.grantPoolGroupRole({
           ...ref,
           poolGroupAddress,
-          roles: { unpauser: ops.publicKey.toBase58() },
+          role: 'UNPAUSER_ROLE',
+          account: ops.publicKey.toBase58(),
           expectedSnapshot: unsigned.snapshot!,
           wallet: new AnchorWallet(owner),
         }),
@@ -205,30 +317,232 @@ describe(
       )
     })
 
-    it('transfer and accept: roles cleared, follow-ups listed; only the proposed owner accepts', async () => {
-      await cct.transferPoolGroupOwnership({
+    it('transfer and accept after the delay: roles kept, follow-ups listed; only the proposed owner accepts', async () => {
+      const scheduled = await cct.transferPoolGroupOwnership({
         ...ref,
         poolGroupAddress,
         proposedOwner: next.publicKey.toBase58(),
         wallet: new AnchorWallet(owner),
       })
+      assert.equal(typeof scheduled.acceptAfter, 'bigint')
       await assert.rejects(
         cct.acceptPoolGroupOwnership({ ...ref, poolGroupAddress, wallet: new AnchorWallet(other) }),
         (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'authority',
       )
+      await clockPast(fork.connection!, cct, poolGroupAddress)
       const r = await cct.acceptPoolGroupOwnership({
         ...ref,
         poolGroupAddress,
         wallet: new AnchorWallet(next),
       })
-      assert.ok(r.followUps?.some((f) => f.operation === 'setPoolGroupRoles'))
+      assert.ok(
+        r.followUps?.some(
+          (f) =>
+            f.operation === 'revokePoolGroupRole' &&
+            f.inputs?.account === owner.publicKey.toBase58(),
+        ),
+      )
       const g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
       assert.equal(g.owner, next.publicKey.toBase58())
       assert.equal(g.proposedOwner, null)
-      assert.ok(Object.values(g.roles).every((v) => v === null))
+      assert.deepEqual(g.roles.CONFIG_ROLE, [owner.publicKey.toBase58()])
+      assert.equal(g.admin.transferSchedule, null)
     })
 
-    it('a group with linked lanes: a lower cap and an accept judge their lanes', async () => {
+    it('owner lifecycle: cancel, delay change and rollback, two-step renounce with a fee recipient', async () => {
+      const wallet = new AnchorWallet(next)
+      await assert.rejects(
+        cct.cancelPoolGroupOwnershipTransfer({ ...ref, poolGroupAddress, wallet }),
+        CCTParamsInvalidError,
+      )
+      await cct.transferPoolGroupOwnership({
+        ...ref,
+        poolGroupAddress,
+        proposedOwner: other.publicKey.toBase58(),
+        wallet,
+      })
+      await cct.cancelPoolGroupOwnershipTransfer({ ...ref, poolGroupAddress, wallet })
+      let g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
+      assert.equal(g.proposedOwner, null)
+      assert.equal(g.admin.transferSchedule, null)
+      // an increase waits min(delay, 5 days): pending, then rolled back
+      const change = await cct.changePoolGroupAdminDelay({
+        ...ref,
+        poolGroupAddress,
+        delay: 3_600n,
+        wallet,
+      })
+      g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
+      assert.equal(g.admin.delay, 0n)
+      assert.equal(g.admin.pendingDelay?.delay, 3_600n)
+      assert.ok(change.appliesAfter > 0n)
+      await cct.rollbackPoolGroupAdminDelay({ ...ref, poolGroupAddress, wallet })
+      g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
+      assert.equal(g.admin.pendingDelay, null)
+      // renounce: scheduled, then refused without a fee recipient, then done
+      await cct.transferPoolGroupOwnership({
+        ...ref,
+        poolGroupAddress,
+        proposedOwner: null,
+        wallet,
+      })
+      await clockPast(fork.connection!, cct, poolGroupAddress)
+      await assert.rejects(
+        cct.renouncePoolGroupOwnership({ ...ref, poolGroupAddress, wallet }),
+        (e: unknown) =>
+          e instanceof CCTParamsInvalidError && /GroupFeeRecipientRequired/.test(String(e)),
+      )
+      // only FEE_COLLECTOR_ROLE sets the recipient (N1): the owner is refused until it grants itself the role
+      await assert.rejects(
+        cct.setPoolGroupFeeRecipient({
+          ...ref,
+          poolGroupAddress,
+          feeRecipient: next.publicKey.toBase58(),
+          wallet,
+        }),
+        (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'authority',
+      )
+      await cct.grantPoolGroupRole({
+        ...ref,
+        poolGroupAddress,
+        role: 'FEE_COLLECTOR_ROLE',
+        account: next.publicKey.toBase58(),
+        wallet,
+      })
+      await cct.setPoolGroupFeeRecipient({
+        ...ref,
+        poolGroupAddress,
+        feeRecipient: next.publicKey.toBase58(),
+        wallet,
+      })
+      await cct.renouncePoolGroupOwnership({ ...ref, poolGroupAddress, wallet })
+      g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
+      assert.equal(g.owner, PublicKey.default.toBase58())
+      assert.deepEqual(g.roles.CONFIG_ROLE, [owner.publicKey.toBase58()])
+      await assert.rejects(
+        cct.generateUnsignedGrantPoolGroupRole({
+          ...ref,
+          poolGroupAddress,
+          role: 'PAUSER_ROLE',
+          account: ops.publicKey.toBase58(),
+          payer: next.publicKey.toBase58(),
+        }),
+        (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'authority',
+      )
+    })
+
+    it('migrates a version-1 group: the 2f keys mapped, the runbook in followUps', async () => {
+      const connection = fork.connection!
+      const created = await cct.createPoolGroup({ ...ref, wallet: new AnchorWallet(owner) })
+      const address = new PublicKey(created.poolGroupAddress)
+      const info = (await connection.getAccountInfo(address))!
+      const policyAdmin = Keypair.generate().publicKey
+      const connectionAdmin = Keypair.generate().publicKey
+      const v1 = toVersion1(Buffer.from(info.data), [policyAdmin, connectionAdmin])
+      await surfnetRequest(connection, 'surfnet_setAccount', [
+        created.poolGroupAddress,
+        {
+          data: v1.toString('hex'),
+          lamports: info.lamports,
+          owner: info.owner.toBase58(),
+          executable: false,
+        },
+      ])
+      const before = await cct.getPoolGroup({ ...ref, poolGroupAddress: created.poolGroupAddress })
+      assert.equal(before.version, 1)
+      assert.equal(before.legacyRoles?.policyAdmin, policyAdmin.toBase58())
+      assert.deepEqual(before.roles.CONFIG_ROLE, [])
+      // a version-1 group holds no role: role-gated writes name migratePoolGroup
+      await assert.rejects(
+        cct.generateUnsignedGrantPoolGroupRole({
+          ...ref,
+          poolGroupAddress: created.poolGroupAddress,
+          role: 'PAUSER_ROLE',
+          account: ops.publicKey.toBase58(),
+          payer: owner.publicKey.toBase58(),
+        }),
+        (e: unknown) => e instanceof CCTParamsInvalidError && /migratePoolGroup/.test(String(e)),
+      )
+      const r = await cct.migratePoolGroup({
+        ...ref,
+        poolGroupAddress: created.poolGroupAddress,
+        wallet: new AnchorWallet(other),
+      })
+      const g = await cct.getPoolGroup({ ...ref, poolGroupAddress: created.poolGroupAddress })
+      assert.equal(g.version, 2)
+      assert.equal(g.legacyRoles, null)
+      assert.deepEqual(g.roles, r.migratedRoles)
+      assert.deepEqual(g.roles.CONFIG_ROLE, [owner.publicKey.toBase58()])
+      assert.deepEqual(g.roles.TOKEN_MANAGER_ROLE, [policyAdmin.toBase58()])
+      assert.deepEqual(g.roles.PAUSER_ROLE, [policyAdmin.toBase58(), connectionAdmin.toBase58()])
+      assert.deepEqual(
+        r.followUps?.map((f) => f.operation),
+        [
+          'grantPoolGroupRole',
+          'setPoolGroupFeeRecipient',
+          'revokePoolGroupRole',
+          'revokePoolGroupRole',
+          'revokePoolGroupRole',
+        ],
+      )
+      await assert.rejects(
+        cct.generateUnsignedMigratePoolGroup({
+          ...ref,
+          poolGroupAddress: created.poolGroupAddress,
+          payer: other.publicKey.toBase58(),
+        }),
+        (e: unknown) =>
+          e instanceof CCTParamsInvalidError && /GroupAlreadyMigrated/.test(String(e)),
+      )
+    })
+
+    it('the post-migration runbook: migrate, grant FEE_COLLECTOR_ROLE, set the recipient', async () => {
+      const connection = fork.connection!
+      const created = await cct.createPoolGroup({ ...ref, wallet: new AnchorWallet(owner) })
+      const info = (await connection.getAccountInfo(new PublicKey(created.poolGroupAddress)))!
+      const policyAdmin = Keypair.generate().publicKey
+      await surfnetRequest(connection, 'surfnet_setAccount', [
+        created.poolGroupAddress,
+        {
+          data: toVersion1(Buffer.from(info.data), [policyAdmin, PublicKey.default]).toString(
+            'hex',
+          ),
+          lamports: info.lamports,
+          owner: info.owner.toBase58(),
+          executable: false,
+        },
+      ])
+      const r = await cct.runPoolGroupMigrationRunbook({
+        ...ref,
+        poolGroupAddress: created.poolGroupAddress,
+        wallet: new AnchorWallet(owner),
+      })
+      assert.deepEqual(r.ran, [
+        'migratePoolGroup',
+        'grantPoolGroupRole',
+        'setPoolGroupFeeRecipient',
+      ])
+      // only the optional D1 revokes remain (the policy admin's TOKEN_MANAGER_ROLE and PAUSER_ROLE)
+      assert.deepEqual(
+        r.followUps.map((f) => [f.operation, f.inputs?.role]),
+        [
+          ['revokePoolGroupRole', 'TOKEN_MANAGER_ROLE'],
+          ['revokePoolGroupRole', 'PAUSER_ROLE'],
+        ],
+      )
+      const g = await cct.getPoolGroup({ ...ref, poolGroupAddress: created.poolGroupAddress })
+      assert.deepEqual(g.roles.FEE_COLLECTOR_ROLE, [owner.publicKey.toBase58()])
+      assert.equal(g.admin.feeRecipient, owner.publicKey.toBase58())
+      // a rerun has nothing left to run
+      const again = await cct.runPoolGroupMigrationRunbook({
+        ...ref,
+        poolGroupAddress: created.poolGroupAddress,
+        wallet: new AnchorWallet(owner),
+      })
+      assert.deepEqual(again.ran, [])
+    })
+
+    it('a group with linked lanes: a lower cap judges their lanes; an accept changes none', async () => {
       const connection = fork.connection!
       const address = new PublicKey(LINKED_GROUP)
       const info = await connection.getAccountInfo(address)
@@ -267,16 +581,19 @@ describe(
         proposedOwner: next.publicKey.toBase58(),
         wallet: new AnchorWallet(owner),
       })
+      await clockPast(fork.connection!, cct, LINKED_GROUP)
       const accepted = await cct.acceptPoolGroupOwnership({
         ...ref,
         poolGroupAddress: LINKED_GROUP,
         wallet: new AnchorWallet(next),
       })
-      assert.equal(accepted.affectedLanes.length, lanes.length)
+      // 2g D6: accepting only swaps the owner, so no lane changes
+      assert.deepEqual(accepted.affectedLanes, [])
       assert.deepEqual(accepted.goingLive, [])
       const after = await cct.getPoolGroup({ ...ref, poolGroupAddress: LINKED_GROUP })
       assert.equal(after.owner, next.publicKey.toBase58())
-      assert.equal(after.securityGeneration, before.securityGeneration + 1)
+      assert.equal(after.securityGeneration, before.securityGeneration)
+      assert.deepEqual(after.roles, before.roles)
       // the lanes still work: no named SECURITY policy, nothing pending was cancelled
       const check = await cct.checkMultiTokenPoolLane({
         tokenAddress: lanes[0]!.tokenAddress,
@@ -289,11 +606,12 @@ describe(
       )
     })
 
-    it('resume: a partial landing is completed with the same id; passed roles that differ are written', async () => {
+    it('resume: a partial landing is completed with the same id; missing grants are written', async () => {
       const chains = Array.from({ length: 20 }, (_, i) => BigInt(1_000 + i))
       const unsigned = await cct.generateUnsignedCreatePoolGroup({
         ...ref,
         initialChains: chains,
+        initialRoles: { CONFIG_ROLE: [owner.publicKey.toBase58()] },
         payer: owner.publicKey.toBase58(),
       })
       // the chains past the first transaction need the group: a resume follow-up, same id
@@ -319,7 +637,10 @@ describe(
         ...ref,
         poolGroupId: unsigned.poolGroupId,
         initialChains: chains,
-        initialRoles: { pauser: ops.publicKey.toBase58() },
+        initialRoles: {
+          CONFIG_ROLE: [owner.publicKey.toBase58()],
+          PAUSER_ROLE: [ops.publicKey.toBase58()],
+        },
         wallet: new AnchorWallet(owner),
       })
       assert.equal(resumed.resumed, true)
@@ -330,7 +651,7 @@ describe(
         chains,
       )
       assert.ok(landed.remoteChainSelectors.length < chains.length)
-      assert.equal(g.roles.pauser, ops.publicKey.toBase58())
+      assert.deepEqual(g.roles.PAUSER_ROLE, [ops.publicKey.toBase58()])
       // N3: a lowered notice is scheduled once; a rerun with the same value builds nothing
       const lower = await cct.createPoolGroup({
         ...ref,
@@ -363,6 +684,7 @@ describe(
       const r = await cct.createPoolGroup({
         ...ref,
         initialChains: chains,
+        initialRoles: { POLICY_ROLE: [other.publicKey.toBase58()] },
         wallet: new AnchorWallet(other),
       })
       assert.ok(r.transactions.length > 1)
@@ -375,10 +697,12 @@ describe(
     })
 
     it('the snapshot check refuses a proposal of another pool group', async () => {
-      const unsigned = await cct.generateUnsignedSetPoolGroupRoles({
+      const fresh = await cct.createPoolGroup({ ...ref, wallet: new AnchorWallet(next) })
+      const unsigned = await cct.generateUnsignedGrantPoolGroupRole({
         ...ref,
-        poolGroupAddress,
-        roles: { unpauser: null },
+        poolGroupAddress: fresh.poolGroupAddress,
+        role: 'PAUSER_ROLE',
+        account: ops.publicKey.toBase58(),
         payer: next.publicKey.toBase58(),
       })
       const other = await cct.createPoolGroup({ ...ref, wallet: new AnchorWallet(next) })
@@ -393,21 +717,23 @@ describe(
       )
     })
 
-    it('accept cancels a pending CCV set lanes synced: a warning and the sync follow-up', async (t) => {
+    it('accept keeps a pending CCV set lanes synced (D6): no finding, no sync follow-up', async (t) => {
       const connection = fork.connection!
       const lanes = await cct.getPoolGroupLanes({ ...ref, poolGroupAddress: LINKED_GROUP })
       const synced = lanes.filter((l) => l.classSource?.security.kind === 'default')
       if (!synced.length) return t.skip('no lane of the Devnet group takes SECURITY from the group')
       const group = await cct.getPoolGroup({ ...ref, poolGroupAddress: LINKED_GROUP })
-      // the current owner (`next`, from the test above) makes itself security admin and schedules
+      // the current owner (`next`, from the test above) grants itself SECURITY_ROLE and schedules
       const current = Keypair.fromSecretKey(next.secretKey)
       assert.equal(group.owner, current.publicKey.toBase58())
-      await cct.setPoolGroupRoles({
-        ...ref,
-        poolGroupAddress: LINKED_GROUP,
-        roles: { securityAdmin: current.publicKey.toBase58() },
-        wallet: new AnchorWallet(current),
-      })
+      if (!group.roles.SECURITY_ROLE.includes(current.publicKey.toBase58()))
+        await cct.grantPoolGroupRole({
+          ...ref,
+          poolGroupAddress: LINKED_GROUP,
+          role: 'SECURITY_ROLE',
+          account: current.publicKey.toBase58(),
+          wallet: new AnchorWallet(current),
+        })
       const program = new PublicKey(PROGRAM)
       const groupKey = new PublicKey(LINKED_GROUP)
       const selector = synced[0]!.remoteChainSelector
@@ -478,26 +804,26 @@ describe(
         proposedOwner: successor.publicKey.toBase58(),
         wallet: new AnchorWallet(current),
       })
+      await clockPast(connection, cct, LINKED_GROUP)
       const accepted = await cct.acceptPoolGroupOwnership({
         ...ref,
         poolGroupAddress: LINKED_GROUP,
         wallet: new AnchorWallet(successor),
       })
-      const warned = accepted.findings.filter((f) => f.check === 'CCVS_NOT_SYNCED')
       assert.deepEqual(
-        warned.map((f) => f.tokenAddress).sort(),
-        sameChain.map((l) => l.tokenAddress).sort(),
+        accepted.findings.filter((f) => f.check === 'CCVS_NOT_SYNCED'),
+        [],
       )
-      assert.ok(warned.every((f) => f.severity === 'warning'))
-      const followUp = accepted.followUps?.find(
-        (f) => f.operation === 'syncPoolGroupCCVs' && f.inputs?.remoteChainSelector === selector,
+      assert.equal(
+        accepted.followUps?.some((f) => f.operation === 'syncPoolGroupCCVs') ?? false,
+        false,
       )
-      assert.ok(
-        followUp,
-        JSON.stringify(accepted.followUps, (_, v: unknown) =>
-          typeof v === 'bigint' ? v.toString() : v,
-        ),
-      )
+      const record = await cct.getPoolGroupChain({
+        ...ref,
+        poolGroupAddress: LINKED_GROUP,
+        remoteChainSelector: selector,
+      })
+      assert.ok(record.policy.security.pending, 'the pending CCV set survives the accept')
     })
   },
 )

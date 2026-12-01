@@ -1,11 +1,11 @@
 /**
  * Membership, driven lanes and linked lanes (S5) on a Surfpool fork of Solana Devnet, against the
- * pool-groups program of record (22P6h4…, fork 7558722) as deployed there. Every write lands on the
+ * pool-groups program of record (22P6h4…, fork 61671e4, stage 2g) as deployed there. Every write lands on the
  * local fork.
  *
  * Fixture: the Devnet group G2 (AgaDKRcg…, CONNECTION long toward the Sepolia MTTP that holds TKD)
  * and the mints D and E (pools under 22P6h4, registered on interface 2, members of nothing), handed
- * to a test key on the fork (group owner and pool owners rewritten). Through the SDK alone: D and E
+ * to a test key on the fork (group owner and role table, and pool owners, rewritten). Through the SDK alone: D and E
  * join, the Sepolia chain record admits every member paused, both lanes materialize, and the lift
  * makes D's lane live through the SDK op, judged by the real lane check (needs Surfpool 1.6+, which
  * runs the Devnet Router's SBPF v3 ELF).
@@ -38,6 +38,7 @@ import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
+import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
 const G2 = 'AgaDKRcgS8HhC3ZxphuKGouFqHUgx6yyj2z3vaX31nmY'
@@ -48,8 +49,6 @@ const TKD = '0xcd686cd10978a16d0a93375ac8de9aa141eed2f1'
 const TKE = '0x347453eb3cadc615b97cbca1f6f57383678566d5'
 const SEPOLIA = networkInfo('ethereum-testnet-sepolia').chainSelector
 const PORT = 18_963
-/** `Group.owner`: after the discriminator, version, bump and group id. */
-const GROUP_OWNER_OFFSET = 8 + 1 + 1 + 32
 /** `State.config.owner`: discriminator, version, token program, mint, decimals, signer, token account. */
 const STATE_OWNER_OFFSET = 8 + 1 + 32 + 32 + 1 + 32 + 32
 
@@ -99,7 +98,14 @@ describe(
       }
       const sig = await started.connection.requestAirdrop(owner.publicKey, 20 * LAMPORTS_PER_SOL)
       await started.connection.confirmTransaction(sig)
-      await rewrite(G2, GROUP_OWNER_OFFSET, owner.publicKey)
+      // the group (migrated to 2g on Devnet) goes to the test key: owner and every role; its fee
+      // recipient (set on Devnet) is kept, so joins are allowed (N1)
+      await setGroupRolesOnFork(
+        started.connection,
+        new PublicKey(G2),
+        allRoles(owner.publicKey),
+        owner.publicKey,
+      )
       for (const mint of [D, E])
         await rewrite(
           deriveTokenPoolConfigPda(new PublicKey(PROGRAM), new PublicKey(mint)).toBase58(),
@@ -389,11 +395,7 @@ describe(
       assert.equal(l.kind, 'linked')
       assert.equal(l.poolGroupAddress, G2)
       // long data with a UID needs a FEE destBytesOverhead of 224 on the record the lane uses
-      await cct.setPoolGroupRoles({
-        ...g,
-        roles: { feeAdmin: owner.publicKey.toBase58() },
-        wallet: wallet(),
-      })
+      // (the test key holds DEST_OVERHEAD_ROLE among every role)
       await cct.setPoolGroupChainPolicy({
         ...c,
         section: {
@@ -416,17 +418,22 @@ describe(
       l = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane(D) })
       assert.equal(l.uid, uid)
       // unlinked, the lane sends long data with its UID on its own fields: its own fee must cover it
-      await cct.editChainConfigV2({
-        poolProgramAddress: PROGRAM,
+      // while linked, the lane's inline fee is the group roles' (2g: the token owner's per-mint
+      // writes refuse a linked lane, LaneConfiguredByGroup)
+      await cct.setPoolGroupMemberLaneInline({
+        ...g,
         ...lane(D),
-        tokenTransferFeeConfig: {
-          destGasOverhead: 200_000,
-          destBytesOverhead: 224,
-          finalityFeeUSDCents: 0,
-          fastFinalityFeeUSDCents: 0,
-          finalityTransferFeeBps: 0,
-          fastFinalityTransferFeeBps: 0,
-          isEnabled: true,
+        update: {
+          kind: 'configV2',
+          tokenTransferFeeConfig: {
+            destGasOverhead: 200_000,
+            destBytesOverhead: 224,
+            finalityFeeUSDCents: 0,
+            fastFinalityFeeUSDCents: 0,
+            finalityTransferFeeBps: 0,
+            fastFinalityTransferFeeBps: 0,
+            isEnabled: true,
+          },
         },
         getChain,
         wallet: wallet(),
@@ -495,17 +502,22 @@ describe(
         getChain,
         wallet: wallet(),
       })
-      await cct.editChainConfigV2({
-        poolProgramAddress: PROGRAM,
+      // while linked, the lane's inline fee is the group roles' (2g: the token owner's per-mint
+      // writes refuse a linked lane, LaneConfiguredByGroup)
+      await cct.setPoolGroupMemberLaneInline({
+        ...g,
         ...lane(E),
-        tokenTransferFeeConfig: {
-          destGasOverhead: 200_000,
-          destBytesOverhead: 192,
-          finalityFeeUSDCents: 0,
-          fastFinalityFeeUSDCents: 0,
-          finalityTransferFeeBps: 0,
-          fastFinalityTransferFeeBps: 0,
-          isEnabled: true,
+        update: {
+          kind: 'configV2',
+          tokenTransferFeeConfig: {
+            destGasOverhead: 200_000,
+            destBytesOverhead: 192,
+            finalityFeeUSDCents: 0,
+            fastFinalityFeeUSDCents: 0,
+            finalityTransferFeeBps: 0,
+            fastFinalityTransferFeeBps: 0,
+            isEnabled: true,
+          },
         },
         getChain,
         wallet: wallet(),

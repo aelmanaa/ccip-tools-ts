@@ -38,7 +38,12 @@ describe(
 
     it('refuses writes by a non-owner and an accept with nothing pending', async () => {
       await assert.rejects(
-        cct.generateUnsignedSetPoolGroupRoles({ ...ref, roles: { pauser: null }, payer: stranger }),
+        cct.generateUnsignedGrantPoolGroupRole({
+          ...ref,
+          role: 'PAUSER_ROLE',
+          account: stranger,
+          payer: stranger,
+        }),
         param('authority'),
       )
       await assert.rejects(

@@ -80,7 +80,12 @@ function ctxOf(landed: string[] = [], runId = 'r1', squads = false): PlannerCont
   }
 }
 
-const group = { owner: OWNER, poolGroupId: 'gid', remoteChainSelectors: [SEPOLIA] }
+const group = {
+  owner: OWNER,
+  poolGroupId: 'gid',
+  remoteChainSelectors: [SEPOLIA],
+  admin: { delay: 0n, pendingDelay: null, transferSchedule: null, feeRecipient: OWNER },
+}
 function record(over: Partial<GetPoolGroupChainResult> = {}): GetPoolGroupChainResult {
   return {
     laneMode: 'all-members',
@@ -180,6 +185,53 @@ describe('onboarding goldens', () => {
     ])
     assert.equal(x.specs[3]!.step.id, id('unpausePoolGroupChainLanes', SEPOLIA, 'run-r1'))
     assert.deepEqual(x.specs[3]!.step.dependsOn, [id('checkLanes')])
+  })
+
+  it('N1: no fee recipient blocks the joins, naming FEE_COLLECTOR_ROLE and setPoolGroupFeeRecipient', () => {
+    const ms = mints(2)
+    const state = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const noRecipient = {
+      ...state,
+      group: { ...state.group!, admin: { ...state.group!.admin, feeRecipient: null } },
+    }
+    const x = expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), inputs(noRecipient))
+    const block = x.blockedBy
+    assert.ok(block)
+    assert.match(block.reason, /FEE_COLLECTOR_ROLE/)
+    assert.match(block.reason, /setPoolGroupFeeRecipient/)
+    assert.deepEqual(block.actor?.anyOf, ['FEE_COLLECTOR_ROLE'])
+    assert.ok(block.steps?.includes(id('joinPoolGroup', ms[0]!)))
+  })
+
+  it('A26: signer hints use the EVM role names (the FEE hint fix)', () => {
+    const ms = mints(1)
+    const x = expandOnboardingFrom(
+      ctxOf([pauseId()]),
+      onboardParams(ms, {
+        solana: {
+          create: {
+            chains: [
+              {
+                remoteChainSelector: 999n,
+                sections: [
+                  { policyClass: 'fee', tokenTransferFeeConfig: { destGasOverhead: 300_000 } },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+      inputs(stateOf(record({ drivenLanesPaused: true }), [], [], ms)),
+    )
+    const section = x.specs.find((s) => s.step.operation === 'setPoolGroupChainPolicy')
+    // detached from the default: every FEE type role, or a broad role; never the owner alone
+    assert.deepEqual(section?.step.signer.anyOf, [
+      'CONFIG_ROLE',
+      'POLICY_ROLE',
+      'FEE_ROLE+DEST_OVERHEAD_ROLE',
+    ])
+    const create = x.specs.find((s) => s.step.operation === 'createPoolGroup')
+    assert.deepEqual(create?.step.inputs.initialRoles, { CONFIG_ROLE: [OWNER] })
   })
 
   it('leaves a foreign pause in place, and another run’s landed id lifts nothing (M2)', () => {
@@ -483,6 +535,35 @@ describe('removal goldens', () => {
       { maxReadySteps: 20 },
     )
     assert.equal(wave.ready.length, 4)
+  })
+
+  it('D11: other fee tokens are swept by FEE_COLLECTOR_ROLE before the close; no recipient blocks it', () => {
+    const ms = mints(1)
+    const LINK = 'LinkhB3afbBKb2EQQu7s7umdZceV3wcvAUJhQAfQ23L'
+    const withFees = (feeRecipient: string | null): RemovalInputs => ({
+      ...leaving(ms),
+      feeRecipient,
+      tokens: leaving(ms).tokens.map((t) => ({
+        ...t,
+        feeBalances: [{ feeTokenAddress: LINK, amount: 5n }],
+      })),
+    })
+    const x = expandRemovalFrom(ctxOf(), removal(ms), withFees(OWNER), () =>
+      Promise.resolve({ stopped: true }),
+    )
+    const sweep = x.specs.find((s) => s.step.name === 'withdrawMemberFeeTokens')!
+    assert.deepEqual(sweep.step.signer.anyOf, ['FEE_COLLECTOR_ROLE'])
+    assert.equal(sweep.step.inputs.recipient, OWNER)
+    const close = x.specs.find((s) => s.step.name === 'closePoolGroupMembers')!
+    assert.ok(close.step.dependsOn.includes(sweep.step.id))
+    const pause = x.specs.find((s) => s.step.name === 'pauseLaneOutbound')!
+    assert.deepEqual(pause.step.signer.anyOf, ['DEFAULT_ADMIN_ROLE', 'PAUSER_ROLE'])
+    const blocked = expandRemovalFrom(ctxOf(), removal(ms), withFees(null), () =>
+      Promise.resolve({ stopped: true }),
+    )
+    assert.ok(blocked.blockedBy)
+    assert.deepEqual(blocked.blockedBy.steps, [sweep.step.id])
+    assert.match(blocked.blockedBy.reason, /setPoolGroupFeeRecipient/)
   })
 
   it('the remote stop: a readable EVM side is never attested; an unreadable one is (M3, M4)', async () => {
