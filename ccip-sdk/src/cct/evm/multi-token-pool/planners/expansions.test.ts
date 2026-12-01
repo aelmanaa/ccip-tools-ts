@@ -376,6 +376,14 @@ describe('enable-chain expansion goldens', () => {
     assert.match(r.blockedBy?.reason ?? '', /landedStepIds/)
   })
 
+  it('P4-X1: a chain paused by another run blocks even a plan that does not unpause', async () => {
+    const paused = stateOf([
+      { kind: 'setChainPause', remoteChainSelector: C1, outbound: true, inbound: true },
+    ])
+    const r = await enable(paused, enableParams({ unpause: false }))
+    assert.match(r.blockedBy?.reason ?? '', /never lifted/)
+  })
+
   it('N5: refuses rateLimitDecimals that differ from the policy record that fixed them', async () => {
     const fixed: MultiTokenPoolRecordChange = {
       kind: 'setPolicyRecord',
