@@ -727,7 +727,20 @@ export async function expandMigration(
   }
   // the hooks the security records name authorize the multi-token pool (an AdvancedPoolHooks only:
   // a MultiTokenPoolHooks is authorized by its deploy)
-  if (hasHooks && !L.hooksCallers.includes(pool)) {
+  // only where the security records resolve to the legacy hooks: another hook is the caller's to
+  // authorize (the lane guard's HOOK_CALLER_MISSING), never these (E11 review minor 4)
+  const securityNamesLegacyHooks = (() => {
+    const sec = parsed.records.security
+    if (sec === 'copy-legacy') return true
+    if ('inline' in sec) return sec.inline.hook !== null && sameRemote(sec.inline.hook, legacyHooks)
+    return records.policies.security.some(
+      (r) =>
+        r.policyName.toLowerCase() === sec.policy.toLowerCase() &&
+        r.securityConfig.hook !== null &&
+        sameRemote(r.securityConfig.hook, legacyHooks),
+    )
+  })()
+  if (hasHooks && securityNamesLegacyHooks && !L.hooksCallers.includes(pool)) {
     const id = stepId(ctx, 'updateAdvancedPoolHooksAuthorizedCallers', legacyHooks)
     const inputs = { advancedPoolHooks: legacyHooks, addedCallers: [pool] }
     specs.push(
@@ -785,6 +798,8 @@ export async function expandMigration(
               BigInt(key),
               r.remoteToken,
               localDecimals,
+              findings,
+              T,
             ),
           })),
         ),
@@ -1153,12 +1168,24 @@ async function remoteDecimals(
   remoteChainSelector: bigint,
   remoteToken: string,
   local: number,
+  findings: MultiTokenPoolLaneFinding[],
+  token: string,
 ): Promise<number> {
   const remote = await remoteChainOf(
     { ...(ctx.getChain && { getChain: ctx.getChain }) },
     remoteChainSelector,
   )
-  if (!(remote instanceof EVMChain)) return local
+  if (!(remote instanceof EVMChain)) {
+    // never silent (E11 review minor 4): the counterpart's decimals are taken as this token's
+    findings.push({
+      check: 'REMOTE_UNREADABLE',
+      severity: 'warning',
+      tokenAddress: token,
+      remoteChainSelector,
+      reason: `the counterpart's decimals on ${remoteChainSelector} cannot be read (${'reason' in remote ? remote.reason : 'not an EVM chain'}): they are taken as ${local}, this token's; a difference scales every amount`,
+    })
+    return local
+  }
   return (await remote.getTokenInfo(decodeRemoteAddress(remoteToken, remoteChainSelector))).decimals
 }
 
