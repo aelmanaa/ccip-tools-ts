@@ -13,7 +13,10 @@ import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
 
-import type { MultiTokenPoolContractType } from '../../../multi-token-pool/contracts.ts'
+import {
+  type MultiTokenPoolContractType,
+  MultiTokenPoolVersion,
+} from '../../../multi-token-pool/contracts.ts'
 import { getMultiTokenPoolArtifact } from '../../../multi-token-pool/deploy-artifacts.ts'
 
 const DIR = import.meta.dirname
@@ -57,7 +60,10 @@ describe('MTTP bytecode pins (2.1.0-dev, chainlink-ccip c950d9bc)', () => {
   it('the deploy table hands each contract type its own file’s bytes (E9 review M5)', async () => {
     for (const [file, pin] of Object.entries(manifest.files)) {
       const { default: bytecode } = (await import(join(DIR, file))) as { default: string }
-      const artifact = getMultiTokenPoolArtifact(pin.contract as MultiTokenPoolContractType)
+      const artifact = getMultiTokenPoolArtifact(
+        pin.contract as MultiTokenPoolContractType,
+        MultiTokenPoolVersion.V2_1_0_DEV,
+      )
       assert.equal(artifact.contract, pin.contract)
       assert.equal(artifact.bytecode, bytecode, `${pin.contract} deploys the bytes of ${file}`)
     }

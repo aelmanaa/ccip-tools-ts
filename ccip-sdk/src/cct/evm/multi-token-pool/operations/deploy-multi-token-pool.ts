@@ -1,6 +1,6 @@
 /**
- * deployMultiTokenPool — deploys a multi-token pool on its PoolConfigManager. Deploys `2.1.0-dev`
- * bytecode, pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships multi-token pools.
+ * deployMultiTokenPool — deploys a multi-token pool on its PoolConfigManager. Deploys the release
+ * `2.1.0` bytecode, pinned to chainlink-ccip `fafa17ca` (chainlink-ccip#2426).
  *
  * @remarks As main's `deployTokenPool`: `router` and `rmnProxy` are given (non-zero), with no
  * default read from the Router. The pool then serves no token until its PCM registers one and the

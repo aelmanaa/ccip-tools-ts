@@ -78,8 +78,10 @@ export function isSupportedMultiTokenPoolType(v: string): v is MultiTokenPoolTyp
  * removing it here.
  */
 export const MultiTokenPoolVersion = {
-  /** The pre-release stack at chainlink-ccip `c950d9bc`. */
+  /** The pre-release stack at chainlink-ccip `c950d9bc` (the live testnet stacks). */
   V2_1_0_DEV: '2.1.0-dev',
+  /** The release (chainlink-ccip#2426, `fafa17ca`): the same ABIs, the release version string. */
+  V2_1_0: '2.1.0',
 } as const
 
 /** A known multi-token stack version. */
@@ -569,24 +571,45 @@ export async function assertMultiTokenPoolAuxContract<
 const MULTI_TOKEN_POOL_ABIS = {
   BurnMintMultiTokenPool: {
     [MultiTokenPoolVersion.V2_1_0_DEV]: BURN_MINT_MULTI_TOKEN_POOL_V2_1_0_DEV_ABI,
+    // ABI-identical to 2.1.0-dev (verified per gobinding)
+    [MultiTokenPoolVersion.V2_1_0]: BURN_MINT_MULTI_TOKEN_POOL_V2_1_0_DEV_ABI,
   },
-  PoolConfigManager: { [MultiTokenPoolVersion.V2_1_0_DEV]: POOL_CONFIG_MANAGER_V2_1_0_DEV_ABI },
+  PoolConfigManager: {
+    [MultiTokenPoolVersion.V2_1_0_DEV]: POOL_CONFIG_MANAGER_V2_1_0_DEV_ABI,
+    [MultiTokenPoolVersion.V2_1_0]: POOL_CONFIG_MANAGER_V2_1_0_DEV_ABI,
+  },
   ConnectionPolicyStore: {
     [MultiTokenPoolVersion.V2_1_0_DEV]: CONNECTION_POLICY_STORE_V2_1_0_DEV_ABI,
+    // ABI-identical to 2.1.0-dev (verified per gobinding)
+    [MultiTokenPoolVersion.V2_1_0]: CONNECTION_POLICY_STORE_V2_1_0_DEV_ABI,
   },
-  FeePolicyStore: { [MultiTokenPoolVersion.V2_1_0_DEV]: FEE_POLICY_STORE_V2_1_0_DEV_ABI },
-  SecurityPolicyStore: { [MultiTokenPoolVersion.V2_1_0_DEV]: SECURITY_POLICY_STORE_V2_1_0_DEV_ABI },
+  FeePolicyStore: {
+    [MultiTokenPoolVersion.V2_1_0_DEV]: FEE_POLICY_STORE_V2_1_0_DEV_ABI,
+    [MultiTokenPoolVersion.V2_1_0]: FEE_POLICY_STORE_V2_1_0_DEV_ABI,
+  },
+  SecurityPolicyStore: {
+    [MultiTokenPoolVersion.V2_1_0_DEV]: SECURITY_POLICY_STORE_V2_1_0_DEV_ABI,
+    [MultiTokenPoolVersion.V2_1_0]: SECURITY_POLICY_STORE_V2_1_0_DEV_ABI,
+  },
   MultiTokenPoolHooks: {
     [MultiTokenPoolVersion.V2_1_0_DEV]: MULTI_TOKEN_POOL_HOOKS_V2_1_0_DEV_ABI,
+    // ABI-identical to 2.1.0-dev (verified per gobinding)
+    [MultiTokenPoolVersion.V2_1_0]: MULTI_TOKEN_POOL_HOOKS_V2_1_0_DEV_ABI,
   },
   MultiTokenPoolHooksExternalBlocklist: {
     [MultiTokenPoolVersion.V2_1_0_DEV]: MULTI_TOKEN_POOL_HOOKS_EXTERNAL_BLOCKLIST_V2_1_0_DEV_ABI,
+    // ABI-identical to 2.1.0-dev (verified per gobinding)
+    [MultiTokenPoolVersion.V2_1_0]: MULTI_TOKEN_POOL_HOOKS_EXTERNAL_BLOCKLIST_V2_1_0_DEV_ABI,
   },
   SameAddressRemoteTokenAddressProvider: {
     [MultiTokenPoolVersion.V2_1_0_DEV]: SAME_ADDRESS_REMOTE_TOKEN_ADDRESS_PROVIDER_V2_1_0_DEV_ABI,
+    // ABI-identical to 2.1.0-dev (verified per gobinding)
+    [MultiTokenPoolVersion.V2_1_0]: SAME_ADDRESS_REMOTE_TOKEN_ADDRESS_PROVIDER_V2_1_0_DEV_ABI,
   },
   FactoryTokenWithUIDPoolDataProvider: {
     [MultiTokenPoolVersion.V2_1_0_DEV]: FACTORY_TOKEN_WITH_UID_POOL_DATA_PROVIDER_V2_1_0_DEV_ABI,
+    // ABI-identical to 2.1.0-dev (verified per gobinding)
+    [MultiTokenPoolVersion.V2_1_0]: FACTORY_TOKEN_WITH_UID_POOL_DATA_PROVIDER_V2_1_0_DEV_ABI,
   },
 } as const satisfies Record<
   MultiTokenPoolContractType,
