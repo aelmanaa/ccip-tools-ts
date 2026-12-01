@@ -633,13 +633,41 @@ export const MULTI_TOKEN_POOL_STEP_SIGNER_KINDS = [
 /** One actor kind. */
 export type MultiTokenPoolStepSignerKind = (typeof MULTI_TOKEN_POOL_STEP_SIGNER_KINDS)[number]
 
+/**
+ * The MTTP role names, the same on both families (A26): the EVM `PoolConfigManager` role constants,
+ * and the Solana pool-group role table (the group owner is `DEFAULT_ADMIN_ROLE`). A holder of a role
+ * on one family holds the same-named role, with the same powers, on the other.
+ */
+export const MULTI_TOKEN_POOL_ROLES = [
+  'DEFAULT_ADMIN_ROLE',
+  'CONFIG_ROLE',
+  'POLICY_ROLE',
+  'TOKEN_MANAGER_ROLE',
+  'CONNECTION_ROLE',
+  'REMOTE_POOL_ROLE',
+  'RATE_LIMIT_ROLE',
+  'FEE_ROLE',
+  'DEST_OVERHEAD_ROLE',
+  'SECURITY_ROLE',
+  'PAUSER_ROLE',
+  'UNPAUSER_ROLE',
+  'FEE_COLLECTOR_ROLE',
+] as const
+/** One MTTP role. */
+export type MultiTokenPoolRole = (typeof MULTI_TOKEN_POOL_ROLES)[number]
+/** A role other than `DEFAULT_ADMIN_ROLE`, which only the two-step admin (owner) transfer moves. */
+export type MultiTokenPoolGrantableRole = Exclude<MultiTokenPoolRole, 'DEFAULT_ADMIN_ROLE'>
+
 /** Who must sign a step, the same shape on both families. */
 export type MultiTokenPoolStepSigner = {
   /** What kind of actor must sign. */
   kind: MultiTokenPoolStepSignerKind
   /** Contract, PCM, pool group or list the gate is on. */
   on?: string
-  /** Roles that pass the gate (EVM PCM role names, Solana pool-group role names). */
+  /**
+   * Roles that pass the gate, by the {@link MULTI_TOKEN_POOL_ROLES} names on both families (A26);
+   * `A+B` is one signer holding both roles.
+   */
   anyOf?: string[]
   /** The token the gate is about, for per-token actors (token admin, role admin, pool owner). */
   tokenAddress?: string

@@ -51,9 +51,11 @@ export function inlineLane(
     ccvs?: string[]
     hook?: string | null
     skip?: LaneRecordType[]
+    /** The remote chain; defaults to {@link C1}. */
+    chain?: bigint
   } = {},
 ): MultiTokenPoolRecordChange[] {
-  const key = { tokenAddress: token, remoteChainSelector: C1 }
+  const key = { tokenAddress: token, remoteChainSelector: o.chain ?? C1 }
   const all: Record<LaneRecordType, MultiTokenPoolRecordChange> = {
     connection: {
       kind: 'setInline',
