@@ -33,6 +33,8 @@ import {
   multiTokenPoolMakesLive,
   multiTokenPoolPcmCheckedLanes,
   multiTokenPoolPcmLaneCheck,
+  poolServesKey,
+  requiredMultiTokenPoolGuardFacts,
   validateMultiTokenPoolGuardOptions,
 } from './guards.ts'
 import { C1, REMOTE_A, RPOOL, empty, inlineLane, on } from './projection.test.helpers.ts'
@@ -1061,5 +1063,34 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.equal(at([{ lane, remotePools: 'not-a-list' }]), 'confirmDropped[0].remotePools')
     assert.equal(at([{ lane, flags: ['everything'] }]), 'confirmDropped[0].flags[0]')
     assert.equal(at([{ lane, remotePools: [addr(0xf1)], flags: ['allowLegacyPoolData'] }]), 'ok')
+  })
+
+  it('warns when an added remote pool does not serve the remote token (O-E2)', () => {
+    const lanes = inlineLane(T1, { pools: [{ address: RPOOL, allowLegacyPoolData: false }] })
+    const facts = (served: boolean) =>
+      goodFacts({ remotePoolServes: new Map([[poolServesKey(C1, RPOOL, REMOTE_A), served]]) })
+    const mismatch = (r: ReturnType<typeof judge>) =>
+      r.findings.filter((f) => f.check === 'REMOTE_LANE_MISMATCH' && f.severity === 'warning')
+    assert.match(
+      mismatch(judge(lanes, { facts: facts(false) }))[0]?.reason ?? '',
+      /does not serve remote token/,
+    )
+    assert.deepEqual(mismatch(judge(lanes, { facts: facts(true) })), [])
+    // an unread pool raises nothing (the warning is only raised on a read)
+    assert.deepEqual(mismatch(judge(lanes)), [])
+  })
+
+  it('asks whether a pool serves the token only for pools the write adds, on EVM lanes (O-E2)', () => {
+    const after = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const [lane] = resolveMultiTokenPoolLanes(after, [
+      { tokenAddress: T1, remoteChainSelector: C1 },
+    ])
+    assert.deepEqual(requiredMultiTokenPoolGuardFacts([lane!], [lane!]).poolServes, undefined)
+    const [none] = resolveMultiTokenPoolLanes(empty(), [
+      { tokenAddress: T1, remoteChainSelector: C1 },
+    ])
+    assert.deepEqual(requiredMultiTokenPoolGuardFacts([lane!], [none!]).poolServes, [
+      { remoteChainSelector: C1, address: RPOOL, remoteToken: lane!.connection.remoteToken },
+    ])
   })
 })

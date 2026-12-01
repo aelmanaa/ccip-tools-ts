@@ -180,6 +180,8 @@ export type MultiTokenPoolGuardFacts = {
   remoteLanes: ReadonlyMap<string, MultiTokenPoolRemoteLaneFacts>
   /** Per `chain:pool`, for trusted pools that may send legacy data. */
   remotePools: ReadonlyMap<string, MultiTokenPoolRemotePoolFacts>
+  /** Per {@link poolServesKey}: whether an added remote pool serves the remote token (absent: unread). */
+  remotePoolServes?: ReadonlyMap<string, boolean>
   /** Authorized callers per resolved hook. */
   hookCallers: ReadonlyMap<string, readonly string[]>
   /** The pools that call this PCM (the target pool and every pool sharing it). */
@@ -206,6 +208,8 @@ export type MultiTokenPoolGuardFactRequests = {
   hooks: string[]
   /** Open lanes: the reader reads the provider data length of those whose token has a provider. */
   providerLanes: MultiTokenPoolLaneKey[]
+  /** Remote pools a write adds to an open lane: whether each serves the lane's remote token (O-E2). */
+  poolServes?: { remoteChainSelector: bigint; address: string; remoteToken: string }[]
 }
 
 /** The lane key the facts maps use. @internal */
@@ -279,8 +283,31 @@ export function multiTokenPoolCandidateLanes(
  */
 export function requiredMultiTokenPoolGuardFacts(
   after: readonly ProjectedMultiTokenPoolLane[],
+  before?: readonly ProjectedMultiTokenPoolLane[],
 ): MultiTokenPoolGuardFactRequests {
   const open = after.filter((l) => l.connection.hasConnection && l.connection.remoteToken !== null)
+  // the pools a write adds to an open lane toward an EVM chain: read whether each serves the token
+  const poolServes = before
+    ? open.flatMap((l) => {
+        if (laneFamilyOf(l.remoteChainSelector) !== ChainFamily.EVM) return []
+        const was = before.find(
+          (b) =>
+            b.tokenAddress === l.tokenAddress && b.remoteChainSelector === l.remoteChainSelector,
+        )
+        return l.connection.remotePools
+          .filter(
+            (p) =>
+              !was?.connection.remotePools.some(
+                (q) => q.address.toLowerCase() === p.address.toLowerCase(),
+              ),
+          )
+          .map((p) => ({
+            remoteChainSelector: l.remoteChainSelector,
+            address: p.address,
+            remoteToken: l.connection.remoteToken!,
+          }))
+      })
+    : []
   const pools = new Map<string, { remoteChainSelector: bigint; address: string }>()
   for (const l of open)
     for (const p of l.connection.remotePools)
@@ -297,8 +324,13 @@ export function requiredMultiTokenPoolGuardFacts(
       tokenAddress,
       remoteChainSelector,
     })),
+    ...(poolServes.length && { poolServes }),
   }
 }
+
+/** The key of a pool-serves fact: `chain:pool:remoteToken`, lowercase. @internal */
+export const poolServesKey = (remoteChainSelector: bigint, pool: string, remoteToken: string) =>
+  `${remoteChainSelector}:${pool.toLowerCase()}:${remoteToken.toLowerCase()}`
 
 /** A rule's failure to read a fact: the framework throws it as `CCTParamsInvalidError`. @internal */
 export type MultiTokenPoolGuardFactFailure = MultiTokenPoolLaneKey & {
@@ -506,6 +538,20 @@ export function evaluateMultiTokenPoolGuards({
         `remote token ${c.remoteToken} is also the remote token of ${shared.map((o) => o.tokenAddress).join(', ')} on this chain, so the destination cannot tell them apart: give each local token its own remote token`,
         'connection',
       )
+
+    // a remote pool the write adds that does not serve the remote token (O-E2)
+    for (const p of c.remotePools)
+      if (
+        facts.remotePoolServes?.get(
+          poolServesKey(lane.remoteChainSelector, p.address, c.remoteToken),
+        ) === false
+      )
+        add(
+          'REMOTE_LANE_MISMATCH',
+          'warning',
+          `remote pool ${p.address} does not serve remote token ${c.remoteToken} (isSupportedToken is false): it never sends this token here, and a send to it is refused there; trust the pool that serves the token`,
+          'remotePool',
+        )
 
     // legacy data received from a remote multi-token pool cannot identify the source token
     for (const p of c.remotePools) {
