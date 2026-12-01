@@ -120,6 +120,7 @@ export function migrationCtx(
       laneVerifications: async (_c, _p, lanes) =>
         lanes.map(() => ({ hook: null, outboundCCVs: [], inboundCCVs: [] })),
       hooksAllowlist: async () => ({ enabled: false, members: [], refusesStranger: false }),
+      remoteGasBudget: async () => ({ gas: 300_000, source: 'pool' as const }),
       ...o.reads,
     },
   }
@@ -621,5 +622,22 @@ describe('migration expansion goldens (E11 review)', () => {
       new RegExp(`${BASE}'s legacy pool does not trust`),
     )
     assert.equal(await trustOf(true), null)
+  })
+
+  it('D10: the switch waits until every remote side budgets enough gas for the multi-token pool', async () => {
+    const plan = (budget: Awaited<ReturnType<PlannerReads['remoteGasBudget']>>, o = {}) =>
+      migrate(migrationCtx({ reads: { remoteGasBudget: async () => budget } }), migrationParams(o))
+    assert.match(
+      (await readyOf(await plan({ gas: 90_000, source: 'fee-quoter default' })))?.reason ?? '',
+      /destGasOverhead 90000 \(fee-quoter default\), below the multi-token pool's 200000/,
+    )
+    assert.equal(await readyOf(await plan({ gas: 200_000, source: 'pool' })), null)
+    // unreadable: attested only where the read is impossible
+    const unread = { unread: 'Solana', attestable: true } as const
+    assert.match((await readyOf(await plan(unread)))?.reason ?? '', /evm\.confirmRemoteGasBudget/)
+    assert.equal(
+      await readyOf(await plan(unread, { evm: { confirmRemoteGasBudget: [FUJI] } })),
+      null,
+    )
   })
 })

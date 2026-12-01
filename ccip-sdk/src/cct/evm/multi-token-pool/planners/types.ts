@@ -562,6 +562,12 @@ export type EVMMultiTokenPoolMigrationOptions = EVMMultiTokenPoolPlannerExecutio
    */
   confirmRemoteSwitched?: bigint[]
   /**
+   * Chains (any legacy lane) whose gas budget toward this chain the caller confirms covers the
+   * multi-token pool's release (`destGasOverhead` at least the A27 floor): only where the SDK cannot
+   * read it.
+   */
+  confirmRemoteGasBudget?: bigint[]
+  /**
    * Remote chains whose legacy-format messages for this token, sent by their multi-token pool, the
    * caller confirms executed here (phase 3, the second switcher's legacy receive goes off).
    */

@@ -8,12 +8,14 @@
  * @packageDocumentation
  */
 
-import { getAddress } from 'ethers'
+import { Contract, getAddress } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
 import { CCIPTokenPoolChainConfigNotFoundError } from '../../../../errors/index.ts'
+import { interfaces } from '../../../../evm/const.ts'
 import { EVMChain } from '../../../../evm/index.ts'
 import { ChainFamily } from '../../../../networks.ts'
+import { CCIPVersion } from '../../../../types.ts'
 import type { MultiTokenPoolLane } from '../../../multi-token-pool.ts'
 import { decodeRemoteAddress, laneFamilyOf } from '../../../remote-address.ts'
 import { locateRemoteRegistry, remoteChainOf } from '../../pool-config-manager/guard-facts.ts'
@@ -104,5 +106,69 @@ export async function readMigrationRemote(
       !!input.remoteMultiTokenPool && registryPool === getAddress(input.remoteMultiTokenPool),
     ...(view?.exists && { sendsLegacy: view.poolDataFormat === 'legacy' }),
     ready,
+  }
+}
+
+/** A remote side's gas budget toward this chain, or why it cannot be read. @internal */
+export type RemoteGasBudget =
+  | {
+      /** The `destGasOverhead` the remote side prices transfers to this chain with. */
+      gas: number
+      /** Where it comes from. */
+      source: 'pool' | 'fee-quoter token' | 'fee-quoter default'
+    }
+  | {
+      /** The remote registry names no pool: nothing is sent toward this chain. */
+      none: true
+    }
+  | { unread: string; attestable: boolean }
+
+/**
+ * The gas a remote side budgets for a token transfer toward this chain (spec "Setting transfer
+ * budgets", step 2; D10): its registry pool's enabled fee config (2.0 and later, a multi-token pool
+ * included), else the FeeQuoter's token config, else the FeeQuoter's default for this chain. An
+ * execution sized below the multi-token pool's release runs out of gas here and needs manual
+ * execution. Transport errors propagate.
+ * @internal
+ */
+export async function readRemoteGasBudget(
+  local: EVMChain,
+  getChain: ChainGetter | undefined,
+  input: { remoteChainSelector: bigint; remoteToken: string; remotePool: string },
+): Promise<RemoteGasBudget> {
+  const c = input.remoteChainSelector
+  const remote = await remoteChainOf({ ...(getChain && { getChain }) }, c)
+  if ('status' in remote)
+    return { unread: remote.reason, attestable: !!getChain || laneFamilyOf(c) !== ChainFamily.EVM }
+  if (!(remote instanceof EVMChain))
+    return { unread: `the SDK reads the gas budget of an EVM remote only (${c})`, attestable: true }
+  const self = local.network.chainSelector
+  const token = getAddress(decodeRemoteAddress(input.remoteToken, c))
+  const registry = await locateRemoteRegistry(remote, input.remotePool)
+  if (typeof registry !== 'string') return { unread: registry.reason, attestable: true }
+  const registryPool = await readRegistryPool(remote, registry, token)
+  if (!registryPool) return { none: true }
+  const config = await remote.getTokenPoolConfig(registryPool, { token, destChainSelector: self })
+  if (config.tokenTransferFeeConfig?.isEnabled)
+    return { gas: config.tokenTransferFeeConfig.destGasOverhead, source: 'pool' }
+  const feeQuoter = await remote.getFeeQuoterFor(config.router)
+  const [, version] = await remote.typeAndVersion(feeQuoter)
+  const quoter = new Contract(
+    feeQuoter,
+    version < CCIPVersion.V2_0 ? interfaces.FeeQuoter_v1_6 : interfaces.FeeQuoter_v2_0,
+    remote.provider,
+  )
+  const tokenConfig = (await quoter.getFunction('getTokenTransferFeeConfig')(self, token)) as {
+    destGasOverhead: bigint
+    isEnabled: boolean
+  }
+  if (tokenConfig.isEnabled)
+    return { gas: Number(tokenConfig.destGasOverhead), source: 'fee-quoter token' }
+  const dest = await remote._getFeeQuoterDest(feeQuoter, self)
+  return {
+    gas: Number(
+      (dest as { defaultTokenDestGasOverhead?: bigint }).defaultTokenDestGasOverhead ?? 0,
+    ),
+    source: 'fee-quoter default',
   }
 }
