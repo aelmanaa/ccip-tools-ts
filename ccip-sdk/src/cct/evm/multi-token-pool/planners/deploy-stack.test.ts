@@ -45,6 +45,29 @@ describe('deployMultiTokenPoolStack: the input, refused before any RPC', () => {
       () => parseStack('op', { router: ROUTER, nonceWindow: 0 }),
       refusedAt('nonceWindow'),
     )
+    // m5: a zero or malformed anchor, a provider anchor of an unknown kind
+    assert.throws(
+      () => parseStack('op', { router: ROUTER, deployed: { pool: '0x' + '00'.repeat(20) } }),
+      refusedAt('deployed.pool'),
+    )
+    assert.throws(
+      () =>
+        parseStack('op', {
+          router: ROUTER,
+          deployed: {
+            providers: [{ type: 'FactoryTokenWithUIDPoolDataProvider', address: '0x12' }],
+          },
+        }),
+      refusedAt('deployed.providers[0].address'),
+    )
+    assert.throws(
+      () =>
+        parseStack('op', {
+          router: ROUTER,
+          deployed: { providers: [{ type: 'Other', address: OWNER }] },
+        }),
+      refusedAt('deployed.providers[0].type'),
+    )
     assert.throws(() => parseStack('op', { router: '0x' + '00'.repeat(20) }), refusedAt('router'))
   })
 })
