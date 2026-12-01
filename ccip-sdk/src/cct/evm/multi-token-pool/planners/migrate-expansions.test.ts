@@ -569,4 +569,25 @@ describe('migration expansion goldens (E11 review)', () => {
     assert.deepEqual(chainsOf('p3FirstDisableLegacySend'), [FUJI], names(r.specs).join())
     assert.deepEqual(chainsOf('p3SecondDisableLegacyReceive'), [BASE])
   })
+
+  it('minor 4: the legacy hooks are authorized only where the security records name them; unread decimals are said', async () => {
+    const OTHER_HOOK = getAddress('0x' + 'ac'.repeat(20))
+    const legacy = legacyOf({ hooks: HOOKS, hooksCallers: [] })
+    const viaCopy = await migrate(migrationCtx({ legacy }))
+    assert.equal(byName(viaCopy.specs, 'p1AuthorizeHooks').length, 1)
+    const viaOther = await migrate(
+      migrationCtx({ legacy }),
+      migrationParams({
+        records: {
+          ...migrationParams().records,
+          security: { inline: { outboundCCVs: [], inboundCCVs: [], hook: OTHER_HOOK } },
+        },
+      }),
+    )
+    assert.deepEqual(byName(viaOther.specs, 'p1AuthorizeHooks'), [])
+    // no getChain in the goldens: the counterpart's decimals are taken as this token's, and said
+    assert.ok(
+      viaCopy.findings.some((f) => f.check === 'REMOTE_UNREADABLE' && /taken as 18/.test(f.reason)),
+    )
+  })
 })
