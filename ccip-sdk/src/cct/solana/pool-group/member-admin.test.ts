@@ -675,6 +675,26 @@ describe('2g setPoolGroupLanePoolData on a linked lane: the token roles', () => 
     )
   })
 
+  it('live P5-S3: a format the CONNECTION record overrides is refused with where it lives', async () => {
+    // CONNECTION from the group chain record, which sends legacy
+    const chain = linkedChain({ sources: [1, 0, 0, 0] })
+    const payer = holder('CONFIG_ROLE').toBase58()
+    await assert.rejects(
+      poolData.generate(chain, { ...base, payer, poolDataFormat: 'long', uid: null }),
+      isParam(
+        'poolDataFormat',
+        /takes CONNECTION from its group chain record, which sends 'legacy'/,
+      ),
+    )
+    // the record's own format: no refusal for this reason
+    assert.equal(
+      await passes(() =>
+        poolData.generate(chain, { ...base, payer, poolDataFormat: 'legacy', uid: null }),
+      ),
+      true,
+    )
+  })
+
   it("an unlinked lane is the pool owner's alone", async () => {
     const accounts = lane({ cc: chainConfigData(), v2: chainConfigV2Data() })
     accounts.set(STATE.toBase58(), { data: ownedState(), owner: PROGRAM })
