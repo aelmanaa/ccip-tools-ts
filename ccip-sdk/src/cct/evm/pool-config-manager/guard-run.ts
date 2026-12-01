@@ -55,6 +55,7 @@ import {
   type MultiTokenPoolGuardFacts,
   type MultiTokenPoolGuardOptions,
   type MultiTokenPoolLaneDirections,
+  RATE_LIMIT_BUCKETS,
   evaluateMultiTokenPoolGuards,
   guardLaneKey,
   loosensRateLimits,
@@ -68,6 +69,7 @@ import {
   multiTokenPoolPcmLaneCheck,
   requiredMultiTokenPoolGuardFacts,
 } from './guards.ts'
+import { GetMultiTokenPoolLaneRateLimiterStates } from './operations/get-multi-token-pool-lane-rate-limiter-states.ts'
 import { decodeLaneRecordLevels } from './operations/get-multi-token-pool-lane-record-levels.ts'
 import { decodeLaneVerification } from './operations/get-multi-token-pool-lane-verifications.ts'
 import {
@@ -218,6 +220,32 @@ export async function runMultiTokenPoolGuards(
           ),
         ),
       })
+  // what each bucket holds now, where the write changes an enabled bucket's config (C7: the refill)
+  const refilling = judged.filter((l) =>
+    RATE_LIMIT_BUCKETS.some((b) => {
+      const was = l.before.rateLimits?.[b]
+      const now = l.after.rateLimits?.[b]
+      return (
+        was?.enabled && now?.enabled && (was.capacity !== now.capacity || was.rate !== now.rate)
+      )
+    }),
+  )
+  if (refilling.length)
+    facts.bucketTokens = new Map(
+      (
+        await new GetMultiTokenPoolLaneRateLimiterStates().query(chain, {
+          poolConfigManager,
+          lanes: refilling.map((l) => ({
+            tokenAddress: l.after.tokenAddress,
+            remoteChainSelector: l.after.remoteChainSelector,
+          })),
+          blockTag: blockNumber,
+        })
+      ).map((r) => [
+        guardLaneKey(r),
+        Object.fromEntries(RATE_LIMIT_BUCKETS.map((b) => [b, r[b].tokens])),
+      ]),
+    )
   const chainLanes = multiTokenPoolChainLanes(after, [
     ...new Set(afterLanes.map((l) => l.remoteChainSelector)),
   ])

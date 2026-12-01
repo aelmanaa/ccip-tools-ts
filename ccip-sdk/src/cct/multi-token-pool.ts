@@ -272,6 +272,8 @@ export type MultiTokenPoolLane = {
  * - `NO_FEE_RECORD`: no fee record resolves; a send reverts.
  * - `TRANSFER_FEE_ABOVE_CAP`: the resolved basis-point fee is above the caller's cap.
  * - `INBOUND_BELOW_REMOTE_OUTBOUND`: the inbound rate limit is below the remote outbound one.
+ * - `RATE_LIMIT_REFILL`: the write refills a bucket above what it holds now (a changed config starts
+ *   full: a lowered capacity, a policy switch, an inline record removed, a stop lifted).
  * - `DEFAULT_CCVS_DROPPED`: a CCV list without the default placeholder drops the ramps' default CCVs.
  * - `HOOK_CALLER_MISSING`: the lane's hook does not authorize a serving pool.
  * - `UID_MISMATCH`: the additional pool data does not pair: a provider on one side refuses what the
@@ -311,6 +313,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'NO_FEE_RECORD',
   'TRANSFER_FEE_ABOVE_CAP',
   'INBOUND_BELOW_REMOTE_OUTBOUND',
+  'RATE_LIMIT_REFILL',
   'DEFAULT_CCVS_DROPPED',
   'HOOK_CALLER_MISSING',
   'UID_MISMATCH',

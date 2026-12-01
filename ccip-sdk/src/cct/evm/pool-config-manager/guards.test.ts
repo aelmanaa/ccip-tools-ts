@@ -191,6 +191,37 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.equal(gasFindings(judge(inlineLane(T1, { gas: 250_000 })))[0]?.severity, 'warning')
   })
 
+  it('C7: a changed bucket config refills it; reported when it ends above what the bucket holds', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    // capacity 100 → 50: lowered, yet the bucket refills to 50
+    const lowered: MultiTokenPoolRecordChange = {
+      kind: 'setInline',
+      type: 'rateLimit',
+      record: {
+        tokenAddress: T1,
+        remoteChainSelector: C1,
+        rateLimits: {
+          outbound: { enabled: true, capacity: 50n, rate: 1n },
+          inbound: { enabled: true, capacity: 100n, rate: 1n },
+          fastFinalityOutbound: { enabled: false, capacity: 0n, rate: 0n },
+          fastFinalityInbound: { enabled: false, capacity: 0n, rate: 0n },
+        },
+      },
+    }
+    const refills = (held: bigint) =>
+      judge([lowered], {
+        base,
+        facts: goodFacts({ bucketTokens: new Map([[lane, { outbound: held }]]) }),
+      }).findings.filter((f) => f.check === 'RATE_LIMIT_REFILL')
+    const r = refills(10n)
+    assert.equal(r.length, 1)
+    assert.equal(r[0]!.severity, 'warning')
+    assert.match(r[0]!.reason, /outbound bucket holds 10 now and 50 after this write/)
+    // it already holds more than the new capacity: no refill to report
+    assert.deepEqual(refills(80n), [])
+  })
+
   it('C5: a pool data provider raises the floor on the side that validates, both ways', () => {
     const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
     const UID = '0x' + 'ab'.repeat(32)
