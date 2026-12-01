@@ -169,4 +169,27 @@ describe('stack deployment expansion goldens (E12 review M4)', () => {
       roleGrants: [{ role: 'CONFIG_ROLE', account: DEPLOYER }],
     })
   })
+
+  it('m2: after the hand-over, a new authorize or grant is the new owner and admin’s step', async () => {
+    const handed = deployedState({
+      storeCallers: {
+        ConnectionPolicyStore: [],
+        FeePolicyStore: [PCM],
+        SecurityPolicyStore: [PCM],
+      },
+      ownership: Object.fromEntries(
+        [POOL, ...Object.values(STORES)].map((a) => [
+          a,
+          { owner: NEW_OWNER, pendingOwner: ZeroAddress },
+        ]),
+      ) as never,
+      admin: { ...deployedState().admin!, defaultAdmin: NEW_OWNER },
+    })
+    const r = await plan(handed, { roleGrants: [{ role: 'CONFIG_ROLE', account: CONFIGURER }] })
+    assert.equal(
+      byName(r.specs, 'authorizePoolConfigManagerOnStores')[0]?.step.signer.address,
+      NEW_OWNER,
+    )
+    assert.equal(byName(r.specs, 'grantMultiTokenPoolRoles')[0]?.step.signer.address, NEW_OWNER)
+  })
 })
