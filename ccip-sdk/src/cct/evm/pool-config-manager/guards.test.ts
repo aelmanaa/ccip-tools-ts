@@ -191,6 +191,57 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.equal(gasFindings(judge(inlineLane(T1, { gas: 250_000 })))[0]?.severity, 'warning')
   })
 
+  it('C5: a pool data provider raises the floor on the side that validates, both ways', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const UID = '0x' + 'ab'.repeat(32)
+    // forward: the remote token's provider validates in the remote release (this lane's gas)
+    const forward = (gas: number) =>
+      judge(inlineLane(T1, { gas }), {
+        facts: goodFacts({
+          remoteLanes: new Map([
+            [
+              lane,
+              {
+                ...knownRemote(),
+                remoteAcceptsOutbound: true,
+                remoteSendsData: '0x',
+              } as MultiTokenPoolRemoteLaneFacts,
+            ],
+          ]),
+        }),
+      }).errors
+    assert.ok(forward(200_000).includes('DEST_GAS_OVERHEAD_TOO_LOW'))
+    assert.ok(!forward(230_000).includes('DEST_GAS_OVERHEAD_TOO_LOW'))
+    // reverse: this token's provider validates in this chain's release (the remote lane back's gas)
+    const reverse = (remoteGas: number) =>
+      judge(inlineLane(T1, { gas: 230_000 }), {
+        facts: goodFacts({
+          remoteLanes: new Map([
+            [
+              lane,
+              {
+                ...knownRemote(),
+                remoteSendsData: UID,
+                remoteAcceptsOutbound: true,
+                remoteDestGasOverhead: remoteGas,
+              } as MultiTokenPoolRemoteLaneFacts,
+            ],
+          ]),
+          additionalPoolData: new Map([[lane, UID]]),
+          additionalPoolDataBytes: new Map([[lane, 32]]),
+          localAcceptsInbound: new Map([[lane, true]]),
+        }),
+      }).findings.filter(
+        (f) => f.check === 'DEST_GAS_OVERHEAD_TOO_LOW' && /lane back/.test(f.reason),
+      )
+    assert.equal(reverse(200_000).length, 1)
+    assert.match(
+      reverse(200_000)[0]!.reason,
+      /pool data provider runs in this chain's release.*Setting transfer budgets/,
+    )
+    assert.equal(reverse(230_000).length, 0)
+  })
+
   it('refuses gas below the minimum, raised when a hook resolves on the releasing side (G1, A26)', () => {
     const remote = (o: { remoteHasHook?: boolean; remoteDestGasOverhead?: number }) =>
       goodFacts({
@@ -216,7 +267,7 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.deepEqual(back.errors, ['DEST_GAS_OVERHEAD_TOO_LOW'])
     assert.match(
       back.findings[0]!.reason,
-      /remote lane back's destGasOverhead 200000 is below the SDK minimum 300000 .* for a safety margin/,
+      /remote lane back's destGasOverhead 200000 is below the SDK minimum 300000 .* runs in this chain's release/,
     )
     assert.deepEqual(judge(inlineLane(T1, { gas: 200_000 }), { facts: lowBack }).errors, [])
     assert.deepEqual(

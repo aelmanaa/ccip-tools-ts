@@ -25,6 +25,7 @@ import {
   DEFAULT_MIN_DEST_GAS_OVERHEAD,
   HOOK_DEST_GAS_OVERHEAD,
   LEGACY_POOL_DATA_BYTES,
+  PROVIDER_DEST_GAS_OVERHEAD,
   effectiveRateLimit,
   isLaneStopped,
   longPoolDataBytes,
@@ -68,6 +69,7 @@ export {
   HOOK_DEST_GAS_OVERHEAD,
   LEGACY_POOL_DATA_BYTES,
   LONG_POOL_DATA_BYTES,
+  PROVIDER_DEST_GAS_OVERHEAD,
   longPoolDataBytes,
 } from '../../multi-token-pool.ts'
 
@@ -238,6 +240,10 @@ export function shortBytesOverhead(
     lane.connection.poolDataFormat === 'legacy' ? LEGACY_POOL_DATA_BYTES : longPoolDataBytes(extra)
   return fee.destBytesOverhead < needed ? { needed } : undefined
 }
+
+/** How the spec sizes destGasOverhead (chainlink-ccip spec, "Setting transfer budgets"; C5). */
+const DEST_GAS_RECIPE =
+  'Measure the release as the spec\'s "Setting transfer budgets" says: in OffRamp.executeSingleMessage, the full releaseOrMint with both TokenAdminRegistry lookups, the ERC-165 checks, getRequiredCCVs and the two balanceOf reads, for each pool data format the lane uses, from a first-transfer state with representative provider data, and take the highest'
 
 /** The lane key the facts maps use. @internal */
 export const guardLaneKey = ({ tokenAddress, remoteChainSelector }: MultiTokenPoolLaneKey) =>
@@ -477,16 +483,23 @@ export function evaluateMultiTokenPoolGuards({
       // Solana OffRamp has no per-token gas limit), so no floor applies; an unknown family keeps it
       const remoteAt = facts.remoteLanes.get(guardLaneKey(key))
       const remoteHook = remoteAt?.status === 'known' && !!remoteAt.remoteHasHook
+      // the remote token's provider validates in the remote release (C5)
+      const remoteProvider =
+        remoteAt?.status === 'known' &&
+        (remoteAt.remoteAcceptsOutbound !== undefined ||
+          remoteAt.remoteProviderRefused !== undefined)
       const family = laneFamilyOf(key.remoteChainSelector)
       const evmDestination = family === undefined || family === ChainFamily.EVM
       const minGas =
         options.minDestGasOverhead ??
-        DEFAULT_MIN_DEST_GAS_OVERHEAD + (remoteHook ? HOOK_DEST_GAS_OVERHEAD : 0)
+        DEFAULT_MIN_DEST_GAS_OVERHEAD +
+          (remoteHook ? HOOK_DEST_GAS_OVERHEAD : 0) +
+          (remoteProvider ? PROVIDER_DEST_GAS_OVERHEAD : 0)
       if (evmDestination && fee.destGasOverhead < minGas)
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
           'error',
-          `destGasOverhead ${fee.destGasOverhead} is below the SDK minimum ${minGas}${options.minDestGasOverhead === undefined ? ` (200,000, +100,000 when a hook resolves${remoteHook ? '; one resolves on the remote lane' : ''})` : ''} for a safety margin on the destination release; raise this lane's destGasOverhead (applyMultiTokenPoolInlineDestOverheadConfigUpdates), or pass minDestGasOverhead`,
+          `destGasOverhead ${fee.destGasOverhead} is below the SDK minimum ${minGas}${options.minDestGasOverhead === undefined ? ` (200,000, +100,000 when a hook resolves, +30,000 when the token has a pool data provider${remoteHook ? '; a hook resolves on the remote lane' : ''}${remoteProvider ? '; the remote token has a provider' : ''})` : ''}: a backstop, not a measurement. ${DEST_GAS_RECIPE}; raise this lane's destGasOverhead (applyMultiTokenPoolInlineDestOverheadConfigUpdates), or pass minDestGasOverhead`,
           'destOverhead',
         )
       // a remote hook the SDK cannot read (another pool type, Solana, an attestation) is never taken
@@ -628,14 +641,25 @@ export function evaluateMultiTokenPoolGuards({
     }
     // the local hook runs in this chain's release (postflightCheck), under the remote lane back's
     // destGasOverhead: that record must carry it (A26); only the remote side can raise it
-    if (lane.verification.hook && remote.remoteDestGasOverhead !== undefined) {
+    // this token's provider validates in this chain's release too (C5)
+    const localProvider =
+      facts.additionalPoolData?.has(guardLaneKey(key)) === true ||
+      facts.providerDataRefused?.has(guardLaneKey(key)) === true
+    if ((lane.verification.hook || localProvider) && remote.remoteDestGasOverhead !== undefined) {
       const minInbound =
-        options.minDestGasOverhead ?? DEFAULT_MIN_DEST_GAS_OVERHEAD + HOOK_DEST_GAS_OVERHEAD
+        options.minDestGasOverhead ??
+        DEFAULT_MIN_DEST_GAS_OVERHEAD +
+          (lane.verification.hook ? HOOK_DEST_GAS_OVERHEAD : 0) +
+          (localProvider ? PROVIDER_DEST_GAS_OVERHEAD : 0)
+      const runs = [
+        ...(lane.verification.hook ? [`hook ${lane.verification.hook}`] : []),
+        ...(localProvider ? ["this token's pool data provider"] : []),
+      ]
       if (remote.remoteDestGasOverhead < minInbound)
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
           'error',
-          `the remote lane back's destGasOverhead ${remote.remoteDestGasOverhead} is below the SDK minimum ${minInbound}${options.minDestGasOverhead === undefined ? ' (200,000, +100,000 when a hook resolves)' : ''} for a safety margin, and hook ${lane.verification.hook} runs in this chain's release (a release that runs short needs manual execution). Only the remote side can raise it: raise its destGasOverhead toward this chain first, then retry this write`,
+          `the remote lane back's destGasOverhead ${remote.remoteDestGasOverhead} is below the SDK minimum ${minInbound}${options.minDestGasOverhead === undefined ? ' (200,000, +100,000 when a hook resolves, +30,000 when the token has a pool data provider)' : ''}, and ${runs.join(' and ')} run${runs.length > 1 ? '' : 's'} in this chain's release (a release that runs short needs manual execution). ${DEST_GAS_RECIPE}. Only the remote side can raise it: raise its destGasOverhead toward this chain first, then retry this write`,
           'destOverhead',
         )
     }
