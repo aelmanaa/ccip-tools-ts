@@ -168,6 +168,17 @@ export async function expandStack(
       'sender',
       'is required (or deployer): the stack is discovered from the deployer’s CREATE addresses',
     )
+  // a grant to the deployer with a hand-over never converges: the hand-over renounces it, and the
+  // next plan grants it again as an admin the deployer no longer is (E12 review m1)
+  if (parsed.newOwner)
+    parsed.roleGrants.forEach((g, i) => {
+      if (g.account === getAddress(deployer))
+        throw new CCTParamsInvalidError(
+          ctx.operation,
+          `roleGrants[${i}].account`,
+          'is the deployer, which renounces every role at the hand-over to newOwner: grant it to another account',
+        )
+    })
   const blockTag = await readsOf(ctx).latestBlock(chain)
   const specs: StepSpec<Name>[] = []
   const blocks: MultiTokenPoolPlanBlock[] = []

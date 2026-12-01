@@ -154,4 +154,19 @@ describe('stack deployment expansion goldens (E12 review M4)', () => {
     for (const id of idsOf(r.specs, 'acceptStackOwnership'))
       assert.ok(renounce.step.dependsOn.includes(id), `after ${id}`)
   })
+
+  it('m1: a grant to the deployer with a hand-over is refused (the hand-over renounces it)', async () => {
+    await assert.rejects(
+      plan(deployedState(), { roleGrants: [{ role: 'CONFIG_ROLE', account: DEPLOYER }] }),
+      (e: unknown) =>
+        /roleGrants\[0\]\.account/.test(
+          String((e as { context?: { param?: string } }).context?.param),
+        ),
+    )
+    // without a hand-over it stays
+    await plan(deployedState(), {
+      newOwner: undefined,
+      roleGrants: [{ role: 'CONFIG_ROLE', account: DEPLOYER }],
+    })
+  })
 })
