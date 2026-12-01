@@ -682,8 +682,13 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       { kind: 'token', needed: needed === 0 ? { any: ALL_CLASS_ROLES } : { all: needed } },
       `set_member_lane_inline (${kind})`,
     )
-    if (unchanged && request.kind !== 'exact')
+    if (unchanged && request.kind !== 'exact') {
+      // not silent (review minor 2): the caller sees why no transaction came back
+      chain.logger.warn(
+        `${this.name}: ${where}'s ${kind} already equal the requested configs in both directions; no transaction built (writing them would refill both buckets)`,
+      )
       return { group: ref.group, items: [], judge: null, expected, extra: {} }
+    }
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setMemberLaneInline({
         mint,
@@ -754,7 +759,6 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
     }
   }
 }
-
 
 /** A decoded bucket's config, for comparison. */
 const bucketCfg = (b: { cfg: { enabled: boolean; capacity: BN; rate: BN } }) => ({
