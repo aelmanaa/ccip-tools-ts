@@ -503,4 +503,33 @@ describe('migration expansion goldens (E11 review)', () => {
       assert.ok(revoke.step.dependsOn.includes(setPool.step.id), `${name} waits for the switch`)
     }
   })
+
+  it('minor 3: a long-data lane on a destOverhead policy without the bytes is a block that names the remedy', async () => {
+    const policyBytes = (bytes: number) =>
+      applyMultiTokenPoolRecordChanges(empty(), [
+        {
+          kind: 'setPolicyRecord',
+          type: 'destOverhead',
+          record: {
+            policyName: 'gas',
+            remoteChainSelector: FUJI,
+            destOverheadConfig: { destGasOverhead: 300_000, destBytesOverhead: bytes },
+          },
+        },
+      ])
+    const plan = (bytes: number) =>
+      migrate(
+        migrationCtx({ state: policyBytes(bytes), remote: { switched: true, ready: true } }),
+        migrationParams({
+          records: { ...migrationParams().records, destOverhead: { policy: 'gas' } },
+        }),
+      )
+    const short = await plan(64)
+    assert.match(short.blockedBy?.reason ?? '', /policy gas gives 64 bytes.*at least 192/)
+    assert.deepEqual(
+      [...(short.blockedBy?.steps ?? [])].sort(),
+      short.specs.map((x) => x.step.id).sort(),
+    )
+    assert.doesNotMatch((await plan(192)).blockedBy?.reason ?? '', /policy gas gives/)
+  })
 })
