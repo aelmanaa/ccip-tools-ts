@@ -31,6 +31,11 @@ import {
   CCTDataDecodeError,
   CCTParamsInvalidError,
 } from '../../errors.ts'
+import {
+  type MultiTokenPoolGrantableRole,
+  type MultiTokenPoolRole,
+  MULTI_TOKEN_POOL_ROLES,
+} from '../../multi-token-pool.ts'
 import BURN_MINT_MULTI_TOKEN_POOL_V2_1_0_DEV_ABI from '../artifacts/abi/V2_1_0_DEV/burn-mint-multi-token-pool.ts'
 import CONNECTION_POLICY_STORE_V2_1_0_DEV_ABI from '../artifacts/abi/V2_1_0_DEV/connection-policy-store.ts'
 import FACTORY_TOKEN_WITH_UID_POOL_DATA_PROVIDER_V2_1_0_DEV_ABI from '../artifacts/abi/V2_1_0_DEV/factory-token-with-uid-pool-data-provider.ts'
@@ -141,28 +146,15 @@ export type MultiTokenPoolContractType =
   | MultiTokenPoolProviderType
 
 /**
- * The 13 PCM roles, by their Solidity constant names. IDs are `keccak256(name)` except
- * `DEFAULT_ADMIN_ROLE` (`0x00`). A closed enum: a misspelt role hashes to an ID no function checks.
+ * The 13 PCM roles, by their Solidity constant names: the shared {@link MULTI_TOKEN_POOL_ROLES}. IDs
+ * are `keccak256(name)` except `DEFAULT_ADMIN_ROLE` (`0x00`). A closed enum: a misspelt role hashes
+ * to an ID no function checks.
  */
-export const POOL_CONFIG_MANAGER_ROLES = [
-  'DEFAULT_ADMIN_ROLE',
-  'CONFIG_ROLE',
-  'POLICY_ROLE',
-  'TOKEN_MANAGER_ROLE',
-  'CONNECTION_ROLE',
-  'REMOTE_POOL_ROLE',
-  'RATE_LIMIT_ROLE',
-  'FEE_ROLE',
-  'DEST_OVERHEAD_ROLE',
-  'SECURITY_ROLE',
-  'PAUSER_ROLE',
-  'UNPAUSER_ROLE',
-  'FEE_COLLECTOR_ROLE',
-] as const
+export const POOL_CONFIG_MANAGER_ROLES = MULTI_TOKEN_POOL_ROLES
 /** One PCM role. */
-export type PoolConfigManagerRole = (typeof POOL_CONFIG_MANAGER_ROLES)[number]
+export type PoolConfigManagerRole = MultiTokenPoolRole
 /** A PCM role other than `DEFAULT_ADMIN_ROLE`, which only the two-step admin transfer moves. */
-export type PoolConfigManagerGrantableRole = Exclude<PoolConfigManagerRole, 'DEFAULT_ADMIN_ROLE'>
+export type PoolConfigManagerGrantableRole = MultiTokenPoolGrantableRole
 
 /**
  * Type guard for {@link POOL_CONFIG_MANAGER_ROLES}.

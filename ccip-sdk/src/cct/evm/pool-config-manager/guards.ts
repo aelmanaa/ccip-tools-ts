@@ -12,6 +12,7 @@ import { ZeroAddress, getAddress } from 'ethers'
 
 import type { LaneRecordType, RateLimiterState, TransferDirection } from '../../../chain.ts'
 import { LANE_RECORD_TYPES } from '../../../evm/multi-token-pool.ts'
+import { ChainFamily } from '../../../networks.ts'
 import { canonicalJson } from '../../canonical.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { droppedRemotePools } from '../../multi-token-pool-drops.ts'
@@ -29,7 +30,7 @@ import {
   longPoolDataBytes,
   sortFindings,
 } from '../../multi-token-pool.ts'
-import { parseUniqueRemoteAddresses } from '../../remote-address.ts'
+import { laneFamilyOf, parseUniqueRemoteAddresses } from '../../remote-address.ts'
 import {
   assertUnique,
   validateAddress,
@@ -83,7 +84,8 @@ export type MultiTokenPoolGuardOptions = {
    * Lowest resolved `destGasOverhead`, on this lane and on its remote lane back: an SDK safety
    * minimum, not the gas a release needs (A27: a hooked receive measured about 154,000). Defaults to
    * 200,000, plus 100,000 when a hook resolves on the side that releases (the remote lane for this
-   * record, the local lane for the remote record).
+   * record, the local lane for the remote record). EVM destinations only: toward another family
+   * `destGasOverhead` is not EVM gas (the Solana OffRamp has no per-token gas limit), so no minimum applies.
    */
   minDestGasOverhead?: number
   /** Lanes the caller agrees this write closes (connection gone after the write). */
@@ -411,13 +413,17 @@ export function evaluateMultiTokenPoolGuards({
           'destOverhead',
         )
       // too little gas for the destination releaseOrMint: it runs on the remote chain, with the
-      // remote lane's hook (A26), never this lane's (that one runs in sends and local releases)
+      // remote lane's hook (A26), never this lane's (that one runs in sends and local releases).
+      // EVM destinations only (A27): toward another family destGasOverhead is not EVM gas (the
+      // Solana OffRamp has no per-token gas limit), so no floor applies; an unknown family keeps it
       const remoteAt = facts.remoteLanes.get(guardLaneKey(key))
       const remoteHook = remoteAt?.status === 'known' && !!remoteAt.remoteHasHook
+      const family = laneFamilyOf(key.remoteChainSelector)
+      const evmDestination = family === undefined || family === ChainFamily.EVM
       const minGas =
         options.minDestGasOverhead ??
         DEFAULT_MIN_DEST_GAS_OVERHEAD + (remoteHook ? HOOK_DEST_GAS_OVERHEAD : 0)
-      if (fee.destGasOverhead < minGas)
+      if (evmDestination && fee.destGasOverhead < minGas)
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
           'error',
@@ -427,6 +433,7 @@ export function evaluateMultiTokenPoolGuards({
       // a remote hook the SDK cannot read (another pool type, Solana, an attestation) is never taken
       // as none: below the hook floor, it is reported (A27: fail toward the margin)
       else if (
+        evmDestination &&
         options.minDestGasOverhead === undefined &&
         !(remoteAt?.status === 'known' && remoteAt.remoteHasHook !== undefined) &&
         fee.destGasOverhead < DEFAULT_MIN_DEST_GAS_OVERHEAD + HOOK_DEST_GAS_OVERHEAD
