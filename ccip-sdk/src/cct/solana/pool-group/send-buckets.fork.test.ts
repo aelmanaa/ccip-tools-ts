@@ -29,9 +29,13 @@ import {
   surfnetRequest,
 } from '../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../solana/index.ts'
-import { decodeTokenPoolChainConfig } from '../../../solana/token-pool.ts'
+import {
+  decodeTokenPoolChainConfig,
+  deriveTokenPoolChainConfigOverridePda,
+} from '../../../solana/token-pool.ts'
 import { deriveTokenPoolChainConfigPda } from '../programs/token-pool.ts'
 import { poolGroupPdas, poolGroupsCoder } from './accounts.ts'
+import { OVERRIDE_GROUP_RATE_LIMITED } from './lane.ts'
 
 const PROGRAM = new PublicKey('22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7')
 const ROUTER = 'Ccip842gzYHhvdDkSyi2YVCoAWPbYJoApMFzSxQroE9C'
@@ -87,13 +91,17 @@ describe(
       await write(address, data)
     }
     /** The group chain record's outbound RATE_LIMIT config. */
-    const setRecordOutbound = async (enabled: boolean, capacity: bigint) => {
+    const setRecordOutbound = async (
+      enabled: boolean,
+      capacity: bigint,
+      kind: 'outbound' | 'ftfOutbound' = 'outbound',
+    ) => {
       const address = poolGroupPdas.groupChain(PROGRAM, GROUP, SEPOLIA)
       const data = Buffer.from((await fork.connection!.getAccountInfo(address))!.data)
       const value = poolGroupsCoder.types.decode<{
-        policy: { rateLimit: { outbound: Record<string, unknown> } }
+        policy: { rateLimit: Record<'outbound' | 'ftfOutbound', Record<string, unknown>> }
       }>('GroupChainPolicy', data.subarray(DISCRIMINATOR))
-      value.policy.rateLimit.outbound = {
+      value.policy.rateLimit[kind] = {
         enabled,
         capacity: new BN(capacity.toString()),
         rate: new BN(1),
@@ -107,6 +115,61 @@ describe(
         destChainSelector: SEPOLIA,
         message: { tokenAmounts: [{ token: MINT.toBase58(), amount }], extraArgs: {} },
       })
+    /** The lane's FTF override: its outbound bucket full at `tokens`, marked governed or not. */
+    const setOverride = async (tokens: bigint, version: number) => {
+      const address = deriveTokenPoolChainConfigOverridePda(PROGRAM, SEPOLIA, MINT)
+      const bucket = (t: bigint) => ({
+        tokens: new BN(t.toString()),
+        lastUpdated: new BN(Math.floor(Date.now() / 1000)),
+        cfg: { enabled: true, capacity: new BN(t.toString()), rate: new BN(1) },
+      })
+      const data = await poolGroupsCoder.accounts.encode('chainConfigOverride', {
+        bump: 255,
+        version,
+        base: {
+          remoteChainSelector: new BN(SEPOLIA.toString()),
+          mint: MINT,
+          inboundRateLimit: bucket(tokens),
+          outboundRateLimit: bucket(tokens),
+          overrideType: { ftf: {} },
+        },
+      })
+      await surfnetRequest(fork.connection!, 'surfnet_setAccount', [
+        address.toBase58(),
+        {
+          data: data.toString('hex'),
+          lamports: 10_000_000,
+          owner: PROGRAM.toBase58(),
+          executable: false,
+        },
+      ])
+    }
+    const remote = async () =>
+      chain.getTokenPoolRemote(
+        (
+          await chain.getRegistryTokenConfig(
+            await chain.getTokenAdminRegistryFor(ROUTER),
+            MINT.toBase58(),
+          )
+        ).tokenPool!,
+        SEPOLIA,
+      )
+    /** The fast outbound bucket core reports, as `tokens/capacity`, or `null`. */
+    const fast = async () => {
+      const r = await remote()
+      const b = 'fastOutboundRateLimiterState' in r ? r.fastOutboundRateLimiterState : null
+      return b ? `${b.tokens}/${b.capacity}` : null
+    }
+    const settleFast = async (expected: string | null) => {
+      chain = new SolanaChain(
+        new Connection(fork.connection!.rpcEndpoint),
+        networkInfo('solana-devnet'),
+        { apiClient: null },
+      )
+      for (let i = 0; i < 20 && (await fast()) !== expected; i++)
+        await new Promise((r) => setTimeout(r, 500))
+      assert.equal(await fast(), expected)
+    }
     /** Reads until the fork serves the rewritten accounts (a read can trail a write). */
     const outboundCapacity = async () =>
       (
@@ -147,6 +210,24 @@ describe(
       await setRecordOutbound(false, 0n)
       await settle(null)
       assert.equal(await check(5_000n), true)
+    })
+
+    it('FTF: a governed override is the fast bucket under the record FTF config; a disabled record FTF falls back', async () => {
+      await setRecordOutbound(true, 1_000_000n)
+      await setRecordOutbound(true, 700n, 'ftfOutbound')
+      await setOverride(5_000n, OVERRIDE_GROUP_RATE_LIMITED)
+      // consume_under: the override's tokens capped at the record's FTF capacity
+      await settleFast('700/700')
+      await setRecordOutbound(false, 0n, 'ftfOutbound')
+      await settleFast(null)
+    })
+
+    it('FTF (review M1): an override the group does not govern is ignored, as burn_v2 ignores it', async () => {
+      await setRecordOutbound(true, 700n, 'ftfOutbound')
+      await setOverride(5_000n, 1)
+      await settleFast(null)
+      await setOverride(5_000n, OVERRIDE_GROUP_RATE_LIMITED)
+      await settleFast('700/700')
     })
   },
 )
