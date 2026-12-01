@@ -16,7 +16,7 @@ import type {
 } from '../../../multi-token-pool.ts'
 import { CheckMultiTokenPoolLane } from '../../pool-config-manager/operations/index.ts'
 import { laneKey } from '../../pool-config-manager/projection.ts'
-import { type RemoteStop, readRemoteOutboundStop } from '../../pool-config-manager/remote-stop.ts'
+import type { RemoteStop, readRemoteOutboundStop } from '../../pool-config-manager/remote-stop.ts'
 import { validateNonZeroAddress } from '../../validate.ts'
 import { type PlannerContext, type StepRun, readsOf } from './context.ts'
 
@@ -169,7 +169,7 @@ export function readRemoteStop(
   ctx: PlannerContext,
   lane: Parameters<typeof readRemoteOutboundStop>[1],
 ): Promise<RemoteStop> {
-  return readRemoteOutboundStop(
+  return readsOf(ctx).remoteStop(
     {
       chain: ctx.chain,
       ...(ctx.getChain && { getChain: ctx.getChain }),

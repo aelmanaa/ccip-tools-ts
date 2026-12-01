@@ -723,3 +723,45 @@ export type DeployMultiTokenPoolStackParams = MultiTokenPoolPlanOptions & {
   /** The deployer: required to plan (the stack is discovered from its CREATE addresses). */
   sender?: string
 }
+
+/**
+ * Data provider change steps, in run order (A24, A31): this token's outbound paused where a peer's
+ * provider refuses what it will send, the provider set (peers' stops and drains confirmed first), the
+ * strict lane check, and this run's unpause.
+ */
+export const MULTI_TOKEN_POOL_DATA_PROVIDER_STEPS = [
+  'pauseOutbound',
+  'setProvider',
+  'checkLanes',
+  'unpauseOutbound',
+] as const
+/** A data provider change step name. */
+export type MultiTokenPoolDataProviderStepName =
+  (typeof MULTI_TOKEN_POOL_DATA_PROVIDER_STEPS)[number]
+
+/**
+ * Parameters of `setMultiTokenPoolTokenDataProvider` (A24, A31): one registered token's additional
+ * pool data provider, changed lane by lane against each peer's provider (read through `getChain`).
+ */
+export type SetMultiTokenPoolTokenDataProviderParams = MultiTokenPoolPlanOptions & {
+  /** The multi-token pool. */
+  poolAddress: string
+  /** The registered token. */
+  tokenAddress: string
+  /** The new provider, or `null` to remove it. */
+  provider: string | null
+  /** Lift this run's outbound pause once every lane checks clean (default `true`). */
+  unpause?: boolean
+  /** EVM options. */
+  evm?: {
+    /**
+     * Lanes whose in-flight inbound messages the caller confirms drained: required on every lane
+     * whose validation the change affects, before the set.
+     */
+    confirmInFlightDrained?: MultiTokenPoolLaneKey[]
+  }
+  /** Not taken on EVM. */
+  solana?: never
+  /** The PCM role holder. */
+  sender?: string
+}

@@ -128,6 +128,7 @@ import {
   type GenerateMultiTokenPoolPlanResult,
   type MigrateTokenPoolToMultiTokenPoolParams,
   type MultiTokenPoolChainEnablementStepName,
+  type MultiTokenPoolDataProviderStepName,
   type MultiTokenPoolLaneClosureStepName,
   type MultiTokenPoolMigrationStepName,
   type MultiTokenPoolStackAddresses,
@@ -138,6 +139,7 @@ import {
   type PoolConfigManagerReplacementStepName,
   type RemoveMultiTokenPoolTokenParams,
   type ReplacePoolConfigManagerParams,
+  type SetMultiTokenPoolTokenDataProviderParams,
   EVM_MULTI_TOKEN_POOL_PLANNERS,
   EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS,
 } from './multi-token-pool/planners/index.ts'
@@ -9191,6 +9193,68 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     opts: EVMExecuteParams<MigrateTokenPoolToMultiTokenPoolParams>,
   ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolMigrationStepName>> {
     return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.migration.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans changing a registered token's additional pool data provider (A24, A31), without building
+   * any transaction. One provider field adds this chain's data and validates what arrives, so every
+   * lane is judged both ways against the peer's provider (read through `getChain`): where the new
+   * provider refuses what the peer sends, the peer's outbound toward this chain must read stopped;
+   * where the peer refuses what this chain will send, this run pauses the token's outbound. Each lane
+   * whose validation changes needs its in-flight messages confirmed drained
+   * (`evm.confirmInFlightDrained`). A mismatched lane stays paused until the peer's provider matches:
+   * this run unpauses only after the lane check passes with no transition confirmed.
+   * @remarks EVM only (Solana has no provider). Run it on each side of a lane: setting a UID provider
+   * on chains A and B is B's outbound toward A paused and drained, A's run, A's outbound toward B
+   * drained, B's run, then each side's pauses lifted by its own run.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the token has no
+   *   registered profile, or the new provider refuses to produce data for the token
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolDataProviderPlan({
+   *   poolAddress: '0xMultiTokenPool...', tokenAddress: '0xToken...', provider: '0xUidProvider...',
+   *   getChain, evm: { confirmInFlightDrained: [{ tokenAddress: '0xToken...', remoteChainSelector: 14767482510784806043n }] },
+   * })
+   * ```
+   */
+  getMultiTokenPoolDataProviderPlan(
+    opts: SetMultiTokenPoolTokenDataProviderParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolDataProviderStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.dataProvider.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of a provider change (up to `maxReadySteps`, default 20), each with its
+   * own op on current state, as the step's actor (the PCM roles).
+   * @remarks Same plan as {@link getMultiTokenPoolDataProviderPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready } = await cct.generateUnsignedSetMultiTokenPoolTokenDataProvider({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedSetMultiTokenPoolTokenDataProvider(
+    opts: SetMultiTokenPoolTokenDataProviderParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolDataProviderStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.dataProvider.generate(this.chain, opts)
+  }
+
+  /**
+   * Changes a token's provider with `opts.wallet`, re-planning after each step, until done or
+   * blocked (a peer still sending, a drain not confirmed, a peer whose provider does not match yet).
+   * @remarks Same plan as {@link getMultiTokenPoolDataProviderPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.setMultiTokenPoolTokenDataProvider({ ...params, wallet })
+   * ```
+   */
+  setMultiTokenPoolTokenDataProvider(
+    opts: EVMExecuteParams<SetMultiTokenPoolTokenDataProviderParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolDataProviderStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.dataProvider.execute(this.chain, opts)
   }
 
   /**

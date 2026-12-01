@@ -27,15 +27,21 @@ import type {
 } from '../../../multi-token-pool.ts'
 import { latestBlock } from '../../mined-block.ts'
 import type { EVMExecuteParams } from '../../operation.ts'
+import { isDataValid, readPeerProviderSide } from '../../pool-config-manager/guard-facts.ts'
 import { GetMultiTokenPoolLane } from '../../pool-config-manager/operations/index.ts'
 import {
   fillProviderAnswers,
   readMultiTokenPoolRecordState,
   readProviderAnswers,
 } from '../../pool-config-manager/record-state.ts'
+import { readRemoteOutboundStop } from '../../pool-config-manager/remote-stop.ts'
 import { readTokenAdminRegistryConfig } from '../../token-admin-registry/contracts.ts'
 import { IsBurner, IsMinter } from '../../token/operations/index.ts'
-import { type MultiTokenPoolVersion, readProviderPoolData } from '../contracts.ts'
+import {
+  type MultiTokenPoolVersion,
+  readProviderPoolData,
+  uidProviderContract,
+} from '../contracts.ts'
 import type { MultiTokenPoolFollowUp } from '../write-operation.ts'
 import type { EVMMultiTokenPoolPlanStep, MultiTokenPoolPlannerTx } from './types.ts'
 
@@ -100,6 +106,19 @@ export type PlannerReads = {
    * guard's provider read, foreseen at plan time).
    */
   providerData: typeof readProviderPoolData
+  /** A peer's provider side of a lane (A31): what it sends, and its verdict on what this lane sends. */
+  peerProviderSide: typeof readPeerProviderSide
+  /** Whether a provider accepts `data` arriving for a token from a chain (A31). */
+  providerAccepts: (
+    chain: EVMChain,
+    provider: string,
+    token: string,
+    remoteChainSelector: bigint,
+    data: string,
+    blockTag: number,
+  ) => Promise<boolean>
+  /** Whether the remote side of a lane stopped sending toward this chain (closes, drains, A31). */
+  remoteStop: typeof readRemoteOutboundStop
   /** A remote multi-token pool's lane (the remote-stop read). */
   remoteLane: (
     remote: EVMChain,
@@ -114,6 +133,12 @@ export const PLANNER_READS: PlannerReads = {
   fillProviderAnswers,
   readProviderAnswers,
   providerData: readProviderPoolData,
+  peerProviderSide: readPeerProviderSide,
+  remoteStop: readRemoteOutboundStop,
+  providerAccepts: (chain, provider, token, remoteChainSelector, data, blockTag) =>
+    isDataValid(uidProviderContract(chain, provider), token, remoteChainSelector, data, {
+      blockTag,
+    }),
   isMinter: (chain, tokenAddress, account) =>
     new IsMinter().query(chain, { tokenAddress, account }),
   isBurner: (chain, tokenAddress, account) =>

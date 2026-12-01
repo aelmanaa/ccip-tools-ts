@@ -474,8 +474,9 @@ async function readRemoteLane(
 /**
  * `isAdditionalPoolDataValid`, as the receiving store runs it: a revert, or a provider without the
  * function, refuses the receive (`false`); transport errors propagate.
+ * @internal
  */
-async function isDataValid(
+export async function isDataValid(
   provider: ReturnType<typeof uidProviderContract>,
   token: string,
   remoteChainSelector: bigint,
@@ -744,4 +745,59 @@ async function readPoolServes(
         throw err
       },
     )
+}
+
+/** A peer's side of a lane, as a provider change judges it (A31). @internal */
+export type PeerProviderSide =
+  | {
+      /** The additional data the peer sends toward this chain (`0x`: none). */
+      sends: string
+      /** Whether the peer's provider accepts what this lane will send (no provider: `true`). */
+      acceptsOurs: boolean
+      /** The pool the peer's registry names. */
+      registryPool: string
+    }
+  | { unread: string }
+
+/**
+ * The peer's side of a lane for a provider change (A31): the pool its registry names, what it sends
+ * toward this chain, and its provider's verdict on `ours` (the data this lane will send). A standard
+ * pool sends no data and checks none; a multi-token pool is read as the lane guard reads it. Anything
+ * the SDK cannot read is `unread` (fail closed). Transport errors propagate.
+ * @internal
+ */
+export async function readPeerProviderSide(
+  local: EVMChain,
+  getChain: ChainGetter | undefined,
+  lane: { remoteChainSelector: bigint; remoteToken: string; remotePools: string[] },
+  ours: string,
+): Promise<PeerProviderSide> {
+  const remote = await remoteChainOf({ ...(getChain && { getChain }) }, lane.remoteChainSelector)
+  if ('status' in remote) return { unread: remote.reason }
+  if (!(remote instanceof EVMChain))
+    return {
+      unread: `the SDK reads the provider of an EVM peer only (${lane.remoteChainSelector})`,
+    }
+  if (!lane.remotePools.length) return { unread: 'the lane trusts no remote pool' }
+  const registry = await locateRemoteRegistry(remote, lane.remotePools[0]!)
+  if (typeof registry !== 'string') return { unread: registry.reason }
+  const pool = await readRegistryPool(remote, registry, lane.remoteToken)
+  if (pool === null) return { unread: `the peer's registry names no pool for ${lane.remoteToken}` }
+  const type = await readContractTypeOrNull(remote, pool)
+  if (type === null) return { unread: `the peer's registry pool ${pool} answers no CCIP read` }
+  if (!reportsMultiTokenPool(type)) return { sends: '0x', acceptsOurs: true, registryPool: pool }
+  const side = await readRemoteMultiTokenPoolSide(
+    remote,
+    pool,
+    lane.remoteToken,
+    local.network.chainSelector,
+    ours,
+  )
+  if (side.remoteSideUnread !== undefined) return { unread: side.remoteSideUnread }
+  if (side.remoteProviderRefused !== undefined) return { unread: side.remoteProviderRefused }
+  return {
+    sends: side.remoteSendsData ?? '0x',
+    acceptsOurs: side.remoteAcceptsOutbound ?? true,
+    registryPool: pool,
+  }
 }
