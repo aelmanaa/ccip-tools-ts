@@ -234,6 +234,17 @@ export function parseMigration(
   if (params.hooks !== undefined) validateNonZeroAddress(operation, 'hooks', params.hooks)
   if ((params as { solana?: unknown }).solana !== undefined)
     throw new CCTParamsInvalidError(operation, 'solana', 'is a Solana option: use evm on EVM')
+  const anyChains = (list: unknown, param: string) => {
+    if (list === undefined) return new Set<bigint>()
+    if (!Array.isArray(list)) throw new CCTParamsInvalidError(operation, param, 'must be an array')
+    return new Set(
+      list.map((c: unknown, i) => {
+        if (typeof c !== 'bigint' || c <= 0n)
+          throw new CCTParamsInvalidError(operation, `${param}[${i}]`, 'must be a chain selector')
+        return c
+      }),
+    )
+  }
   const chains = (list: unknown, param: string) => {
     if (list === undefined) return new Set<bigint>()
     if (!Array.isArray(list)) throw new CCTParamsInvalidError(operation, param, 'must be an array')
@@ -286,7 +297,8 @@ export function parseMigration(
       },
     }),
     ...(params.hooks !== undefined && { hooks: getAddress(params.hooks) }),
-    confirmRemoteReady: chains(confirmRemoteReady, 'evm.confirmRemoteReady'),
+    // any legacy lane, a migrated one or one that stays legacy: checked against the lanes when read
+    confirmRemoteReady: anyChains(confirmRemoteReady, 'evm.confirmRemoteReady'),
     confirmRemoteSwitched: chains(confirmRemoteSwitched, 'evm.confirmRemoteSwitched'),
     confirmLegacyDrained: chains(confirmLegacyDrained, 'evm.confirmLegacyDrained'),
     confirmThresholdFoldDrained: new Set(confirmThresholdFoldDrained ?? []),
@@ -477,6 +489,44 @@ export async function expandMigration(
         reason: `${r.chain}'s side cannot be read (${read.unread}): once its registry names its multi-token pool, list ${r.chain} in evm.confirmRemoteSwitched so the lane sends long data (phase 3)`,
         remoteChainSelector: r.chain,
       })
+  }
+
+  for (const c of parsed.confirmRemoteReady)
+    if (!(String(c) in legacyRemotes))
+      throw new CCTParamsInvalidError(
+        op,
+        'evm.confirmRemoteReady',
+        `${c} is not a lane of the legacy pool`,
+      )
+  // the lanes that stay legacy: their remote legacy pool trusts this multi-token pool before the
+  // connection too (spec step 7; E11 review minor 1)
+  const legacyOnlyReady = new Map<bigint, boolean>()
+  for (const [key, lr] of Object.entries(legacyRemotes)) {
+    const c = BigInt(key)
+    if (parsed.remotes.some((r) => r.chain === c)) continue
+    const read = await reads.migrationRemote(chain, ctx.getChain, {
+      remoteChainSelector: c,
+      ...(lr.remotePools[0] && { remotePool: lr.remotePools[0] }),
+      remoteToken: lr.remoteToken,
+      localPool: pool,
+      remoteLane: reads.remoteLane,
+    })
+    if (!('unread' in read)) {
+      if (parsed.confirmRemoteReady.has(c))
+        throw new CCTParamsInvalidError(
+          op,
+          'evm.confirmRemoteReady',
+          `${c}'s side is read through getChain, so it is never attested: remove ${c}`,
+        )
+      legacyOnlyReady.set(c, read.ready)
+      continue
+    }
+    const attested = read.attestable && parsed.confirmRemoteReady.has(c)
+    legacyOnlyReady.set(c, attested)
+    if (!attested)
+      unreadBlocks.push(
+        `${c}'s side (a lane that stays legacy) cannot be read (${read.unread})${read.attestable ? `: list ${c} in evm.confirmRemoteReady once its legacy pool trusts this chain's multi-token pool` : ''}`,
+      )
   }
 
   // the lanes the multi-token pool sends long data on now: a lane never goes back to legacy (a remote
@@ -883,7 +933,7 @@ export async function expandMigration(
           guardReads: parsed.remotes.map((r) => `remote:${r.chain}:${r.pool}`),
           signer: { kind: 'anyone' },
         },
-        { evaluate: () => Promise.resolve(trustBlock(parsed, remoteState)) },
+        { evaluate: () => Promise.resolve(trustBlock(parsed, remoteState, legacyOnlyReady)) },
       ),
       specOf(
         ctx,
@@ -1200,12 +1250,19 @@ const CONNECTION_STEPS = new Set<MultiTokenPoolTokenOnboardingStepName>([
 function trustBlock(
   parsed: ParsedMigration,
   remoteState: Map<bigint, RemoteState>,
+  legacyOnlyReady: Map<bigint, boolean>,
 ): MultiTokenPoolPlanBlock | null {
   for (const r of parsed.remotes)
     if (!remoteState.get(r.chain)!.ready)
       return {
-        reason: `${r.chain} does not trust this chain's multi-token pool yet (its phase 1: addRemotePool on its legacy pool), so a message from here would fail there: run its phase 1 first, or list ${r.chain} in evm.confirmRemoteReady`,
+        reason: `${r.chain} does not trust this chain's multi-token pool yet (its phase 1: addRemotePool on its legacy pool), so a message from here would fail there: run its phase 1 first`,
         remoteChainSelector: r.chain,
+      }
+  for (const [c, ready] of legacyOnlyReady)
+    if (!ready)
+      return {
+        reason: `${c}'s legacy pool does not trust this chain's multi-token pool yet (the lane stays legacy, so its owner adds ${parsed.pool} with addRemotePool there), so a message from here would fail there`,
+        remoteChainSelector: c,
       }
   return null
 }

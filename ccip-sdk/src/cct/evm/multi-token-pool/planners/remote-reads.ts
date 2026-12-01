@@ -53,7 +53,13 @@ export async function readMigrationRemote(
   getChain: ChainGetter | undefined,
   input: {
     remoteChainSelector: bigint
-    remoteMultiTokenPool: string
+    /**
+     * The remote multi-token pool; absent for a lane that stays legacy (the registry is found from
+     * `remotePool`, and the side never switches).
+     */
+    remoteMultiTokenPool?: string
+    /** A remote pool of the legacy lane, to find the registry from when no multi-token pool is named. */
+    remotePool?: string
     remoteToken: string
     localPool: string
     remoteLane: RemoteLaneRead
@@ -70,14 +76,18 @@ export async function readMigrationRemote(
     }
   const self = local.network.chainSelector
   const token = getAddress(decodeRemoteAddress(input.remoteToken, c))
-  const registry = await locateRemoteRegistry(remote, input.remoteMultiTokenPool)
+  const locator = input.remoteMultiTokenPool ?? input.remotePool
+  if (!locator) return { unread: 'the lane trusts no remote pool', attestable: true }
+  const registry = await locateRemoteRegistry(remote, locator)
   if (typeof registry !== 'string') return { unread: registry.reason, attestable: true }
   const registryPool = await readRegistryPool(remote, registry, token)
-  const view = await input.remoteLane(remote, {
-    poolAddress: input.remoteMultiTokenPool,
-    tokenAddress: token,
-    remoteChainSelector: self,
-  })
+  const view = input.remoteMultiTokenPool
+    ? await input.remoteLane(remote, {
+        poolAddress: input.remoteMultiTokenPool,
+        tokenAddress: token,
+        remoteChainSelector: self,
+      })
+    : undefined
   let ready = false
   if (registryPool) {
     const back = await remote.getTokenPoolRemotes(registryPool, self, { token }).then(
@@ -90,8 +100,9 @@ export async function readMigrationRemote(
     ready = !!back?.remotePools.some((p) => p.toLowerCase() === input.localPool.toLowerCase())
   }
   return {
-    switched: registryPool === getAddress(input.remoteMultiTokenPool),
-    ...(view.exists && { sendsLegacy: view.poolDataFormat === 'legacy' }),
+    switched:
+      !!input.remoteMultiTokenPool && registryPool === getAddress(input.remoteMultiTokenPool),
+    ...(view?.exists && { sendsLegacy: view.poolDataFormat === 'legacy' }),
     ready,
   }
 }
