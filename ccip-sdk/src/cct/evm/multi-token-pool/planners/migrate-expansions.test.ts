@@ -532,4 +532,10 @@ describe('migration expansion goldens (E11 review)', () => {
     )
     assert.doesNotMatch((await plan(192)).blockedBy?.reason ?? '', /policy gas gives/)
   })
+
+  it('minor 7: the switch step records the migration window it is judged with', async () => {
+    const r = await migrate(migrationCtx(), migrationParams({}, 'second'))
+    const [setPool] = byName(r.specs, 'p2SetPool')
+    assert.deepEqual(setPool?.step.inputs.migrationWindowChains, [FUJI])
+  })
 })

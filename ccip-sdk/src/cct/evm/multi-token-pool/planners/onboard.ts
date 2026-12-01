@@ -1007,13 +1007,24 @@ export async function expandOnboarding(
             ...(subsetStepOf.get(t.tokenAddress) ?? []),
           ],
           summary: `point the TokenAdminRegistry entry of ${t.tokenAddress} at the pool`,
-          // what the op runs with, but its getChain
+          // what the op runs with, but its getChain and attestations (passed fresh, never sealed): the
+          // thresholds and a migration's window judge the switch, so they are part of the artifact
+          // (E11 review minor 7)
           inputs: {
             tokenAddress: inputs.tokenAddress,
             poolAddress: inputs.poolAddress,
             address: inputs.address,
             checkLanes: inputs.checkLanes,
             requireOutboundPause: inputs.requireOutboundPause,
+            ...(inputs.minDestGasOverhead !== undefined && {
+              minDestGasOverhead: inputs.minDestGasOverhead,
+            }),
+            ...(inputs.maxTransferFeeBps !== undefined && {
+              maxTransferFeeBps: inputs.maxTransferFeeBps,
+            }),
+            ...(inputs.migrationWindowChains && {
+              migrationWindowChains: inputs.migrationWindowChains,
+            }),
           },
           writeSet: [keys.tar(tar, t.tokenAddress)],
           guardReads: t.remoteTokens.map((r) =>
