@@ -538,4 +538,35 @@ describe('migration expansion goldens (E11 review)', () => {
     const [setPool] = byName(r.specs, 'p2SetPool')
     assert.deepEqual(setPool?.step.inputs.migrationWindowChains, [FUJI])
   })
+
+  it('minor 6: each phase-3 remote-pool write is named by its own lane, first on one and second on another', async () => {
+    const BASE = 10344971235874465080n
+    const BASE_MTTP = getAddress('0x' + '6e'.repeat(20))
+    const legacy = legacyOf({
+      registryPool: POOL,
+      remotes: {
+        ...legacyOf().remotes,
+        [String(BASE)]: { ...legacyOf().remotes[String(FUJI)]!, remotePools: [REMOTE_LEGACY] },
+      },
+      fees: [...legacyOf().fees, { ...legacyOf().fees[0]!, remoteChainSelector: BASE }],
+    })
+    const r = await migrate(
+      migrationCtx({ legacy, remote: { switched: true, ready: true, sendsLegacy: false } }),
+      migrationParams({
+        remotes: [
+          { remoteChainSelector: FUJI, remoteMultiTokenPool: REMOTE_MTTP, switchOrder: 'first' },
+          { remoteChainSelector: BASE, remoteMultiTokenPool: BASE_MTTP, switchOrder: 'second' },
+        ],
+        evm: { confirmLegacyDrained: [BASE], chunkSize: 1 },
+      }),
+    )
+    const chainsOf = (name: string) =>
+      byName(r.specs, name).flatMap((x) =>
+        (x.step.inputs.set as { remoteChainSelector: bigint }[]).map(
+          (rec) => rec.remoteChainSelector,
+        ),
+      )
+    assert.deepEqual(chainsOf('p3FirstDisableLegacySend'), [FUJI], names(r.specs).join())
+    assert.deepEqual(chainsOf('p3SecondDisableLegacyReceive'), [BASE])
+  })
 })

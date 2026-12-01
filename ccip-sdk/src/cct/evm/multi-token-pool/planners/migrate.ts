@@ -816,7 +816,12 @@ export async function expandMigration(
     if (!name) continue
     // the phase a record write lands in names it
     if (switched && from === 'setInlineRemotePools')
-      name = firstChain(parsed) ? 'p3FirstDisableLegacySend' : 'p3SecondDisableLegacyReceive'
+      // per lane (E11 review minor 6): the migrated lanes the write touches all switched first here
+      name = ((s.step.inputs.set as { remoteChainSelector: bigint }[] | undefined) ?? [])
+        .flatMap((rec) => parsed.remotes.filter((r) => r.chain === rec.remoteChainSelector))
+        .every((r) => r.order === 'first')
+        ? 'p3FirstDisableLegacySend'
+        : 'p3SecondDisableLegacyReceive'
     else if (switched && from === 'setInlineDestOverheads') name = 'p3FirstRaiseOverhead'
     else if (
       !switched &&
@@ -1096,9 +1101,6 @@ async function verificationBlock(
   }
   return null
 }
-
-/** Whether every lane of the migration has this chain switching first. */
-const firstChain = (parsed: ParsedMigration) => parsed.remotes.every((r) => r.order === 'first')
 
 /** The legacy buckets as multi-token pool buckets (a missing bucket is disabled; MTTP buckets start full). */
 function rateLimitsOf(remote: {
