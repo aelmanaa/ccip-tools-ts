@@ -344,17 +344,27 @@ async function simulateWrite(
       ...input.instructions,
     ],
   }).compileToV0Message(input.lookupTables ?? [])
-  const { context, value } = await chain.connection.simulateTransaction(
-    new VersionedTransaction(message),
-    {
-      sigVerify: false,
-      replaceRecentBlockhash: true,
-      // at least the state read as "before", so a later write is not judged on older state
-      commitment: 'confirmed',
-      minContextSlot,
-      accounts: { encoding: 'base64', addresses: addresses.map((a) => a.toBase58()) },
-    },
-  )
+  let tx: VersionedTransaction
+  try {
+    tx = new VersionedTransaction(message)
+    tx.serialize()
+  } catch (cause) {
+    // web3.js throws an untyped RangeError past a packet (live P7-S1): a judged unit must fit
+    throw new CCTParamsInvalidError(
+      operation,
+      'budget',
+      'the instructions judged together do not fit one transaction to simulate: judge them per transaction (an SDK bug when an op builds them), or split the write',
+      { cause: cause instanceof Error ? cause : undefined },
+    )
+  }
+  const { context, value } = await chain.connection.simulateTransaction(tx, {
+    sigVerify: false,
+    replaceRecentBlockhash: true,
+    // at least the state read as "before", so a later write is not judged on older state
+    commitment: 'confirmed',
+    minContextSlot,
+    accounts: { encoding: 'base64', addresses: addresses.map((a) => a.toBase58()) },
+  })
   if (value.err) {
     const code = customErrorCode(value.err)
     const name = code !== undefined ? programErrorName(code) : JSON.stringify(value.err)
