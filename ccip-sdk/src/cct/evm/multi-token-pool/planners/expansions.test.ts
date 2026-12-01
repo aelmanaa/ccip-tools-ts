@@ -1,0 +1,366 @@
+/**
+ * Expansion goldens (E10 review M5): each planner rule on an injected record state, through the
+ * planners' read table (`PlannerContext.reads`), no RPC. One case per rule the review's mutants
+ * break: onboarding O1-O8, enable N1/N2/N5-N7, removal R1-R4.
+ */
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+
+import { getAddress } from 'ethers'
+
+import type { EVMChain } from '../../../../evm/index.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
+import {
+  C1,
+  REMOTE_A,
+  RPOOL,
+  empty,
+  inlineLane,
+} from '../../pool-config-manager/projection.test.helpers.ts'
+import {
+  type MultiTokenPoolRecordChange,
+  type MultiTokenPoolRecordState,
+  applyMultiTokenPoolRecordChanges,
+} from '../../pool-config-manager/projection.ts'
+import type { PlannerContext, StepSpec } from './context.ts'
+import { expandEnablement, parseEnablement } from './enable-chain.ts'
+import { expandOnboarding, parseOnboarding } from './onboard.ts'
+import { expandRemoval, parseRemoval } from './remove-token.ts'
+import type { EnableMultiTokenPoolChainParams, OnboardMultiTokenPoolTokensParams } from './types.ts'
+
+const POOL = getAddress('0x' + '91'.repeat(20))
+const PCM = getAddress('0x' + 'cc'.repeat(20))
+const TAR = getAddress('0x' + 'ad'.repeat(20))
+const ROUTER = getAddress('0x' + '0b'.repeat(20))
+const OPERATOR = getAddress('0x' + 'e0'.repeat(20))
+const T1 = getAddress('0x' + 'a1'.repeat(20))
+const T2 = getAddress('0x' + 'a2'.repeat(20))
+const C2 = 14767482510784806043n
+const SEPOLIA = 16015286601757825753n
+
+/** A record state from changes, with a registered profile for every listed token. */
+function stateOf(
+  changes: MultiTokenPoolRecordChange[],
+  registered: string[] = [],
+): MultiTokenPoolRecordState {
+  const s = applyMultiTokenPoolRecordChanges(empty(), changes)
+  for (const t of registered) {
+    const profile = {
+      tokenAddress: t,
+      isRegistered: true,
+      localDecimals: 18,
+      lockOrBurnFlavor: 'burn' as const,
+      allowedFinality: { finalityDepth: 0 },
+      lockOrBurnAddress: null,
+      additionalPoolDataProvider: null,
+    }
+    const at = s.tokens.find((x) => getAddress(x.tokenAddress) === t)
+    if (at) at.profile = profile
+    else
+      s.tokens.push({
+        tokenAddress: t,
+        isOutboundPaused: false,
+        isInboundPaused: false,
+        policies: {
+          connection: null,
+          remotePool: null,
+          rateLimit: null,
+          fee: null,
+          destOverhead: null,
+          security: null,
+        },
+        inline: {
+          connection: [],
+          remotePool: [],
+          rateLimit: [],
+          fee: [],
+          destOverhead: [],
+          security: [],
+        },
+        profile,
+      })
+  }
+  return s
+}
+
+/** A context whose reads answer from `state`; the registry names `registryPool` (default: none). */
+function ctxOf(
+  state: MultiTokenPoolRecordState,
+  o: { landed?: string[]; registryPool?: string; getChain?: PlannerContext['getChain'] } = {},
+): PlannerContext {
+  const chain = {
+    network: { name: 'ethereum-testnet-sepolia', chainSelector: SEPOLIA },
+    getTokenAdminRegistryFor: async () => TAR,
+    getRegistryTokenConfig: async () => ({ administrator: OPERATOR, tokenPool: o.registryPool }),
+  } as unknown as EVMChain
+  return {
+    operation: 'op',
+    chain,
+    pool: POOL,
+    pcm: { address: PCM, version: '2.1.0-dev' as never },
+    actor: OPERATOR,
+    thresholds: {},
+    landed: new Set(o.landed ?? []),
+    runId: 'r1',
+    ...(o.getChain && { getChain: o.getChain }),
+    reads: {
+      latestBlock: async () => 100,
+      recordState: async () =>
+        ({ state: structuredClone(state), staticConfig: {} as never }) as never,
+      fillProviderAnswers: async () => {},
+      readProviderAnswers: async () => [],
+      isMinter: async () => true,
+      isBurner: async () => true,
+    },
+  }
+}
+
+const names = (specs: StepSpec<string>[]) => specs.map((s) => s.step.name)
+const byName = (specs: StepSpec<string>[], name: string) =>
+  specs.filter((s) => s.step.name === name)
+const refusedAt = (param: RegExp) => (e: unknown) =>
+  e instanceof CCTParamsInvalidError && param.test(String(e.context.param))
+
+// ─── onboarding ──────────────────────────────────────────────────────────────────────────────
+
+const token = (
+  tokenAddress = T1,
+  remote = [C1],
+): OnboardMultiTokenPoolTokensParams['tokens'][number] => ({
+  tokenAddress,
+  policy: 'p',
+  remoteTokens: remote.map((c) => ({
+    remoteChainSelector: c,
+    remoteTokenAddress: REMOTE_A,
+    remoteTokenDecimals: 18,
+  })),
+  evm: {
+    lockOrBurnFlavor: 'burn',
+    allowedFinality: { finalityDepth: 0 },
+    lockOrBurnAddress: null,
+    additionalPoolDataProvider: null,
+  },
+})
+const onboard = (
+  state: MultiTokenPoolRecordState,
+  tokens = [token()],
+  o: Parameters<typeof ctxOf>[1] = {},
+  unpause = true,
+) =>
+  expandOnboarding(
+    ctxOf(state, o),
+    parseOnboarding('op', { poolAddress: POOL, registryAddress: ROUTER, tokens, unpause }),
+  )
+/** Policy p opens C1 to every token of the policy. */
+const openC1: MultiTokenPoolRecordChange = {
+  kind: 'setPolicyRecord',
+  type: 'connection',
+  record: { policyName: 'p', remoteChainSelector: C1, onlySubsetTokens: false },
+}
+
+describe('onboarding expansion goldens', () => {
+  it('O3/O4: a new token is paused first, by a run-scoped step naming it', async () => {
+    const { specs } = await onboard(stateOf([openC1]))
+    const [pause] = byName(specs, 'pauseNewTokens')
+    assert.ok(pause, names(specs).join(', '))
+    assert.match(pause.step.id, /\/pauseMultiTokenPoolTokens\/.*\/run-r1$/)
+    assert.deepEqual(pause.step.inputs.tokenAddresses, [T1])
+  })
+
+  it('O1: refuses an open chain the token would get but does not list (exact lane set)', async () => {
+    const openC2: MultiTokenPoolRecordChange = {
+      kind: 'setPolicyRecord',
+      type: 'connection',
+      record: { policyName: 'p', remoteChainSelector: C2, onlySubsetTokens: false },
+    }
+    await assert.rejects(onboard(stateOf([openC1, openC2])), refusedAt(/^tokens\[0\]/))
+  })
+
+  it('O2: refuses a listed chain no connection record or inline connection reaches', async () => {
+    await assert.rejects(onboard(stateOf([])), refusedAt(/^tokens\[0\]/))
+  })
+
+  it('O5: the unpause lifts only a pause this run planned or landed, never a pause found', async () => {
+    // planned in this run: the unpause depends on it
+    const planned = await onboard(stateOf([openC1]))
+    const [unpause] = byName(planned.specs, 'unpauseTokens')
+    const [pause] = byName(planned.specs, 'pauseNewTokens')
+    assert.ok(unpause?.step.dependsOn.includes(pause!.step.id))
+    // a token paused before the run: no pause step, and no unpause
+    const found = stateOf([openC1, { kind: 'setTokenPause', tokenAddress: T1, outbound: true }])
+    const fresh = await onboard(found)
+    assert.deepEqual(byName(fresh.specs, 'unpauseTokens'), [])
+    // the same state with this run's pause landed: its token is lifted
+    const landed = await onboard(found, [token()], { landed: [pause!.step.id] })
+    assert.deepEqual(byName(landed.specs, 'unpauseTokens')[0]?.step.inputs.tokenAddresses, [T1])
+  })
+
+  it('O6: the connection assignment confirms the lanes it opens', async () => {
+    const { specs } = await onboard(stateOf([openC1]))
+    const [assign] = byName(specs, 'assignConnectionPolicy')
+    assert.ok(assign, names(specs).join(', '))
+    assert.ok('confirmOpening' in assign.step.inputs, Object.keys(assign.step.inputs).join(', '))
+  })
+
+  it('O8: the unpause waits for the lane check, and the check for every write', async () => {
+    const { specs } = await onboard(stateOf([openC1]))
+    const [check] = byName(specs, 'checkLanes')
+    const [unpause] = byName(specs, 'unpauseTokens')
+    assert.ok(unpause!.step.dependsOn.includes(check!.step.id))
+    for (const s of specs.filter((x) => x.run && x.step.name !== 'unpauseTokens'))
+      assert.ok(check!.step.dependsOn.includes(s.step.id), `check waits for ${s.step.name}`)
+  })
+
+  it('M1: refuses a token the registry routes through another pool', async () => {
+    await assert.rejects(
+      onboard(stateOf([openC1]), [token()], { registryPool: getAddress('0x' + 'f0'.repeat(20)) }),
+      refusedAt(/^tokens\[0\]\.tokenAddress$/),
+    )
+  })
+})
+
+// ─── enable a chain ──────────────────────────────────────────────────────────────────────────
+
+const enableParams = (
+  o: Partial<EnableMultiTokenPoolChainParams> = {},
+): EnableMultiTokenPoolChainParams => ({
+  poolAddress: POOL,
+  policy: 'p',
+  remoteChain: {
+    remoteChainSelector: C1,
+    remotePools: [{ address: RPOOL, allowLegacyPoolData: false }],
+    rateLimits: {
+      outbound: { enabled: false, capacity: 0n, rate: 0n },
+      inbound: { enabled: false, capacity: 0n, rate: 0n },
+      fastFinalityOutbound: { enabled: false, capacity: 0n, rate: 0n },
+      fastFinalityInbound: { enabled: false, capacity: 0n, rate: 0n },
+    },
+    tokenTransferFeeConfig: {
+      destGasOverhead: 300_000,
+      destBytesOverhead: 192,
+      finalityFeeUSDCents: 0,
+      fastFinalityFeeUSDCents: 0,
+      finalityTransferFeeBps: 0,
+      fastFinalityTransferFeeBps: 0,
+      isEnabled: true,
+    },
+  },
+  tokenAddresses: [],
+  unpause: true,
+  evm: { rateLimitDecimals: 18 },
+  ...o,
+})
+/** A remote that reports a multi-token pool (the long-data check passes). */
+const mttpRemote: PlannerContext['getChain'] = async () => {
+  const { EVMChain: Ctor } = await import('../../../../evm/index.ts')
+  return Object.assign(Object.create(Ctor.prototype) as EVMChain, {
+    typeAndVersion: async () => [
+      'BurnMintMultiTokenPool',
+      '2.1.0-dev',
+      'BurnMintMultiTokenPool 2.1.0-dev',
+    ],
+  })
+}
+const enable = (
+  state: MultiTokenPoolRecordState,
+  params = enableParams(),
+  o: Parameters<typeof ctxOf>[1] = {},
+) => expandEnablement(ctxOf(state, { getChain: mttpRemote, ...o }), parseEnablement('op', params))
+
+describe('enable-chain expansion goldens', () => {
+  it('N1: a chain a token already reaches is never paused', async () => {
+    const live = await enable(stateOf([...inlineLane(T1)], [T1]))
+    assert.deepEqual(byName(live.specs, 'pauseNewChain'), [])
+    const fresh = await enable(stateOf([]))
+    assert.equal(byName(fresh.specs, 'pauseNewChain').length, 1)
+  })
+
+  it('N2: no unpause without this run landing the pause; a chain paused by someone stays paused', async () => {
+    const paused = stateOf([
+      { kind: 'setChainPause', remoteChainSelector: C1, outbound: true, inbound: true },
+    ])
+    const r = await enable(paused)
+    assert.deepEqual(byName(r.specs, 'pauseNewChain'), [])
+    assert.deepEqual(byName(r.specs, 'unpauseNewChain'), [])
+  })
+
+  it('N5: refuses rateLimitDecimals that differ from the policy record that fixed them', async () => {
+    const fixed: MultiTokenPoolRecordChange = {
+      kind: 'setPolicyRecord',
+      type: 'rateLimit',
+      record: {
+        policyName: 'p',
+        remoteChainSelector: C2,
+        localDecimals: 6,
+        rateLimits: enableParams().remoteChain.rateLimits,
+      } as never,
+    }
+    await assert.rejects(enable(stateOf([fixed])), refusedAt(/^evm\.rateLimitDecimals$/))
+  })
+
+  it('N6: refuses an EVM remote pool not known to read long data (no getChain)', async () => {
+    await assert.rejects(
+      expandEnablement(ctxOf(stateOf([])), parseEnablement('op', enableParams())),
+      refusedAt(/^remoteChain\.remotePools\[0\]/),
+    )
+  })
+
+  it('N7: a listed token the policy cannot take yet gets no subset add and no inline connection', async () => {
+    const r = await enable(
+      stateOf([], [T2]),
+      enableParams({
+        tokenAddresses: [T2],
+        remoteTokens: [{ tokenAddress: T2, remoteTokenAddress: REMOTE_A, remoteTokenDecimals: 18 }],
+      }),
+    )
+    assert.deepEqual(byName(r.specs, 'addSubsetTokens'), [])
+    assert.deepEqual(byName(r.specs, 'setInlineConnections'), [])
+    assert.ok(r.findings.some((f) => f.check === 'LANE_NOT_ADMITTED' && f.tokenAddress === T2))
+  })
+})
+
+// ─── remove a token ──────────────────────────────────────────────────────────────────────────
+
+const removeLane = (o: Parameters<typeof ctxOf>[1] = {}, evm: object = {}) =>
+  expandRemoval(
+    ctxOf(stateOf([...inlineLane(T1)], [T1]), o),
+    parseRemoval('op', { poolAddress: POOL, tokenAddress: T1, evm }),
+  )
+
+describe('removal expansion goldens', () => {
+  it('R4: the token is paused outbound first', async () => {
+    const { specs } = await removeLane()
+    assert.equal(specs[0]!.step.name, 'pauseOutbound')
+  })
+
+  it('R1: an EVM remote without getChain is never attested; R2: the drain needs its own confirmation', async () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const blockOf = async (r: Awaited<ReturnType<typeof removeLane>>, name: string) =>
+      byName(r.specs, name)[0]!.evaluate!()
+    // the stop attested, the remote an EVM chain the planner could read: still blocked
+    const attested = await removeLane(
+      {},
+      { confirmRemoteOutboundStopped: [lane], confirmInFlightDrained: [lane] },
+    )
+    assert.match(
+      (await blockOf(attested, 'awaitRemoteOutboundStop'))?.reason ?? '',
+      /pass getChain/,
+    )
+    // the drain only on its own list
+    assert.match(
+      (await blockOf(await removeLane(), 'awaitDrain'))?.reason ?? '',
+      /confirmInFlightDrained/,
+    )
+    assert.equal(await blockOf(attested, 'awaitDrain'), null)
+  })
+
+  it('R3: the other records wait for the connection to close', async () => {
+    const { specs } = await removeLane()
+    const clear = byName(specs, 'removeInlineConnections')[0]!
+    for (const s of [
+      ...byName(specs, 'removeInlineRecords'),
+      ...byName(specs, 'clearOtherPolicies'),
+    ])
+      assert.ok(s.step.dependsOn.includes(clear.step.id), `${s.step.name} waits for the connection`)
+  })
+})

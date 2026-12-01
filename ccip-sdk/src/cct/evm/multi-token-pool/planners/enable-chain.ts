@@ -19,7 +19,6 @@ import type {
   MultiTokenPoolPlanBlock,
 } from '../../../multi-token-pool.ts'
 import { laneFamilyOf, parseRemoteAddress } from '../../../remote-address.ts'
-import { latestBlock } from '../../mined-block.ts'
 import { encodePolicyName } from '../../pool-config-manager/contracts.ts'
 import {
   ApplyMultiTokenPoolConnectionPolicyConfigUpdates,
@@ -35,7 +34,6 @@ import {
   UnpauseMultiTokenPoolChains,
 } from '../../pool-config-manager/operations/index.ts'
 import { multiTokenPoolSupportedChains } from '../../pool-config-manager/projection.ts'
-import { readMultiTokenPoolRecordState } from '../../pool-config-manager/record-state.ts'
 import type { MultiTokenPoolSecurityConfig } from '../../pool-config-manager/records.ts'
 import { readContractTypeOrNull } from '../../query.ts'
 import { validateArray, validateNonZeroAddress } from '../../validate.ts'
@@ -52,6 +50,7 @@ import {
   type StepSpec,
   bindOp,
   keys,
+  readsOf,
   runScopedId,
   specOf,
   stepId,
@@ -253,8 +252,9 @@ export async function expandEnablement(
 ): Promise<Expansion<Name>> {
   const { chain, pcm } = ctx
   const C = parsed.chain.remoteChainSelector
-  const blockTag = await latestBlock(chain)
-  const { state } = await readMultiTokenPoolRecordState(chain, pcm.address, pcm.version, {
+  const reads = readsOf(ctx)
+  const blockTag = await reads.latestBlock(chain)
+  const { state } = await reads.recordState(chain, pcm.address, pcm.version, {
     blockTag,
     extraChains: [C],
   })
