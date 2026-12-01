@@ -962,6 +962,14 @@ export async function expandOnboarding(
       // the switch waits for the token's outbound pause (design §8.2, §7.5)
       requireOutboundPause: true,
       ...(ctx.getChain && { getChain: ctx.getChain }),
+      // judged as the check step judges (E10 review m8)
+      ...(ctx.remoteAttestations && { remoteAttestations: ctx.remoteAttestations }),
+      ...(ctx.thresholds.minDestGasOverhead !== undefined && {
+        minDestGasOverhead: ctx.thresholds.minDestGasOverhead,
+      }),
+      ...(ctx.thresholds.maxTransferFeeBps !== undefined && {
+        maxTransferFeeBps: ctx.thresholds.maxTransferFeeBps,
+      }),
     }
     const admin = registry.get(t.tokenAddress)?.administrator
     specs.push(
