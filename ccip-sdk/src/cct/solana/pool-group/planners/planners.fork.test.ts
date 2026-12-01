@@ -42,6 +42,7 @@ import { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { allRoles, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
 import { toPoolGroupSquadsBatch } from '../squads.ts'
 import type { GeneratePoolGroupPlanResult, SolanaMultiTokenPoolRemoteChainConfig } from './types.ts'
@@ -53,7 +54,6 @@ const E = 'E1hE7Kxs6AuURHA9MmK9te8Yr7up8gcnUdNqQgvetKu8'
 const TKD = '0xcd686cd10978a16d0a93375ac8de9aa141eed2f1'
 const TKE = '0x347453eb3cadc615b97cbca1f6f57383678566d5'
 const SEPOLIA = networkInfo('ethereum-testnet-sepolia').chainSelector
-const GROUP_OWNER_OFFSET = 8 + 1 + 1 + 32
 const STATE_OWNER_OFFSET = 8 + 1 + 32 + 32 + 1 + 32 + 32
 /** Fork Router artifacts (see the header). */
 
@@ -80,7 +80,9 @@ async function forkFixture(port: number, owner: PublicKey) {
       },
     ])
   }
-  await rewrite(G2, GROUP_OWNER_OFFSET)
+  // 2g: the owner holds no configuration role until granted; the planner's actor holds every role
+  if (!owner.equals(PublicKey.default))
+    await setGroupRolesOnFork(started.connection, new PublicKey(G2), allRoles(owner), owner)
   for (const mint of [D, E])
     await rewrite(
       deriveTokenPoolConfigPda(new PublicKey(PROGRAM), new PublicKey(mint)).toBase58(),
@@ -399,7 +401,12 @@ describe(
           },
         ])
       }
-      await rewrite(G2, GROUP_OWNER_OFFSET)
+      await setGroupRolesOnFork(
+        fx.chain.connection,
+        new PublicKey(G2),
+        allRoles(squads.vault),
+        squads.vault,
+      )
       for (const mint of [D, E])
         await rewrite(
           deriveTokenPoolConfigPda(new PublicKey(PROGRAM), new PublicKey(mint)).toBase58(),

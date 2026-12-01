@@ -16,19 +16,20 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
-import { BN, Wallet as AnchorWallet } from '@coral-xyz/anchor'
+import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
 import {
   Keypair,
   LAMPORTS_PER_SOL,
   PublicKey,
   SYSVAR_CLOCK_PUBKEY,
-  SystemProgram,
   TransactionMessage,
   VersionedTransaction,
 } from '@solana/web3.js'
 
 import '../../../index.ts'
-import { rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
+import { reachableRpcEndpoint, rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
+import type { ChainGetter } from '../../../chain.ts'
+import { EVMChain } from '../../../evm/index.ts'
 import { networkInfo } from '../../../networks.ts'
 import {
   type SurfpoolInstance,
@@ -38,13 +39,9 @@ import {
   surfnetRequest,
 } from '../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../solana/index.ts'
-import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
-import { deriveEventAuthorityPda } from '../programs/token-pool.ts'
-import { poolGroupPdas, poolGroupsCoder } from './accounts.ts'
-import { readPoolState } from './multi-token-pool-lane.ts'
-import { createPoolGroupProgram } from './program.ts'
+import { poolGroupsCoder } from './accounts.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
 const LINKED_GROUP = 'BDiSFAren1qkqK5BjT3JpFNbbTbawoC6YxVghrAwDGbt'
@@ -734,67 +731,34 @@ describe(
           account: current.publicKey.toBase58(),
           wallet: new AnchorWallet(current),
         })
-      const program = new PublicKey(PROGRAM)
-      const groupKey = new PublicKey(LINKED_GROUP)
       const selector = synced[0]!.remoteChainSelector
-      const client = createPoolGroupProgram(cct.chain, program, current.publicKey)
-      const clock = await connection.getAccountInfo(SYSVAR_CLOCK_PUBKEY)
-      const now = clock!.data.readBigInt64LE(32)
-      const events = { eventAuthority: deriveEventAuthorityPda(program), program }
-      const schedule = await client.methods
-        .scheduleGroupCcvs({
-          remoteChainSelector: new BN(selector.toString()),
-          policyId: null,
-          outbound: [PublicKey.default, Keypair.generate().publicKey],
-          inbound: [PublicKey.default],
-          activatesAt: new BN((now + group.minCCVActivationDelay + 600n).toString()),
-        })
-        .accountsStrict({ group: groupKey, authority: current.publicKey, ...events })
-        .remainingAccounts([
-          {
-            pubkey: poolGroupPdas.groupChain(program, groupKey, selector),
-            isSigner: false,
-            isWritable: true,
-          },
-        ])
-        .instruction()
       const sameChain = synced.filter((l) => l.remoteChainSelector === selector)
-      const laneMetas = []
-      for (const l of sameChain) {
-        const mint = new PublicKey(l.tokenAddress)
-        const pool = await readPoolState('test', cct.chain, program, mint)
-        laneMetas.push(
-          { pubkey: pool.address, isSigner: false, isWritable: false },
-          {
-            pubkey: deriveTokenPoolChainConfigV2Pda(program, selector, mint),
-            isSigner: false,
-            isWritable: true,
-          },
-          { pubkey: pool.state.owner, isSigner: false, isWritable: false },
-        )
+      // a pending set copied to the lanes (the CCV schedule, then the sync); the guard reads Sepolia
+      const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
+      const getChain: ChainGetter = async (s) => {
+        if (s === SEPOLIA) return sepolia
+        throw new CCTParamsInvalidError('test', 'getChain', `no RPC for ${s}`)
       }
-      const sync = await client.methods
-        .syncGroupCcvs({ remoteChainSelector: new BN(selector.toString()) })
-        .accountsStrict({
-          group: groupKey,
-          groupChainPolicy: poolGroupPdas.groupChain(program, groupKey, selector),
-          payer: current.publicKey,
-          systemProgram: SystemProgram.programId,
-          ...events,
-        })
-        .remainingAccounts(laneMetas)
-        .instruction()
-      const { blockhash } = await connection.getLatestBlockhash()
-      const tx = new VersionedTransaction(
-        new TransactionMessage({
-          payerKey: current.publicKey,
-          recentBlockhash: blockhash,
-          instructions: [schedule, sync],
-        }).compileToV0Message(),
-      )
-      tx.sign([current])
-      await connection.confirmTransaction(await connection.sendTransaction(tx))
-
+      await cct.schedulePoolGroupCCVs({
+        ...ref,
+        poolGroupAddress: LINKED_GROUP,
+        remoteChainSelector: selector,
+        outbound: ['default', Keypair.generate().publicKey.toBase58()],
+        inbound: ['default'],
+        getChain,
+        confirmCCVChanges: sameChain.map((l) => ({
+          tokenAddress: l.tokenAddress,
+          remoteChainSelector: selector,
+        })),
+        wallet: new AnchorWallet(current),
+      })
+      await cct.syncPoolGroupCCVs({
+        ...ref,
+        poolGroupAddress: LINKED_GROUP,
+        remoteChainSelector: selector,
+        getChain,
+        wallet: new AnchorWallet(current),
+      })
       const successor = Keypair.generate()
       const sig = await connection.requestAirdrop(successor.publicKey, LAMPORTS_PER_SOL)
       await connection.confirmTransaction(sig)
