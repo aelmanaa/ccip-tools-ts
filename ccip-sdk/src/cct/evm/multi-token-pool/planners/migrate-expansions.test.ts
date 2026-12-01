@@ -590,4 +590,36 @@ describe('migration expansion goldens (E11 review)', () => {
       viaCopy.findings.some((f) => f.check === 'REMOTE_UNREADABLE' && /taken as 18/.test(f.reason)),
     )
   })
+
+  it('minor 1: a lane that stays legacy waits for its remote legacy pool to trust the multi-token pool', async () => {
+    const BASE = 10344971235874465080n
+    const legacy = legacyOf({
+      remotes: {
+        ...legacyOf().remotes,
+        [String(BASE)]: { ...legacyOf().remotes[String(FUJI)]!, remotePools: [REMOTE_LEGACY] },
+      },
+      fees: [...legacyOf().fees, { ...legacyOf().fees[0]!, remoteChainSelector: BASE }],
+    })
+    const plan = (baseTrusts: boolean) =>
+      migrate(
+        migrationCtx({
+          legacy,
+          reads: {
+            migrationRemote: async (_c, _g, input) =>
+              input.remoteChainSelector === BASE
+                ? { switched: false, ready: baseTrusts }
+                : { switched: false, ready: true },
+          },
+        }),
+      )
+    const trustOf = async (baseTrusts: boolean) => {
+      const [trust] = byName((await plan(baseTrusts)).specs, 'p1AwaitRemoteTrust')
+      return trust!.evaluate!()
+    }
+    assert.match(
+      (await trustOf(false))?.reason ?? '',
+      new RegExp(`${BASE}'s legacy pool does not trust`),
+    )
+    assert.equal(await trustOf(true), null)
+  })
 })
