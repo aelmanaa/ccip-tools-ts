@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { getAddress } from 'ethers'
+import { getAddress, makeError } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-engine.ts'
+import { MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT } from '../write-operation.ts'
 import { type Expansion, type PlannerContext, type StepSpec, specOf, stepId } from './context.ts'
 import { executeFlow, generateFlow, planFlow } from './run.ts'
 import { toSafeTransactions } from './safe.ts'
@@ -102,6 +103,44 @@ describe('EVM planners: the runner on the shared engine', () => {
     // maxReadySteps caps the wave and reports the rest
     const one = await generateFlow(ctx, expand, { maxReadySteps: 1 })
     assert.deepEqual([one.ready.length, one.moreReady], [1, 1])
+  })
+
+  it('P6-E1: each unsigned call carries max(step, fresh estimate) x the MTTP margin; a builder limit is kept; a failed estimate leaves it unset', async () => {
+    const ctx = context()
+    const fresh = writeStep(ctx, 'fresh', 'k1')
+    const prior = writeStep(ctx, 'prior', 'k2', { gas: 5_000_000n })
+    const fixed = writeStep(ctx, 'fixed', 'k3')
+    fixed.run = {
+      ...fixed.run!,
+      generate: async () => ({
+        transaction: {
+          family: 'EVM',
+          transactions: [{ to: TARGET, data: '0x01', gasLimit: 123n }],
+        },
+        findings: [],
+      }),
+    }
+    const built = await generateFlow(
+      ctx,
+      async () => ({ specs: [fresh, prior, fixed], findings: [], observedAt: 1n }),
+      {},
+    )
+    const limit = (name: string) =>
+      built.ready.find((r) => r.step.name === name)!.transaction.transactions[0]!.gasLimit
+    assert.equal(limit('fresh'), (4_000_000n * MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT) / 100n)
+    assert.equal(limit('prior'), (5_000_000n * MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT) / 100n)
+    assert.equal(limit('fixed'), 123n)
+    // the estimate reverts: no limit, so the wallet's send surfaces the revert
+    const reverting = context()
+    ;(reverting.chain.provider as unknown as { estimateGas: () => Promise<bigint> }).estimateGas =
+      () => Promise.reject(makeError('execution reverted', 'CALL_EXCEPTION'))
+    const step = writeStep(reverting, 'reverts', 'k4')
+    const r = await generateFlow(
+      reverting,
+      async () => ({ specs: [step], findings: [], observedAt: 1n }),
+      {},
+    )
+    assert.equal(r.ready[0]!.transaction.transactions[0]!.gasLimit, undefined)
   })
 
   it('runs the signed loop for the wallet, holding another actor’s steps with an actor block', async () => {
