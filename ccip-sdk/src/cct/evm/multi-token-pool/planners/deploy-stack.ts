@@ -12,26 +12,18 @@
  * @packageDocumentation
  */
 
-import { ZeroAddress, getAddress, getCreateAddress } from 'ethers'
+import { ZeroAddress, getAddress } from 'ethers'
 
-import RouterABI from '../../../../evm/abi/Router.ts'
-import type { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolPlanBlock,
 } from '../../../multi-token-pool.ts'
-import { readAllAuthorizedCallers } from '../../advanced-pool-hooks/contracts.ts'
-import { GetMultiTokenPoolProvider } from '../../multi-token-pool-providers/operations/get-multi-token-pool-provider.ts'
 import { DeployMultiTokenPoolProvider } from '../../multi-token-pool-providers/operations/index.ts'
 import {
   DeployPolicyStore,
   UpdatePolicyStoreAuthorizedCallers,
 } from '../../policy-store/operations/index.ts'
-import {
-  readPoolConfigManagerAdmin,
-  readPoolConfigManagerStaticConfig,
-} from '../../pool-config-manager/contracts.ts'
 import {
   AcceptMultiTokenPoolDefaultAdminTransfer,
   BeginMultiTokenPoolDefaultAdminTransfer,
@@ -39,26 +31,18 @@ import {
   GrantMultiTokenPoolRole,
   RenounceMultiTokenPoolRole,
 } from '../../pool-config-manager/operations/index.ts'
-import { getTypedContract, readContractTypeOrNull } from '../../query.ts'
 import { validateAddress, validateNonZeroAddress } from '../../validate.ts'
 import {
   type PolicyStoreType,
-  type PoolConfigManagerGrantableRole,
   MULTI_TOKEN_POOL_TYPES,
   POLICY_STORE_TYPES,
   POOL_CONFIG_MANAGER_ROLES,
   POOL_CONFIG_MANAGER_TYPE,
-  policyStoresOf,
-  poolConfigManagerContract,
-  readOwnership,
-  readPoolConfigManagerRolesHeld,
-  resolveMultiTokenPoolContract,
 } from '../contracts.ts'
 import {
   AcceptMultiTokenPoolOwnership,
   AcceptPolicyStoreOwnership,
   DeployMultiTokenPool,
-  GetMultiTokenPoolState,
   TransferMultiTokenPoolOwnership,
   TransferPolicyStoreOwnership,
 } from '../operations/index.ts'
@@ -72,23 +56,15 @@ import {
   specOf,
   stepId,
 } from './context.ts'
+import { type ParsedStack, STORE_FIELD } from './stack-reads.ts'
 import type {
   DeployMultiTokenPoolStackParams,
   MultiTokenPoolStackAddresses,
   MultiTokenPoolStackDeploymentStepName,
-  MultiTokenPoolStackProvider,
 } from './types.ts'
 
 type Name = MultiTokenPoolStackDeploymentStepName
 
-const STORE_FIELD: Record<
-  PolicyStoreType,
-  'connectionPolicyStore' | 'feePolicyStore' | 'securityPolicyStore'
-> = {
-  ConnectionPolicyStore: 'connectionPolicyStore',
-  FeePolicyStore: 'feePolicyStore',
-  SecurityPolicyStore: 'securityPolicyStore',
-}
 const STORE_STEP: Record<PolicyStoreType, Name> = {
   ConnectionPolicyStore: 'deployConnectionPolicyStore',
   FeePolicyStore: 'deployFeePolicyStore',
@@ -110,20 +86,6 @@ const OPS = {
   acceptAdmin: new AcceptMultiTokenPoolDefaultAdminTransfer(),
   renounce: new RenounceMultiTokenPoolRole(),
 } as const
-
-/** Parsed `deployMultiTokenPoolStack` params. @internal */
-export type ParsedStack = {
-  router: string
-  tokenAdminRegistry?: string
-  rmnProxy?: string
-  providers: MultiTokenPoolStackProvider[]
-  roleGrants: { role: PoolConfigManagerGrantableRole; account: string }[]
-  newOwner?: string
-  deployed: MultiTokenPoolStackAddresses
-  nonceWindow: number
-  deployer?: string
-  resume: boolean
-}
 
 /**
  * Validates the input before any RPC.
@@ -190,226 +152,6 @@ export function parseStack(
   }
 }
 
-/** What the stack must be wired to: the request (E12 review B1). @internal */
-type StackRequest = {
-  router: string
-  tar: string
-  rmnProxy: string
-  deployer: string
-  newOwner?: string
-  blockTag: number
-}
-
-/** The accounts a stack of this request may belong to: the deployer, or the hand-over's owner. */
-const ownsIt = (req: StackRequest, account: string) =>
-  getAddress(account) === getAddress(req.deployer) ||
-  (!!req.newOwner && getAddress(account) === getAddress(req.newOwner))
-
-/** Why a pool is not this request's (`undefined`: it is), and the PCM it names. */
-async function poolMismatch(
-  chain: EVMChain,
-  pool: string,
-  req: StackRequest,
-): Promise<{ pcm: string; why?: string }> {
-  const state = await new GetMultiTokenPoolState().query(chain, { poolAddress: pool })
-  const why = [
-    ...(getAddress(state.router) !== req.router ? [`its Router is ${state.router}`] : []),
-    ...(getAddress(state.rmnProxy) !== req.rmnProxy ? [`its RMN proxy is ${state.rmnProxy}`] : []),
-    ...(ownsIt(req, state.owner) ? [] : [`it is owned by ${state.owner}`]),
-  ].join(', ')
-  return { pcm: getAddress(state.poolConfigManager), ...(why && { why }) }
-}
-
-/** Why a PCM is not this request's, and the stores it names. */
-async function pcmMismatch(
-  chain: EVMChain,
-  pcm: string,
-  req: StackRequest,
-): Promise<{ stores: Map<PolicyStoreType, string>; why?: string }> {
-  const { version } = await resolveMultiTokenPoolContract(chain, pcm, [POOL_CONFIG_MANAGER_TYPE])
-  const config = await readPoolConfigManagerStaticConfig(chain, pcm, version, {
-    blockTag: req.blockTag,
-  })
-  const admin = await readPoolConfigManagerAdmin(
-    poolConfigManagerContract(chain, pcm, version),
-    req.blockTag,
-  )
-  const why = [
-    ...(getAddress(config.tokenAdminRegistry) !== req.tar
-      ? [`its TokenAdminRegistry is ${config.tokenAdminRegistry}`]
-      : []),
-    ...(ownsIt(req, admin.defaultAdmin) ? [] : [`its default admin is ${admin.defaultAdmin}`]),
-  ].join(', ')
-  return {
-    stores: new Map(
-      [...policyStoresOf(config)].map(([t, a]) => [t, getAddress(a)] as [PolicyStoreType, string]),
-    ),
-    ...(why && { why }),
-  }
-}
-
-/** Why a store is not this request's: another type, another owner, or callers other than `pcm`. */
-async function storeMismatch(
-  chain: EVMChain,
-  store: string,
-  type: PolicyStoreType,
-  req: StackRequest,
-  pcm?: string,
-): Promise<string | undefined> {
-  await resolveMultiTokenPoolContract(chain, store, [type])
-  const [{ owner }, callers] = await Promise.all([
-    readOwnership(chain, store, req.blockTag),
-    readAllAuthorizedCallers(chain, store, { blockTag: req.blockTag }),
-  ])
-  const foreign = callers.map((c) => getAddress(c)).filter((c) => c !== pcm)
-  return (
-    [
-      ...(ownsIt(req, owner) ? [] : [`it is owned by ${owner}`]),
-      ...(foreign.length ? [`it authorizes ${foreign.join(', ')}`] : []),
-    ].join(', ') || undefined
-  )
-}
-
-/** Why a provider is not the requested one: another type, or another token factory. */
-async function providerMismatch(
-  chain: EVMChain,
-  address: string,
-  want: MultiTokenPoolStackProvider,
-): Promise<string | undefined> {
-  const type = typeof want === 'string' ? want : want.type
-  const read = await new GetMultiTokenPoolProvider().query(chain, { provider: address })
-  if (read.type !== type) return `it is a ${read.type}`
-  if (
-    typeof want !== 'string' &&
-    getAddress(read.tokenFactory ?? ZeroAddress) !== want.tokenFactory
-  )
-    return `its token factory is ${read.tokenFactory}`
-  return undefined
-}
-
-/**
- * The stack as deployed so far, from three sources (E12 review B1), each held to the request:
- * - `deployed` anchors: a type, wiring or request mismatch is refused;
- * - this run's own deploys (`ctx.created`);
- * - with `resume`, the deployer's last `nonceWindow` CREATE addresses: a candidate that does not
- *   match the request (Router, RMN proxy, TokenAdminRegistry, owner or admin, store callers, the
- *   provider's factory) is skipped, two that match are refused (pass `deployed`), and a stack
- *   already handed to someone else is never adopted.
- * @throws {@link CCTParamsInvalidError} on an anchor that does not match, or two candidates
- * @internal
- */
-export async function discoverStack(
-  chain: EVMChain,
-  parsed: ParsedStack,
-  req: StackRequest,
-  created: Record<string, string> = {},
-): Promise<MultiTokenPoolStackAddresses> {
-  const op = 'deployMultiTokenPoolStack'
-  const found: Record<string, string[]> = {}
-  if (parsed.resume) {
-    const nonce = await chain.provider.getTransactionCount(req.deployer, req.blockTag)
-    for (let n = nonce - 1; n >= Math.max(0, nonce - parsed.nonceWindow); n--) {
-      const address = getCreateAddress({ from: req.deployer, nonce: n })
-      const type = await readContractTypeOrNull(chain, address)
-      if (type) (found[type] ??= []).push(address)
-    }
-  }
-  /** The one candidate that passes, or none; two are refused. */
-  const unique = async (type: string, passes: (a: string) => Promise<boolean>) => {
-    const ok: string[] = []
-    for (const a of found[type] ?? []) if (await passes(a)) ok.push(a)
-    if (ok.length > 1)
-      throw new CCTParamsInvalidError(
-        op,
-        'deployed',
-        `${ok.length} ${type} contracts of this deployer match the request (${ok.join(', ')}): name the one to resume in deployed`,
-      )
-    return ok[0]
-  }
-  const a = parsed.deployed
-  const refuse = (param: string, address: string, why: string) => {
-    throw new CCTParamsInvalidError(op, param, `${address} is not this stack's: ${why}`)
-  }
-
-  // ── the pool, and the PCM it names ──
-  let pool = a.pool && getAddress(a.pool)
-  let pcm = a.poolConfigManager && getAddress(a.poolConfigManager)
-  if (pool) {
-    const r = await poolMismatch(chain, pool, req)
-    if (r.why) refuse('deployed.pool', pool, r.why)
-    if (pcm && r.pcm !== pcm) refuse('deployed.pool', pool, `it names PoolConfigManager ${r.pcm}`)
-    pcm = r.pcm
-  } else {
-    pool = created[MULTI_TOKEN_POOL_TYPES[0]]
-    pool ??= await unique(MULTI_TOKEN_POOL_TYPES[0], async (c) => {
-      const r = await poolMismatch(chain, c, req)
-      // a pool on another PCM than the anchored one is another stack's (m6: skipped, not refused)
-      return !r.why && (!pcm || r.pcm === pcm) && !(await pcmMismatch(chain, r.pcm, req)).why
-    })
-    if (pool) pcm ??= (await poolMismatch(chain, pool, req)).pcm
-  }
-
-  // ── the PCM, and the stores it names ──
-  let stores = new Map<PolicyStoreType, string>()
-  if (pcm) {
-    const r = await pcmMismatch(chain, pcm, req)
-    if (r.why)
-      refuse(a.poolConfigManager ? 'deployed.poolConfigManager' : 'deployed.pool', pcm, r.why)
-    stores = r.stores
-  } else {
-    pcm = created[POOL_CONFIG_MANAGER_TYPE]
-    pcm ??= await unique(
-      POOL_CONFIG_MANAGER_TYPE,
-      async (c) => !(await pcmMismatch(chain, c, req)).why,
-    )
-    if (pcm) stores = (await pcmMismatch(chain, pcm, req)).stores
-  }
-  for (const type of POLICY_STORE_TYPES) {
-    const anchor = a[STORE_FIELD[type]] && getAddress(a[STORE_FIELD[type]]!)
-    const named = stores.get(type)
-    if (anchor) {
-      if (named && named !== anchor)
-        refuse(`deployed.${STORE_FIELD[type]}`, anchor, `PoolConfigManager ${pcm} names ${named}`)
-      const why = await storeMismatch(chain, anchor, type, req, pcm)
-      if (why) refuse(`deployed.${STORE_FIELD[type]}`, anchor, why)
-      stores.set(type, anchor)
-    } else if (!named) {
-      const at =
-        created[type] ??
-        (await unique(type, async (c) => !(await storeMismatch(chain, c, type, req, pcm))))
-      if (at) stores.set(type, at)
-    }
-  }
-
-  // ── the providers: the requested type, and for a UID provider the requested factory ──
-  const providers: { type: string; address: string }[] = []
-  for (const [i, want] of parsed.providers.entries()) {
-    const type = typeof want === 'string' ? want : want.type
-    const anchor = a.providers?.find((x) => x.type === type)?.address
-    if (anchor) {
-      const why = await providerMismatch(chain, getAddress(anchor), want)
-      if (why) refuse(`deployed.providers[${i}]`, anchor, why)
-      providers.push({ type, address: getAddress(anchor) })
-      continue
-    }
-    const at =
-      created[type] ?? (await unique(type, async (c) => !(await providerMismatch(chain, c, want))))
-    if (at) providers.push({ type, address: getAddress(at) })
-  }
-  return {
-    ...(stores.get('ConnectionPolicyStore') && {
-      connectionPolicyStore: stores.get('ConnectionPolicyStore')!,
-    }),
-    ...(stores.get('FeePolicyStore') && { feePolicyStore: stores.get('FeePolicyStore')! }),
-    ...(stores.get('SecurityPolicyStore') && {
-      securityPolicyStore: stores.get('SecurityPolicyStore')!,
-    }),
-    ...(pcm && { poolConfigManager: pcm }),
-    ...(pool && { pool }),
-    ...(providers.length && { providers }),
-  }
-}
-
 /**
  * The stack deployment expansion from one state read.
  * @internal
@@ -430,24 +172,10 @@ export async function expandStack(
   const specs: StepSpec<Name>[] = []
   const blocks: MultiTokenPoolPlanBlock[] = []
   const findings: MultiTokenPoolLaneFinding[] = []
-  const tar =
-    parsed.tokenAdminRegistry ?? getAddress(await chain.getTokenAdminRegistryFor(parsed.router))
-  const rmnProxy =
-    parsed.rmnProxy ??
-    getAddress((await getTypedContract(chain, parsed.router, RouterABI).getArmProxy()) as string)
-  const s = await discoverStack(
-    chain,
-    parsed,
-    {
-      router: parsed.router,
-      tar,
-      rmnProxy,
-      deployer: getAddress(deployer),
-      ...(parsed.newOwner && { newOwner: parsed.newOwner }),
-      blockTag,
-    },
-    ctx.created,
-  )
+  const state = await readsOf(ctx).stackState(chain, parsed, deployer, blockTag, ctx.created)
+  const { rmnProxy, deployed: s0 } = state
+  const tar = state.tar
+  const s = s0
   const deployerSigner = { kind: 'deployer' as const, ...(deployer && { address: deployer }) }
 
   // ── the contracts ──
@@ -555,24 +283,11 @@ export async function expandStack(
   // and the expansion after they land rebuilds it on the real addresses.
   const pcm = s.poolConfigManager
   const pcmRef = pcm ?? ZeroAddress
-  const pcmContract = pcm
-    ? poolConfigManagerContract(
-        chain,
-        pcm,
-        (await resolveMultiTokenPoolContract(chain, pcm, [POOL_CONFIG_MANAGER_TYPE])).version,
-      )
-    : undefined
+  const hasPcm = !!pcm
   const wiringIds: string[] = []
   for (const [k, type] of POLICY_STORE_TYPES.entries()) {
     const store = s[STORE_FIELD[type]]
-    if (
-      store &&
-      pcm &&
-      (await readAllAuthorizedCallers(chain, store, { blockTag }))
-        .map((c) => getAddress(c))
-        .includes(pcm)
-    )
-      continue
+    if (store && pcm && (state.storeCallers[type] ?? []).includes(pcm)) continue
     const id = stepId(ctx, 'updatePolicyStoreAuthorizedCallers', type)
     wiringIds.push(id)
     const inputs = { policyStore: store ?? ZeroAddress, addedCallers: [pcmRef] }
@@ -599,11 +314,7 @@ export async function expandStack(
     )
   }
   for (const g of parsed.roleGrants) {
-    if (
-      pcmContract &&
-      (await readPoolConfigManagerRolesHeld(pcmContract, g.account, [g.role], blockTag)).length
-    )
-      continue
+    if (hasPcm && (state.rolesHeld[g.account] ?? []).includes(g.role)) continue
     const id = stepId(ctx, 'grantMultiTokenPoolRole', g.role, g.account)
     wiringIds.push(id)
     const inputs = { poolConfigManager: pcmRef, role: g.role, account: g.account }
@@ -652,9 +363,9 @@ export async function expandStack(
       const transferId = stepId(ctx, `transfer${op}Ownership`, o.label)
       const acceptId = stepId(ctx, `accept${op}Ownership`, o.label)
       const at = o.address ?? ZeroAddress
-      const state = o.address ? await readOwnership(chain, o.address, blockTag) : undefined
-      if (state?.owner === owner) continue
-      if (state?.pendingOwner !== owner) {
+      const held = o.address ? state.ownership[o.address] : undefined
+      if (held?.owner === owner) continue
+      if (held?.pendingOwner !== owner) {
         handOverIds.push(transferId)
         transferIds.push(transferId)
         const inputs =
@@ -673,7 +384,7 @@ export async function expandStack(
               inputs,
               writeSet: [`stack:owner:${o.label}`],
               guardReads: [],
-              signer: { kind: 'contract-owner', on: at, address: state?.owner ?? deployer },
+              signer: { kind: 'contract-owner', on: at, address: held?.owner ?? deployer },
             },
             {
               run: bindOp(
@@ -714,7 +425,7 @@ export async function expandStack(
 
     const beginId = stepId(ctx, 'beginMultiTokenPoolDefaultAdminTransfer', owner)
     const acceptAdminId = stepId(ctx, 'acceptMultiTokenPoolDefaultAdminTransfer', owner)
-    const admin = pcmContract ? await readPoolConfigManagerAdmin(pcmContract, blockTag) : undefined
+    const admin = state.admin
     let adminMoved = admin?.defaultAdmin === owner
     if (!adminMoved) {
       if (admin?.pending.newAdmin !== owner) {
@@ -743,7 +454,7 @@ export async function expandStack(
         )
       }
       // the accept lands only once the schedule has passed: until then the run blocks on it
-      const now = admin ? BigInt((await chain.provider.getBlock(blockTag))?.timestamp ?? 0) : 0n
+      const now = admin ? state.now : 0n
       const notBefore = admin?.pending.newAdmin === owner ? admin.pending.schedule : undefined
       if (notBefore !== undefined && now < notBefore)
         blocks.push({
@@ -779,13 +490,8 @@ export async function expandStack(
     }
     // the deployer gives up every PCM role it still holds once the admin moved (read once the PCM
     // exists: a planned-only PCM lists none yet)
-    if (pcmContract && adminMoved) {
-      const held = (await readPoolConfigManagerRolesHeld(
-        pcmContract,
-        deployer,
-        POOL_CONFIG_MANAGER_ROLES.filter((r) => r !== 'DEFAULT_ADMIN_ROLE'),
-        blockTag,
-      )) as PoolConfigManagerGrantableRole[]
+    if (hasPcm && adminMoved) {
+      const held = state.rolesHeld[getAddress(deployer)] ?? []
       for (const role of held) {
         const inputs = { poolConfigManager: pcm!, role }
         specs.push(
