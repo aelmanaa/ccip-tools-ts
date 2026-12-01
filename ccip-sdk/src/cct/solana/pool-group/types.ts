@@ -9,6 +9,8 @@ import type { FinalityAllowed, FinalityRequested } from '../../../extra-args.ts'
 import type { UnsignedSolanaTx } from '../../../solana/types.ts'
 import type {
   MultiTokenPoolDirection,
+  MultiTokenPoolGrantableRole,
+  MultiTokenPoolRole,
   MultiTokenPoolSnapshot,
   PoolDataFormat,
 } from '../../multi-token-pool.ts'
@@ -164,7 +166,7 @@ export type PoolGroupSections = {
 }
 
 /**
- * The 12 pool-group roles, by the EVM `PoolConfigManager` role names (A26: a holder of a role on one
+ * The 12 pool-group roles, the shared `MULTI_TOKEN_POOL_ROLES` names (A26: a holder of a role on one
  * family holds the same-named role, with the same powers, on the other), in the program's
  * `GroupRole` index order. The group owner is `DEFAULT_ADMIN_ROLE` ({@link POOL_GROUP_OWNER_ROLE}):
  * it grants and revokes every role and pauses, but makes no configuration write unless it grants
@@ -183,11 +185,11 @@ export const POOL_GROUP_ROLES = [
   'PAUSER_ROLE',
   'UNPAUSER_ROLE',
   'FEE_COLLECTOR_ROLE',
-] as const
-/** One pool-group role (the EVM `PoolConfigManagerGrantableRole` names). */
-export type PoolGroupRole = (typeof POOL_GROUP_ROLES)[number]
+] as const satisfies readonly MultiTokenPoolGrantableRole[]
+/** One pool-group role: the shared `MultiTokenPoolGrantableRole`. */
+export type PoolGroupRole = MultiTokenPoolGrantableRole
 /** The group owner's role name in signer hints and `blockedBy.actor`, as on EVM. */
-export const POOL_GROUP_OWNER_ROLE = 'DEFAULT_ADMIN_ROLE'
+export const POOL_GROUP_OWNER_ROLE = 'DEFAULT_ADMIN_ROLE' satisfies MultiTokenPoolRole
 
 /** Every role's holders (at most 4 each, `MAX_ROLE_HOLDERS`); empty on a group not migrated. */
 export type PoolGroupRoles = Record<PoolGroupRole, string[]>
