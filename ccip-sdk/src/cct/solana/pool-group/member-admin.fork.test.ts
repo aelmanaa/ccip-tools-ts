@@ -164,12 +164,18 @@ describe(
         wallet: new AnchorWallet(config),
       })
       assert.equal(r.transactions.length, 1)
-      const v2 = await readTokenPoolChainConfigV2(
-        cct.chain,
-        new PublicKey(PROGRAM),
-        new PublicKey(lane.tokenAddress),
-        lane.remoteChainSelector,
-      )
+      // the fork's account reads can trail the confirmation by a slot: read until the write shows
+      let v2
+      for (let i = 0; i < 20; i++) {
+        v2 = await readTokenPoolChainConfigV2(
+          cct.chain,
+          new PublicKey(PROGRAM),
+          new PublicKey(lane.tokenAddress),
+          lane.remoteChainSelector,
+        )
+        if (v2?.tokenTransferFeeConfig.finalityFee === 7) break
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
       assert.ok(v2)
       assert.equal(v2.tokenTransferFeeConfig.finalityFee, 7)
       assert.equal(v2.tokenTransferFeeConfig.isEnabled, true)

@@ -14,7 +14,6 @@ import type { UnsignedSolanaTx, Wallet } from '../../../../solana/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
   type PlannedStepFields,
-  newRunId,
   planStep,
   resolveActor,
 } from '../../../multi-token-pool-plan-engine.ts'
@@ -307,30 +306,6 @@ export function parsePlannerSigner(
     ...(crankPayer && { crankPayer: crankPayer.toBase58() }),
     ...(lookupTablePayer && { lookupTablePayer: lookupTablePayer.toBase58() }),
   }
-}
-
-/**
- * Parses `runId` (letters, digits, `_` and `-`, at most 64), else a new one: the unsigned caller
- * passes back the `runId` the first plan returned, with `landedStepIds`.
- * @internal
- */
-export function parseRunId(operation: string, value: unknown): string {
-  if (value === undefined) return newRunId()
-  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(value))
-    throw new CCTParamsInvalidError(
-      operation,
-      'runId',
-      'must be the runId a plan of this run returned (letters, digits, _ and -, at most 64)',
-    )
-  return value
-}
-
-/** Parses `landedStepIds`: an array of strings. @internal */
-export function parseLandedStepIds(operation: string, value: unknown): Set<string> {
-  if (value === undefined) return new Set()
-  if (!Array.isArray(value) || value.some((v) => typeof v !== 'string'))
-    throw new CCTParamsInvalidError(operation, 'landedStepIds', 'must be an array of step ids')
-  return new Set(value.filter((v): v is string => typeof v === 'string'))
 }
 
 /** Parses a mint at `param`. @internal */

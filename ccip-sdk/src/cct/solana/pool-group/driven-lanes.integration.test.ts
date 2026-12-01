@@ -86,7 +86,7 @@ describe(
       assert.deepEqual(c.transactions, [])
     })
 
-    it('extended lane ops on a linked lane: RATE_LIMIT from the group and a delete are refused with the pool-group op', async () => {
+    it('extended lane ops on a linked lane: refused (2g LaneConfiguredByGroup), naming setPoolGroupMemberLaneInline', async () => {
       const ref = { poolProgramAddress: PROGRAM, poolGroupAddress: LINKED_GROUP }
       const lane = (await cct.getPoolGroupLanes(ref)).find(
         (l) =>
@@ -113,7 +113,7 @@ describe(
           inbound: { enabled: false },
           outbound: { enabled: false },
         }),
-        /RateLimitFromGroup/,
+        /LaneConfiguredByGroup.*setPoolGroupMemberLaneInline/,
       )
       await assert.rejects(cct.generateUnsignedDeleteChainRemoteConfig(base), /LaneLinked/)
       const state = await cct.getTokenPoolState({

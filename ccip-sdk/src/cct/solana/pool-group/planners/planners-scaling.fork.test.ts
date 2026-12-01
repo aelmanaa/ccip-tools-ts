@@ -41,6 +41,7 @@ import { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { allRoles, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
 import { toPoolGroupSquadsBatch } from '../squads.ts'
 import type { GeneratePoolGroupPlanResult, SolanaMultiTokenPoolRemoteChainConfig } from './types.ts'
@@ -48,7 +49,6 @@ import type { GeneratePoolGroupPlanResult, SolanaMultiTokenPoolRemoteChainConfig
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
 const G2 = 'AgaDKRcgS8HhC3ZxphuKGouFqHUgx6yyj2z3vaX31nmY'
 const SEPOLIA = networkInfo('ethereum-testnet-sepolia').chainSelector
-const GROUP_OWNER_OFFSET = 8 + 1 + 1 + 32
 const STATE_OWNER_OFFSET = 8 + 1 + 32 + 32 + 1 + 32 + 32
 const SIZES = (process.env.SCALING_N ?? '2,10,30').split(',').map(Number)
 const g = { poolProgramAddress: PROGRAM, poolGroupAddress: G2 }
@@ -91,7 +91,12 @@ describe(
               },
             ])
           }
-          await rewrite(G2, GROUP_OWNER_OFFSET, owner.publicKey)
+          await setGroupRolesOnFork(
+            conn,
+            new PublicKey(G2),
+            allRoles(owner.publicKey),
+            owner.publicKey,
+          )
           // 22P6h4 allows no self-served pools: on the fork, its upgrade authority deploys them
           await surfnetRequest(conn, 'surfnet_setProgramAuthority', [
             PROGRAM,
@@ -297,7 +302,7 @@ describe(
               }),
             ],
           )
-          await rewrite(G2, GROUP_OWNER_OFFSET, squads.vault)
+          await setGroupRolesOnFork(conn, new PublicKey(G2), allRoles(squads.vault), squads.vault)
           for (const m of mints)
             await rewrite(
               deriveTokenPoolConfigPda(new PublicKey(PROGRAM), new PublicKey(m)).toBase58(),
