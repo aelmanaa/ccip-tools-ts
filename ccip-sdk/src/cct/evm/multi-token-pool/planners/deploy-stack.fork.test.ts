@@ -9,11 +9,12 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
-import { Wallet, getAddress } from 'ethers'
+import { Wallet, ZeroAddress, getAddress } from 'ethers'
 
 import { withForkRetry } from '../../../../evm/fork-retry.test.helpers.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { EVMTokenManager } from '../../index.ts'
+import { mined } from '../../pool-config-manager/operations/fork.test.helpers.ts'
 import { GetMultiTokenPoolState } from '../operations/index.ts'
 import {
   type Fork,
@@ -24,6 +25,7 @@ import {
   settled,
   skip,
 } from './__tests__/fork-harness.ts'
+import { runsVendoredCode } from './stack-reads.ts'
 
 describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 }, () => {
   let f: Fork | undefined
@@ -269,5 +271,106 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       }),
       (e: unknown) => e instanceof CCTParamsInvalidError && /token factory is/.test(e.message),
     )
+  })
+
+  it('M1/M4 (E12 review): vendored code only; unsigned placeholders never ready; a real renounce after a non-zero admin delay', async () => {
+    const F = f!
+    const cct = EVMTokenManager.fromChain(F.chain)
+    const live = await withForkRetry(() =>
+      new GetMultiTokenPoolState().query(F.chain, { poolAddress: SEPOLIA_POOL }),
+    )
+    // M1: the live mttp-core pool (2.1.0-dev) runs the vendored code; a SameAddress provider is not
+    //   the vendored UID provider whatever it answers
+    assert.equal(
+      await runsVendoredCode(F.chain, SEPOLIA_POOL, 'BurnMintMultiTokenPool', [
+        live.rmnProxy,
+        live.router,
+        live.poolConfigManager,
+      ]),
+      true,
+    )
+    const deployer = Wallet.createRandom().address
+    const dWallet = await impersonate(F.provider, deployer)
+    const newOwner = Wallet.createRandom().address
+    const oWallet = await impersonate(F.provider, newOwner)
+    const base = {
+      router: live.router,
+      providers: ['SameAddressRemoteTokenAddressProvider' as const],
+    }
+    // M4 (a): from scratch, the unsigned wave is the deploys only: no placeholder is built
+    const wave = await cct.generateUnsignedDeployMultiTokenPoolStack({ ...base, sender: deployer })
+    assert.ok(wave.ready.length >= 4)
+    for (const r of wave.ready) {
+      assert.ok(r.step.operation.startsWith('deploy'), r.step.id)
+      assert.ok(
+        !JSON.stringify(r.step.inputs).includes(ZeroAddress),
+        `${r.step.id} has a placeholder`,
+      )
+    }
+    // the stack, no hand-over yet
+    const s1 = await settled(F.provider, (r) =>
+      cct.deployMultiTokenPoolStack({ ...base, ...r, wallet: dWallet }),
+    )
+    const d = s1.deployed
+    const sameAddress = d.providers![0]!.address
+    assert.equal(
+      await runsVendoredCode(F.chain, sameAddress, 'FactoryTokenWithUIDPoolDataProvider', [
+        sameAddress,
+      ]),
+      false,
+    )
+    // M4 (b, c): the deployer holds CONFIG_ROLE, and the admin transfer waits an hour
+    for (const write of [
+      cct.grantMultiTokenPoolRole({
+        poolConfigManager: d.poolConfigManager!,
+        role: 'CONFIG_ROLE',
+        account: deployer,
+        wallet: dWallet,
+      }),
+      cct.changeMultiTokenPoolDefaultAdminDelay({
+        poolConfigManager: d.poolConfigManager!,
+        newDelay: 3600,
+        wallet: dWallet,
+      }),
+    ])
+      assert.equal(await mined(F.provider, write), 1)
+    const warp = async (seconds: number) => {
+      const { timestamp } = (await F.provider.getBlock('latest'))!
+      await F.provider.send('evm_setNextBlockTimestamp', [timestamp + seconds])
+      await F.provider.send('evm_mine', [])
+    }
+    await warp(3601) // the delay change applies
+    const handOver = { ...base, newOwner, deployed: d }
+    const h1 = await settled(F.provider, (r) =>
+      cct.deployMultiTokenPoolStack({ ...handOver, ...r, wallet: dWallet }),
+    )
+    assert.ok(opsOf(h1.steps).includes('beginMultiTokenPoolDefaultAdminTransfer'))
+    // newOwner accepts the ownerships; the admin accept waits for the delay, and nothing renounces yet
+    const o1 = await settled(F.provider, (r) =>
+      cct.deployMultiTokenPoolStack({ ...handOver, deployer, ...r, wallet: oWallet }),
+    )
+    assert.match(o1.blockedBy?.reason ?? '', /can be accepted from unix/)
+    const early = await cct.getMultiTokenPoolStackDeploymentPlan({
+      ...handOver,
+      sender: deployer,
+    })
+    assert.ok(
+      !early.steps.some(
+        (st) => st.name === 'acceptDefaultAdminTransfer' || st.name === 'renounceDeployerRoles',
+      ),
+      early.steps.map((st) => st.name).join(),
+    )
+    await warp(3601)
+    const o2 = await settled(F.provider, (r) =>
+      cct.deployMultiTokenPoolStack({ ...handOver, deployer, ...r, wallet: oWallet }),
+    )
+    assert.ok(opsOf(o2.steps).includes('acceptMultiTokenPoolDefaultAdminTransfer'))
+    // the deployer renounces CONFIG_ROLE, after the accept: then nothing is left
+    const r3 = await settled(F.provider, (r) =>
+      cct.deployMultiTokenPoolStack({ ...handOver, ...r, wallet: dWallet }),
+    )
+    assert.deepEqual(opsOf(r3.steps), ['renounceMultiTokenPoolRole'])
+    const done = await cct.getMultiTokenPoolStackDeploymentPlan({ ...handOver, sender: deployer })
+    assert.deepEqual(done.steps, [])
   })
 })

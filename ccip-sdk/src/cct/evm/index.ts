@@ -9277,13 +9277,18 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * the providers, the PCM authorized on its stores, the role grants, then the hand-over to
    * `newOwner` (pool and stores two-step, the PCM default admin after its delay) and the deployer's
    * renounces. Each step is an existing op.
-   * @remarks Resumes without saved addresses: the deployer's (`sender`'s) last `nonceWindow` CREATE
-   * addresses are matched by type and wiring (the pool names the PCM, the PCM names the stores);
-   * `deployed` anchors are checked the same way. The TAR and the RMN proxy come from the Router
-   * unless given. Steps whose contracts do not exist yet carry `ZeroAddress` placeholders and depend
-   * on their deploys; the result's `deployed` lists what exists.
+   * @remarks A run builds on what it deploys; a later call resumes from `deployed`, or with `resume`
+   * from the deployer's last `nonceWindow` CREATE addresses. Every contract taken over is held to the
+   * request: its type, the SDK's vendored code (2.1.0 or 2.1.0-dev, by code hash), its wiring (the
+   * pool names the PCM, the PCM the stores), the Router, RMN proxy and TokenAdminRegistry, the
+   * provider's token factory, and an owner that is the deployer or `newOwner`. A `deployed` anchor
+   * that fails is refused; a scanned candidate that fails is skipped, and two that pass are refused.
+   * The TAR and the RMN proxy come from the Router unless given. Steps whose contracts do not exist
+   * yet carry `ZeroAddress` placeholders and depend on their deploys (never ready); the result's
+   * `deployed` lists what exists.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is missing,
-   *   or an anchor's wiring does not match
+   *   an anchor is not this stack's (wiring, request, owner or code), or `resume` finds two
+   *   candidates of a type
    * @throws {@link CCTContractTypeInvalidError} if an anchor is not the expected contract type
    * @example
    * ```typescript
