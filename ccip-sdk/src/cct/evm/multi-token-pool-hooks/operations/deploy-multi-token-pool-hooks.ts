@@ -15,7 +15,7 @@ import { type Interface, ZeroAddress, getAddress } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
-import { CCTParamsInvalidError } from '../../../errors.ts'
+import { CCTParamsInvalidError, CCTTxFailedError } from '../../../errors.ts'
 import {
   assertDeployedContract,
   assertPolicyEngineContract,
@@ -24,17 +24,22 @@ import {
 import {
   type MultiTokenPoolHooksType,
   MULTI_TOKEN_POOL_HOOKS_TYPES,
+  multiTokenPoolHooksContract,
 } from '../../multi-token-pool/contracts.ts'
 import { getMultiTokenPoolArtifact } from '../../multi-token-pool/deploy-artifacts.ts'
 import { MultiTokenPoolDeployOperation } from '../../multi-token-pool/deploy-operation.ts'
-import type { DeployArtifact } from '../../operation.ts'
+import type { DeployArtifact, DeployResult, EVMExecuteParams } from '../../operation.ts'
 import { validateAddress } from '../../validate.ts'
 
 /** Parameters for `deployMultiTokenPoolHooks`. */
 export type DeployMultiTokenPoolHooksParams = {
   /** The hooks type. */
   type: MultiTokenPoolHooksType
-  /** Senders allowed to transfer; an empty list disables the allowlist for the contract's life. */
+  /**
+   * Senders allowed to transfer. An empty list disables the allowlist for the contract's life;
+   * exactly `[ZeroAddress]` keeps it enabled with no member (the spec's rule for copying an enabled,
+   * empty pre-2.0 allowlist: the constructor counts the entry, and the list update skips zero).
+   */
   allowlist: string[]
   /** A policy engine to attach (must have code), or omitted / `ZeroAddress` for none. */
   policyEngine?: string
@@ -64,7 +69,16 @@ export class DeployMultiTokenPoolHooks extends MultiTokenPoolDeployOperation<Dep
         'type',
         `must be one of ${MULTI_TOKEN_POOL_HOOKS_TYPES.join(', ')}`,
       )
-    const allowlist = validateCallers(this.name, 'allowlist', params.allowlist)
+    // exactly [ZeroAddress]: enabled with no member (chainlink-ccip multi-token-pool-spec, fafa17ca);
+    // zero beside members is refused as any zero caller is
+    const enabledEmpty =
+      Array.isArray(params.allowlist) &&
+      params.allowlist.length === 1 &&
+      typeof params.allowlist[0] === 'string' &&
+      /^0x0{40}$/i.test(params.allowlist[0])
+    const allowlist = enabledEmpty
+      ? [ZeroAddress]
+      : validateCallers(this.name, 'allowlist', params.allowlist)
     const authorizedCallers = validateCallers(
       this.name,
       'authorizedCallers',
@@ -100,6 +114,28 @@ export class DeployMultiTokenPoolHooks extends MultiTokenPoolDeployOperation<Dep
     if (blocklist !== ZeroAddress)
       await assertDeployedContract(this.name, 'blocklist', chain, blocklist, 'blocklist')
     return unsigned
+  }
+
+  /**
+   * Deploys, then reads the allowlist flag back: enabled exactly when `allowlist` is non-empty
+   * (`[ZeroAddress]` included).
+   * @throws {@link CCTTxFailedError} if the deployed hooks report another flag
+   */
+  override async execute(
+    chain: EVMChain,
+    params: EVMExecuteParams<DeployMultiTokenPoolHooksParams>,
+  ): Promise<DeployResult> {
+    const result = await super.execute(chain, params)
+    const enabled = Boolean(
+      await multiTokenPoolHooksContract(chain, result.contractAddress).getAllowListEnabled(),
+    )
+    if (enabled !== params.allowlist.length > 0)
+      throw new CCTTxFailedError(
+        this.name,
+        `the deployed hooks ${result.contractAddress} report allowlistEnabled ${enabled}, expected ${!enabled}`,
+        { context: { hash: result.hash, contractAddress: result.contractAddress } },
+      )
+    return result
   }
 
   protected artifact(p: DeployMultiTokenPoolHooksParams): DeployArtifact {

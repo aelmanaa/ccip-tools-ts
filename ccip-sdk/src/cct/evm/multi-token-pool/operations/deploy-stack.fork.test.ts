@@ -11,7 +11,7 @@ import { Console } from 'node:console'
 import { type AddressInfo, createServer } from 'node:net'
 import { after, before, describe, it } from 'node:test'
 
-import { type JsonRpcProvider, Wallet, getAddress } from 'ethers'
+import { type JsonRpcProvider, Wallet, ZeroAddress, getAddress } from 'ethers'
 import { Instance } from 'prool'
 
 import { rpcEndpoint } from '../../../../../../scripts/test-endpoints.ts'
@@ -192,6 +192,20 @@ describe('MTTP deploys: a stack from scratch (Sepolia fork)', { skip, timeout: 9
     )
     assert.equal(hooksState.allowlistEnabled, false)
     assert.deepEqual(hooksState.authorizedCallers, [pool])
+    // C3: exactly [ZeroAddress] deploys hooks whose allowlist is enabled with no member
+    const closed = await deploy(
+      new DeployMultiTokenPoolHooks().execute(chain, {
+        type: 'MultiTokenPoolHooks',
+        allowlist: [ZeroAddress],
+        authorizedCallers: [pool],
+        wallet,
+      }),
+    )
+    const closedState = await withForkRetry(() =>
+      new GetMultiTokenPoolHooksState().query(chain, { hooks: closed }),
+    )
+    assert.equal(closedState.allowlistEnabled, true)
+    assert.deepEqual(closedState.allowlist, [])
     for (const [address, type] of [
       [sameAddress, 'SameAddressRemoteTokenAddressProvider'],
       [uid, 'FactoryTokenWithUIDPoolDataProvider'],
