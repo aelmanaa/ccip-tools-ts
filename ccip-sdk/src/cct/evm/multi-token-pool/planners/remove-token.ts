@@ -62,7 +62,9 @@ import {
   mergeAll,
   parseConfirmClosing,
   pcmSigner,
-  remoteStopBlock,
+  readRemoteStop,
+  refuseSolanaOptions,
+  remoteStopBlockOf,
 } from './flow-common.ts'
 import type {
   MultiTokenPoolTokenRemovalStepName,
@@ -99,8 +101,11 @@ export type ParsedRemoval = {
   tokens: string[]
   registryAddress?: string
   chunkSize: number
-  /** Lanes the caller confirms closing: their in-flight messages drained, their remote stop attested where unread. */
-  confirmed: Set<string>
+  /** Lanes whose remote stop the caller attests: accepted only where the SDK cannot read it. */
+  remoteStopped: Set<string>
+  /** Lanes whose inbound in-flight messages the caller confirms drained (the drain only). */
+  drained: Set<string>
+  /** The ops' `confirmClosing` guard: the listed lanes plus the drained ones (the writes close them). */
   confirmClosing: MultiTokenPoolLaneKey[]
 }
 
@@ -117,8 +122,7 @@ export function parseRemoval(
   validateNonZeroAddress(operation, 'tokenAddress', params.tokenAddress)
   if (params.registryAddress !== undefined)
     validateAddress(operation, 'registryAddress', params.registryAddress)
-  if ((params as { solana?: unknown }).solana !== undefined)
-    throw new CCTParamsInvalidError(operation, 'solana', 'is a Solana option: use evm on EVM')
+  refuseSolanaOptions(operation, params)
   const more: unknown = params.evm?.tokenAddresses
   if (more !== undefined && !Array.isArray(more))
     throw new CCTParamsInvalidError(operation, 'evm.tokenAddresses', 'must be an array')
@@ -139,13 +143,24 @@ export function parseRemoval(
   if (!Number.isInteger(chunkSize) || chunkSize < 1)
     throw new CCTParamsInvalidError(operation, 'evm.chunkSize', 'must be a positive integer')
   const confirmClosing = parseConfirmClosing(operation, params.evm?.confirmClosing)
+  const remoteStopped = parseConfirmClosing(
+    operation,
+    params.evm?.confirmRemoteOutboundStopped,
+    'evm.confirmRemoteOutboundStopped',
+  )
+  const drained = parseConfirmClosing(
+    operation,
+    params.evm?.confirmInFlightDrained,
+    'evm.confirmInFlightDrained',
+  )
   return {
     pool: getAddress(params.poolAddress),
     tokens,
     ...(params.registryAddress && { registryAddress: getAddress(params.registryAddress) }),
     chunkSize,
-    confirmed: confirmedLanes(confirmClosing),
-    confirmClosing,
+    remoteStopped: confirmedLanes(remoteStopped),
+    drained: confirmedLanes(drained),
+    confirmClosing: [...confirmClosing, ...drained],
   }
 }
 
@@ -307,13 +322,17 @@ export async function expandRemoval(
             signer: { kind: 'anyone' },
           },
           {
-            evaluate: () =>
-              remoteStopBlock(ctx, {
-                lane: { tokenAddress: T, remoteChainSelector: c },
-                remoteToken: l.connection.remoteToken,
-                remotePools: l.connection.remotePools.map((p) => p.address),
-                confirmed: parsed.confirmed.has(k),
-              }),
+            evaluate: async () =>
+              remoteStopBlockOf(
+                await readRemoteStop(ctx, {
+                  tokenAddress: T,
+                  remoteChainSelector: c,
+                  remoteToken: l.connection.remoteToken,
+                  remotePools: l.connection.remotePools.map((p) => p.address),
+                }),
+                { tokenAddress: T, remoteChainSelector: c },
+                parsed.remoteStopped.has(k),
+              ),
           },
         ),
         specOf(
@@ -332,10 +351,10 @@ export async function expandRemoval(
           {
             evaluate: () =>
               Promise.resolve(
-                parsed.confirmed.has(k)
+                parsed.drained.has(k)
                   ? null
                   : {
-                      reason: `inbound messages of ${T} from ${c} may still be in flight: once none is (CCIP Explorer or API), list the lane in evm.confirmClosing`,
+                      reason: `inbound messages of ${T} from ${c} may still be in flight: once none is (CCIP Explorer or API), list the lane in evm.confirmInFlightDrained`,
                       remoteChainSelector: c,
                     },
               ),

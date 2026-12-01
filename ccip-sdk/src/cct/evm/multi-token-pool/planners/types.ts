@@ -158,18 +158,39 @@ export type EVMMultiTokenPoolPlannerExecutionOptions = {
   chunkSize?: number
   /** Accept non-empty CCV lists without the default-CCV placeholder. */
   allowDroppingDefaultCCVs?: boolean
-  /** Lanes the caller agrees a step closes. */
+  /** Lanes the caller agrees a step closes (the ops' guard). */
   confirmClosing?: MultiTokenPoolLaneKey[]
 }
 
-/** EVM options of `removeMultiTokenPoolToken`: the execution options, and more tokens to batch. */
-export type EVMMultiTokenPoolTokenRemovalOptions = EVMMultiTokenPoolPlannerExecutionOptions & {
+/**
+ * The close attestations of a removal or a lane close, as Solana's: the remote stop and the drain
+ * are separate, and neither stands in for the other.
+ */
+export type EVMMultiTokenPoolCloseAttestations = {
   /**
-   * More tokens that leave in the same plan, batched with `tokenAddress`: each PCM write is one call
-   * per chunk of tokens (`chunkSize`), so the cost is constant in N but for one `setPool` per token.
+   * Lanes whose remote side the caller confirms no longer sends toward this chain: paused, stopped
+   * or delisted. Accepted only where the SDK cannot read it: a remote family it does not read, a
+   * remote pool that answers no CCIP read, or a `getChain` that was given and could not serve the
+   * chain. An EVM remote without `getChain` gives `blockedBy` (pass `getChain`); a readable one (a
+   * multi-token pool or a standard pool) is read, never attested.
    */
-  tokenAddresses?: string[]
+  confirmRemoteOutboundStopped?: MultiTokenPoolLaneKey[]
+  /**
+   * Lanes whose inbound in-flight messages the caller confirms drained. It attests the drain only,
+   * never the remote stop: until each lane is listed, the plan returns `blockedBy` at `awaitDrain`.
+   */
+  confirmInFlightDrained?: MultiTokenPoolLaneKey[]
 }
+
+/** EVM options of `removeMultiTokenPoolToken`: the execution options, and more tokens to batch. */
+export type EVMMultiTokenPoolTokenRemovalOptions = EVMMultiTokenPoolPlannerExecutionOptions &
+  EVMMultiTokenPoolCloseAttestations & {
+    /**
+     * More tokens that leave in the same plan, batched with `tokenAddress`: each PCM write is one call
+     * per chunk of tokens (`chunkSize`), so the cost is constant in N but for one `setPool` per token.
+     */
+    tokenAddresses?: string[]
+  }
 
 /** A remote pool of a chain-level record: it holds an address only, never legacy pool data. */
 export type EVMMultiTokenPoolChainRemotePool = MultiTokenPoolRemotePool & {
