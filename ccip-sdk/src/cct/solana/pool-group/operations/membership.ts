@@ -1057,6 +1057,9 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
       group: ref.group,
       items,
       judge: { failsClosedSeverity: 'error' },
+      // each item fits one transaction; all together do not (10 members overflow a packet, live
+      // P7-S1): judge each as its own simulated transaction, as the other batched member ops do
+      judgeEach: true,
       expected: {
         'members.laneCount': members.map((m) => [m.mint, m.laneCount]),
         'group.feeRecipient': group.admin.feeRecipient.toBase58(),
