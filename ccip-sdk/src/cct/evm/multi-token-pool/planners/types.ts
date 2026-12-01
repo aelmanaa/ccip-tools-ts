@@ -734,11 +734,15 @@ export type DeployMultiTokenPoolStackParams = MultiTokenPoolPlanOptions & {
   }[]
   /**
    * Final owner of the pool and the stores, and the PCM default admin. The accept steps are that
-   * actor's (`blockedBy` when it is not the wallet); the admin accept carries `notBefore` and the run
-   * blocks until it passes; the deployer renounces every PCM role it holds at the end.
+   * actor's (`blockedBy` when it is not the wallet). Once the admin transfer is scheduled, its accept
+   * carries `notBefore`; before that time a block holds it (and the renounces after it). The deployer
+   * renounces every PCM role it holds at the end.
    */
   newOwner?: string
-  /** Addresses already deployed, checked against their type and wiring. */
+  /**
+   * Addresses already deployed: each is checked against its type, the vendored code, its wiring and
+   * this request, and refused on a mismatch.
+   */
   deployed?: MultiTokenPoolStackAddresses
   /**
    * Resume from the deployer's recent CREATE addresses (`nonceWindow`), for a call that has neither

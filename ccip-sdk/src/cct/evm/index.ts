@@ -9306,7 +9306,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
 
   /**
    * Builds every ready step of a stack deployment (up to `maxReadySteps`, default 20), each with its
-   * own op on current state, as the step's actor (the deployer, then `newOwner` for the accepts).
+   * own op on current state, as the step's signer: the deployer's deploys and wiring first; the
+   * accepts are `newOwner`'s and become ready in a later wave, after the transfers land.
    * @remarks Same plan as {@link getMultiTokenPoolStackDeploymentPlan}.
    * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
    * @example
