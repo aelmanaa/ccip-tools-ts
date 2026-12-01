@@ -56,6 +56,7 @@ import {
   specOf,
   stepId,
 } from './context.ts'
+import { mergeAll } from './flow-common.ts'
 import { type ParsedStack, STORE_FIELD } from './stack-reads.ts'
 import type {
   DeployMultiTokenPoolStackParams,
@@ -439,8 +440,7 @@ export async function expandStack(
     const beginId = stepId(ctx, 'beginMultiTokenPoolDefaultAdminTransfer', owner)
     const acceptAdminId = stepId(ctx, 'acceptMultiTokenPoolDefaultAdminTransfer', owner)
     const admin = state.admin
-    let adminMoved = admin?.defaultAdmin === owner
-    if (!adminMoved) {
+    if (admin?.defaultAdmin !== owner) {
       if (admin?.pending.newAdmin !== owner) {
         const inputs = { poolConfigManager: pcmRef, newAdmin: owner }
         specs.push(
@@ -469,41 +469,42 @@ export async function expandStack(
       // the accept lands only once the schedule has passed: until then the run blocks on it
       const now = admin ? state.now : 0n
       const notBefore = admin?.pending.newAdmin === owner ? admin.pending.schedule : undefined
+      // the accept stays in the plan; before the schedule passes, a block holds it (and with it the
+      // renounces) for newOwner (E12 review m3)
       if (notBefore !== undefined && now < notBefore)
         blocks.push({
           reason: `the PoolConfigManager's default admin transfer to ${owner} can be accepted from unix ${notBefore} (now ${now}); rerun then`,
+          steps: [acceptAdminId],
+          actor: { kind: 'pcm-role', on: pcmRef, anyOf: ['DEFAULT_ADMIN_ROLE'], address: owner },
         })
-      else {
-        const inputs = { poolConfigManager: pcmRef }
-        specs.push(
-          specOf(
-            ctx,
-            {
-              id: acceptAdminId,
-              name: 'acceptDefaultAdminTransfer',
-              operation: 'acceptMultiTokenPoolDefaultAdminTransfer',
-              dependsOn: [beginId],
-              summary: `accept the PoolConfigManager's default admin as ${owner}`,
-              inputs,
-              writeSet: [`stack:admin`],
-              guardReads: [],
-              signer: {
-                kind: 'pcm-role',
-                on: pcmRef,
-                anyOf: ['DEFAULT_ADMIN_ROLE'],
-                address: owner,
-              },
-              ...(notBefore !== undefined && { notBefore }),
+      const inputs = { poolConfigManager: pcmRef }
+      specs.push(
+        specOf(
+          ctx,
+          {
+            id: acceptAdminId,
+            name: 'acceptDefaultAdminTransfer',
+            operation: 'acceptMultiTokenPoolDefaultAdminTransfer',
+            dependsOn: [beginId],
+            summary: `accept the PoolConfigManager's default admin as ${owner}`,
+            inputs,
+            writeSet: [`stack:admin`],
+            guardReads: [],
+            signer: {
+              kind: 'pcm-role',
+              on: pcmRef,
+              anyOf: ['DEFAULT_ADMIN_ROLE'],
+              address: owner,
             },
-            { run: bindOp(chain, OPS.acceptAdmin, inputs as never) },
-          ),
-        )
-        adminMoved = true
-      }
+            ...(notBefore !== undefined && { notBefore }),
+          },
+          { run: bindOp(chain, OPS.acceptAdmin, inputs as never) },
+        ),
+      )
     }
-    // the deployer gives up every PCM role it still holds once the admin moved (read once the PCM
-    // exists: a planned-only PCM lists none yet)
-    if (hasPcm && adminMoved) {
+    // the deployer gives up every PCM role it still holds, after the admin accept (planned, or
+    // landed; read once the PCM exists: a planned-only PCM lists none yet)
+    if (hasPcm) {
       const held = state.rolesHeld[getAddress(deployer)] ?? []
       for (const role of held) {
         const inputs = { poolConfigManager: pcm!, role }
@@ -530,7 +531,7 @@ export async function expandStack(
 
   return {
     specs,
-    ...(blocks.length && { blockedBy: { reason: blocks.map((b) => b.reason).join('; ') } }),
+    ...(blocks.length && { blockedBy: mergeAll(blocks) }),
     findings,
     observedAt: BigInt(blockTag),
     deployed: s,

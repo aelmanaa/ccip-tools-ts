@@ -113,7 +113,7 @@ describe('stack deployment expansion goldens (E12 review M4)', () => {
     assert.ok(grant.step.dependsOn.includes(deployPcm.step.id))
   })
 
-  it('M5/M7: before the admin delay passes, no accept and no renounce; after it, the accept carries notBefore', async () => {
+  it('M5/M7/m3: before the admin delay passes, the accept is held and the renounce waits on it; after it, the accept carries notBefore', async () => {
     const pendingUntil = (schedule: bigint) =>
       deployedState({
         ownership: Object.fromEntries(
@@ -129,10 +129,17 @@ describe('stack deployment expansion goldens (E12 review M4)', () => {
           delay: 3600,
         },
       })
+    // early: the accept stays in the plan, held by the block for newOwner (m3); the renounce waits on it
     const early = await plan(pendingUntil(2_000n))
-    assert.deepEqual(byName(early.specs, 'acceptDefaultAdminTransfer'), [])
-    assert.deepEqual(byName(early.specs, 'renounceDeployerRoles'), [])
-    assert.match(early.blockedBy?.reason ?? '', /can be accepted from unix 2000/)
+    const [held] = byName(early.specs, 'acceptDefaultAdminTransfer')
+    assert.ok(held)
+    const block = early.blockedBy
+    assert.ok(block)
+    assert.match(block.reason, /can be accepted from unix 2000/)
+    assert.deepEqual(block.steps, [held.step.id])
+    assert.equal(block.actor?.address, NEW_OWNER)
+    const [renounce] = byName(early.specs, 'renounceDeployerRoles')
+    assert.ok(renounce?.step.dependsOn.includes(held.step.id))
     const late = await plan(pendingUntil(500n))
     const [accept] = byName(late.specs, 'acceptDefaultAdminTransfer')
     assert.ok(accept)

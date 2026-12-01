@@ -354,12 +354,11 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       ...handOver,
       sender: deployer,
     })
-    assert.ok(
-      !early.steps.some(
-        (st) => st.name === 'acceptDefaultAdminTransfer' || st.name === 'renounceDeployerRoles',
-      ),
-      early.steps.map((st) => st.name).join(),
-    )
+    // the accept is held for newOwner until the schedule; the renounce waits on it (m3)
+    const accept = early.steps.find((st) => st.name === 'acceptDefaultAdminTransfer')
+    assert.ok(accept && early.blockedBy?.steps?.includes(accept.id), early.blockedBy?.reason ?? '')
+    const renounce = early.steps.find((st) => st.name === 'renounceDeployerRoles')
+    assert.ok(renounce?.dependsOn.includes(accept.id))
     await warp(3601)
     const o2 = await settled(F.provider, (r) =>
       cct.deployMultiTokenPoolStack({ ...handOver, deployer, ...r, wallet: oWallet }),
