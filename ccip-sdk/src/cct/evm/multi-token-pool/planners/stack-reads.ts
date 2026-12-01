@@ -125,11 +125,16 @@ async function poolMismatch(
   pool: string,
   req: StackRequest,
 ): Promise<{ pcm: string; why?: string }> {
-  const state = await new GetMultiTokenPoolState().query(chain, { poolAddress: pool })
+  // Router, RMN proxy and PCM are immutable once deployed; the owner is read at the plan's block
+  // (E12 review m4)
+  const [state, { owner }] = await Promise.all([
+    new GetMultiTokenPoolState().query(chain, { poolAddress: pool }),
+    readOwnership(chain, pool, req.blockTag),
+  ])
   const why = [
     ...(getAddress(state.router) !== req.router ? [`its Router is ${state.router}`] : []),
     ...(getAddress(state.rmnProxy) !== req.rmnProxy ? [`its RMN proxy is ${state.rmnProxy}`] : []),
-    ...(ownsIt(req, state.owner) ? [] : [`it is owned by ${state.owner}`]),
+    ...(ownsIt(req, owner) ? [] : [`it is owned by ${owner}`]),
     ...((await runsVendoredCode(chain, pool, MULTI_TOKEN_POOL_TYPES[0], [
       state.rmnProxy,
       state.router,
@@ -147,7 +152,12 @@ async function pcmMismatch(
   pcm: string,
   req: StackRequest,
 ): Promise<{ stores: Map<PolicyStoreType, string>; why?: string }> {
-  const { version } = await resolveMultiTokenPoolContract(chain, pcm, [POOL_CONFIG_MANAGER_TYPE])
+  const { version } = await resolveMultiTokenPoolContract(
+    chain,
+    pcm,
+    [POOL_CONFIG_MANAGER_TYPE],
+    req.blockTag,
+  )
   const config = await readPoolConfigManagerStaticConfig(chain, pcm, version, {
     blockTag: req.blockTag,
   })
@@ -185,7 +195,7 @@ async function storeMismatch(
   req: StackRequest,
   pcm?: string,
 ): Promise<string | undefined> {
-  await resolveMultiTokenPoolContract(chain, store, [type])
+  await resolveMultiTokenPoolContract(chain, store, [type], req.blockTag)
   const [{ owner }, callers] = await Promise.all([
     readOwnership(chain, store, req.blockTag),
     readAllAuthorizedCallers(chain, store, { blockTag: req.blockTag }),
@@ -244,7 +254,7 @@ export async function discoverStack(
     const nonce = await chain.provider.getTransactionCount(req.deployer, req.blockTag)
     for (let n = nonce - 1; n >= Math.max(0, nonce - parsed.nonceWindow); n--) {
       const address = getCreateAddress({ from: req.deployer, nonce: n })
-      const type = await readContractTypeOrNull(chain, address)
+      const type = await readContractTypeOrNull(chain, address, req.blockTag)
       if (type) (found[type] ??= []).push(address)
     }
   }
@@ -406,9 +416,12 @@ export async function readStackState(
   const rolesHeld: StackState['rolesHeld'] = {}
   let admin: PoolConfigManagerAdminState | undefined
   if (deployed.poolConfigManager) {
-    const { version } = await resolveMultiTokenPoolContract(chain, deployed.poolConfigManager, [
-      POOL_CONFIG_MANAGER_TYPE,
-    ])
+    const { version } = await resolveMultiTokenPoolContract(
+      chain,
+      deployed.poolConfigManager,
+      [POOL_CONFIG_MANAGER_TYPE],
+      blockTag,
+    )
     const pcm = poolConfigManagerContract(chain, deployed.poolConfigManager, version)
     const grantable = POOL_CONFIG_MANAGER_ROLES.filter(
       (r) => r !== 'DEFAULT_ADMIN_ROLE',
