@@ -11,7 +11,6 @@
 
 import { ZeroAddress, getAddress } from 'ethers'
 
-import { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { stableChunks } from '../../../multi-token-pool-plan-engine.ts'
 import {
@@ -31,7 +30,6 @@ import {
   ApplyMultiTokenPoolSubsetTokenUpdates,
   ApplyMultiTokenPoolTokenPolicyUpdates,
   ApplyMultiTokenPoolTokenProfileUpdates,
-  GetMultiTokenPoolLane,
   PauseMultiTokenPoolTokens,
   StopMultiTokenPoolLanes,
 } from '../../pool-config-manager/operations/index.ts'
@@ -46,10 +44,9 @@ import {
   readMultiTokenPoolRecordState,
 } from '../../pool-config-manager/record-state.ts'
 import { readRegistryPool } from '../../pool-config-manager/serving-pools.ts'
-import { readContractTypeOrNull } from '../../query.ts'
 import { SetPool } from '../../token-admin-registry/operations/index.ts'
 import { validateAddress, validateNonZeroAddress } from '../../validate.ts'
-import { policyRolesGate, reportsMultiTokenPool, tokenRolesGate } from '../contracts.ts'
+import { policyRolesGate, tokenRolesGate } from '../contracts.ts'
 import {
   type Expansion,
   type PlannerContext,
@@ -59,7 +56,14 @@ import {
   specOf,
   stepId,
 } from './context.ts'
-import { guardsOf, mergeAll, pcmSigner } from './flow-common.ts'
+import {
+  confirmedLanes,
+  guardsOf,
+  mergeAll,
+  parseConfirmClosing,
+  pcmSigner,
+  remoteStopBlock,
+} from './flow-common.ts'
 import type {
   MultiTokenPoolTokenRemovalStepName,
   RemoveMultiTokenPoolTokenParams,
@@ -75,7 +79,6 @@ const OPS = {
   assign: new ApplyMultiTokenPoolTokenPolicyUpdates(),
   profiles: new ApplyMultiTokenPoolTokenProfileUpdates(),
   setPool: new SetPool(),
-  lane: new GetMultiTokenPoolLane(),
   inline: {
     connection: new ApplyMultiTokenPoolInlineConnectionConfigUpdates(),
     remotePool: new ApplyMultiTokenPoolInlineRemotePoolConfigUpdates(),
@@ -135,22 +138,13 @@ export function parseRemoval(
   const chunkSize = params.evm?.chunkSize ?? DEFAULT_CHUNK
   if (!Number.isInteger(chunkSize) || chunkSize < 1)
     throw new CCTParamsInvalidError(operation, 'evm.chunkSize', 'must be a positive integer')
-  const confirmClosing = (params.evm?.confirmClosing ?? []).map((l, i) => {
-    validateNonZeroAddress(operation, `evm.confirmClosing[${i}].tokenAddress`, l.tokenAddress)
-    if (typeof l.remoteChainSelector !== 'bigint')
-      throw new CCTParamsInvalidError(
-        operation,
-        `evm.confirmClosing[${i}].remoteChainSelector`,
-        'must be a bigint',
-      )
-    return { tokenAddress: getAddress(l.tokenAddress), remoteChainSelector: l.remoteChainSelector }
-  })
+  const confirmClosing = parseConfirmClosing(operation, params.evm?.confirmClosing)
   return {
     pool: getAddress(params.poolAddress),
     tokens,
     ...(params.registryAddress && { registryAddress: getAddress(params.registryAddress) }),
     chunkSize,
-    confirmed: new Set(confirmClosing.map((l) => laneKey(l.tokenAddress, l.remoteChainSelector))),
+    confirmed: confirmedLanes(confirmClosing),
     confirmClosing,
   }
 }
@@ -555,50 +549,4 @@ export async function expandRemoval(
     findings,
     observedAt: BigInt(blockTag),
   }
-}
-
-/**
- * The remote stop of one lane: an EVM multi-token pool remote is read (its lane back paused or
- * stopped outbound); any other remote, or one `getChain` does not serve, needs the lane in
- * `evm.confirmClosing` (the caller attests the stop).
- */
-async function remoteStopBlock(
-  ctx: PlannerContext,
-  {
-    lane,
-    remoteToken,
-    remotePools,
-    confirmed,
-  }: {
-    lane: MultiTokenPoolLaneKey
-    remoteToken: string | null
-    remotePools: string[]
-    confirmed: boolean
-  },
-): Promise<MultiTokenPoolPlanBlock | null> {
-  const c = lane.remoteChainSelector
-  const remote = ctx.getChain && (await ctx.getChain(c).catch(() => undefined))
-  if (remote instanceof EVMChain && remoteToken) {
-    for (const pool of remotePools) {
-      const type = await readContractTypeOrNull(remote, pool)
-      if (type === null || !reportsMultiTokenPool(type)) continue
-      const back = await OPS.lane.query(remote, {
-        poolAddress: pool,
-        tokenAddress: remoteToken,
-        remoteChainSelector: ctx.chain.network.chainSelector,
-      })
-      if (back.outboundStatus.status !== 'paused' && !back.stopped.outbound)
-        return {
-          reason: `the remote side of ${lane.tokenAddress} → ${c} still sends toward this chain (pool ${pool}): stop it there first (pause or stop its outbound lane), so no new message strands here`,
-          remoteChainSelector: c,
-        }
-    }
-    return null
-  }
-  return confirmed
-    ? null
-    : {
-        reason: `the remote side of ${lane.tokenAddress} → ${c} is not read (pass getChain for an EVM multi-token pool remote; any other remote: stop it there, then list the lane in evm.confirmClosing)`,
-        remoteChainSelector: c,
-      }
 }
