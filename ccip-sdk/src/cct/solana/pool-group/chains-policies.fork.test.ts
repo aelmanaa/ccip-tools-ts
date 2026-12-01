@@ -1,11 +1,11 @@
 /**
  * Pool-group chain records, the default, named policies and lane assignments (S3b) on a Surfpool
- * fork of Solana Devnet, against the pool-groups program of record (22P6h4…, fork 7558722) as
+ * fork of Solana Devnet, against the pool-groups program of record (22P6h4…, fork 61671e4, stage 2g) as
  * deployed there. Every write lands on the local fork.
  *
  * A fresh group goes through chain records, default and chain-record sections (merge, detach,
  * re-attach, the fee cap), and a named policy's whole lifecycle. The Devnet group BDiS… (linked
- * lanes) is handed to a test key on the fork (its owner, and its lanes' pool owners, rewritten via
+ * lanes) is handed to a test key on the fork (its owner and role table rewritten via
  * `surfnet_setAccount`), so the lane guard runs on real lanes: a CONNECTION drop with and without
  * `confirmDropped` (sealed and re-checked), a RATE_LIMIT clamp, a bucket reset and an assignment.
  *
@@ -36,8 +36,8 @@ import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { jsonStringify } from '../../../utils.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
-import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import { poolGroupsCoder } from './accounts.ts'
+import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 import type { PoolGroupSectionUpdate } from './write-types.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
@@ -48,8 +48,6 @@ const THIRD = networkInfo('ethereum-testnet-sepolia-arbitrum-1').chainSelector
 const PORT = 18_951
 /** `Group.owner`: after the discriminator, version, bump and group id. */
 const GROUP_OWNER_OFFSET = 8 + 1 + 1 + 32
-/** `State.config.owner`: discriminator, version, token program, mint, decimals, signer, token account. */
-const STATE_OWNER_OFFSET = 8 + 1 + 32 + 32 + 1 + 32 + 32
 
 const isParam = (param: string) => (e: unknown) =>
   e instanceof CCTParamsInvalidError && e.context.param === param
@@ -101,12 +99,22 @@ describe(
         const sig = await started.connection.requestAirdrop(key.publicKey, 10 * LAMPORTS_PER_SOL)
         await started.connection.confirmTransaction(sig)
       }
-      const r = await cct.createPoolGroup({
-        ...ref,
-        initialChains: [SEPOLIA, FUJI],
-        wallet: wallet(),
-      })
+      // a new 2g group has no role holder, not even its owner: create it bare, give the test key
+      // every role on the fork, then add the chains as CONFIG
+      const r = await cct.createPoolGroup({ ...ref, wallet: wallet() })
       poolGroupAddress = r.poolGroupAddress
+      await setGroupRolesOnFork(
+        started.connection,
+        new PublicKey(poolGroupAddress),
+        allRoles(owner.publicKey),
+      )
+      for (const remoteChainSelector of [SEPOLIA, FUJI])
+        await cct.addPoolGroupChain({
+          ...ref,
+          poolGroupAddress,
+          remoteChainSelector,
+          wallet: wallet(),
+        })
     })
     after(() => stopFork(fork))
 
@@ -304,17 +312,12 @@ describe(
         await rewrite(LINKED_GROUP, GROUP_OWNER_OFFSET, owner.publicKey)
         lanes = await cct.getPoolGroupLanes(g)
         assert.ok(lanes.length >= 1)
-        // the owner signs every role (accept clears roles; set them all to the test key)
-        await cct.setPoolGroupRoles({
-          ...g,
-          roles: {
-            policyAdmin: owner.publicKey.toBase58(),
-            connectionAdmin: owner.publicKey.toBase58(),
-            feeAdmin: owner.publicKey.toBase58(),
-            rateLimitAdmin: owner.publicKey.toBase58(),
-          },
-          wallet: wallet(),
-        })
+        // the test key holds every role (2g: roles are granted, never implied by ownership)
+        await setGroupRolesOnFork(
+          fork.connection!,
+          new PublicKey(LINKED_GROUP),
+          allRoles(owner.publicKey),
+        )
       })
 
       it('a RATE_LIMIT clamp on the lanes builds; their lanes are reported', async () => {
@@ -448,10 +451,8 @@ describe(
         )
       })
 
-      it('assigns and resets lanes the test key owns; another key is refused', async (t) => {
+      it('assigns and resets lanes as a role holder (no lane owner signs); a key without a role is refused', async (t) => {
         const lane = lanes[0]!
-        const mint = new PublicKey(lane.tokenAddress)
-        const state = deriveTokenPoolConfigPda(new PublicKey(PROGRAM), mint)
         await assert.rejects(
           cct.generateUnsignedAssignPoolGroupLanePolicies({
             ...g,
@@ -463,11 +464,10 @@ describe(
               rateLimit: { kind: 'default' },
               security: { kind: 'inline' },
             },
-            payer: owner.publicKey.toBase58(),
+            payer: other.publicKey.toBase58(),
           }),
           isParam('authority'),
         )
-        await rewrite(state.toBase58(), STATE_OWNER_OFFSET, owner.publicKey)
         const current = lane.classSource!
         const keep = (k: 'connection' | 'fee' | 'rateLimit' | 'security') =>
           current[k].kind === 'policy'

@@ -16,7 +16,8 @@ import { POOL_GROUP_FEATURES, SolanaTokenManager } from '../index.ts'
 import { poolGroupsCoder } from './accounts.ts'
 
 // Live, read-only (account reads and simulations): the pool-groups program of record on Solana
-// Devnet (fork 7558722, stage 2f), as the 2f live runs left it. Override via RPC_SOLANA_DEVNET.
+// Devnet (2g 61671e4 since the 2026-11-28 upgrade: every group migrated), as the live runs left it.
+// Override via RPC_SOLANA_DEVNET.
 await useResource(['solana-devnet'])
 const SOLANA_RPC = rpcEndpoint('RPC_SOLANA_DEVNET')
 const skip = !!process.env.SKIP_INTEGRATION_TESTS
@@ -43,6 +44,35 @@ describe('pool-group reads on Devnet', { skip, timeout: 180_000 }, () => {
   before(async () => {
     chain = await SolanaChain.fromUrl(SOLANA_RPC)
     cct = SolanaTokenManager.fromChain(chain)
+  })
+
+  it('2g: every group is migrated; the deployer groups have a fee collector and recipient', async () => {
+    const deployerGroups = [
+      G2,
+      'z7xgGf4L7vxvQjJP1RpcuRqaMf4R1hDTSJB5nmDeKwP',
+      'HWQQ9EG71Ne99cjCXby48wVUYAZaGpBhZDtnFqUC5fCo',
+      'BJ5EVDd7q7qqivaD39cY1kLCP3yqHTfbuvkuoADP88GC',
+      LINKED_GROUP,
+    ]
+    for (const poolGroupAddress of deployerGroups) {
+      const g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
+      assert.equal(g.version, 2, poolGroupAddress)
+      assert.equal(g.legacyRoles, null)
+      // the migration grants the owner CONFIG_ROLE; the runbook then FEE_COLLECTOR_ROLE and the recipient
+      assert.ok(g.roles.CONFIG_ROLE.includes(g.owner), poolGroupAddress)
+      assert.deepEqual(g.roles.FEE_COLLECTOR_ROLE, [g.owner])
+      assert.equal(g.admin.feeRecipient, g.owner)
+      assert.equal(g.admin.delay, 0n)
+    }
+    // the Phantom groups: migrated, no recipient yet (joins refuse until their owner sets one)
+    for (const poolGroupAddress of [
+      '8vAdkKLVbYvrfpNF7bZYAHGuBs3T4GwBrT36cK8u7raH',
+      '2vT87rBXGGNfWgWTvLNT8HthcPQ1FcEaKqNu2nBMmU6B',
+    ]) {
+      const g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
+      assert.equal(g.version, 2)
+      assert.equal(g.admin.feeRecipient, null)
+    }
   })
 
   it('features, program config, group and its chain record', async () => {

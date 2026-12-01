@@ -159,21 +159,27 @@ describe('S5 review M5, m5, m10: the lane gate', () => {
   const payer = Keypair.generate().publicKey
   const ix = new TransactionInstruction({ programId: PROGRAM, keys: [], data: Buffer.alloc(8) })
 
-  it('refuses CCV lists on a lane that takes SECURITY from its group (they would be ignored)', async () => {
+  it('2g D2: every per-mint write refuses a lane linked to a group (LaneConfiguredByGroup)', async () => {
     const { chain, state } = await linkedState({})
-    await assert.rejects(
-      guardPoolGroupLaneOp({
-        operation: 'editChainConfigV2',
-        chain,
-        state,
-        kind: 'editChainConfigV2',
-        payer,
-        instruction: ix,
-        options: {},
-        setsCcvs: true,
-      }),
-      isParam('ccvConfig', /schedulePoolGroupCCVs/),
-    )
+    for (const kind of [
+      'editChainConfigV2',
+      'setRateLimit',
+      'editRemoteConfig',
+      'appendRemotePools',
+      'fastFinalityRateLimit',
+    ] as const)
+      await assert.rejects(
+        guardPoolGroupLaneOp({
+          operation: kind,
+          chain,
+          state,
+          kind,
+          payer,
+          instruction: ix,
+          options: {},
+        }),
+        isParam('tokenAddress', /LaneConfiguredByGroup.*setPoolGroupMemberLaneInline/),
+      )
   })
 
   it('a lane with only its own pool-data settings: delete names setPoolGroupLanePoolData; a rate limit write gets the V2', async () => {
@@ -205,6 +211,30 @@ describe('S5 review M5, m5, m10: the lane gate', () => {
     })
     assert.ok(r.instruction.keys.at(-1)!.pubkey.equals(V2_ADDR))
     assert.equal(r.poolGroup, undefined)
+    // 2g: the remote-config pair finds the lane's ChainConfigV2 too when the ChainConfig is marked
+    for (const kind of ['editRemoteConfig', 'appendRemotePools'] as const) {
+      const e = await guardPoolGroupLaneOp({
+        operation: kind,
+        chain,
+        state,
+        kind,
+        payer,
+        instruction: ix,
+        options: {},
+      })
+      assert.ok(e.instruction.keys.at(-1)!.pubkey.equals(V2_ADDR))
+    }
+    // editChainConfigV2 on an unlinked lane needs no extra account
+    const v = await guardPoolGroupLaneOp({
+      operation: 'editChainConfigV2',
+      chain,
+      state,
+      kind: 'editChainConfigV2',
+      payer,
+      instruction: ix,
+      options: {},
+    })
+    assert.equal(v.instruction.keys.length, 0)
   })
 
   it('a ChainConfig no pool layout writes fails closed', async () => {

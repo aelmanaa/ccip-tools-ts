@@ -14,6 +14,7 @@ const PROBES = {
   hooks: sighash('global', 'create_allowlist'),
   drivenLanes: sighash('global', 'materialize_group_lanes'),
   drivenLanesV2Layout: sighash('global', 'close_group_lanes'),
+  roles: sighash('global', 'observe_group_role'),
 }
 type Feature = keyof typeof PROBES
 
@@ -64,11 +65,13 @@ describe('getPoolGroupProgramFeatures', () => {
       hooks: 3012,
       drivenLanes: 3012,
       drivenLanesV2Layout: 102,
+      roles: 3012,
     })
     assert.deepEqual(await getPoolGroupProgramFeatures(chain, program), [
       'groups',
       'hooks',
       'drivenLanes',
+      'roles',
     ])
     const none = chainAnswering({})
     assert.deepEqual(await getPoolGroupProgramFeatures(none.chain, program), [])
@@ -103,10 +106,11 @@ describe('getPoolGroupProgramFeatures', () => {
     const { chain, calls } = chainAnswering({ groups: 3012 }, slot)
     await getPoolGroupProgramFeatures(chain, program)
     await getPoolGroupProgramFeatures(chain, program)
-    assert.equal(calls.length, 4)
+    // one probe per feature (groups, hooks, drivenLanes, drivenLanesV2Layout, roles)
+    assert.equal(calls.length, 5)
     slot.value = 8n // an upgrade in place
     await getPoolGroupProgramFeatures(chain, program)
-    assert.equal(calls.length, 8)
+    assert.equal(calls.length, 10)
   })
 
   it('rethrows transport errors instead of reading them as an answer', async () => {

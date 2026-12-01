@@ -406,6 +406,37 @@ describe('checkMultiTokenPoolLane (Solana): remote rules', () => {
   const LONG = { poolDataFormat: 'long' } as const
   const UID = `0x${'ab'.repeat(32)}`
 
+  it('A26: a local hook needs the remote lane back to carry it (SDK minimum, A27)', () => {
+    const side = (gas: number) =>
+      known({
+        multiTokenPoolSide: {
+          remoteAcceptsOutbound: true,
+          remoteSendsData: '0x',
+          remoteSendsLegacy: true,
+          remoteHasHook: false,
+          remoteDestGasOverhead: gas,
+        },
+      })
+    assert.deepEqual(judge(side(299_999), { hasHooks: true }).errors, ['DEST_GAS_OVERHEAD_TOO_LOW'])
+    assert.deepEqual(judge(side(300_000), { hasHooks: true }).errors, [])
+    // no local hook: the remote record needs only the forward minimum, judged on its side
+    assert.deepEqual(judge(side(100_000)).errors, [])
+    // a remote fee record not enabled reports no gas: nothing to judge
+    assert.deepEqual(
+      judge(
+        known({
+          multiTokenPoolSide: {
+            remoteAcceptsOutbound: true,
+            remoteSendsData: '0x',
+            remoteSendsLegacy: true,
+          },
+        }),
+        { hasHooks: true },
+      ).errors,
+      [],
+    )
+  })
+
   it('a healthy legacy lane toward a multi-token pool passes', () => {
     const r = judge(known())
     assert.equal(r.remote, 'known')

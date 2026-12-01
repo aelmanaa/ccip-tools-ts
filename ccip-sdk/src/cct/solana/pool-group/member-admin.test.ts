@@ -1,0 +1,586 @@
+/**
+ * The 2g token-side ops (S7, fork B): `setPoolGroupMemberLaneInline` and
+ * `withdrawPoolGroupMemberFeeTokens` pre-flight per role (the program's matrix,
+ * chainlink-ccip-solana 61671e4 `tokenpool_roles_test.go`), the join fee rules, the token owner's
+ * refusals on linked lanes and member mints, and the override remaining account.
+ */
+
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+
+import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
+
+import '../../../index.ts'
+import { CCTParamsInvalidError } from '../../errors.ts'
+import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER, poolGroupPdas } from './accounts.ts'
+import {
+  type Accounts,
+  EVM_POOL,
+  GCP,
+  GROUP,
+  MINT,
+  PROGRAM,
+  SEPOLIA,
+  STATE,
+  account,
+  bn,
+  chainConfigData,
+  chainConfigV2Data,
+  chainWith,
+  clockData,
+  disc,
+  encodeType,
+  groupChainData,
+  lane,
+} from './fixtures.test.helpers.ts'
+import { POOL_GROUP_LANE_OPERATIONS } from './operations/lanes.ts'
+import {
+  POOL_GROUP_MEMBER_ADMIN_OPERATIONS,
+  groupMemberWithdrawAccounts,
+  memberWithdrawAccounts,
+} from './operations/member-admin.ts'
+import { requireJoinFees, tokenAccountAmount } from './operations/members-common.ts'
+import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './operations/membership.ts'
+import { type RoleHolders, roleTable } from './roles.test.helpers.ts'
+import { type PoolGroupRole, POOL_GROUP_ROLES } from './types.ts'
+
+const OWNER = Keypair.generate().publicKey
+const STRANGER = Keypair.generate().publicKey
+const KEYS = new Map(POOL_GROUP_ROLES.map((r) => [r, Keypair.generate().publicKey]))
+const holder = (role: PoolGroupRole): PublicKey => KEYS.get(role)!
+const holders: RoleHolders = Object.fromEntries(POOL_GROUP_ROLES.map((r) => [r, [holder(r)]]))
+const NEW_TOKEN = '0x4444444444444444444444444444444444444444'
+const NEW_POOL = '0x5555555555555555555555555555555555555555'
+const FUJI = 14767482510784806043n
+const SYSVAR_OWNER = new PublicKey('Sysvar1111111111111111111111111111111111111')
+
+const groupAccount = (patch: (v: Record<string, unknown>) => void = () => {}) =>
+  account(
+    'Group',
+    encodeType('Group', (v) => {
+      Object.assign(v, {
+        version: 2,
+        owner: OWNER,
+        maxBpsFee: 1000,
+        chainSelectors: [bn(SEPOLIA)],
+        roles: roleTable(holders),
+      })
+      patch(v)
+    }),
+  )
+
+/** A linked lane of GROUP toward Sepolia (class sources as given), with the group and its record. */
+function linkedChain(opts: { sources?: [number, number, number, number]; driven?: boolean } = {}) {
+  const accounts: Accounts = lane({
+    cc: chainConfigData(opts.driven ? LANE_DRIVEN_MARKER : LANE_LINKED_MARKER),
+    v2: chainConfigV2Data({
+      group: GROUP,
+      sources: opts.sources ?? [0, 0, 0, 0],
+      ...(opts.driven && { driven: true }),
+    }),
+    extra: [[GCP, groupChainData()]],
+  })
+  accounts.set(GROUP.toBase58(), { data: groupAccount(), owner: PROGRAM })
+  accounts.set(SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER })
+  return chainWith(accounts, { getProgramAccounts: async () => [] })
+}
+
+const ref = { poolProgramAddress: PROGRAM.toBase58(), poolGroupAddress: GROUP.toBase58() }
+const asAuthority = (key: PublicKey) => ({ ...ref, payer: key.toBase58() })
+
+/** Who gets past the `authority` pre-flight (a later refusal, e.g. the simulation, still counts). */
+async function preflight(run: (key: PublicKey) => Promise<unknown>): Promise<string[]> {
+  const principals: [string, PublicKey][] = [
+    ...POOL_GROUP_ROLES.map((r): [string, PublicKey] => [r, holder(r)]),
+    ['OWNER', OWNER],
+    ['STRANGER', STRANGER],
+  ]
+  const out: string[] = []
+  for (const [name, key] of principals) {
+    try {
+      await run(key)
+      out.push(name)
+    } catch (e) {
+      if (!(e instanceof CCTParamsInvalidError && e.context.param === 'authority')) out.push(name)
+    }
+  }
+  return out
+}
+
+const isParam = (param: string, text?: RegExp) => (e: unknown) =>
+  e instanceof CCTParamsInvalidError &&
+  e.context.param === param &&
+  (!text || text.test(String(e.message)))
+
+const inline = POOL_GROUP_MEMBER_ADMIN_OPERATIONS.setPoolGroupMemberLaneInline
+const lanePart = { tokenAddress: MINT.toBase58(), remoteChainSelector: SEPOLIA }
+const limits = {
+  inbound: { enabled: true, capacity: 100n, rate: 1n },
+  outbound: { enabled: true, capacity: 100n, rate: 1n },
+}
+
+describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () => {
+  it('remote token: CONFIG, CONNECTION or TOKEN_MANAGER (REMOTE_POOL, FEE, owner refused)', async () => {
+    const chain = linkedChain()
+    assert.deepEqual(
+      await preflight((k) =>
+        inline.generate(chain, {
+          ...asAuthority(k),
+          ...lanePart,
+          update: { kind: 'remote', remoteTokenAddress: NEW_TOKEN },
+        }),
+      ),
+      ['CONFIG_ROLE', 'CONNECTION_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+  })
+
+  it('remote pools: CONFIG, REMOTE_POOL or TOKEN_MANAGER (CONNECTION refused)', async () => {
+    const chain = linkedChain()
+    assert.deepEqual(
+      await preflight((k) =>
+        inline.generate(chain, {
+          ...asAuthority(k),
+          ...lanePart,
+          update: { kind: 'remote', remotePoolAddresses: [NEW_POOL] },
+        }),
+      ),
+      ['CONFIG_ROLE', 'REMOTE_POOL_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+  })
+
+  it('rate limits: CONFIG, RATE_LIMIT or TOKEN_MANAGER', async () => {
+    const chain = linkedChain()
+    assert.deepEqual(
+      await preflight((k) =>
+        inline.generate(chain, {
+          ...asAuthority(k),
+          ...lanePart,
+          update: { kind: 'rateLimits', ...limits },
+        }),
+      ),
+      ['CONFIG_ROLE', 'RATE_LIMIT_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+  })
+
+  it('ConfigV2: no change any type role; fee + overhead CONFIG/TOKEN_MANAGER; finality CONFIG/TOKEN_MANAGER; CCVs SECURITY', async () => {
+    const chain = linkedChain()
+    const fee = {
+      destGasOverhead: 0,
+      destBytesOverhead: 64,
+      finalityFeeUSDCents: 5,
+      fastFinalityFeeUSDCents: 0,
+      finalityTransferFeeBps: 0,
+      fastFinalityTransferFeeBps: 0,
+      isEnabled: true,
+    }
+    assert.deepEqual(
+      await preflight((k) =>
+        inline.generate(chain, {
+          ...asAuthority(k),
+          ...lanePart,
+          update: {
+            kind: 'configV2',
+            tokenTransferFeeConfig: {
+              ...fee,
+              destBytesOverhead: 0,
+              destGasOverhead: 0,
+              finalityFeeUSDCents: 0,
+              isEnabled: false,
+            },
+          },
+        }),
+      ),
+      // no change at all: any one type role
+      [
+        'CONFIG_ROLE',
+        'POLICY_ROLE',
+        'CONNECTION_ROLE',
+        'REMOTE_POOL_ROLE',
+        'RATE_LIMIT_ROLE',
+        'FEE_ROLE',
+        'DEST_OVERHEAD_ROLE',
+        'SECURITY_ROLE',
+        'TOKEN_MANAGER_ROLE',
+      ].filter((r) => r !== 'POLICY_ROLE'),
+    )
+    // an enabled fee changes prices (FEE) and bytes overhead (DEST_OVERHEAD): both, or a broad role
+    assert.deepEqual(
+      await preflight((k) =>
+        inline.generate(chain, {
+          ...asAuthority(k),
+          ...lanePart,
+          update: { kind: 'configV2', tokenTransferFeeConfig: fee },
+        }),
+      ),
+      ['CONFIG_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+    assert.deepEqual(
+      await preflight((k) =>
+        inline.generate(chain, {
+          ...asAuthority(k),
+          ...lanePart,
+          update: { kind: 'configV2', allowedFinality: { finalityDepth: 5 } },
+        }),
+      ),
+      ['CONFIG_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+    assert.deepEqual(
+      await preflight((k) =>
+        inline.generate(chain, {
+          ...asAuthority(k),
+          ...lanePart,
+          update: {
+            kind: 'configV2',
+            tokenTransferFeeConfig: {
+              ...fee,
+              destGasOverhead: 0,
+              finalityFeeUSDCents: 0,
+              isEnabled: false,
+              destBytesOverhead: 0,
+            },
+            ccvConfig: { outboundCCVs: [Keypair.generate().publicKey.toBase58()] },
+          },
+        }),
+      ),
+      ['CONFIG_ROLE', 'SECURITY_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+  })
+
+  it('refuses rate limits from a policy, a remote write on a driven lane and an unlinked lane', async () => {
+    const payer = holder('CONFIG_ROLE').toBase58()
+    await assert.rejects(
+      inline.generate(linkedChain({ sources: [0, 0, 1, 0] }), {
+        ...ref,
+        payer,
+        ...lanePart,
+        update: { kind: 'rateLimits', ...limits },
+      }),
+      isParam('update', /RateLimitFromGroup/),
+    )
+    await assert.rejects(
+      inline.generate(linkedChain({ driven: true }), {
+        ...ref,
+        payer,
+        ...lanePart,
+        update: { kind: 'remote', remotePoolAddresses: [EVM_POOL] },
+      }),
+      isParam('update', /LaneGroupDriven/),
+    )
+    const unlinked = lane({ cc: chainConfigData(), v2: chainConfigV2Data() })
+    unlinked.set(GROUP.toBase58(), { data: groupAccount(), owner: PROGRAM })
+    unlinked.set(SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER })
+    await assert.rejects(
+      inline.generate(chainWith(unlinked), {
+        ...ref,
+        payer,
+        ...lanePart,
+        update: { kind: 'rateLimits', ...limits },
+      }),
+      isParam('tokenAddress', /LaneNotLinkedToGroup/),
+    )
+  })
+
+  it('a fast-finality write refuses a missing override while RATE_LIMIT is from a policy', async () => {
+    await assert.rejects(
+      inline.generate(linkedChain({ sources: [0, 0, 1, 0] }), {
+        ...ref,
+        payer: holder('RATE_LIMIT_ROLE').toBase58(),
+        ...lanePart,
+        update: { kind: 'fastFinalityRateLimits', ...limits },
+      }),
+      isParam('update', /no fast-finality override/),
+    )
+  })
+
+  it('parses: an empty remote update and an unknown kind are refused before any RPC', async () => {
+    const chain = linkedChain()
+    await assert.rejects(
+      inline.generate(chain, { ...asAuthority(OWNER), ...lanePart, update: { kind: 'remote' } }),
+      isParam('update'),
+    )
+    await assert.rejects(
+      inline.generate(chain, {
+        ...asAuthority(OWNER),
+        ...lanePart,
+        update: JSON.parse('{"kind":"other"}'),
+      }),
+      isParam('update.kind'),
+    )
+  })
+})
+
+// ─── member fees ─────────────────────────────────────────────────────────────────────────────
+
+const OTHER_GROUP = Keypair.generate().publicKey
+const u32 = (n: number) => {
+  const b = Buffer.alloc(4)
+  b.writeUInt32LE(n)
+  return b
+}
+const memberData = (group = GROUP) =>
+  Buffer.concat([
+    disc('GroupMember'),
+    Buffer.from([1, 255]),
+    group.toBuffer(),
+    MINT.toBuffer(),
+    u32(0),
+    u32(0),
+    PublicKey.default.toBuffer(),
+    u32(0),
+    u32(0),
+  ])
+
+describe('withdrawPoolGroupMemberFeeTokens: FEE_COLLECTOR only', () => {
+  it('passes FEE_COLLECTOR alone; CONFIG, FEE and the owner are refused', async () => {
+    const accounts: Accounts = new Map([
+      [GROUP.toBase58(), { data: groupAccount(), owner: PROGRAM }],
+      [SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER }],
+      [poolGroupPdas.groupMember(PROGRAM, MINT).toBase58(), { data: memberData(), owner: PROGRAM }],
+    ])
+    const chain = chainWith(accounts)
+    assert.deepEqual(
+      await preflight((k) =>
+        POOL_GROUP_MEMBER_ADMIN_OPERATIONS.withdrawPoolGroupMemberFeeTokens.generate(chain, {
+          ...asAuthority(k),
+          tokenAddress: MINT.toBase58(),
+          feeTokenAddress: MINT.toBase58(),
+          recipient: OWNER.toBase58(),
+        }),
+      ),
+      ['FEE_COLLECTOR_ROLE'],
+    )
+  })
+
+  it('refuses a mint that is a member of another group', async () => {
+    const accounts: Accounts = new Map([
+      [GROUP.toBase58(), { data: groupAccount(), owner: PROGRAM }],
+      [SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER }],
+      [
+        poolGroupPdas.groupMember(PROGRAM, MINT).toBase58(),
+        { data: memberData(OTHER_GROUP), owner: PROGRAM },
+      ],
+    ])
+    await assert.rejects(
+      POOL_GROUP_MEMBER_ADMIN_OPERATIONS.withdrawPoolGroupMemberFeeTokens.generate(
+        chainWith(accounts),
+        {
+          ...asAuthority(holder('FEE_COLLECTOR_ROLE')),
+          tokenAddress: MINT.toBase58(),
+          feeTokenAddress: MINT.toBase58(),
+          recipient: OWNER.toBase58(),
+        },
+      ),
+      isParam('tokenAddress', /InvalidGroupMember/),
+    )
+  })
+})
+
+describe('the token owner on a member mint, and the join fee rules', () => {
+  it("withdrawFeeTokens' member check: refused while a member (MintIsGroupMember), the PDA appended otherwise", () => {
+    const member = poolGroupPdas.groupMember(PROGRAM, MINT)
+    assert.throws(
+      () =>
+        memberWithdrawAccounts('withdrawFeeTokens', PROGRAM, MINT, {
+          data: memberData(),
+          owner: PROGRAM,
+          lamports: 1,
+          executable: false,
+        }),
+      isParam('tokenAddress', /MintIsGroupMember.*withdrawPoolGroupMemberFeeTokens/),
+    )
+    const [meta] = memberWithdrawAccounts('withdrawFeeTokens', PROGRAM, MINT, null)
+    assert.ok(meta?.pubkey.equals(member))
+    assert.equal(meta?.isWritable, false)
+  })
+
+  it('a mock without program data reads as no pool-groups program: nothing appended', async () => {
+    assert.deepEqual(
+      await groupMemberWithdrawAccounts('withdrawFeeTokens', chainWith(new Map()), PROGRAM, MINT),
+      [],
+    )
+  })
+
+  it('a join needs a fee recipient and an empty in-token vault', () => {
+    assert.throws(
+      () => requireJoinFees('joinPoolGroup', { admin: { feeRecipient: PublicKey.default } }, [0n]),
+      isParam(
+        'poolGroupAddress',
+        /GroupFeeRecipientRequired.*FEE_COLLECTOR_ROLE.*setPoolGroupFeeRecipient/,
+      ),
+    )
+    assert.throws(
+      () => requireJoinFees('joinPoolGroup', { admin: { feeRecipient: OWNER } }, [0n, 11n]),
+      isParam('poolGroupMembers[1].tokenAddress', /FeeVaultNotEmpty.*withdrawFeeTokens/),
+    )
+    requireJoinFees('joinPoolGroup', { admin: { feeRecipient: OWNER } }, [0n, 0n])
+  })
+
+  it('reads a token account amount at bytes 64..72', () => {
+    const data = Buffer.alloc(165)
+    data.writeBigUInt64LE(42n, 64)
+    assert.equal(tokenAccountAmount({ data, owner: PROGRAM, lamports: 1, executable: false }), 42n)
+    assert.equal(tokenAccountAmount(null), 0n)
+  })
+})
+
+// ─── membership and pool-data gates ──────────────────────────────────────────────────────────
+
+const POOL_OWNER = Keypair.generate().publicKey
+const REMOTE_TOKEN = Buffer.from('6666666666666666666666666666666666666666', 'hex')
+const u64 = (n: bigint) => {
+  const b = Buffer.alloc(8)
+  b.writeBigUInt64LE(n)
+  return b
+}
+/** A member of GROUP listing `REMOTE_TOKEN` (18 decimals) on Sepolia. */
+const listingMember = () =>
+  Buffer.concat([
+    disc('GroupMember'),
+    Buffer.from([1, 255]),
+    GROUP.toBuffer(),
+    MINT.toBuffer(),
+    u32(0),
+    u32(0),
+    POOL_OWNER.toBuffer(),
+    u32(1),
+    u32(1),
+    u64(SEPOLIA),
+    u32(REMOTE_TOKEN.length),
+    REMOTE_TOKEN,
+    Buffer.from([18]),
+    u32(0),
+  ])
+const ownedState = () =>
+  account(
+    'State',
+    encodeType('State', (v) => {
+      v.version = 1
+      Object.assign(v.config as object, { mint: MINT, decimals: 9, owner: POOL_OWNER })
+    }),
+  )
+
+function memberChain() {
+  const memberAddress = poolGroupPdas.groupMember(PROGRAM, MINT)
+  const accounts: Accounts = new Map([
+    [GROUP.toBase58(), { data: groupAccount(), owner: PROGRAM }],
+    [SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER }],
+    [memberAddress.toBase58(), { data: listingMember(), owner: PROGRAM }],
+    [STATE.toBase58(), { data: ownedState(), owner: PROGRAM }],
+  ])
+  return chainWith(accounts, {
+    getProgramAccounts: async () => [
+      {
+        pubkey: memberAddress,
+        account: { data: listingMember(), owner: PROGRAM, lamports: 1, executable: false },
+      },
+    ],
+  })
+}
+
+/** Whether `run` gets past the `authority` / `rentReceiver` pre-flight. */
+async function passes(run: () => Promise<unknown>): Promise<boolean> {
+  try {
+    await run()
+    return true
+  } catch (e) {
+    return !(
+      e instanceof CCTParamsInvalidError &&
+      (e.context.param === 'authority' || e.context.param === 'rentReceiver')
+    )
+  }
+}
+
+describe('2g membership gates', () => {
+  const ops = POOL_GROUP_MEMBERSHIP_OPERATIONS
+
+  it('setPoolGroupMemberRemoteTokens: a new chain is CONNECTION (token_gate); the pool owner is refused', async () => {
+    const chain = memberChain()
+    const upsert = (k: PublicKey) =>
+      ops.setPoolGroupMemberRemoteTokens.generate(chain, {
+        ...asAuthority(k),
+        upsert: [
+          {
+            tokenAddress: MINT.toBase58(),
+            remoteTokens: [{ remoteChainSelectors: [FUJI], token: NEW_TOKEN, decimals: 18 }],
+          },
+        ],
+      })
+    assert.deepEqual(await preflight(upsert), [
+      'CONFIG_ROLE',
+      'CONNECTION_ROLE',
+      'TOKEN_MANAGER_ROLE',
+    ])
+    assert.equal(await passes(() => upsert(POOL_OWNER)), false)
+  })
+
+  it("setPoolGroupMemberRemoteTokens: the pool owner drops a chain; a stranger cannot; the rent receiver is the pool owner's", async () => {
+    const chain = memberChain()
+    const drop = (k: PublicKey) =>
+      ops.setPoolGroupMemberRemoteTokens.generate(chain, {
+        ...asAuthority(k),
+        removeChains: [{ tokenAddress: MINT.toBase58(), remoteChainSelector: SEPOLIA }],
+      })
+    assert.equal(await passes(() => drop(POOL_OWNER)), true)
+    assert.equal(await passes(() => drop(STRANGER)), false)
+    await assert.rejects(
+      ops.setPoolGroupMemberRemoteTokens.generate(chain, {
+        ...asAuthority(holder('CONFIG_ROLE')),
+        rentReceiver: STRANGER.toBase58(),
+        removeChains: [{ tokenAddress: MINT.toBase58(), remoteChainSelector: SEPOLIA }],
+      }),
+      isParam('rentReceiver', /pool owner/),
+    )
+  })
+
+  it('closePoolGroupMembers: CONFIG or TOKEN_MANAGER (removing), or the pool owner (leaving)', async () => {
+    const chain = memberChain()
+    const close = (k: PublicKey) =>
+      ops.closePoolGroupMembers.generate(chain, {
+        ...asAuthority(k),
+        tokenAddresses: [MINT.toBase58()],
+      })
+    assert.deepEqual(await preflight(close), ['CONFIG_ROLE', 'TOKEN_MANAGER_ROLE'])
+    assert.equal(await passes(() => close(POOL_OWNER)), true)
+  })
+})
+
+describe('2g setPoolGroupLanePoolData on a linked lane: the token roles', () => {
+  const poolData = POOL_GROUP_LANE_OPERATIONS.setPoolGroupLanePoolData
+  const base = { poolProgramAddress: PROGRAM.toBase58(), ...lanePart }
+
+  it('a UID change is CONFIG or TOKEN_MANAGER; a format change adds REMOTE_POOL; the pool owner is refused', async () => {
+    const chain = linkedChain()
+    assert.deepEqual(
+      await preflight((k) =>
+        poolData.generate(chain, {
+          ...base,
+          payer: k.toBase58(),
+          poolDataFormat: 'long',
+          uid: `0x${'ab'.repeat(32)}`,
+        }),
+      ),
+      ['CONFIG_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+    assert.deepEqual(
+      await preflight((k) =>
+        poolData.generate(chain, {
+          ...base,
+          payer: k.toBase58(),
+          poolDataFormat: 'long',
+          uid: null,
+        }),
+      ),
+      ['CONFIG_ROLE', 'REMOTE_POOL_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+  })
+
+  it("an unlinked lane is the pool owner's alone", async () => {
+    const accounts = lane({ cc: chainConfigData(), v2: chainConfigV2Data() })
+    accounts.set(STATE.toBase58(), { data: ownedState(), owner: PROGRAM })
+    const chain = chainWith(accounts)
+    const set = (k: PublicKey) =>
+      poolData.generate(chain, { ...base, payer: k.toBase58(), poolDataFormat: 'long', uid: null })
+    assert.equal(await passes(() => set(POOL_OWNER)), true)
+    assert.equal(await passes(() => set(holder('CONFIG_ROLE'))), false)
+  })
+})
