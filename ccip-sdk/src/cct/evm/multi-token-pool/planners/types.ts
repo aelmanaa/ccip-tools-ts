@@ -163,6 +163,31 @@ export const MULTI_TOKEN_POOL_MIGRATION_STEPS = [
 export type MultiTokenPoolMigrationStepName = (typeof MULTI_TOKEN_POOL_MIGRATION_STEPS)[number]
 
 /**
+ * Stack deployment steps, in run order (design §8.2): the stores, the PCM over them, the pool over
+ * the PCM, the providers; the PCM authorized on its stores and the role grants; then the hand-over to
+ * `newOwner` (pool and stores two-step, the PCM default admin after its delay) and the deployer's
+ * renounces last.
+ */
+export const MULTI_TOKEN_POOL_STACK_DEPLOYMENT_STEPS = [
+  'deployConnectionPolicyStore',
+  'deployFeePolicyStore',
+  'deploySecurityPolicyStore',
+  'deployPoolConfigManager',
+  'deployMultiTokenPool',
+  'deployMultiTokenPoolProvider',
+  'authorizePoolConfigManagerOnStores',
+  'grantMultiTokenPoolRoles',
+  'transferStackOwnership',
+  'acceptStackOwnership',
+  'beginDefaultAdminTransfer',
+  'acceptDefaultAdminTransfer',
+  'renounceDeployerRoles',
+] as const
+/** A stack deployment step name. */
+export type MultiTokenPoolStackDeploymentStepName =
+  (typeof MULTI_TOKEN_POOL_STACK_DEPLOYMENT_STEPS)[number]
+
+/**
  * A built step's transaction: an MTTP op's carries its impact (and `snapshot` when sealed); a
  * registry or token op's (`registerAdmin`, `grantMintAndBurnRoles`) is a plain unsigned transaction.
  */
@@ -625,4 +650,66 @@ export type EVMMultiTokenPoolPlannerBindings = {
     generated: GenerateMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>
     executed: ExecuteMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>
   }
+}
+
+/** The addresses of a stack, each once known. */
+export type MultiTokenPoolStackAddresses = {
+  /** The connection policy store. */
+  connectionPolicyStore?: string
+  /** The fee policy store. */
+  feePolicyStore?: string
+  /** The security policy store. */
+  securityPolicyStore?: string
+  /** The PoolConfigManager. */
+  poolConfigManager?: string
+  /** The multi-token pool. */
+  pool?: string
+  /** The providers, by type. */
+  providers?: { type: string; address: string }[]
+}
+
+/** A provider the stack deploys. */
+export type MultiTokenPoolStackProvider =
+  | 'SameAddressRemoteTokenAddressProvider'
+  | {
+      /** A UID provider. */
+      type: 'FactoryTokenWithUIDPoolDataProvider'
+      /** Its token factory. */
+      tokenFactory: string
+    }
+
+/**
+ * Parameters of `deployMultiTokenPoolStack` (design §8.2). It resumes without saved addresses: it
+ * looks at the deployer's (`sender`'s) last `nonceWindow` CREATE addresses for contracts of each type
+ * whose wiring matches (the pool names the PCM, the PCM names the stores); `deployed` anchors are
+ * type- and wiring-checked.
+ */
+export type DeployMultiTokenPoolStackParams = MultiTokenPoolPlanOptions & {
+  /** The Router the pool and the PCM are wired to. */
+  router: string
+  /** Defaults to the Router's TokenAdminRegistry. */
+  tokenAdminRegistry?: string
+  /** Defaults to the Router's RMN proxy. */
+  rmnProxy?: string
+  /** Providers to deploy beside the stack. */
+  providers?: MultiTokenPoolStackProvider[]
+  /** PCM roles to grant (not `DEFAULT_ADMIN_ROLE`, which moves with `newOwner`). */
+  roleGrants?: { role: PoolConfigManagerGrantableRole; account: string }[]
+  /**
+   * Final owner of the pool and the stores, and the PCM default admin. The accept steps are that
+   * actor's (`blockedBy` when it is not the wallet); the admin accept carries `notBefore` and the run
+   * blocks until it passes; the deployer renounces every PCM role it holds at the end.
+   */
+  newOwner?: string
+  /** Addresses already deployed, checked against their type and wiring. */
+  deployed?: MultiTokenPoolStackAddresses
+  /** CREATE nonces back from the current one to search on resume; defaults to 64 (1-1024). */
+  nonceWindow?: number
+  /**
+   * The deployer, whose CREATE addresses are searched and whose PCM roles are renounced; defaults to
+   * the run's actor. Pass it when another actor runs the plan (`newOwner` landing its accepts).
+   */
+  deployer?: string
+  /** The deployer: required to plan (the stack is discovered from its CREATE addresses). */
+  sender?: string
 }
