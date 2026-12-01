@@ -730,15 +730,38 @@ export async function expandMigration(
             signer: { kind: 'anyone' },
           },
           {
-            evaluate: () =>
-              Promise.resolve(
-                parsed.confirmThresholdFoldDrained.has(chainSel)
-                  ? null
-                  : {
-                      reason: `the inbound fold would require threshold CCVs of messages from ${chainSel} sent before its outbound fold, which never requested them: once ${chainSel} folded its outbound threshold CCVs and its earlier messages executed here, list ${chainSel} in evm.confirmThresholdFoldDrained`,
-                      remoteChainSelector: chainSel,
-                    },
-              ),
+            // S11: the remote side requests our threshold CCVs for every amount, read from the
+            // chain; the drain is always the caller's to confirm; the attestation stands in for
+            // the read only where the side cannot be read (as M3)
+            evaluate: async () => {
+              const lr = legacyRemotes[String(chainSel)]
+              const drained = parsed.confirmThresholdFoldDrained.has(chainSel)
+              const fold = lr?.remotePools[0]
+                ? await reads.remoteOutboundFold(chain, ctx.getChain, {
+                    remoteChainSelector: chainSel,
+                    remoteToken: lr.remoteToken,
+                    remotePool: lr.remotePools[0],
+                  })
+                : ({ unread: 'the lane trusts no remote pool', attestable: true } as const)
+              if ('unread' in fold) {
+                if (fold.attestable && drained) return null
+                return {
+                  reason: `${chainSel}'s outbound CCVs cannot be read (${fold.unread})${fold.attestable ? `: once it requests these threshold CCVs for every amount and its earlier messages executed here, list ${chainSel} in evm.confirmThresholdFoldDrained` : ''}`,
+                  remoteChainSelector: chainSel,
+                }
+              }
+              if (!fold.folded)
+                return {
+                  reason: `${chainSel} still requests the threshold CCVs only above an amount (${fold.why}): the inbound fold would refuse its smaller messages; fold its outbound first`,
+                  remoteChainSelector: chainSel,
+                }
+              return drained
+                ? null
+                : {
+                    reason: `${chainSel} folded its outbound: once its messages sent before executed here, list ${chainSel} in evm.confirmThresholdFoldDrained`,
+                    remoteChainSelector: chainSel,
+                  }
+            },
           },
         ),
       )

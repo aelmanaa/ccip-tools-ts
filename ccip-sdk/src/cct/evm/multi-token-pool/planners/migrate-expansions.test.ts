@@ -121,6 +121,7 @@ export function migrationCtx(
         lanes.map(() => ({ hook: null, outboundCCVs: [], inboundCCVs: [] })),
       hooksAllowlist: async () => ({ enabled: false, members: [], refusesStranger: false }),
       remoteGasBudget: async () => ({ gas: 300_000, source: 'pool' as const }),
+      remoteOutboundFold: async () => ({ folded: true }) as const,
       ...o.reads,
     },
   }
@@ -638,6 +639,52 @@ describe('migration expansion goldens (E11 review)', () => {
     assert.equal(
       await readyOf(await plan(unread, { evm: { confirmRemoteGasBudget: [FUJI] } })),
       null,
+    )
+  })
+
+  it('S11: the inbound fold waits for the remote outbound fold, read from the chain; the attestation only where unreadable', async () => {
+    const X = getAddress('0x' + '7c'.repeat(20))
+    const legacy = legacyOf({
+      hooks: HOOKS,
+      hooksCallers: [POOL],
+      threshold: 1n,
+      ccvs: [
+        {
+          remoteChainSelector: FUJI,
+          outboundCCVs: [X],
+          thresholdOutboundCCVs: [],
+          inboundCCVs: [X],
+          thresholdInboundCCVs: [getAddress('0x' + '7d'.repeat(20))],
+        },
+      ],
+    })
+    const wait = async (
+      fold: Awaited<ReturnType<PlannerReads['remoteOutboundFold']>>,
+      drained: boolean,
+    ) => {
+      const r = await migrate(
+        migrationCtx({ legacy, reads: { remoteOutboundFold: async () => fold } }),
+        migrationParams({
+          foldLegacyThresholdCCVs: true,
+          ...(drained && { evm: { confirmThresholdFoldDrained: [FUJI] } }),
+        }),
+      )
+      const [w] = byName(r.specs, 'p1AwaitThresholdFoldDrain')
+      return (await w!.evaluate!())?.reason ?? null
+    }
+    // readable, not folded: the drain confirmation does not stand in for it
+    assert.match(
+      (await wait({ folded: false, why: 'its hooks still request X only above 1' }, true)) ?? '',
+      /still requests the threshold CCVs/,
+    )
+    // folded: the drain is still the caller's to confirm
+    assert.match((await wait({ folded: true }, false)) ?? '', /evm\.confirmThresholdFoldDrained/)
+    assert.equal(await wait({ folded: true }, true), null)
+    // unreadable: attested only where the read is impossible
+    assert.equal(await wait({ unread: 'Solana', attestable: true }, true), null)
+    assert.match(
+      (await wait({ unread: 'pass getChain', attestable: false }, true)) ?? '',
+      /cannot be read/,
     )
   })
 })
