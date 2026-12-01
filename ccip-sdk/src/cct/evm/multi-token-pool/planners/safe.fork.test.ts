@@ -14,6 +14,7 @@ import { after, before, describe, it } from 'node:test'
 import {
   Contract,
   Interface,
+  Wallet,
   ZeroAddress,
   concat,
   getAddress,
@@ -22,6 +23,8 @@ import {
   zeroPadValue,
 } from 'ethers'
 
+import { rpcEndpoint } from '../../../../../../scripts/test-endpoints.ts'
+import { EVMChain } from '../../../../evm/index.ts'
 import { mined } from '../../pool-config-manager/operations/fork.test.helpers.ts'
 import { POOL_CONFIG_MANAGER_ROLES } from '../contracts.ts'
 import {
@@ -31,6 +34,7 @@ import {
   SEPOLIA_POOL,
   fork,
   freshStack,
+  impersonate,
   skip,
 } from './__tests__/fork-harness.ts'
 import { toSafeTransactions } from './safe.ts'
@@ -57,11 +61,13 @@ describe(
   { skip, timeout: 3_600_000 },
   () => {
     let sepolia: Fork | undefined
+    let fuji: EVMChain | undefined
 
     before(async () => {
       sepolia = await fork('RPC_SEPOLIA', 11155111)
     })
     after(async () => {
+      fuji?.provider.destroy()
       sepolia?.chain.provider.destroy()
       await sepolia?.instance.stop()
     })
@@ -71,10 +77,13 @@ describe(
       for (const a of Object.values(SAFE))
         assert.notEqual(await f().provider.getCode(a), '0x', `Safe 1.4.1 contract ${a} on Sepolia`)
       const stack = await freshStack(f(), SEPOLIA_POOL)
-      // a 1-of-1 Safe owned by the operator: the owner approves by sending (pre-validated signature)
-      const factory = new Contract(SAFE.factory, FACTORY_IFACE, stack.wallet)
+      // a 1-of-1 Safe with its own owner (the stack operator sends only through the SDK, whose nonce
+      // tracking another sender would break): the owner approves by sending (pre-validated signature)
+      const owner = Wallet.createRandom().address
+      const ownerSigner = await impersonate(f().provider, owner)
+      const factory = new Contract(SAFE.factory, FACTORY_IFACE, ownerSigner)
       const initializer = SAFE_IFACE.encodeFunctionData('setup', [
-        [stack.operator],
+        [owner],
         1,
         ZeroAddress,
         '0x',
@@ -100,8 +109,8 @@ describe(
           ),
           1,
         )
-      const signatures = concat([zeroPadValue(stack.operator, 32), toBeHex(0, 32), '0x01'])
-      const exec = new Contract(safe, SAFE_IFACE, stack.wallet).getFunction('execTransaction')
+      const signatures = concat([zeroPadValue(owner, 32), toBeHex(0, 32), '0x01'])
+      const exec = new Contract(safe, SAFE_IFACE, ownerSigner).getFunction('execTransaction')
 
       const FUJI = 14767482510784806043n
       const params: EnableMultiTokenPoolChainParams = {
@@ -124,6 +133,8 @@ describe(
         tokenAddresses: [],
         unpause: true,
         evm: { rateLimitDecimals: 18 },
+        // the Fuji side is only read (its pool reads long data): live Fuji, read-only
+        getChain: async () => (fuji ??= await EVMChain.fromUrl(rpcEndpoint('RPC_FUJI'))),
       }
       const landedStepIds: string[] = []
       let runId: string | undefined
