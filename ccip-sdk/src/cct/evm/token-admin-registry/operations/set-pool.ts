@@ -89,6 +89,11 @@ export type SetPoolParams = {
   minDestGasOverhead?: number
   /** Multi-token pools only: highest resolved transfer fee the lane check accepts, in bps. */
   maxTransferFeeBps?: number
+  /**
+   * Multi-token pools only: remote chains whose lanes may accept legacy pool data from a remote
+   * multi-token pool (the migration planner's window on its own lanes).
+   */
+  migrationWindowChains?: bigint[]
 }
 
 /** Unsigned `setPool`; for a multi-token pool, the lanes it makes live and the non-refused findings. */
@@ -176,6 +181,7 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
     validateMultiTokenPoolGuardOptions(this.name, '', {
       minDestGasOverhead: p.minDestGasOverhead,
       maxTransferFeeBps: p.maxTransferFeeBps,
+      migrationWindowChains: p.migrationWindowChains,
     })
     return p
   }
@@ -214,6 +220,7 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
         // the thresholds judged with: a re-check rebuilds with them (attestations expire: passed fresh)
         'confirm.minDestGasOverhead': p.minDestGasOverhead ?? null,
         'confirm.maxTransferFeeBps': p.maxTransferFeeBps ?? null,
+        'confirm.migrationWindowChains': (p.migrationWindowChains ?? []).map(String),
       },
     })
     return { ...unsigned, ...judged, snapshot }
@@ -306,6 +313,12 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
       ...(typeof snapshot.expected['confirm.maxTransferFeeBps'] === 'number' && {
         maxTransferFeeBps: snapshot.expected['confirm.maxTransferFeeBps'],
       }),
+      ...(Array.isArray(snapshot.expected['confirm.migrationWindowChains']) &&
+        (snapshot.expected['confirm.migrationWindowChains'] as string[]).length && {
+          migrationWindowChains: (
+            snapshot.expected['confirm.migrationWindowChains'] as string[]
+          ).map((c) => BigInt(c)),
+        }),
       ...(getChain && { getChain }),
     }
     let rebuilt: SetPoolUnsignedTx
@@ -399,6 +412,9 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
           ...(p.remoteAttestations && { remoteAttestations: p.remoteAttestations }),
           ...(p.minDestGasOverhead !== undefined && { minDestGasOverhead: p.minDestGasOverhead }),
           ...(p.maxTransferFeeBps !== undefined && { maxTransferFeeBps: p.maxTransferFeeBps }),
+          ...(p.migrationWindowChains?.length && {
+            migrationWindowChains: p.migrationWindowChains,
+          }),
         },
         pool,
         pcm,
