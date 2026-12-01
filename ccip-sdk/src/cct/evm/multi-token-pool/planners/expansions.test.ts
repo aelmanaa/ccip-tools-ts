@@ -467,6 +467,29 @@ describe('enable-chain expansion goldens', () => {
     assert.ok(adds[0]!.step.id.endsWith(T1) && adds[1]!.step.id.endsWith(T3))
   })
 
+  it('P4-E1: an existing token admitted to a new chain gets its inline connection before its subset add', async () => {
+    const assigned = [T1, T2].map((t): MultiTokenPoolRecordChange => ({
+      kind: 'assignPolicy',
+      type: 'connection',
+      tokenAddress: t,
+      policyName: 'p',
+    }))
+    const r = await enable(
+      stateOf(assigned, [T1, T2]),
+      enableParams({
+        tokenAddresses: [T1, T2],
+        remoteTokens: [{ tokenAddress: T1, remoteTokenAddress: REMOTE_A, remoteTokenDecimals: 18 }],
+        evm: { rateLimitDecimals: 18, chunkSize: 1 },
+      }),
+    )
+    const [inline] = byName(r.specs, 'setInlineConnections')
+    const [addT1, addT2] = byName(r.specs, 'addSubsetTokens')
+    assert.ok(inline && addT1 && addT2, names(r.specs).join(', '))
+    // T1's add waits for T1's connection (an edge of the graph); T2 has none to wait for
+    assert.ok(addT1.step.dependsOn.includes(inline.step.id))
+    assert.ok(!addT2.step.dependsOn.includes(inline.step.id))
+  })
+
   it('N7: a listed token the policy cannot take yet gets no subset add and no inline connection', async () => {
     const r = await enable(
       stateOf([], [T2]),
