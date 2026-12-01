@@ -635,6 +635,7 @@ describe('data provider change expansion goldens (A31)', () => {
       { tokenAddress: T1, remoteChainSelector: C1, directions: ['inbound'] },
     ])
     assert.deepEqual(byName(ready.specs, 'pauseOutbound'), [])
+    assert.equal(byName(ready.specs, 'setProvider')[0]?.step.inputs.allowLiveProfileChange, true)
     assert.ok(
       ready.findings.some((f) => f.check === 'UID_MISMATCH' && /stays paused/.test(f.reason)),
     )

@@ -295,6 +295,9 @@ export async function expandDataProvider(
     const inputs = {
       ...base,
       profilesToUpdate: [{ tokenAddress: T, additionalPoolDataProvider: parsed.provider }],
+      // the token has live lanes: the set is planned only once each lane's stop and drain hold
+      // (above), so the live change is the planner's to confirm (the guard still judges every lane)
+      allowLiveProfileChange: true,
       ...(transitions.length && { confirmProviderTransition: transitions }),
     }
     specs.push(
