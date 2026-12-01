@@ -31,7 +31,7 @@ import {
   GrantMultiTokenPoolRole,
   RenounceMultiTokenPoolRole,
 } from '../../pool-config-manager/operations/index.ts'
-import { validateAddress, validateNonZeroAddress } from '../../validate.ts'
+import { validateNonZeroAddress } from '../../validate.ts'
 import {
   type PolicyStoreType,
   MULTI_TOKEN_POOL_TYPES,
@@ -135,7 +135,24 @@ export function parseStack(
     'poolConfigManager',
     'pool',
   ] as const)
-    if (d[k] !== undefined) validateAddress(operation, `deployed.${k}`, d[k])
+    if (d[k] !== undefined) validateNonZeroAddress(operation, `deployed.${k}`, d[k])
+  // every anchor is a non-zero address of a known kind, before any RPC (E12 review m5)
+  if (d.providers !== undefined) {
+    if (!Array.isArray(d.providers))
+      throw new CCTParamsInvalidError(operation, 'deployed.providers', 'must be an array')
+    d.providers.forEach((x, i) => {
+      if (
+        x.type !== 'SameAddressRemoteTokenAddressProvider' &&
+        x.type !== 'FactoryTokenWithUIDPoolDataProvider'
+      )
+        throw new CCTParamsInvalidError(
+          operation,
+          `deployed.providers[${i}].type`,
+          'must be SameAddressRemoteTokenAddressProvider or FactoryTokenWithUIDPoolDataProvider',
+        )
+      validateNonZeroAddress(operation, `deployed.providers[${i}].address`, x.address)
+    })
+  }
   const nonceWindow = params.nonceWindow ?? 64
   if (!Number.isInteger(nonceWindow) || nonceWindow < 1 || nonceWindow > 1024)
     throw new CCTParamsInvalidError(operation, 'nonceWindow', 'must be an integer 1-1024')
