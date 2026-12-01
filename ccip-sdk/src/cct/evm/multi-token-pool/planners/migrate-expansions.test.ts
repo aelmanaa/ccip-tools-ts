@@ -408,4 +408,38 @@ describe('migration expansion goldens (E11 review)', () => {
       /already has hooks/,
     )
   })
+
+  it('M3: a readable side is never attested; the switch order holds without an attestation', async () => {
+    await assert.rejects(
+      migrate(migrationCtx(), migrationParams({ evm: { confirmRemoteReady: [FUJI] } })),
+      /evm\.confirmRemoteReady.*never attested/s,
+    )
+    // second switcher, the readable first switcher has not switched: the switch waits
+    const r = await migrate(
+      migrationCtx({ remote: { switched: false, ready: true } }),
+      migrationParams({}, 'second'),
+    )
+    assert.match((await readyOf(r))?.reason ?? '', /switches its registry first/)
+  })
+
+  it('M4: an unreadable side, once this chain switched, says so until its switch is attested; then phase 3', async () => {
+    const unread = { unread: 'a family the SDK does not read', attestable: true } as const
+    const switchedHere = legacyOf({ registryPool: POOL })
+    const r = await migrate(
+      migrationCtx({ legacy: switchedHere, remote: unread }),
+      migrationParams({ evm: { confirmRemoteReady: [FUJI] } }),
+    )
+    assert.match(r.blockedBy?.reason ?? '', /evm\.confirmRemoteSwitched/)
+    const attested = await migrate(
+      migrationCtx({ legacy: switchedHere, remote: unread }),
+      migrationParams({ evm: { confirmRemoteReady: [FUJI], confirmRemoteSwitched: [FUJI] } }),
+    )
+    assert.doesNotMatch(attested.blockedBy?.reason ?? '', /confirmRemoteSwitched/)
+    const formats = attested.specs.flatMap((x) =>
+      ((x.step.inputs.set as { poolDataFormat?: string }[] | undefined) ?? []).flatMap((rec) =>
+        rec.poolDataFormat ? [rec.poolDataFormat] : [],
+      ),
+    )
+    assert.ok(formats.includes('long'), `planned ${formats.join()}`)
+  })
 })
