@@ -60,7 +60,8 @@ import {
   guardsOf,
   parseConfirmClosing,
   pcmSigner,
-  remoteStopBlock,
+  readRemoteStop,
+  remoteStopBlockOf,
 } from './flow-common.ts'
 import type { CloseMultiTokenPoolLaneParams, MultiTokenPoolLaneClosureStepName } from './types.ts'
 
@@ -77,8 +78,11 @@ const OPS = {
 export type ParsedLaneClosure = {
   pool: string
   lane: MultiTokenPoolLaneKey
-  /** Lanes the caller confirms closing: drained both ways, their remote stop attested where unread. */
-  confirmed: Set<string>
+  /** Lanes whose remote stop the caller attests: accepted only where the SDK cannot read it. */
+  remoteStopped: Set<string>
+  /** Lanes whose in-flight messages the caller confirms drained, both ways (the drain only). */
+  drained: Set<string>
+  /** The ops' `confirmClosing` guard: the listed lanes plus the drained ones (the writes close them). */
   confirmClosing: MultiTokenPoolLaneKey[]
 }
 
@@ -98,14 +102,25 @@ export function parseLaneClosure(
   if ((params as { solana?: unknown }).solana !== undefined)
     throw new CCTParamsInvalidError(operation, 'solana', 'is a Solana option: use evm on EVM')
   const confirmClosing = parseConfirmClosing(operation, params.evm?.confirmClosing)
+  const remoteStopped = parseConfirmClosing(
+    operation,
+    params.evm?.confirmRemoteOutboundStopped,
+    'evm.confirmRemoteOutboundStopped',
+  )
+  const drained = parseConfirmClosing(
+    operation,
+    params.evm?.confirmInFlightDrained,
+    'evm.confirmInFlightDrained',
+  )
   return {
     pool: getAddress(params.poolAddress),
     lane: {
       tokenAddress: getAddress(params.tokenAddress),
       remoteChainSelector: params.remoteChainSelector,
     },
-    confirmed: confirmedLanes(confirmClosing),
-    confirmClosing,
+    remoteStopped: confirmedLanes(remoteStopped),
+    drained: confirmedLanes(drained),
+    confirmClosing: [...confirmClosing, ...drained],
   }
 }
 
@@ -172,13 +187,16 @@ export async function expandLaneClosure(
           signer: { kind: 'anyone' },
         },
         {
-          evaluate: () =>
-            remoteStopBlock(ctx, {
-              lane: parsed.lane,
-              remoteToken: lane.connection.remoteToken,
-              remotePools: lane.connection.remotePools.map((p) => p.address),
-              confirmed: parsed.confirmed.has(k),
-            }),
+          evaluate: async () =>
+            remoteStopBlockOf(
+              await readRemoteStop(ctx, {
+                ...parsed.lane,
+                remoteToken: lane.connection.remoteToken,
+                remotePools: lane.connection.remotePools.map((p) => p.address),
+              }),
+              parsed.lane,
+              parsed.remoteStopped.has(k),
+            ),
         },
       ),
       specOf(
@@ -197,10 +215,10 @@ export async function expandLaneClosure(
         {
           evaluate: () =>
             Promise.resolve(
-              parsed.confirmed.has(k)
+              parsed.drained.has(k)
                 ? null
                 : {
-                    reason: `messages of ${T} may still be in flight to or from ${C}: once none is (CCIP Explorer or API), list the lane in evm.confirmClosing`,
+                    reason: `messages of ${T} may still be in flight to or from ${C}: once none is (CCIP Explorer or API), list the lane in evm.confirmInFlightDrained`,
                     remoteChainSelector: C,
                   },
             ),

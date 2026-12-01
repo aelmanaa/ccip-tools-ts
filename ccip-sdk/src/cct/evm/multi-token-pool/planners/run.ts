@@ -7,9 +7,10 @@
  * @packageDocumentation
  */
 
-import { getAddress } from 'ethers'
+import { getAddress, isError } from 'ethers'
 
 import { CCIPError, CCIPWalletInvalidError } from '../../../../errors/index.ts'
+import type { UnsignedEVMTx } from '../../../../evm/types.ts'
 import { evaluateExpansion, runSignedPlan } from '../../../multi-token-pool-plan-engine.ts'
 import type {
   MultiTokenPoolExecutedStep,
@@ -89,7 +90,18 @@ export async function generateFlow<Name extends string>(
   const findings = [...plan.findings]
   for (const spec of ready) {
     const b = await spec.run!.generate(spec.step.signer.address)
-    built.push({ step: spec.step, transaction: b.transaction })
+    const gas = await estimateGas(ctx, spec.step.signer.address, b.transaction.transactions)
+    built.push({
+      step: {
+        ...spec.step,
+        estimate: {
+          ...spec.step.estimate,
+          transactions: b.transaction.transactions.length,
+          ...(gas !== undefined && { gas }),
+        },
+      },
+      transaction: b.transaction,
+    })
     findings.push(...b.findings)
   }
   return { ...plan, findings, ready: built }
@@ -159,4 +171,28 @@ export async function executeFlow<Name extends string>(
     findings,
     ...(followUps.length && { followUps }),
   }
+}
+
+/**
+ * The gas a built step's calls take from its actor, on current state (ready steps commute, so each
+ * is estimated alone; E10 review M2): `undefined` without an actor or when a call reverts in the
+ * estimate (its op's guard already judged it). Transport errors propagate.
+ */
+async function estimateGas(
+  ctx: PlannerContext,
+  from: string | undefined,
+  txs: UnsignedEVMTx['transactions'],
+): Promise<bigint | undefined> {
+  if (!from) return undefined
+  let total = 0n
+  for (const tx of txs) {
+    if (!tx.to) return undefined
+    try {
+      total += await ctx.chain.provider.estimateGas({ ...tx, from })
+    } catch (err) {
+      if (isError(err, 'CALL_EXCEPTION')) return undefined
+      throw err
+    }
+  }
+  return total
 }

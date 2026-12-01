@@ -5,7 +5,7 @@
  * @packageDocumentation
  */
 
-import { type Result, ZeroAddress, dataLength, getAddress } from 'ethers'
+import { type Result, Contract, ZeroAddress, dataLength, getAddress } from 'ethers'
 
 import type { Chain, ChainGetter } from '../../../chain.ts'
 import {
@@ -22,7 +22,7 @@ import {
   CCTOperationUnsupportedError,
 } from '../../errors.ts'
 import { type MultiTokenPoolRemoteAttestation, abiWord } from '../../multi-token-pool.ts'
-import { laneFamilyOf } from '../../remote-address.ts'
+import { decodeRemoteAddress, laneFamilyOf } from '../../remote-address.ts'
 import { readAllAuthorizedCallers } from '../advanced-pool-hooks/contracts.ts'
 import {
   type MultiTokenPoolVersion,
@@ -45,6 +45,7 @@ import {
   type MultiTokenPoolRemotePoolFacts,
   guardLaneKey,
   guardPoolKey,
+  poolServesKey,
 } from './guards.ts'
 import type { ProjectedMultiTokenPoolLane } from './projection.ts'
 import {
@@ -135,6 +136,14 @@ export async function readMultiTokenPoolGuardFacts(
       ),
     ),
   ])
+  const remotePoolServes = new Map<string, boolean>()
+  await Promise.all(
+    (requests.poolServes ?? []).map(async ({ remoteChainSelector, address, remoteToken }) => {
+      const served = await readPoolServes(input, remoteChainSelector, address, remoteToken)
+      if (served !== undefined)
+        remotePoolServes.set(poolServesKey(remoteChainSelector, address, remoteToken), served)
+    }),
+  )
   const { localAcceptsInbound, localAcceptsLegacy } = await readLocalAcceptance(
     input,
     provided.providers,
@@ -143,6 +152,7 @@ export async function readMultiTokenPoolGuardFacts(
   return {
     remoteLanes,
     remotePools,
+    ...(remotePoolServes.size && { remotePoolServes }),
     hookCallers,
     servingPools,
     additionalPoolDataBytes,
@@ -705,4 +715,33 @@ export async function standardPoolHook(
       return {}
     throw err
   }
+}
+
+/**
+ * Whether an EVM remote pool serves a token (`isSupportedToken`, on a standard pool and a multi-token
+ * pool alike), or `undefined` when it cannot be read (no remote, or no such function): the warning
+ * is only raised on a read. Transport errors propagate.
+ */
+async function readPoolServes(
+  input: ReadMultiTokenPoolGuardFactsInput,
+  remoteChainSelector: bigint,
+  pool: string,
+  remoteToken: string,
+): Promise<boolean | undefined> {
+  const remote = await remoteChainOf(input, remoteChainSelector)
+  if ('status' in remote || !(remote instanceof EVMChain)) return undefined
+  const token = decodeRemoteAddress(remoteToken, remoteChainSelector)
+  return new Contract(
+    pool,
+    ['function isSupportedToken(address) view returns (bool)'],
+    remote.provider,
+  )
+    .getFunction('isSupportedToken')(token)
+    .then(
+      (r: unknown) => r === true,
+      (err: unknown) => {
+        if (isMissingFunction(err)) return undefined
+        throw err
+      },
+    )
 }

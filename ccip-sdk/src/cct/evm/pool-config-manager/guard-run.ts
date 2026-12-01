@@ -203,7 +203,10 @@ export async function runMultiTokenPoolGuards(
         tokenAdminRegistry: staticConfig.tokenAdminRegistry,
         blockTag: blockNumber,
         ...(input.poolAddress && { poolAddress: input.poolAddress }),
-        requests: requiredMultiTokenPoolGuardFacts(judged.map((l) => l.after)),
+        requests: requiredMultiTokenPoolGuardFacts(
+          judged.map((l) => l.after),
+          judged.map((l) => l.before),
+        ),
         ...(input.getChain && { getChain: input.getChain }),
         ...(input.remoteAttestations && { remoteAttestations: input.remoteAttestations }),
         now: BigInt(Math.floor(Date.now() / 1000)),

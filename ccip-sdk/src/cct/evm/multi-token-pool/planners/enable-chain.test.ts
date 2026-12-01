@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
+import bs58 from 'bs58'
 import { getAddress } from 'ethers'
 
+import '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { parseEnablement } from './enable-chain.ts'
 import type { EnableMultiTokenPoolChainParams } from './types.ts'
@@ -126,6 +128,40 @@ describe('enableMultiTokenPoolChain: the input, refused before any RPC', () => {
     assert.throws(
       () => parseEnablement('op', { ...params(), solana: {} as never }),
       refusedAt('solana'),
+    )
+  })
+
+  it('takes a Solana remote pool in its own format, base58 or 32-byte hex (F1)', () => {
+    const SOLANA_DEVNET = 16423721717087811551n
+    const POOL_B58 = 'FdvqDW3SFEnAqLYKQnFkQyYEDHPCjZrqPHH8Bq2xHkWt'
+    const base = params().remoteChain
+    const solana = (address: string) =>
+      parseEnablement(
+        'op',
+        params({
+          remoteChain: {
+            ...base,
+            remoteChainSelector: SOLANA_DEVNET,
+            remotePools: [{ address, allowLegacyPoolData: false }],
+          },
+        }),
+      ).chain.remotePools[0]!.address
+    assert.equal(solana(POOL_B58), POOL_B58)
+    const hex = '0x' + Buffer.from(bs58.decode(POOL_B58)).toString('hex')
+    assert.equal(solana(hex), POOL_B58)
+    assert.throws(() => solana('not-an-address'), refusedAt('remoteChain.remotePools[0].address'))
+  })
+
+  it("refuses Solana's literal and its fee payer on EVM (m5)", () => {
+    assert.throws(
+      () => parseEnablement('op', params({ tokenAddresses: 'all-members' as never })),
+      (e: unknown) =>
+        refusedAt('tokenAddresses')(e) &&
+        /all-policy-tokens/.test(String((e as CCTParamsInvalidError).context.reason)),
+    )
+    assert.throws(
+      () => parseEnablement('op', { ...params(), payer: '0x1' } as never),
+      refusedAt('payer'),
     )
   })
 })
