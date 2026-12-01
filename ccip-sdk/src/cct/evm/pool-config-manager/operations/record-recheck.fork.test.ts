@@ -21,7 +21,7 @@ import { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolSnapshotCheck } from '../../../multi-token-pool.ts'
 import { EVMTokenManager } from '../../index.ts'
-import { mined as minedOn } from './fork.test.helpers.ts'
+import { mined as minedOn, mttpForkOptions } from './fork.test.helpers.ts'
 
 /** A port the OS reports free right now (the fork binds it immediately after). */
 async function freePort(): Promise<number> {
@@ -69,9 +69,7 @@ describe(
           forkUrl: rpcEndpoint('RPC_SEPOLIA'),
           chainId: 11155111,
           port: await freePort(),
-          retries: 8,
-          timeout: 15_000,
-          forkRetryBackoff: 1_000,
+          ...mttpForkOptions('RPC_SEPOLIA'),
         },
         {},
       )

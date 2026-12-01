@@ -28,6 +28,7 @@ import { DeployPoolConfigManager } from '../../pool-config-manager/operations/de
 import {
   deployed,
   mined as minedOn,
+  mttpForkOptions,
 } from '../../pool-config-manager/operations/fork.test.helpers.ts'
 import { POLICY_STORE_TYPES, readProviderPoolData } from '../contracts.ts'
 import { DeployMultiTokenPool } from './deploy-multi-token-pool.ts'
@@ -70,9 +71,7 @@ describe('MTTP deploys: a stack from scratch (Sepolia fork)', { skip, timeout: 9
         forkUrl: rpcEndpoint('RPC_SEPOLIA'),
         chainId: 11155111,
         port: await freePort(),
-        retries: 8,
-        timeout: 15_000,
-        forkRetryBackoff: 1_000,
+        ...mttpForkOptions('RPC_SEPOLIA'),
       },
       {},
     )
