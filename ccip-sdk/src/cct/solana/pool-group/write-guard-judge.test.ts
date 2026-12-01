@@ -473,6 +473,19 @@ describe('judgePoolGroupWrite', () => {
     const r = await judge(chainFor(before, new Map()))
     assert.deepEqual(r.affectedLanes, [])
   })
+
+  it('live P7-S1: instructions judged together past a packet are a typed budget error, not a RangeError', async () => {
+    const before = linked({ sources: [0, 0, 0, 0] }, groupChainData())
+    const big = new TransactionInstruction({
+      programId: PROGRAM,
+      keys: writeOf().keys,
+      data: Buffer.alloc(1_300),
+    })
+    await assert.rejects(
+      judge(chainFor(before, new Map()), { instructions: [big] }),
+      (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'budget',
+    )
+  })
 })
 
 describe('judgePoolGroupWrite: S4 review fixes', () => {
