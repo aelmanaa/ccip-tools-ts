@@ -237,6 +237,31 @@ export class CheckMultiTokenPoolSnapshot extends EVMQuery<
 
   protected async read(
     chain: EVMChain,
+    params: CheckMultiTokenPoolSnapshotParams,
+  ): Promise<MultiTokenPoolSnapshotCheck> {
+    try {
+      return await this.#recheck(chain, params)
+    } catch (err) {
+      // the proposal reverts on today's state (e.g. a record it removes is gone): stale, never a
+      // throw (O-E1); a refusal of the input itself still throws
+      if (err instanceof CCTParamsInvalidError && typeof err.context.revertData === 'string')
+        return {
+          ok: false,
+          changed: [
+            {
+              path: 'transaction',
+              expected: 'executes',
+              actual: `reverts: ${typeof err.context.errorName === 'string' ? err.context.errorName : err.context.revertData}`,
+            },
+          ],
+          findings: [],
+        }
+      throw err
+    }
+  }
+
+  async #recheck(
+    chain: EVMChain,
     {
       snapshot,
       transaction,
