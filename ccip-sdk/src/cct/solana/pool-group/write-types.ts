@@ -1444,7 +1444,12 @@ export type JoinPoolGroupParams = PoolGroupWriteParams & {
 
 /** Result fields of `joinPoolGroup`. */
 export type JoinPoolGroupResult = {
-  /** Predicted on the unsigned path (the program assigns indices in landing order); read `GroupMember` after landing. */
+  /**
+   * Predicted on the unsigned path (the program assigns indices in landing order); read
+   * `GroupMember` after landing. The snapshot seals the registry's next index only when a listed
+   * chain runs its driven lanes (admission is then by index); otherwise joins of one wave commute
+   * and may land in any order.
+   */
   memberIndices: Record<string, number>
 }
 

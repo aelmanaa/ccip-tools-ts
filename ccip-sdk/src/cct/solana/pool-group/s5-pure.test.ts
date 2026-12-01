@@ -14,6 +14,7 @@ import {
   requireAdmissionAcknowledged,
   requireOwnRemoteTokens,
 } from './operations/members-common.ts'
+import { type JoinChainRecord, joinIndexSensitive } from './operations/membership.ts'
 
 const SEPOLIA = networkInfo('ethereum-testnet-sepolia').chainSelector
 const FUJI = networkInfo('avalanche-testnet-fuji').chainSelector
@@ -103,5 +104,28 @@ describe('member remote tokens', () => {
     )
     requireAdmissionAcknowledged('op', [l], [l])
     requireAdmissionAcknowledged('op', [l], 'all')
+  })
+})
+
+describe('review M2: a join seals its member indices only when they decide admission', () => {
+  const held = {
+    laneMode: { subset: {} },
+    groupPaused: false,
+    drivenLanesPaused: true,
+    pausedOutbound: false,
+    pausedInbound: false,
+  }
+  const runs = { ...held, drivenLanesPaused: false }
+  const records = new Map<bigint, { record: JoinChainRecord }>([
+    [1n, { record: runs }],
+    [2n, { record: held }],
+    [3n, { record: { ...runs, groupPaused: true } }],
+    [5n, { record: { ...runs, laneMode: { allMembers: {} } } }],
+    [6n, { record: { ...runs, laneMode: { off: {} } } }],
+  ])
+  it('a listed running subset chain: sensitive; held, paused, all-members, off or unknown: not', () => {
+    assert.equal(joinIndexSensitive([[2n], [1n]], records), true)
+    assert.equal(joinIndexSensitive([[2n, 3n], [4n], [5n, 6n], []], records), false)
+    assert.equal(joinIndexSensitive([], records), false)
   })
 })
