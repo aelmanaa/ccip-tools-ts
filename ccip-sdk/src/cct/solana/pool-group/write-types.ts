@@ -406,7 +406,9 @@ export type MigratePoolGroupResult = {
 /**
  * The post-migration runbook (12 §4, N1): `migratePoolGroup` when the group is at version 1, then
  * `grantPoolGroupRole(FEE_COLLECTOR_ROLE, feeCollector)` when it does not hold it yet (the owner
- * signs), then `setPoolGroupFeeRecipient(feeRecipient)` when it differs (the fee collector signs).
+ * signs), then `setPoolGroupFeeRecipient` (the fee collector signs) when no recipient is set, or
+ * an explicit `feeRecipient` differs from the one set: a recipient already set is never moved back
+ * to the default, so a rerun changes nothing.
  * A step the wallet cannot sign is left in `followUps`, so the owner and the collector can each run
  * it in turn.
  */
@@ -414,7 +416,7 @@ export type PoolGroupMigrationRunbookParams = PoolGroupRef &
   PoolGroupBatchOptions & {
     /** Who holds `FEE_COLLECTOR_ROLE`; defaults to the group owner. */
     feeCollector?: string
-    /** The fee recipient; defaults to `feeCollector`. */
+    /** The fee recipient; defaults to `feeCollector`, and is written only when none is set. */
     feeRecipient?: string
   }
 /** Result of `runPoolGroupMigrationRunbook`. */

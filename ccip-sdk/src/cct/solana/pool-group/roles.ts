@@ -294,18 +294,24 @@ export function passesGate(group: GroupRoleFacts, key: PublicKey, gate: PoolGrou
   }
 }
 
-/** The role alternatives of `needed`: each role of `any`, or `all` as one `A+B` entry. */
+/**
+ * The role alternatives of `needed`: each role of `any`, or `all` as one `A+B` entry. A finality
+ * change (`FINALITY_WRITE`) is held by no role, so no type-role entry passes: only the gate's broad
+ * roles do (review S7 M1).
+ */
 function neededAnyOf(needed: SectionRoles): string[] {
   if ('any' in needed) return rolesOfMask(needed.any)
+  if (needed.all & FINALITY_WRITE) return []
   const roles = rolesOfMask(needed.all)
-  // a finality change alone is satisfied only by the broad roles
-  if (!roles.length) return []
-  return [roles.join('+')]
+  return roles.length ? [roles.join('+')] : []
 }
 
 /**
  * The roles that pass `gate`, in the family-neutral vocabulary of `MultiTokenPoolStepSigner.anyOf`
- * (EVM PCM role names; the owner is `DEFAULT_ADMIN_ROLE`; `A+B` = both roles).
+ * (EVM PCM role names; the owner is `DEFAULT_ADMIN_ROLE`). Every entry passes the gate on its own.
+ * `A+B` is one signer holding every part; the parts are in canonical order (`DEFAULT_ADMIN_ROLE`
+ * first, then the `POOL_GROUP_ROLES` index order), and an actor matcher's `role` matches an entry
+ * only as this exact string (`{ role: 'CONNECTION_ROLE' }` never matches `CONNECTION_ROLE+REMOTE_POOL_ROLE`).
  * @internal
  */
 export function gateAnyOf(gate: PoolGroupGate): string[] {
@@ -350,11 +356,18 @@ export function gateAnyOf(gate: PoolGroupGate): string[] {
               (acc, roles) => acc.flatMap((a) => roles.map((r) => (a ? `${a}+${r}` : r))),
               [''],
             )
-            .map((combo) => [...new Set(combo.split('+'))].join('+')),
+            .map((combo) => canonicalCombo(combo.split('+'))),
         ),
       ]
   }
 }
+
+/** The canonical order of `A+B` parts: the owner first, then the role index order. */
+const COMBO_ORDER: readonly string[] = [POOL_GROUP_OWNER_ROLE, ...POOL_GROUP_ROLES]
+
+/** Parts of a combo, each once, in canonical order. */
+const canonicalCombo = (parts: readonly string[]): string =>
+  [...new Set(parts)].sort((a, b) => COMBO_ORDER.indexOf(a) - COMBO_ORDER.indexOf(b)).join('+')
 
 /** A pool-group signer hint for `gate` (`kind: 'pool-group-role'`). @internal */
 export const gateSigner = (group: PublicKey, gate: PoolGroupGate): MultiTokenPoolStepSigner => ({

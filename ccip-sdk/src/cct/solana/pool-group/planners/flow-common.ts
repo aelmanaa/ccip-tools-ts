@@ -9,6 +9,7 @@
 import { PublicKey } from '@solana/web3.js'
 
 import type { ChainGetter } from '../../../../chain.ts'
+import type { FinalityAllowed } from '../../../../extra-args.ts'
 import { canonicalJson } from '../../../canonical.ts'
 import { type PlannedStepFields, stableChunks } from '../../../multi-token-pool-plan-engine.ts'
 import type {
@@ -18,6 +19,7 @@ import type {
   MultiTokenPoolStepSigner,
 } from '../../../multi-token-pool.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { parseAllowedFinality } from '../../token-pool/operations/chain-config-v2.ts'
 import { poolGroupPdas } from '../accounts.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from '../operations/driven-lanes.ts'
 import { GetPoolGroupChain } from '../operations/get-pool-group-chain.ts'
@@ -291,14 +293,21 @@ export function memberRemoteTokensGate(createsPaused: boolean): PoolGroupGate {
  * from the fields it sets: remote pools and pool-data format `REMOTE_POOL_ROLE`, a finality
  * `CONFIG_ROLE` only, overheads `DEST_OVERHEAD_ROLE`, prices and BPS `FEE_ROLE`, buckets
  * `RATE_LIMIT_ROLE`; detaching from a default moves every field of the class (every type role).
- * A field set to its current value still counts here: the hint may ask for more than the program.
+ * A finality counts only when it differs from `currentFinality` (the record's, or the default a new
+ * record copies; unknown counts as a change), as `section_write_roles` compares it. Another field
+ * set to its current value still counts: the hint may ask for more than the program, never less.
  * @internal
  */
-export function sectionGate(section: PoolGroupSectionUpdate, detach: boolean): PoolGroupGate {
+export function sectionGate(
+  section: PoolGroupSectionUpdate,
+  detach: boolean,
+  currentFinality?: FinalityAllowed,
+): PoolGroupGate {
   let needed = 0
   if (section.policyClass === 'connection') {
     const c = section.connection
-    if (c.allowedFinality !== undefined) needed |= FINALITY_WRITE
+    if (c.allowedFinality !== undefined && finalityChanges(c.allowedFinality, currentFinality))
+      needed |= FINALITY_WRITE
     if (c.remotePools !== undefined || c.poolDataFormat !== undefined)
       needed |= roleBit('REMOTE_POOL_ROLE')
   } else if (section.policyClass === 'fee') {
@@ -312,6 +321,13 @@ export function sectionGate(section: PoolGroupSectionUpdate, detach: boolean): P
     kind: 'policy',
     needed: needed ? { all: needed } : { any: classRolesMask([section.policyClass]) },
   }
+}
+
+/** Whether writing `next` changes `current` (an unknown current counts as a change). */
+function finalityChanges(next: FinalityAllowed, current: FinalityAllowed | undefined): boolean {
+  if (current === undefined) return true
+  const [a, b] = [next, current].map((f) => parseAllowedFinality('planner', f))
+  return a!.flags !== b!.flags || a!.blockDepth !== b!.blockDepth
 }
 
 /** The signer of a lane owner's write. @internal */

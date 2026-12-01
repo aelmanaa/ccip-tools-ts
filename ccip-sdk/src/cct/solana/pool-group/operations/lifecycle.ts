@@ -1456,6 +1456,7 @@ abstract class OwnerAdminWrite<
     admin: ReturnType<typeof decodeAdminRules>,
     now: bigint,
     parsed: ParsedGroupWrite & { delay?: bigint },
+    proposedOwner: string | null,
   ): X
 
   /**
@@ -1471,7 +1472,7 @@ abstract class OwnerAdminWrite<
     const { group, now } = await readPoolGroup(this.name, chain, ref)
     requireOwner(this.name, group, authority, this.ixName)
     const admin = decodeAdminRules(group.admin, now)
-    const extra = this.check(admin, now, parsed)
+    const extra = this.check(admin, now, parsed, keyOrNull(group.proposedOwner))
     const methods = createPoolGroupProgram(chain, ref.program, parsed.payer).methods
     const builder =
       this.ix === 'changeGroupAdminDelay'
@@ -1536,7 +1537,19 @@ export class RenouncePoolGroupOwnership extends OwnerAdminWrite<RenouncePoolGrou
    * @throws {@link CCTParamsInvalidError} if no renounce is scheduled, its delay has not passed
    *   (`AdminDelayNotPassed`), or no fee recipient is set (`GroupFeeRecipientRequired`)
    */
-  protected check(admin: ReturnType<typeof decodeAdminRules>, now: bigint) {
+  protected check(
+    admin: ReturnType<typeof decodeAdminRules>,
+    now: bigint,
+    _parsed: unknown,
+    proposedOwner: string | null,
+  ) {
+    // the program renounces only a scheduled renounce (proposed_owner == default; review S7 m1)
+    if (proposedOwner !== null)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'poolGroupAddress',
+        `a transfer to ${proposedOwner} is pending, not a renounce: cancel it (cancelPoolGroupOwnershipTransfer), then schedule a renounce with transferPoolGroupOwnership({ proposedOwner: null })`,
+      )
     if (admin.transferSchedule === null)
       throw new CCTParamsInvalidError(
         this.name,
@@ -1642,9 +1655,10 @@ export async function runPoolGroupMigrationRunbook(
   const collector = collectorParam
     ? parsePublicKey(name, 'feeCollector', collectorParam).toBase58()
     : owner
-  const recipient = recipientParam
+  const explicitRecipient = recipientParam
     ? parsePublicKey(name, 'feeRecipient', recipientParam).toBase58()
-    : collector
+    : undefined
+  const recipient = explicitRecipient ?? collector
   const followUps: PoolGroupFollowUp[] = []
   const all = postMigrationFollowUps(owner, legacy, collector)
   if (!decodeRoleTable(group).FEE_COLLECTOR_ROLE.includes(collector)) {
@@ -1663,7 +1677,10 @@ export async function runPoolGroupMigrationRunbook(
     } else followUps.push(all[0]!)
   }
   const { now } = await readPoolGroup(name, chain, parsePoolGroupRef(name, rest))
-  if (decodeAdminRules((await read()).admin, now).feeRecipient !== recipient) {
+  const current = decodeAdminRules((await read()).admin, now).feeRecipient
+  // a recipient already set is kept unless an explicit feeRecipient differs (review S7 M3): a rerun
+  // never moves it back to the default
+  if (explicitRecipient === undefined ? current === null : current !== explicitRecipient) {
     if (me === collector && !followUps.length) {
       transactions.push(
         ...(

@@ -11,6 +11,7 @@
  * @packageDocumentation
  */
 
+import { getAssociatedTokenAddressSync } from '@solana/spl-token'
 import { PublicKey } from '@solana/web3.js'
 
 import type { RateLimiterState } from '../../../../chain.ts'
@@ -19,6 +20,7 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import { stableChunks } from '../../../multi-token-pool-plan-engine.ts'
 import {
   type MultiTokenPoolLane,
+  type MultiTokenPoolLaneFinding,
   type MultiTokenPoolLaneKey,
   type MultiTokenPoolPlanBlock,
   type MultiTokenPoolRateLimits,
@@ -28,6 +30,7 @@ import {
 } from '../../../multi-token-pool.ts'
 import type { RateLimitConfig } from '../../../rate-limit.ts'
 import { decodeRemoteAddress, laneFamilyOf } from '../../../remote-address.ts'
+import { deriveTokenPoolFeeVaultPda } from '../../programs/token-pool.ts'
 import { readTokenPoolChainConfigV2 } from '../../token-pool/operations/chain-config-v2.ts'
 import { EditChainConfigV2 } from '../../token-pool/operations/edit-chain-config-v2.ts'
 import { U64_MAX, parsePublicKey, validateBigInt } from '../../validate.ts'
@@ -46,6 +49,7 @@ import {
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from '../operations/pauses.ts'
 import { readPoolStates } from '../operations/write-common.ts'
+import type { PoolState } from '../remote-lane.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import {
   type Expansion,
@@ -193,8 +197,15 @@ export type LeavingToken = {
   /** Present when it is a member of the pool group: the chains it lists (in scope). */
   member?: { chains: bigint[] }
   lanes: LeavingLane[]
-  /** Fee tokens its fee vault holds besides the token itself (swept before the close). */
+  /**
+   * Fee tokens its fee vault holds besides the token itself, each in the vault's ATA, of a fee token
+   * the pool's Router bills in: swept best-effort before the leave.
+   */
   feeBalances?: { feeTokenAddress: string; amount: bigint }[]
+  /** Vault accounts the sweep leaves alone (not an ATA, or not a fee token the Router bills in). */
+  unswept?: { tokenAccount: string; feeTokenAddress: string; amount: bigint; why: string }[]
+  /** The in-token fee vault balance (the close sweeps it to the group's fee recipient, D11). */
+  inTokenFees?: bigint
 }
 
 /** What the removal expansion reads (a plain value: the goldens fake it). @internal */
@@ -422,22 +433,57 @@ export async function readRemovalInputs(
       }
       lanes.push(lane)
     }
-    // every fee token the vault holds besides the token (the close sweeps that one, D11)
-    const feeBalances =
-      member && !parsed.selectors
-        ? (await listPoolGroupMemberFeeBalances(ctx.chain, ctx.ref.program, mint))
-            .filter((b) => b.feeTokenAddress !== m)
-            .map(({ feeTokenAddress, amount }) => ({ feeTokenAddress, amount }))
-        : []
+    // D11 / review S7 M2: the close sweeps the in-token vault; other fee tokens are swept only
+    // from the vault's ATA of a fee token the pool's Router bills in (anyone can send dust to other
+    // accounts the vault owns, or to a fresh mint's ATA: those are reported, never swept)
+    const fees = member && !parsed.selectors ? await feeVaultOf(ctx, mint, pools[i]!) : undefined
     tokens.push({
       mint: m,
       owner: pools[i]!.state.owner.toBase58(),
       ...(member && { member: { chains: memberChains.filter(inScope) } }),
       lanes,
-      ...(feeBalances.length && { feeBalances }),
+      ...(fees?.sweep.length && { feeBalances: fees.sweep }),
+      ...(fees?.unswept.length && { unswept: fees.unswept }),
+      ...(fees?.inToken && { inTokenFees: fees.inToken }),
     })
   }
   return { slot, poolGroupId: group.poolGroupId, tokens, feeRecipient: group.admin.feeRecipient }
+}
+
+/**
+ * A member's fee vault, split: the vault's ATA balances of the fee tokens its pool's Router bills in
+ * (swept), the in-token balance (the close sweeps it), and every other account the vault owns
+ * (reported only: a non-ATA account or an unbilled mint is anyone's dust).
+ * @internal
+ */
+export async function feeVaultOf(ctx: PlannerContext, mint: PublicKey, pool: PoolState) {
+  const vault = deriveTokenPoolFeeVaultPda(ctx.ref.program, mint)
+  const balances = await listPoolGroupMemberFeeBalances(ctx.chain, ctx.ref.program, mint)
+  const billed = await ctx.chain
+    .getFeeTokens(pool.state.router.toBase58())
+    .then((tokens) => new Set(Object.keys(tokens)))
+    .catch(() => null)
+  const sweep: { feeTokenAddress: string; amount: bigint }[] = []
+  const unswept: NonNullable<LeavingToken['unswept']> = []
+  let inToken = 0n
+  for (const b of balances) {
+    const ata = getAssociatedTokenAddressSync(
+      new PublicKey(b.feeTokenAddress),
+      vault,
+      true,
+      new PublicKey(b.tokenProgram),
+    ).toBase58()
+    if (b.tokenAccount !== ata) {
+      unswept.push({ ...b, why: 'not the fee vault ATA of its mint' })
+      continue
+    }
+    if (b.feeTokenAddress === mint.toBase58()) inToken = b.amount
+    else if (!billed) unswept.push({ ...b, why: "the Router's fee tokens could not be read" })
+    else if (!billed.has(b.feeTokenAddress))
+      unswept.push({ ...b, why: "not a fee token the pool's Router bills in" })
+    else sweep.push({ feeTokenAddress: b.feeTokenAddress, amount: b.amount })
+  }
+  return { sweep, unswept, inToken }
 }
 
 /**
@@ -449,6 +495,78 @@ export async function expandRemoval(
   parsed: ParsedRemoval,
 ): Promise<Expansion<Name>> {
   return expandRemovalFrom(ctx, parsed, await readRemovalInputs(ctx, parsed))
+}
+
+/**
+ * The best-effort fee sweeps of a removal (D11, review S7 M2), listed first and depended on by
+ * nothing: a `FEE_COLLECTOR_ROLE` holder withdraws each billed fee token's vault ATA to the group's
+ * fee recipient before the leave, and the leave never waits for it. What stays (no recipient set,
+ * dust in other accounts, in-token fees with no recipient) is a warning finding: those fees are the
+ * token owner's after the leave, the program's accepted limit.
+ * @internal
+ */
+export function feeSweeps(
+  ctx: PlannerContext,
+  parsed: ParsedRemoval,
+  inputs: RemovalInputs,
+): { specs: StepSpec<Name>[]; findings: MultiTokenPoolLaneFinding[] } {
+  const specs: StepSpec<Name>[] = []
+  const findings: MultiTokenPoolLaneFinding[] = []
+  if (parsed.selectors) return { specs, findings }
+  // TODO(shared code): a dedicated fee-finding code needs the EVM-owned check tuple; until then the
+  // token-level LANE_UNREADABLE warning (remoteChainSelector 0n) carries it
+  const warn = (tokenAddress: string, reason: string) =>
+    findings.push({
+      check: 'LANE_UNREADABLE',
+      severity: 'warning',
+      tokenAddress,
+      remoteChainSelector: 0n,
+      reason,
+    })
+  const recipient = inputs.feeRecipient ?? null
+  for (const t of inputs.tokens) {
+    for (const u of t.unswept ?? [])
+      warn(
+        t.mint,
+        `fee vault account ${u.tokenAccount} holds ${u.amount} of ${u.feeTokenAddress} and is not swept (${u.why}): it stays with the vault, the token owner's after the leave`,
+      )
+    if (!recipient) {
+      if (t.inTokenFees)
+        warn(
+          t.mint,
+          `the in-token fee vault holds ${t.inTokenFees} and the pool group has no fee recipient: the close leaves it in the vault, the token owner's after the leave (D11); a FEE_COLLECTOR_ROLE holder can set one first with setPoolGroupFeeRecipient`,
+        )
+      for (const b of t.feeBalances ?? [])
+        warn(
+          t.mint,
+          `${b.amount} of fee token ${b.feeTokenAddress} is not swept: the pool group has no fee recipient (setPoolGroupFeeRecipient, FEE_COLLECTOR_ROLE)`,
+        )
+      continue
+    }
+    for (const b of t.feeBalances ?? [])
+      specs.push(
+        opStep(
+          ctx,
+          {
+            id: stepId(ctx, 'withdrawPoolGroupMemberFeeTokens', t.mint, b.feeTokenAddress),
+            name: 'withdrawMemberFeeTokens',
+            operation: 'withdrawPoolGroupMemberFeeTokens',
+            summary: `best effort: withdraw ${b.amount} of fee token ${b.feeTokenAddress} from the fee vault of ${t.mint} to the group's fee recipient (the leave does not wait for it)`,
+            writeSet: [keys.feeVault(t.mint, b.feeTokenAddress)],
+            guardReads: [keys.group(ctx.ref.group)],
+            signer: groupSigner(ctx, { kind: 'role', role: 'FEE_COLLECTOR_ROLE' }),
+          },
+          POOL_GROUP_MEMBER_ADMIN_OPERATIONS.withdrawPoolGroupMemberFeeTokens,
+          {
+            ...opBase(ctx),
+            tokenAddress: t.mint,
+            feeTokenAddress: b.feeTokenAddress,
+            recipient,
+          },
+        ),
+      )
+  }
+  return { specs, findings }
 }
 
 /**
@@ -465,6 +583,7 @@ export function expandRemovalFrom(
 ): Expansion<Name> {
   const g = ctx.ref.group
   const specs: StepSpec<Name>[] = []
+  const sweeps = feeSweeps(ctx, parsed, inputs)
   const drainIdOf = new Map<string, string>()
   const ownerOf = new Map(inputs.tokens.map((t) => [t.mint, t.owner]))
 
@@ -757,48 +876,6 @@ export function expandRemovalFrom(
       )
     }
 
-  // ── fee tokens besides the token itself: swept before the close (D11; the close sweeps that one) ──
-  const sweepIdsOf = new Map<string, string[]>()
-  const sweepIds: string[] = []
-  if (!parsed.selectors)
-    for (const t of inputs.tokens)
-      for (const b of t.feeBalances ?? []) {
-        const id = stepId(ctx, 'withdrawPoolGroupMemberFeeTokens', t.mint, b.feeTokenAddress)
-        sweepIdsOf.set(t.mint, [...(sweepIdsOf.get(t.mint) ?? []), id])
-        sweepIds.push(id)
-        specs.push(
-          opStep(
-            ctx,
-            {
-              id,
-              name: 'withdrawMemberFeeTokens',
-              operation: 'withdrawPoolGroupMemberFeeTokens',
-              dependsOn: leaveIdsOf.get(t.mint) ?? [],
-              summary: `withdraw ${b.amount} of fee token ${b.feeTokenAddress} from the fee vault of ${t.mint} to the group's fee recipient before it leaves`,
-              writeSet: [keys.member(t.mint)],
-              guardReads: [keys.group(g)],
-              signer: groupSigner(ctx, { kind: 'role', role: 'FEE_COLLECTOR_ROLE' }),
-            },
-            POOL_GROUP_MEMBER_ADMIN_OPERATIONS.withdrawPoolGroupMemberFeeTokens,
-            {
-              ...opBase(ctx),
-              tokenAddress: t.mint,
-              feeTokenAddress: b.feeTokenAddress,
-              recipient: inputs.feeRecipient ?? PublicKey.default.toBase58(),
-            },
-          ),
-        )
-      }
-  const blockedBy: MultiTokenPoolPlanBlock | undefined =
-    sweepIds.length && !inputs.feeRecipient
-      ? {
-          reason:
-            "the pool group has no fee recipient, so the members' other fee tokens have nowhere to go: a FEE_COLLECTOR_ROLE holder sets one with setPoolGroupFeeRecipient (only FEE_COLLECTOR_ROLE collects fees, N1)",
-          actor: groupSigner(ctx, { kind: 'role', role: 'FEE_COLLECTOR_ROLE' }),
-          steps: sweepIds,
-        }
-      : undefined
-
   // ── the memberships close last (no chain filter) ──
   if (!parsed.selectors)
     for (const [owner, list] of byOwner)
@@ -815,10 +892,8 @@ export function expandRemovalFrom(
               id: stepId(ctx, 'closePoolGroupMembers', key),
               name: 'closePoolGroupMembers',
               operation: 'closePoolGroupMembers',
-              dependsOn: chunk.flatMap((t) => [
-                ...(leaveIdsOf.get(t.mint) ?? []),
-                ...(sweepIdsOf.get(t.mint) ?? []),
-              ]),
+              // never on the fee sweeps (D11: no FEE_COLLECTOR holds a leave hostage)
+              dependsOn: chunk.flatMap((t) => leaveIdsOf.get(t.mint) ?? []),
               summary: `close ${chunk.length} membership(s) (rent to their receivers; the in-token fees to the group's fee recipient)`,
               writeSet: [...chunk.map((t) => keys.member(t.mint)), keys.registry(g)],
               guardReads: [],
@@ -830,9 +905,8 @@ export function expandRemovalFrom(
           ),
         )
   return {
-    specs,
-    findings: [],
-    ...(blockedBy && { blockedBy }),
+    specs: [...sweeps.specs, ...specs],
+    findings: sweeps.findings,
     observedAt: inputs.slot,
     poolGroupId: inputs.poolGroupId,
     poolGroupAddress: g.toBase58(),

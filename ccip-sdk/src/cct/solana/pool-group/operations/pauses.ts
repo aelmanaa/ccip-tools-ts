@@ -223,7 +223,17 @@ export class SetPoolGroupPause extends PoolGroupWriteOperation<
       }
     })
     const recordFlags = records.map((r) => r.record.groupPaused)
-    requirePauseGate(this.name, group, authority, [group.paused], [paused], 'set_group_pause')
+    // the program's constraint (holds_pause_role) and can_set_pause (review S7 m2)
+    requireGate(
+      this.name,
+      group,
+      authority,
+      {
+        kind: 'both',
+        gates: [ANY_PAUSE_ROLE, { kind: 'pause', current: [group.paused], requested: [paused] }],
+      },
+      'set_group_pause',
+    )
     const expected = {
       'group.paused': group.paused,
       'group.chainSelectors': group.chainSelectors.map(toBigInt),

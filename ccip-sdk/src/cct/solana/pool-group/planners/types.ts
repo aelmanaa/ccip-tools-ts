@@ -94,20 +94,21 @@ export type PoolGroupChainEnablementStepName = (typeof POOL_GROUP_CHAIN_ENABLEME
 
 /**
  * Token removal steps (the token leaves the pool group), in order. The two await steps never build a
- * transaction: they return `blockedBy` until their condition holds. A linked lane's own fee is the
- * unlinked token owner's (2g D2: the group's roles write a linked lane), so `raiseOwnFee` follows
- * the unlink; `withdrawMemberFeeTokens` sweeps every fee token the fee vault holds besides the
- * token itself (`FEE_COLLECTOR_ROLE`, to the group's fee recipient) before the close, which sweeps
- * the in-token vault on chain (D11).
+ * transaction: they return `blockedBy` until their condition holds. `withdrawMemberFeeTokens` comes
+ * first and is best-effort: a `FEE_COLLECTOR_ROLE` holder sweeps each fee token the pool's Router
+ * bills in from the vault's ATA to the group's fee recipient, and no step depends on it (D11: no
+ * fee collector holds a leave hostage); other vault accounts are reported, never swept (review S7
+ * M2). A linked lane's own fee is the unlinked token owner's (2g D2), so `raiseOwnFee` follows the
+ * unlink. The close sweeps the in-token vault on chain.
  */
 export const POOL_GROUP_LEAVE_STEPS = [
+  'withdrawMemberFeeTokens',
   'pauseLaneOutbound',
   'awaitRemoteOutboundStop',
   'awaitDrain',
   'unlinkPoolGroupLanes',
   'raiseOwnFee',
   'dropChainsAndCloseLanes',
-  'withdrawMemberFeeTokens',
   'closePoolGroupMembers',
 ] as const
 /** One token removal step name. */
@@ -237,8 +238,8 @@ export type PoolGroupOnboardingCreate = {
   minCCVActivationDelay?: number | bigint
   /**
    * Roles to grant at creation (at most 4 holders each). Defaults to `CONFIG_ROLE` for the actor when
-   * chains are created (a new group's owner holds no role, and adding chains needs one); none
-   * otherwise.
+   * a new group is created with chains (a new group's owner holds no role, and adding chains needs
+   * one); none otherwise, so a resume never re-grants a role the owner revoked.
    */
   initialRoles?: Partial<Record<PoolGroupRole, string[]>>
   /** Chains to add; at most 24. */

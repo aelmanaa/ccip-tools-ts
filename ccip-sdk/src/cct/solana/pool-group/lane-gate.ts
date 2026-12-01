@@ -18,6 +18,7 @@
 
 import { type AccountMeta, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
+import { CCIPError } from '../../../errors/index.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
@@ -135,9 +136,10 @@ export async function guardPoolGroupLaneOp(input: {
 }
 
 /**
- * Whether `program` is a pool-groups program at stage 2g (its `roles` feature). Any probe failure
- * reads as "no": the remaining account it decides is then omitted, which a pool-groups program
- * refuses on chain (`LaneConfigV2Missing`), so the answer can only fail closed.
+ * Whether `program` is a pool-groups program at stage 2g (its `roles` feature). A probe that
+ * answers neither present nor absent reads as "no": the remaining account it decides is then
+ * omitted, which a pool-groups program refuses on chain (`LaneConfigV2Missing`), so the answer can
+ * only fail closed. A transient RPC error is rethrown (review S7 m4).
  * @internal
  */
 export async function isPoolGroupsProgram(
@@ -146,8 +148,10 @@ export async function isPoolGroupsProgram(
 ): Promise<boolean> {
   try {
     return (await getPoolGroupProgramFeatures(chain, program)).includes('roles')
-  } catch {
-    return false
+  } catch (err) {
+    // a transient RPC failure is no answer (review S7 m4): rethrow, as programHasPoolGroups does
+    if (err instanceof CCIPError && !err.isTransient) return false
+    throw err
   }
 }
 

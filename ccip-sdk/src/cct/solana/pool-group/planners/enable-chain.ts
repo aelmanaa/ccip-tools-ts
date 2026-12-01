@@ -394,7 +394,10 @@ export function expandEnablementFrom(
       )
     const id = stepId(ctx, 'setPoolGroupChainPolicy', C, update.policyClass)
     sectionIds.push(id)
-    specs.push(sectionStep(ctx, 'setPoolGroupChainPolicy', id, C, update, afterAdd, inherits))
+    const finality = (record?.policy ?? state.group.defaultPolicy).connection.allowedFinality
+    specs.push(
+      sectionStep(ctx, 'setPoolGroupChainPolicy', id, C, update, afterAdd, inherits, finality),
+    )
   }
 
   // ── the policy's chain record (carried classes only; SECURITY goes through rollOutPoolGroupCCVs) ──
@@ -452,7 +455,10 @@ export function expandEnablementFrom(
             summary: `write ${section.policyClass} of policy ${parsed.policy}'s chain record of ${C}`,
             writeSet: [keys.policyChain(g, parsed.policy, C)],
             guardReads: [],
-            signer: groupSigner(ctx, sectionGate(section, inherits)),
+            signer: groupSigner(
+              ctx,
+              sectionGate(section, inherits, existing?.sections.connection.allowedFinality),
+            ),
           },
           POOL_GROUP_POLICY_OPERATIONS.editPoolGroupPolicyChainRecord,
           {

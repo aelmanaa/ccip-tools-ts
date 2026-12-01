@@ -27,6 +27,9 @@ import {
   poolGroupSectionsFixture,
 } from './fixtures.test.helpers.ts'
 import { POOL_GROUP_CHAIN_OPERATIONS } from './operations/chains.ts'
+import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from './operations/driven-lanes.ts'
+import { POOL_GROUP_HOOK_OPERATIONS } from './operations/hook-writes.ts'
+import { POOL_GROUP_LIFECYCLE_OPERATIONS } from './operations/lifecycle.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from './operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './operations/policies.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from './operations/security.ts'
@@ -38,11 +41,14 @@ import {
   FINALITY_WRITE,
   canSetPause,
   gateAnyOf,
+  holdsPauseRole,
+  isGroupOwner,
   passesGate,
   policyClasses,
   policyRole,
   requireGate,
   roleBit,
+  rolesOf,
   sectionWriteRoles,
 } from './roles.ts'
 import type { IdlPolicySection } from './sections.ts'
@@ -286,6 +292,28 @@ describe('2g gates: field diffs (section_write_roles)', () => {
       { all: mask('RATE_LIMIT_ROLE') },
     ],
   ]
+  // review S7 M5 (M37): a SECURITY change needs SECURITY_ROLE
+  cases.push(
+    [
+      'security',
+      {
+        security: {
+          0: {
+            ...current.security,
+            allowDroppingDefaultCcvs: !current.security.allowDroppingDefaultCcvs,
+          },
+        },
+      },
+      false,
+      { all: mask('SECURITY_ROLE') },
+    ],
+    [
+      'nothing (security)',
+      { security: { 0: current.security } },
+      false,
+      { any: mask('SECURITY_ROLE') },
+    ],
+  )
   for (const [name, section, follows, needed] of cases)
     it(name, () => assert.deepEqual(sectionWriteRoles(current, section, follows), needed))
 })
@@ -295,7 +323,10 @@ describe('2g gates: field diffs (section_write_roles)', () => {
 const SYSVAR_OWNER = new PublicKey('Sysvar1111111111111111111111111111111111111')
 
 /** A mocked chain with a migrated group (one holder per role), its Sepolia record and the clock. */
-function groupChain(patch: (v: Record<string, unknown>) => void = () => {}) {
+function groupChain(
+  patch: (v: Record<string, unknown>) => void = () => {},
+  record: Parameters<typeof groupChainData>[0] = {},
+) {
   const accounts: Accounts = new Map([
     [
       GROUP.toBase58(),
@@ -316,7 +347,7 @@ function groupChain(patch: (v: Record<string, unknown>) => void = () => {}) {
         owner: PROGRAM,
       },
     ],
-    [GCP.toBase58(), { data: groupChainData(), owner: PROGRAM }],
+    [GCP.toBase58(), { data: groupChainData(record), owner: PROGRAM }],
     [SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER }],
   ])
   return chainWith(accounts)
@@ -450,6 +481,195 @@ describe('2g gates: op pre-flight', () => {
     assert.deepEqual(
       await preflight((k) => op.generate(chain, { ...asAuthority(k), allow: true })),
       ['CONFIG_ROLE', 'POLICY_ROLE', 'SECURITY_ROLE'],
+    )
+  })
+})
+
+describe('review S7 M1: every anyOf entry passes its gate', () => {
+  const F = FINALITY_WRITE
+  const neededs: SectionRoles[] = [
+    { all: mask('REMOTE_POOL_ROLE') },
+    { all: mask('FEE_ROLE', 'DEST_OVERHEAD_ROLE') },
+    { all: F },
+    { all: F | mask('REMOTE_POOL_ROLE') },
+    { all: F | mask('CONNECTION_ROLE', 'REMOTE_POOL_ROLE') },
+    { any: mask('CONNECTION_ROLE', 'REMOTE_POOL_ROLE') },
+    { any: 0 },
+  ]
+  const pause = (current: boolean[], requested: boolean[]): PoolGroupGate => ({
+    kind: 'pause',
+    current,
+    requested,
+  })
+  const gates: PoolGroupGate[] = [
+    ...neededs.flatMap((needed): PoolGroupGate[] => [
+      { kind: 'policy', needed },
+      { kind: 'token', needed },
+    ]),
+    { kind: 'members' },
+    ...POOL_GROUP_ROLES.map((role): PoolGroupGate => ({ kind: 'role', role })),
+    { kind: 'owner' },
+    pause([false], [true]),
+    pause([true], [false]),
+    pause([false, true], [true, false]),
+    pause([false], [false]),
+    { kind: 'either', gates: [policyRole('SECURITY_ROLE'), { kind: 'owner' }] },
+    {
+      kind: 'both',
+      gates: [
+        { kind: 'token', needed: { all: mask('CONNECTION_ROLE') } },
+        pause([false, false], [true, true]),
+      ],
+    },
+    { kind: 'both', gates: [policyRole('CONNECTION_ROLE'), pause([false], [true])] },
+  ]
+  for (const gate of gates)
+    it(JSON.stringify(gate), () => {
+      const entries = gateAnyOf(gate)
+      assert.ok(entries.length > 0)
+      for (const entry of entries) {
+        const parts = entry.split('+')
+        const key = Keypair.generate().publicKey
+        const roles = parts.filter((r): r is PoolGroupRole => r !== 'DEFAULT_ADMIN_ROLE')
+        const facts: GroupRoleFacts = {
+          version: 2,
+          owner: parts.includes('DEFAULT_ADMIN_ROLE') ? key : OWNER,
+          roles: roleTable(Object.fromEntries(roles.map((r) => [r, [key]]))),
+        }
+        assert.ok(passesGate(facts, key, gate), `${entry} does not pass`)
+      }
+    })
+
+  it('a finality write lists only the broad roles (CONFIG; CONFIG or TOKEN_MANAGER inline)', () => {
+    assert.deepEqual(gateAnyOf({ kind: 'policy', needed: { all: F | mask('REMOTE_POOL_ROLE') } }), [
+      'CONFIG_ROLE',
+    ])
+    assert.deepEqual(gateAnyOf({ kind: 'token', needed: { all: F | mask('CONNECTION_ROLE') } }), [
+      'CONFIG_ROLE',
+      'TOKEN_MANAGER_ROLE',
+    ])
+  })
+})
+
+describe('review S7 M5: roles.ts survivors', () => {
+  it('M11: UNPAUSER holds a pause role', () => {
+    assert.ok(holdsPauseRole(GROUP_FACTS, holder('UNPAUSER_ROLE')))
+    assert.ok(!holdsPauseRole(GROUP_FACTS, holder('CONFIG_ROLE')))
+  })
+  it('M24: a renounced group (owner = default key) has no owner', () => {
+    const renounced = { ...GROUP_FACTS, owner: PublicKey.default }
+    assert.ok(!isGroupOwner(renounced, PublicKey.default))
+    assert.ok(!passesGate(renounced, PublicKey.default, { kind: 'owner' }))
+  })
+  it('M25: a stale holder past count holds nothing', () => {
+    const table = roleTable({ CONFIG_ROLE: [STRANGER] })
+    table.sets[0]!.count = 0
+    const facts: GroupRoleFacts = { version: 2, owner: OWNER, roles: table }
+    assert.equal(rolesOf(facts, STRANGER), 0)
+  })
+  it('M33: both needs every gate from one signer', () => {
+    const gate: PoolGroupGate = {
+      kind: 'both',
+      gates: [
+        policyRole('CONNECTION_ROLE'),
+        { kind: 'pause', current: [false], requested: [true] },
+      ],
+    }
+    assert.ok(!passesGate(GROUP_FACTS, holder('CONNECTION_ROLE'), gate))
+    assert.ok(!passesGate(GROUP_FACTS, holder('PAUSER_ROLE'), gate))
+    const both: GroupRoleFacts = {
+      version: 2,
+      owner: OWNER,
+      roles: roleTable({ CONNECTION_ROLE: [STRANGER], PAUSER_ROLE: [STRANGER] }),
+    }
+    assert.ok(passesGate(both, STRANGER, gate))
+  })
+})
+
+describe('review S7 M5: op-level gate wiring', () => {
+  it('O2: the owner may change a blocklist, never an allowlist (D8)', async () => {
+    const op = POOL_GROUP_HOOK_OPERATIONS.setPoolGroupHookConfig
+    const chain = groupChain()
+    assert.deepEqual(
+      await preflight((k) =>
+        op.generate(chain, {
+          ...asAuthority(k),
+          allowlist: Keypair.generate().publicKey.toBase58(),
+        }),
+      ),
+      ['CONFIG_ROLE', 'POLICY_ROLE', 'SECURITY_ROLE'],
+    )
+    assert.deepEqual(
+      await preflight((k) =>
+        op.generate(chain, {
+          ...asAuthority(k),
+          blocklist: Keypair.generate().publicKey.toBase58(),
+        }),
+      ),
+      ['CONFIG_ROLE', 'POLICY_ROLE', 'SECURITY_ROLE', 'OWNER'],
+    )
+  })
+
+  it('O1: on an enabled chain the driven-lane pause flag is the pause roles only (not CONNECTION)', async () => {
+    const op = POOL_GROUP_DRIVEN_LANE_OPERATIONS.setPoolGroupChainLanes
+    const chain = groupChain(() => {}, { laneMode: 'allMembers' })
+    assert.deepEqual(
+      await preflight((k) =>
+        op.generate(chain, {
+          ...asAuthority(k),
+          remoteChainSelector: SEPOLIA,
+          drivenLanesPaused: true,
+        }),
+      ),
+      ['PAUSER_ROLE', 'OWNER'],
+    )
+  })
+
+  it('m2: setPoolGroupPause needs a pause role even when the flag is unchanged', async () => {
+    const pause = POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupPause
+    const chain = groupChain()
+    const passed = await preflight((k) =>
+      pause.generate(chain, { ...asAuthority(k), paused: false }),
+    )
+    assert.deepEqual(passed, ['PAUSER_ROLE', 'UNPAUSER_ROLE', 'OWNER'])
+  })
+
+  it('O12: only the proposed owner accepts, after the delay', async () => {
+    const accept = POOL_GROUP_LIFECYCLE_OPERATIONS.acceptPoolGroupOwnership
+    const proposed = holder('PAUSER_ROLE')
+    const chain = groupChain((v) =>
+      Object.assign(v, {
+        proposedOwner: proposed,
+        admin: { ...(v.admin as object), transferAt: bn(1) },
+      }),
+    )
+    assert.deepEqual(await preflight((k) => accept.generate(chain, asAuthority(k))), [
+      'PAUSER_ROLE',
+    ])
+  })
+
+  it('O5 and m1: renounce needs a scheduled renounce (no proposed owner) and a fee recipient', async () => {
+    const renounce = POOL_GROUP_LIFECYCLE_OPERATIONS.renouncePoolGroupOwnership
+    const withAdmin = (proposedOwner: PublicKey, feeRecipient: PublicKey) =>
+      groupChain((v) =>
+        Object.assign(v, {
+          proposedOwner,
+          admin: { ...(v.admin as object), transferAt: bn(1), feeRecipient },
+        }),
+      )
+    await assert.rejects(
+      renounce.generate(withAdmin(PublicKey.default, PublicKey.default), asAuthority(OWNER)),
+      /GroupFeeRecipientRequired/,
+    )
+    await assert.rejects(
+      renounce.generate(withAdmin(STRANGER, OWNER), asAuthority(OWNER)),
+      /a transfer to .* is pending, not a renounce/,
+    )
+    assert.deepEqual(
+      await preflight((k) =>
+        renounce.generate(withAdmin(PublicKey.default, OWNER), asAuthority(k)),
+      ),
+      ['OWNER'],
     )
   })
 })
