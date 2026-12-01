@@ -18,7 +18,11 @@ const TARGET = getAddress('0x' + '7a'.repeat(20))
 function context(actor = SAFE): PlannerContext {
   return {
     operation: 'testFlow',
-    chain: { network: { name: 'ethereum-testnet-sepolia' } } as unknown as EVMChain,
+    chain: {
+      network: { name: 'ethereum-testnet-sepolia' },
+      // every call measures 4M gas from its actor
+      provider: { estimateGas: () => Promise.resolve(4_000_000n) },
+    } as unknown as EVMChain,
     pool: getAddress('0x' + '91'.repeat(20)),
     pcm: { address: PCM, version: '2.1.0-dev' as never },
     actor,
@@ -138,9 +142,10 @@ describe('toSafeTransactions', () => {
     const { batches, otherActorSteps } = toSafeTransactions({ ready, safe: SAFE })
     assert.deepEqual(
       batches.map((b) => [b.stepIds.length, b.gas, b.calls[0]!.operation]),
+      // each batch: the calls (4M each), 5k MultiSend dispatch per call, 100k Safe execution
       [
-        [2, 8_000_000n, 0],
-        [1, 4_000_000n, 0],
+        [2, 8_110_000n, 0],
+        [1, 4_105_000n, 0],
       ],
     )
     assert.deepEqual(otherActorSteps, [{ address: EOA, stepIds: [stepId(ctx, 'd')] }])
@@ -153,6 +158,33 @@ describe('toSafeTransactions', () => {
       () => toSafeTransactions({ ready: [ready!], safe: SAFE }),
       (e: unknown) =>
         e instanceof CCTParamsInvalidError && /deploys a contract/.test(String(e.context.reason)),
+    )
+  })
+
+  it('packs by the gas each call measured from its actor at build time, and caps calldata bytes (M2)', async () => {
+    // the expansion guessed 1 gas each; the build measured 4M each: the measurement decides
+    const ready = await built([
+      writeStep(ctx, 'a', 'k1', { gas: 1n }),
+      writeStep(ctx, 'b', 'k2', { gas: 1n }),
+      writeStep(ctx, 'c', 'k3', { gas: 1n }),
+    ])
+    assert.deepEqual(
+      ready.map((r) => r.step.estimate?.gas),
+      [4_000_000n, 4_000_000n, 4_000_000n],
+    )
+    assert.deepEqual(
+      toSafeTransactions({ ready, safe: SAFE }).batches.map((b) => b.stepIds.length),
+      [2, 1],
+    )
+    // each call packs as 85 bytes + 1 byte of data: a cap of 100 bytes holds one per batch
+    assert.deepEqual(
+      toSafeTransactions({
+        ready,
+        safe: SAFE,
+        maxGasPerBatch: 10n ** 18n,
+        maxBytesPerBatch: 100,
+      }).batches.map((b) => b.stepIds.length),
+      [1, 1, 1],
     )
   })
 })

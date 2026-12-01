@@ -15,15 +15,37 @@ const refusedAt = (param: string) => (e: unknown) =>
   e instanceof CCTParamsInvalidError && e.context.param === param
 
 describe('removeMultiTokenPoolToken: the input, refused before any RPC', () => {
-  it('parses the confirmed lanes: the drain and an unread remote stop are the caller’s to confirm', () => {
+  it('parses the two attestations apart: the drain never stands for the remote stop (B1)', () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: FUJI }
     const parsed = parseRemoval('op', {
       poolAddress: POOL,
       tokenAddress: T1.toLowerCase(),
-      evm: { confirmClosing: [{ tokenAddress: T1, remoteChainSelector: FUJI }] },
+      evm: { confirmInFlightDrained: [lane] },
     })
     assert.deepEqual(parsed.tokens, [T1])
     assert.equal(parsed.chunkSize, 50)
-    assert.ok(parsed.confirmed.has(`${T1}:${FUJI}`))
+    assert.ok(parsed.drained.has(`${T1}:${FUJI}`))
+    assert.equal(parsed.remoteStopped.size, 0)
+    // a drained lane is one the writes close: the ops' guard gets it
+    assert.deepEqual(parsed.confirmClosing, [lane])
+    // confirmClosing alone confirms neither wait
+    const guardOnly = parseRemoval('op', {
+      poolAddress: POOL,
+      tokenAddress: T1,
+      evm: { confirmClosing: [lane] },
+    })
+    assert.equal(guardOnly.drained.size + guardOnly.remoteStopped.size, 0)
+    assert.throws(
+      () =>
+        parseRemoval('op', {
+          poolAddress: POOL,
+          tokenAddress: T1,
+          evm: {
+            confirmRemoteOutboundStopped: [{ tokenAddress: T1, remoteChainSelector: 1 as never }],
+          },
+        }),
+      refusedAt('evm.confirmRemoteOutboundStopped[0].remoteChainSelector'),
+    )
   })
 
   it('refuses a zero token, a bad registry, a bad confirmed lane and a Solana block', () => {
@@ -69,5 +91,12 @@ describe('removeMultiTokenPoolToken: the input, refused before any RPC', () => {
     at({ tokenAddresses: [T1] }, 'evm.tokenAddresses')
     at({ tokenAddresses: ['0x' + '00'.repeat(20)] }, 'evm.tokenAddresses[0]')
     at({ chunkSize: 0 }, 'evm.chunkSize')
+  })
+
+  it('refuses the Solana fee payer on EVM (m5)', () => {
+    assert.throws(
+      () => parseRemoval('op', { poolAddress: POOL, tokenAddress: T1, payer: '0x1' } as never),
+      refusedAt('payer'),
+    )
   })
 })

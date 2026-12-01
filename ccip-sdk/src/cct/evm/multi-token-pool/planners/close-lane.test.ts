@@ -61,10 +61,11 @@ describe('closeMultiTokenPoolLane: the input, refused before any RPC', () => {
       poolAddress: POOL,
       tokenAddress: T1.toLowerCase(),
       remoteChainSelector: C1,
-      evm: { confirmClosing: [{ tokenAddress: T1, remoteChainSelector: C1 }] },
+      evm: { confirmInFlightDrained: [{ tokenAddress: T1, remoteChainSelector: C1 }] },
     })
     assert.deepEqual(parsed.lane, { tokenAddress: T1, remoteChainSelector: C1 })
-    assert.ok(parsed.confirmed.has(`${T1}:${C1}`))
+    assert.ok(parsed.drained.has(`${T1}:${C1}`))
+    assert.equal(parsed.remoteStopped.size, 0)
   })
 
   it('refuses a zero token, a bad chain, a bad confirmed lane and a Solana block', () => {
