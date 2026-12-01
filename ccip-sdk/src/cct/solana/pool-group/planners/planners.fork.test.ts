@@ -27,6 +27,8 @@ import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
 import {
   Keypair,
   LAMPORTS_PER_SOL,
+  NONCE_ACCOUNT_LENGTH,
+  PACKET_DATA_SIZE,
   PublicKey,
   SystemProgram,
   TransactionMessage,
@@ -49,6 +51,7 @@ import { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { withPoolGroupDurableNonce } from '../packer.ts'
 import { allRoles, patchGroupData, roleTable, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
 import { toPoolGroupSquadsBatch } from '../squads.ts'
@@ -634,6 +637,85 @@ describe(
       }
       const members = await cct.getPoolGroupMembers({ ...g })
       assert.ok(members.poolGroupMembers.some((m) => m.tokenAddress === tokens[0]!.tokenAddress))
+    })
+  },
+)
+
+describe(
+  'live P6-S1: an unsigned planner wave built with room for a durable nonce (Devnet fork)',
+  { skip: !isSurfpoolAvailable(), timeout: 1_200_000 },
+  () => {
+    const owner = Keypair.generate()
+    const nonceAccount = Keypair.generate()
+    let fx: Awaited<ReturnType<typeof forkFixture>>
+    let cct: SolanaTokenManager
+    let getChain: ChainGetter
+    before(async () => {
+      fx = await forkFixture(18_981, owner.publicKey)
+      cct = SolanaTokenManager.fromChain(fx.chain)
+      const sig = await fx.chain.connection.requestAirdrop(owner.publicKey, 20 * LAMPORTS_PER_SOL)
+      await fx.chain.connection.confirmTransaction(sig)
+      const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
+      getChain = async (selector) => {
+        if (selector === SEPOLIA) return sepolia
+        throw new CCTParamsInvalidError('test', 'getChain', `no RPC for ${selector}`)
+      }
+      // a nonce account the owner advances
+      const rent = await fx.chain.connection.getMinimumBalanceForRentExemption(NONCE_ACCOUNT_LENGTH)
+      const { blockhash } = await fx.chain.connection.getLatestBlockhash()
+      const create = new VersionedTransaction(
+        new TransactionMessage({
+          payerKey: owner.publicKey,
+          recentBlockhash: blockhash,
+          instructions: SystemProgram.createNonceAccount({
+            fromPubkey: owner.publicKey,
+            noncePubkey: nonceAccount.publicKey,
+            authorizedPubkey: owner.publicKey,
+            lamports: rent,
+          }).instructions,
+        }).compileToV0Message(),
+      )
+      create.sign([owner, nonceAccount])
+      await fx.chain.connection.confirmTransaction(
+        await fx.chain.connection.sendTransaction(create),
+      )
+    })
+    after(() => stopFork(fx.fork))
+
+    it('each ready transaction takes its nonce as instruction 0, fits, and lands', async () => {
+      const remoteChain = await sepoliaConfig(cct)
+      const plan = await cct.generateUnsignedEnableMultiTokenPoolChain({
+        ...g,
+        remoteChain,
+        tokenAddresses: 'all-members',
+        getChain,
+        payer: owner.publicKey.toBase58(),
+        solana: { budget: { reserveDurableNonce: true } },
+      })
+      assert.ok(plan.ready.length > 0, plan.blockedBy?.reason ?? '')
+      const durableNonce = {
+        nonceAccount: nonceAccount.publicKey.toBase58(),
+        nonceAuthority: owner.publicKey.toBase58(),
+      }
+      for (const step of plan.ready)
+        for (const tx of step.transactions) {
+          const placed = withPoolGroupDurableNonce(tx, durableNonce)
+          const nonce = (await fx.chain.connection.getNonce(nonceAccount.publicKey))!.nonce
+          const vtx = new VersionedTransaction(
+            new TransactionMessage({
+              payerKey: owner.publicKey,
+              recentBlockhash: nonce,
+              instructions: placed.instructions,
+            }).compileToV0Message(placed.lookupTables),
+          )
+          vtx.sign([owner])
+          assert.ok(vtx.serialize().length <= PACKET_DATA_SIZE)
+          await fx.chain.connection.confirmTransaction(
+            await fx.chain.connection.sendTransaction(vtx),
+          )
+        }
+      const record = await cct.getPoolGroupChain({ ...g, remoteChainSelector: SEPOLIA })
+      assert.notEqual(record.laneMode, 'off')
     })
   },
 )

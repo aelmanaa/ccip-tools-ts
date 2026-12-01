@@ -11,6 +11,7 @@ import {
   PACKET_DATA_SIZE,
   SystemProgram,
   TransactionInstruction,
+  TransactionMessage,
   VersionedTransaction as VersionedTransactionClass,
 } from '@solana/web3.js'
 import bs58 from 'bs58'
@@ -31,6 +32,7 @@ import {
   measureTransaction,
   packPoolGroupTransactions,
   squadsExecuteOverhead,
+  withPoolGroupDurableNonce,
 } from './packer.ts'
 import { poolGroupInstructionsHash, poolGroupTransactionsHash } from './snapshot.ts'
 import { toPoolGroupSquadsBatch, toPoolGroupSquadsTransaction } from './squads.ts'
@@ -259,6 +261,47 @@ describe('packPoolGroupTransactions', () => {
       )
       assert.ok(bytes <= PACKET_DATA_SIZE, `transaction ${i}: ${bytes} B`)
     }
+  })
+
+  it('live P6-S1: reserveDurableNonce packs room for a nonce placed after the build, at the byte limit', async () => {
+    const nonce = {
+      nonceAccount: Keypair.generate().publicKey.toBase58(),
+      nonceAuthority: Keypair.generate().publicKey.toBase58(),
+    }
+    const fits = (bytes: number, extra: object) =>
+      pack([item(bytes)], extra).then(
+        (r) => r.transactions,
+        () => null,
+      )
+    // the largest item a plain build packs alone: full to the packet
+    let largest = 600
+    while (await fits(largest + 10, {})) largest += 10
+    const [full] = (await fits(largest, {}))!
+    assert.throws(
+      () => withPoolGroupDurableNonce(full!, nonce),
+      (e: unknown) => e instanceof CCTParamsInvalidError && /reserveDurableNonce/.test(e.message),
+    )
+    // with the reserve that item no longer fits alone (refused, typed); a smaller one fits with its nonce
+    assert.equal(await fits(largest, { budget: { reserveDurableNonce: true } }), null)
+    let reserved = largest
+    while (!(await fits(reserved, { budget: { reserveDurableNonce: true } }))) reserved -= 10
+    const [tx] = (await fits(reserved, { budget: { reserveDurableNonce: true } }))!
+    const placed = withPoolGroupDurableNonce(tx!, nonce)
+    assert.equal(placed.durableNonce, nonce)
+    assert.ok(placed.instructions[0]!.programId.equals(SystemProgram.programId))
+    assert.ok(placed.requiredSigners.some((s) => s.address === nonce.nonceAuthority))
+    const bytes = new VersionedTransactionClass(
+      new TransactionMessage({
+        payerKey: PAYER,
+        recentBlockhash: Keypair.generate().publicKey.toBase58(),
+        instructions: placed.instructions,
+      }).compileToV0Message(),
+    ).serialize().length
+    assert.ok(bytes <= PACKET_DATA_SIZE, `${bytes}`)
+    await assert.rejects(
+      pack([item()], { budget: { executor: 'squads-v4', reserveDurableNonce: true } }),
+      CCTParamsInvalidError,
+    )
   })
 
   it('refuses walletMayAddComputeBudget with durable nonces', async () => {
