@@ -8,10 +8,15 @@
  * @packageDocumentation
  */
 
-import { getAddress } from 'ethers'
+import { ZeroAddress, getAddress } from 'ethers'
 
 import type { LaneRecordType } from '../../../../chain.ts'
+import {
+  CCIPTokenNotConfiguredError,
+  CCIPTokenNotInRegistryError,
+} from '../../../../errors/index.ts'
 import { EVMChain } from '../../../../evm/index.ts'
+import { encodeFinality } from '../../../../extra-args.ts'
 import { canonicalHash } from '../../../canonical.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { stableChunks, unpauseDecision } from '../../../multi-token-pool-plan-engine.ts'
@@ -42,6 +47,7 @@ import {
   readProviderAnswers,
 } from '../../pool-config-manager/record-state.ts'
 import { readRegistryPool } from '../../pool-config-manager/serving-pools.ts'
+import { isMissingFunction } from '../../query.ts'
 import { AcceptAdmin, RegisterAdmin, SetPool } from '../../token-admin-registry/operations/index.ts'
 import { GrantMintAndBurnRoles } from '../../token/operations/grant-mint-and-burn-roles.ts'
 import { IsBurner } from '../../token/operations/is-burner.ts'
@@ -59,7 +65,7 @@ import {
   specOf,
   stepId,
 } from './context.ts'
-import { checkThenGoingLive, mergeAll, sameRemote } from './flow-common.ts'
+import { checkThenGoingLive, mergeAll, refuseSolanaOptions, sameRemote } from './flow-common.ts'
 import type {
   MultiTokenPoolTokenChainOverrides,
   MultiTokenPoolTokenOnboardingStepName,
@@ -159,14 +165,14 @@ export function parseOnboarding(
   validateArray(operation, 'tokens', params.tokens)
   if (!params.tokens.length)
     throw new CCTParamsInvalidError(operation, 'tokens', 'must list at least one token')
-  if ((params as { solana?: unknown }).solana !== undefined)
-    throw new CCTParamsInvalidError(operation, 'solana', 'is a Solana option: use evm on EVM')
+  refuseSolanaOptions(operation, params)
   const chunkSize = params.evm?.chunkSize ?? DEFAULT_CHUNK
   if (!Number.isInteger(chunkSize) || chunkSize < 1)
     throw new CCTParamsInvalidError(operation, 'evm.chunkSize', 'must be a positive integer')
   const seen = new Set<string>()
   const tokens = params.tokens.map((t, i): ParsedOnboardingToken => {
     const at = `tokens[${i}]`
+    refuseSolanaOptions(operation, t, `${at}.`)
     validateNonZeroAddress(operation, `${at}.tokenAddress`, t.tokenAddress)
     const tokenAddress = getAddress(t.tokenAddress)
     if (seen.has(tokenAddress))
@@ -313,11 +319,33 @@ export async function expandOnboarding(
         async (t) =>
           [
             t.tokenAddress,
-            await chain.getRegistryTokenConfig(tar, t.tokenAddress).catch(() => undefined),
+            // no entry is no administrator; any other failure propagates (m10)
+            await chain.getRegistryTokenConfig(tar, t.tokenAddress).catch((err: unknown) => {
+              if (
+                err instanceof CCIPTokenNotConfiguredError ||
+                err instanceof CCIPTokenNotInRegistryError
+              )
+                return undefined
+              throw err
+            }),
           ] as const,
       ),
     ),
   )
+
+  // a token the registry routes through another pool is live there: moving it is a migration (M1)
+  parsed.tokens.forEach((t, i) => {
+    const pool = registry.get(t.tokenAddress)?.tokenPool
+    if (pool && pool !== ZeroAddress && getAddress(pool) !== parsed.pool)
+      throw new CCTParamsInvalidError(
+        ctx.operation,
+        `tokens[${i}].tokenAddress`,
+        `the registry routes ${t.tokenAddress} through ${getAddress(pool)}: switching a live token is a migration (migrateTokenPoolToMultiTokenPool), or delist it there first`,
+      )
+  })
+  // not live through this pool yet: paused before the switch, whatever lanes it already has (M1)
+  const notLive = (t: string) =>
+    !registry.get(t)?.tokenPool || getAddress(registry.get(t)!.tokenPool!) !== parsed.pool
 
   // ── the exact lane set after the plan (§3.2), and the subset adds it needs ──
   const subsetAdds: { tokenAddress: string; policyName: string; remoteChainSelector: bigint }[] = []
@@ -365,20 +393,42 @@ export async function expandOnboarding(
   }
   const isPaused = (t: string) => !!records.get(t)?.isOutboundPaused
   const needsPause = (t: ParsedOnboardingToken) =>
-    !lanesOf(t.tokenAddress) && !isPaused(t.tokenAddress)
+    (!lanesOf(t.tokenAddress) || notLive(t.tokenAddress)) && !isPaused(t.tokenAddress)
   const pauseChunks = stableChunks(
     parsed.tokens,
     parsed.chunkSize,
     needsPause,
     (t) => t.tokenAddress,
   )
-  const pauseIdOf = (key: string) => runScopedId(ctx, 'pauseMultiTokenPoolTokens', key)
+  // the pause id names exactly the tokens it pauses (E10 review B2): a mask over its chunk's tokens,
+  // so once it landed, the unpause lifts those and no other pause on the chunk
+  const fullChunkOf = (key: string) => {
+    const i = parsed.tokens.findIndex((t) => t.tokenAddress === key)
+    return parsed.tokens.slice(i, i + parsed.chunkSize)
+  }
+  const maskOf = (key: string, paused: readonly ParsedOnboardingToken[]) =>
+    fullChunkOf(key)
+      .reduce((m, t, i) => (paused.includes(t) ? m | (1n << BigInt(i)) : m), 0n)
+      .toString(16)
+  const pauseIdOf = (key: string, mask: string) =>
+    runScopedId(ctx, 'pauseMultiTokenPoolTokens', key, `m${mask}`)
+  // a landed pause of this run for the chunk: the tokens its mask names
+  const landedPauseOf = (key: string) => {
+    const prefix = stepId(ctx, 'pauseMultiTokenPoolTokens', key, 'm')
+    const suffix = `/run-${ctx.runId}`
+    for (const id of ctx.landed)
+      if (id.startsWith(prefix) && id.endsWith(suffix)) {
+        const mask = BigInt(`0x${id.slice(prefix.length, -suffix.length)}`)
+        return { id, tokens: fullChunkOf(key).filter((_, i) => (mask >> BigInt(i)) & 1n) }
+      }
+    return undefined
+  }
   for (const chunk of pauseChunks.chunks)
     specs.push(
       specOf(
         ctx,
         {
-          id: pauseIdOf(chunk.key),
+          id: pauseIdOf(chunk.key, maskOf(chunk.key, chunk.items)),
           name: 'pauseNewTokens',
           operation: 'pauseMultiTokenPoolTokens',
           summary: `pause ${chunk.items.length} new token(s) outbound before their lanes open`,
@@ -401,8 +451,13 @@ export async function expandOnboarding(
         },
       ),
     )
+  const plannedPauseOf = new Map(
+    pauseChunks.chunks.map((c) => [c.key, pauseIdOf(c.key, maskOf(c.key, c.items))]),
+  )
   const pauseFor = (t: string) =>
-    pauseIdOf(pauseChunks.chunkKeyOf.get(parsed.tokens.find((p) => p.tokenAddress === t)!)!)
+    plannedPauseOf.get(
+      pauseChunks.chunkKeyOf.get(parsed.tokens.find((p) => p.tokenAddress === t)!)!,
+    ) ?? ''
   const pausePlanned = new Set(specs.map((s) => s.step.id))
   const afterPause = (t: string) => (pausePlanned.has(pauseFor(t)) ? [pauseFor(t)] : [])
 
@@ -414,12 +469,12 @@ export async function expandOnboarding(
       const [minter, burner] = await Promise.all([
         OPS.isMinter
           .query(chain, { tokenAddress: t.tokenAddress, account: parsed.pool })
-          .catch(() => false),
+          .catch(missingAsFalse),
         flavor === 'burn-to-address'
           ? true
           : OPS.isBurner
               .query(chain, { tokenAddress: t.tokenAddress, account: parsed.pool })
-              .catch(() => false),
+              .catch(missingAsFalse),
       ])
       if (!minter || !burner) {
         const inputs = { tokenAddress: t.tokenAddress, burnAndMinter: parsed.pool }
@@ -509,6 +564,40 @@ export async function expandOnboarding(
   // ── 5. register the profiles of unregistered tokens ──
   const registered = (t: ParsedOnboardingToken) =>
     !!records.get(t.tokenAddress)?.profile?.isRegistered
+  // a registered token keeps its profile: an input that differs is refused, never ignored (m1)
+  parsed.tokens.forEach((t, i) => {
+    const now = records.get(t.tokenAddress)?.profile
+    if (!now?.isRegistered) return
+    const want = t.profile
+    const differs: [string, unknown, unknown][] = [
+      ['lockOrBurnFlavor', now.lockOrBurnFlavor, want.lockOrBurnFlavor],
+      [
+        'allowedFinality',
+        encodeFinality(now.allowedFinality),
+        encodeFinality(want.allowedFinality),
+      ],
+      [
+        'lockOrBurnAddress',
+        now.lockOrBurnAddress?.toLowerCase() ?? null,
+        want.lockOrBurnAddress?.toLowerCase() ?? null,
+      ],
+      [
+        'additionalPoolDataProvider',
+        now.additionalPoolDataProvider?.toLowerCase() ?? null,
+        want.additionalPoolDataProvider?.toLowerCase() ?? null,
+      ],
+      ...(want.localDecimals !== undefined
+        ? [['localDecimals', now.localDecimals, want.localDecimals] as [string, unknown, unknown]]
+        : []),
+    ]
+    const d = differs.find(([, a, b]) => a !== b)
+    if (d)
+      throw new CCTParamsInvalidError(
+        ctx.operation,
+        `tokens[${i}].evm.${d[0]}`,
+        `${t.tokenAddress} is registered with another ${d[0]}: onboarding does not change a profile; update it with applyMultiTokenPoolTokenProfileUpdates, or pass the registered value`,
+      )
+  })
   const profileChunks = stableChunks(
     parsed.tokens,
     parsed.chunkSize,
@@ -602,25 +691,27 @@ export async function expandOnboarding(
   // ── 7. inline records, per type (connection last) ──
   for (const type of RECORD_TYPES) {
     const field = INLINE_FIELD[type]
-    const set = parsed.tokens.flatMap((t) => {
-      const current = records.get(t.tokenAddress)?.inline[type] ?? []
-      return t.chains
+    // every input record, chunked in input order; only the changed ones are written (m3: a record
+    // changed by someone else never shifts the other chunks' ids)
+    const all = parsed.tokens.flatMap((t) =>
+      t.chains
         .filter((c) => c[field] !== undefined)
         .map((c) => ({
           tokenAddress: t.tokenAddress,
           remoteChainSelector: c.remoteChainSelector,
           ...(type === 'remotePool' ? c.remotePool : { [field]: c[field] }),
-        }))
-        .filter((rec) => {
-          const now = current.find((r) => r.remoteChainSelector === rec.remoteChainSelector)
-          return !now || canonicalHash(now) !== canonicalHash(rec)
-        })
-    })
-    if (!set.length) continue
+        })),
+    )
+    const changed = (rec: (typeof all)[number]) => {
+      const now = (records.get(rec.tokenAddress)?.inline[type] ?? []).find(
+        (r) => r.remoteChainSelector === rec.remoteChainSelector,
+      )
+      return !now || canonicalHash(now) !== canonicalHash(rec)
+    }
     for (const chunk of stableChunks(
-      set,
+      all,
       parsed.chunkSize,
-      () => true,
+      changed,
       (r) => `${r.tokenAddress}:${r.remoteChainSelector}`,
     ).chunks) {
       const id = stepId(ctx, INLINE_OPS[type].name, chunk.key)
@@ -836,6 +927,8 @@ export async function expandOnboarding(
       poolAddress: parsed.pool,
       address: tar,
       checkLanes: 'all' as const,
+      // the switch waits for the token's outbound pause (design §8.2, §7.5)
+      requireOutboundPause: true,
       ...(ctx.getChain && { getChain: ctx.getChain }),
     }
     const admin = registry.get(t.tokenAddress)?.administrator
@@ -921,17 +1014,35 @@ export async function expandOnboarding(
       () => true,
       (t) => t.tokenAddress,
     ).chunks) {
-      const pauseId = pauseIdOf(chunk.key)
-      const planned = pausePlanned.has(pauseId)
-      const paused = chunk.items.filter((t) => (planned ? needsPause(t) : isPaused(t.tokenAddress)))
-      if (!paused.length) continue
+      // lift only the tokens this run's pause step paused: planned now, or named by its landed id;
+      // a pause another party set, on any token of the chunk, is never lifted (B2)
+      const plannedId = plannedPauseOf.get(chunk.key)
+      const landed = plannedId ? undefined : landedPauseOf(chunk.key)
       const unpauseStepId = runScopedId(ctx, 'unpauseMultiTokenPoolTokens', chunk.key)
+      // a landed pause covers its tokens still paused: none left once this run's unpause landed
+      const paused = plannedId
+        ? chunk.items.filter(needsPause)
+        : (landed?.tokens.filter((t) => isPaused(t.tokenAddress)) ?? [])
+      if (!paused.length) continue
+      const pauseId = plannedId ?? landed!.id
+      // one of this run's pauses lifted by someone else before this run's unpause: not ours to finish
+      const lifted = ctx.landed.has(unpauseStepId)
+        ? []
+        : (landed?.tokens.filter((t) => !isPaused(t.tokenAddress)) ?? [])
       const decision = unpauseDecision({
         pauseStepIds: [pauseId],
-        pausePlanned: planned ? [pauseId] : [],
+        pausePlanned: plannedId ? [pauseId] : [],
         unpauseStepId,
         landed: ctx.landed,
         what: `the outbound of ${paused.length} token(s)`,
+        ...(landed && {
+          onChain: lifted.length
+            ? {
+                ok: false as const,
+                reason: `${lifted.map((t) => t.tokenAddress).join(', ')} no longer paused outbound`,
+              }
+            : { ok: true as const },
+        }),
       })
       if (!decision.lift) {
         blocks.push(decision.block)
@@ -974,9 +1085,10 @@ export async function expandOnboarding(
 /**
  * Each counterpart's decimals against the remote token, where `getChain` serves an EVM remote: a
  * mismatch refuses the plan; a remote the SDK cannot read is a warning.
- * @throws {@link CCTParamsInvalidError} on a mismatch
+ * @throws {@link CCTParamsInvalidError} on a mismatch, or a remote token that answers no `decimals()`
+ * @internal
  */
-async function checkRemoteDecimals(
+export async function checkRemoteDecimals(
   ctx: PlannerContext,
   parsed: ParsedOnboarding,
   findings: MultiTokenPoolLaneFinding[],
@@ -996,7 +1108,18 @@ async function checkRemoteDecimals(
         })
         continue
       }
-      const { decimals } = await remote.getTokenInfo(r.remoteTokenAddress)
+      // no code, or not an ERC-20, is the caller's input (F2); transport errors propagate
+      const { decimals } = await remote
+        .getTokenInfo(r.remoteTokenAddress)
+        .catch((cause: unknown) => {
+          if (!isMissingFunction(cause)) throw cause
+          throw new CCTParamsInvalidError(
+            ctx.operation,
+            `tokens[${i}].remoteTokens[${j}].remoteTokenAddress`,
+            `${r.remoteTokenAddress} on ${r.remoteChainSelector} answers no ERC-20 decimals(): it has no code there, or is not a token`,
+            { cause: cause instanceof Error ? cause : undefined },
+          )
+        })
       if (decimals !== r.remoteTokenDecimals)
         throw new CCTParamsInvalidError(
           ctx.operation,
@@ -1004,4 +1127,10 @@ async function checkRemoteDecimals(
           `is ${r.remoteTokenDecimals}, but ${r.remoteTokenAddress} on ${r.remoteChainSelector} has ${decimals} decimals`,
         )
     }
+}
+
+/** A role read that reverts (no such function) is no role; any other failure propagates (m10). */
+function missingAsFalse(err: unknown): false {
+  if (isMissingFunction(err)) return false
+  throw err
 }
