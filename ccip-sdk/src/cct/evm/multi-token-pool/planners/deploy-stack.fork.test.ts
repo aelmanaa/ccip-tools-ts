@@ -122,6 +122,13 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       deployer,
       sender: newOwner,
     })
+    // M2 (E12 review): the same step has the same id whichever actor plans it
+    const idsOf = (p: { steps: { id: string; name: string }[] }) =>
+      p.steps
+        .filter((st) => st.name === 'acceptStackOwnership')
+        .map((st) => st.id)
+        .sort()
+    assert.deepEqual(idsOf(admin), idsOf(again))
     const notBefore = admin.steps.find((s) => s.name === 'acceptDefaultAdminTransfer')?.notBefore
     const delayed = admin.blockedBy?.reason.match(/accepted from unix (\d+)/)?.[1]
     if (delayed) {

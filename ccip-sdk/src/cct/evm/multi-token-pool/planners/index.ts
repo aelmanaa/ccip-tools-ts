@@ -73,10 +73,15 @@ const poolTarget: Target = async (chain, params) => {
  * The stack deployment's run: no pool exists yet, so its steps are anchored on the deployer
  * (`stack-<deployer>`), stable while the contracts appear; the PCM is unused by the flow.
  */
-const stackTarget: Target = async (_chain, _params, actor) => ({
-  pool: `stack-${actor}`,
-  pcm: { address: ZeroAddress, version: MultiTokenPoolVersion.V2_1_0_DEV },
-})
+const stackTarget: Target = async (_chain, params, actor) => {
+  // the deployer, whoever runs the plan (`newOwner` passes `deployer`): one id per step for both
+  // actors (E12 review M2)
+  const { deployer } = params as { deployer?: string }
+  return {
+    pool: `stack-${deployer ? getAddress(deployer) : actor}`,
+    pcm: { address: ZeroAddress, version: MultiTokenPoolVersion.V2_1_0_DEV },
+  }
+}
 
 /** Builds the run context of one planner call (the PCM is the pool's). */
 async function contextOf(
