@@ -1,0 +1,152 @@
+/**
+ * Live P5-S2 on a Surfpool fork of Solana Devnet: core `checkSendMessage` checks a pool-group lane's
+ * send against the buckets the program consumes. With RATE_LIMIT from the group chain record those
+ * are the lane's stored buckets under the record's configs, not the lane's own configs. Both
+ * directions: a record limit the lane's own (disabled) config would miss refuses an over-cap send,
+ * and a stale enabled own config no longer refuses a send the record allows.
+ *
+ * The linked lane of BDiS… toward Sepolia takes RATE_LIMIT from the group record on Devnet; the
+ * fork rewrites the record's and the lane's buckets.
+ *
+ * Run: `with-private-rpcs.sh node --test src/cct/solana/pool-group/send-buckets.fork.test.ts`
+ */
+
+import assert from 'node:assert/strict'
+import { after, before, describe, it } from 'node:test'
+
+import { BN } from '@coral-xyz/anchor'
+import { Connection, PublicKey } from '@solana/web3.js'
+
+import '../../../index.ts'
+import { rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
+import { CCIPRateLimitExceededError } from '../../../errors/index.ts'
+import { networkInfo } from '../../../networks.ts'
+import {
+  type SurfpoolInstance,
+  isSurfpoolAvailable,
+  startFork,
+  stopFork,
+  surfnetRequest,
+} from '../../../solana/__tests__/surfpool.ts'
+import { SolanaChain } from '../../../solana/index.ts'
+import { decodeTokenPoolChainConfig } from '../../../solana/token-pool.ts'
+import { deriveTokenPoolChainConfigPda } from '../programs/token-pool.ts'
+import { poolGroupPdas, poolGroupsCoder } from './accounts.ts'
+
+const PROGRAM = new PublicKey('22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7')
+const ROUTER = 'Ccip842gzYHhvdDkSyi2YVCoAWPbYJoApMFzSxQroE9C'
+const GROUP = new PublicKey('BDiSFAren1qkqK5BjT3JpFNbbTbawoC6YxVghrAwDGbt')
+const MINT = new PublicKey('7fnodAydd3NckCgAeMRX7ck8dYvo85NHtrFs95CAgfYe')
+const SEPOLIA = networkInfo('ethereum-testnet-sepolia').chainSelector
+const PORT = 18_977
+const DISCRIMINATOR = 8
+/** A bucket: tokens u64, last_updated u64, cfg { enabled bool, capacity u64, rate u64 }. */
+const BUCKET = 8 + 8 + 1 + 8 + 8
+
+describe(
+  'live P5-S2: the send pre-flight checks the buckets the group resolves (Devnet fork)',
+  { skip: !isSurfpoolAvailable(), timeout: 600_000 },
+  () => {
+    const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
+    let chain: SolanaChain
+    before(async () => {
+      const started = await startFork({ upstreamUrl: rpcEndpoint('RPC_SOLANA_DEVNET'), port: PORT })
+      Object.assign(fork, started)
+      chain = new SolanaChain(started.connection, networkInfo('solana-devnet'), { apiClient: null })
+    })
+    after(() => stopFork(fork))
+
+    const write = async (address: PublicKey, data: Buffer) => {
+      const info = (await fork.connection!.getAccountInfo(address))!
+      await surfnetRequest(fork.connection!, 'surfnet_setAccount', [
+        address.toBase58(),
+        {
+          data: data.toString('hex'),
+          lamports: info.lamports,
+          owner: info.owner.toBase58(),
+          executable: false,
+        },
+      ])
+    }
+    /** The lane's stored outbound bucket: `tokens` under its own config (`enabled`, capacity, rate). */
+    const setLaneOutbound = async (tokens: bigint, enabled: boolean, capacity: bigint) => {
+      const address = deriveTokenPoolChainConfigPda(PROGRAM, SEPOLIA, MINT)
+      const data = Buffer.from((await fork.connection!.getAccountInfo(address))!.data)
+      const base = decodeTokenPoolChainConfig(data)
+      const remote =
+        4 +
+        base.remote.poolAddresses.reduce((n, p) => n + 4 + p.address.length, 0) +
+        4 +
+        base.remote.tokenAddress.address.length +
+        1
+      const at = DISCRIMINATOR + remote + BUCKET // after the inbound bucket
+      data.writeBigUInt64LE(tokens, at)
+      data.writeUInt8(enabled ? 1 : 0, at + 16)
+      data.writeBigUInt64LE(capacity, at + 17)
+      data.writeBigUInt64LE(1n, at + 25)
+      await write(address, data)
+    }
+    /** The group chain record's outbound RATE_LIMIT config. */
+    const setRecordOutbound = async (enabled: boolean, capacity: bigint) => {
+      const address = poolGroupPdas.groupChain(PROGRAM, GROUP, SEPOLIA)
+      const data = Buffer.from((await fork.connection!.getAccountInfo(address))!.data)
+      const value = poolGroupsCoder.types.decode<{
+        policy: { rateLimit: { outbound: Record<string, unknown> } }
+      }>('GroupChainPolicy', data.subarray(DISCRIMINATOR))
+      value.policy.rateLimit.outbound = {
+        enabled,
+        capacity: new BN(capacity.toString()),
+        rate: new BN(1),
+      }
+      poolGroupsCoder.types.encode('GroupChainPolicy', value).copy(data, DISCRIMINATOR)
+      await write(address, data)
+    }
+    const check = (amount: bigint) =>
+      chain.checkSendMessage({
+        router: ROUTER,
+        destChainSelector: SEPOLIA,
+        message: { tokenAmounts: [{ token: MINT.toBase58(), amount }], extraArgs: {} },
+      })
+    /** Reads until the fork serves the rewritten accounts (a read can trail a write). */
+    const outboundCapacity = async () =>
+      (
+        await chain.getTokenPoolRemote(
+          (
+            await chain.getRegistryTokenConfig(
+              await chain.getTokenAdminRegistryFor(ROUTER),
+              MINT.toBase58(),
+            )
+          ).tokenPool!,
+          SEPOLIA,
+        )
+      ).outboundRateLimiterState?.capacity ?? null
+    const settle = async (expected: bigint | null) => {
+      // a fresh chain: SolanaChain caches account reads for 5 s
+      chain = new SolanaChain(
+        new Connection(fork.connection!.rpcEndpoint),
+        networkInfo('solana-devnet'),
+        {
+          apiClient: null,
+        },
+      )
+      for (let i = 0; i < 20 && (await outboundCapacity()) !== expected; i++)
+        await new Promise((r) => setTimeout(r, 500))
+      assert.equal(await outboundCapacity(), expected)
+    }
+
+    it("a record limit the lane's own disabled config would miss refuses an over-cap send", async () => {
+      await setLaneOutbound(10n ** 15n, false, 0n)
+      await setRecordOutbound(true, 1_000n)
+      await settle(1_000n)
+      await assert.rejects(check(5_000n), CCIPRateLimitExceededError)
+      assert.equal(await check(500n), true)
+    })
+
+    it('a stale enabled own config no longer refuses what the record (disabled) allows', async () => {
+      await setLaneOutbound(100n, true, 100n)
+      await setRecordOutbound(false, 0n)
+      await settle(null)
+      assert.equal(await check(5_000n), true)
+    })
+  },
+)
