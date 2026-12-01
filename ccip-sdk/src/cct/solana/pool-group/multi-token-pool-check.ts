@@ -125,6 +125,8 @@ export type SolanaLaneLocalFacts = {
   servingPool: string
   /** The mint's decimals. */
   localDecimals: number
+  /** The caller's `minDestGasOverhead`, which replaces the SDK minimum (A27). */
+  minDestGasOverhead?: number
 }
 
 type Add = (
@@ -527,6 +529,20 @@ export function evaluateSolanaLaneRemote(
         'rateLimit',
       )
   }
+  // the reverse (A26, as the EVM guard): this lane's hook runs in this chain's release, under the
+  // remote lane back's destGasOverhead, which only the remote side can raise
+  const remoteGas = side.multiTokenPoolSide?.remoteDestGasOverhead
+  if (lane.hasHooks && remoteGas !== undefined) {
+    const minInbound =
+      local.minDestGasOverhead ?? DEFAULT_MIN_DEST_GAS_OVERHEAD + HOOK_DEST_GAS_OVERHEAD
+    if (remoteGas < minInbound)
+      add(
+        'DEST_GAS_OVERHEAD_TOO_LOW',
+        'error',
+        `the remote lane back's destGasOverhead ${remoteGas} is below the SDK minimum ${minInbound}${local.minDestGasOverhead === undefined ? ' (200,000, +100,000 when a hook resolves)' : ''} for a safety margin, and this lane's SECURITY hook runs in this chain's release (a release that runs short needs manual execution). Only the remote side can raise it: raise its destGasOverhead toward this chain first, then retry`,
+        'destOverhead',
+      )
+  }
   return 'known'
 }
 
@@ -794,6 +810,9 @@ export async function checkSolanaMultiTokenPoolLane(
           readsLongData: localReadsLong,
           servingPool: pool.address.toBase58(),
           localDecimals: pool.state.decimals,
+          ...(params.minDestGasOverhead !== undefined && {
+            minDestGasOverhead: params.minDestGasOverhead,
+          }),
         },
         side,
         add,
@@ -810,7 +829,7 @@ export async function checkSolanaMultiTokenPoolLane(
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
           'error',
-          `destGasOverhead ${fee.destGasOverhead} is below ${minGas}${remoteHook ? ' (a hook resolves on the remote lane)' : ''}: the destination release can run out of gas`,
+          `destGasOverhead ${fee.destGasOverhead} is below the SDK minimum ${minGas}${params.minDestGasOverhead === undefined ? ' (200,000, +100,000 when a hook resolves)' : ''} for a safety margin${remoteHook ? ', and a hook resolves on the remote lane' : ''}: a release that runs short needs manual execution`,
           'destOverhead',
         )
     }

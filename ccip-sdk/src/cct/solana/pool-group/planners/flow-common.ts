@@ -29,6 +29,14 @@ import { POOL_GROUP_PAUSE_OPERATIONS } from '../operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from '../operations/policies.ts'
 import { readPoolStates } from '../operations/write-common.ts'
 import {
+  type PoolGroupGate,
+  FINALITY_WRITE,
+  classRolesMask,
+  gateSigner,
+  policyRole,
+  roleBit,
+} from '../roles.ts'
+import {
   type GetPoolGroupChainResult,
   type GetPoolGroupLaneResult,
   type GetPoolGroupResult,
@@ -254,9 +262,56 @@ export function sectionHolds(sections: PoolGroupSections, update: PoolGroupSecti
   }
 }
 
-/** The signer of a pool-group record write gated on the owner or one of `roles`. @internal */
-export function groupSigner(ctx: PlannerContext, roles: string[]): MultiTokenPoolStepSigner {
-  return { kind: 'pool-group-role', on: ctx.ref.group.toBase58(), anyOf: ['owner', ...roles] }
+/**
+ * The signer of a pool-group write gated on `gate` (roles.ts): `anyOf` lists the roles that pass,
+ * by the EVM PCM role names, so a plan reads the same on both families (A26).
+ * @internal
+ */
+export const groupSigner = (ctx: PlannerContext, gate: PoolGroupGate): MultiTokenPoolStepSigner =>
+  gateSigner(ctx.ref.group, gate)
+
+/**
+ * The gate of `set_member_remote_tokens` adding chains (`token_gate(CONNECTION)`: the token owner
+ * may only drop them, 2g), and with `createLanesPaused` the `set_lane_pause` it also signs (the
+ * group owner or `PAUSER_ROLE`): one signer holding both.
+ * @internal
+ */
+export function memberRemoteTokensGate(createsPaused: boolean): PoolGroupGate {
+  const connection: PoolGroupGate = { kind: 'token', needed: { all: roleBit('CONNECTION_ROLE') } }
+  return createsPaused
+    ? {
+        kind: 'both',
+        gates: [connection, { kind: 'pause', current: [false, false], requested: [true, true] }],
+      }
+    : connection
+}
+
+/**
+ * The gate of a chain or policy record write of `section` (`policy_gate(section_write_roles)`),
+ * from the fields it sets: remote pools and pool-data format `REMOTE_POOL_ROLE`, a finality
+ * `CONFIG_ROLE` only, overheads `DEST_OVERHEAD_ROLE`, prices and BPS `FEE_ROLE`, buckets
+ * `RATE_LIMIT_ROLE`; detaching from a default moves every field of the class (every type role).
+ * A field set to its current value still counts here: the hint may ask for more than the program.
+ * @internal
+ */
+export function sectionGate(section: PoolGroupSectionUpdate, detach: boolean): PoolGroupGate {
+  let needed = 0
+  if (section.policyClass === 'connection') {
+    const c = section.connection
+    if (c.allowedFinality !== undefined) needed |= FINALITY_WRITE
+    if (c.remotePools !== undefined || c.poolDataFormat !== undefined)
+      needed |= roleBit('REMOTE_POOL_ROLE')
+  } else if (section.policyClass === 'fee') {
+    for (const k of Object.keys(section.tokenTransferFeeConfig))
+      needed |= roleBit(
+        k === 'destGasOverhead' || k === 'destBytesOverhead' ? 'DEST_OVERHEAD_ROLE' : 'FEE_ROLE',
+      )
+  } else needed |= roleBit('RATE_LIMIT_ROLE')
+  if (detach) needed |= classRolesMask([section.policyClass])
+  return {
+    kind: 'policy',
+    needed: needed ? { all: needed } : { any: classRolesMask([section.policyClass]) },
+  }
 }
 
 /** The signer of a lane owner's write. @internal */
@@ -382,12 +437,22 @@ export function chainLanesStep<Name extends string>(
     id: string
   },
 ): StepSpec<Name> {
-  // creating lane pauses needs the owner or pauser on top of the CONNECTION writer: the owner
-  const roles = input.createPaused?.length
-    ? []
+  // set_group_chain_lanes: the lanes are the CONNECTION writer's; the pause flag the pause roles',
+  // or the CONNECTION writer's in the enabling write (which starts paused); creating lane pauses
+  // needs a pause role on top of the CONNECTION writer
+  const connection = policyRole('CONNECTION_ROLE')
+  const gate: PoolGroupGate = input.createPaused?.length
+    ? { kind: 'both', gates: [connection, { kind: 'pause', current: [false], requested: [true] }] }
     : input.drivenLanesPaused === false
-      ? ['unpauser']
-      : ['policyAdmin', 'connectionAdmin', 'pauser']
+      ? { kind: 'pause', current: [true], requested: [false] }
+      : input.drivenLanesPaused === true && input.laneMode === undefined
+        ? { kind: 'pause', current: [false], requested: [true] }
+        : input.drivenLanesPaused === true
+          ? {
+              kind: 'either',
+              gates: [connection, { kind: 'pause', current: [false], requested: [true] }],
+            }
+          : connection
   return opStep(
     ctx,
     {
@@ -406,7 +471,7 @@ export function chainLanesStep<Name extends string>(
           keys.lane(l.tokenAddress, l.remoteChainSelector),
         ),
       ],
-      signer: groupSigner(ctx, roles),
+      signer: groupSigner(ctx, gate),
     },
     POOL_GROUP_DRIVEN_LANE_OPERATIONS.setPoolGroupChainLanes,
     {
@@ -450,7 +515,8 @@ export function laneUnpauseStep<Name extends string>(
       summary: `lift the lane pause this run set on ${input.selectors.length} lane(s) of ${input.mint}`,
       writeSet: input.selectors.map((c) => keys.lane(input.mint, c)),
       guardReads: input.selectors.map((c) => keys.chain(ctx.ref.group, c)),
-      signer: poolOwnerSigner(ctx, input.owner, input.mint),
+      // 2g: the lane's token owner no longer pauses; the group owner or UNPAUSER_ROLE clears
+      signer: groupSigner(ctx, { kind: 'pause', current: [true, true], requested: [false, false] }),
       progress: input.selectors.length,
     },
     POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupLanePause,
@@ -581,7 +647,8 @@ export function assignSteps<Name extends string>(
   >()
   for (const l of input.lanes) {
     const source = assignedSources(l.current, input.policyId, input.carried)
-    const k = `${l.owner ?? ''}:${canonicalJson(source)}`
+    // no lane owner signs an assignment (2g): lanes group by their sources only
+    const k = canonicalJson(source)
     const g = groups.get(k) ?? {
       source,
       ...(l.owner && { owner: l.owner }),
@@ -618,7 +685,11 @@ export function assignSteps<Name extends string>(
               ...[...policies].map((p) => keys.policyChain(ctx.ref.group, p, input.selector)),
             ],
             guardReads: [keys.group(ctx.ref.group)],
-            signer: poolOwnerSigner(ctx, g.owner),
+            // token_gate: CONFIG, TOKEN_MANAGER or every type role of the classes it moves
+            signer: groupSigner(ctx, {
+              kind: 'token',
+              needed: { all: classRolesMask(input.carried) },
+            }),
             progress: chunk.length,
           },
           POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies,

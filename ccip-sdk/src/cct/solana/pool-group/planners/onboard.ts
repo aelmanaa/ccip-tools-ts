@@ -72,12 +72,15 @@ import {
   lanePausedAsCreated,
   laneUnpauseStep,
   materializeSteps,
+  memberRemoteTokensGate,
   opBase,
   opStep,
   poolOwnerSigner,
   readPlanState,
   recordAdmits,
   recordRuns,
+  resolvedAddress,
+  sectionGate,
   sectionHolds,
   securityCopiedFindings,
 } from './flow-common.ts'
@@ -667,7 +670,17 @@ export function expandOnboardingFrom(
           ...(c.minCCVActivationDelay !== undefined && {
             minCCVActivationDelay: c.minCCVActivationDelay,
           }),
-          ...(c.initialRoles && { initialRoles: c.initialRoles }),
+          // a new group's owner holds no role (2g): the chains it adds need CONFIG_ROLE, which the
+          // run grants the creator unless the caller passes its own initialRoles
+          ...(c.initialRoles
+            ? { initialRoles: c.initialRoles }
+            : created.size && {
+                initialRoles: {
+                  CONFIG_ROLE: [
+                    resolvedAddress(ctx, { kind: 'pool-group-owner', on: g.toBase58() }),
+                  ],
+                },
+              }),
           ...(created.size && { initialChains: [...created.keys()] }),
           ...(ctx.budget && { budget: ctx.budget }),
         },
@@ -851,7 +864,7 @@ export function expandOnboardingFrom(
       }
     // live chains: list, create and pause each lane in one transaction per member
     const unacknowledged: string[] = []
-    for (const [owner, tokens] of byOwner)
+    for (const [, tokens] of byOwner)
       for (const { items: chunk } of stableChunks(
         tokens,
         MEMBERS_PER_STEP,
@@ -881,7 +894,7 @@ export function expandOnboardingFrom(
                 ...lanes.map((l) => keys.lane(l.tokenAddress, l.remoteChainSelector)),
               ],
               guardReads: [...new Set(lanes.map((l) => keys.chain(g, l.remoteChainSelector)))],
-              signer: poolOwnerSigner(ctx, owner),
+              signer: groupSigner(ctx, memberRemoteTokensGate(true)),
               progress: lanes.length,
             },
             POOL_GROUP_MEMBERSHIP_OPERATIONS.setPoolGroupMemberRemoteTokens,
@@ -896,6 +909,15 @@ export function expandOnboardingFrom(
           ),
         )
       }
+    // N1: join_group refuses a group with no fee recipient, which only FEE_COLLECTOR_ROLE sets
+    const joins = [...new Set(joinIdOf.values())]
+    if (joins.length && !state.group?.admin.feeRecipient)
+      blocks.push({
+        reason:
+          'the pool group has no fee recipient, so join_group refuses (GroupFeeRecipientRequired): a FEE_COLLECTOR_ROLE holder sets it with setPoolGroupFeeRecipient (the owner may grant itself FEE_COLLECTOR_ROLE first)',
+        actor: groupSigner(ctx, { kind: 'role', role: 'FEE_COLLECTOR_ROLE' }),
+        steps: joins,
+      })
     if (unacknowledged.length)
       blocks.push({
         reason: `${unacknowledged.length} step(s) admit lanes on a chain that is already live: a live chain is never paused, so each lane is created paused with its admission and lifted after the lane check; pass solana.acknowledgeLiveAdmission: true to admit them`,
@@ -1173,11 +1195,6 @@ export function sectionStep<N extends string>(
   dependsOn: string[],
   detach = true,
 ): StepSpec<N> {
-  const roles = {
-    connection: ['connectionAdmin'],
-    fee: ['feeAdmin'],
-    rateLimit: ['rateLimitAdmin'],
-  }[section.policyClass]
   return opStep(
     ctx,
     {
@@ -1188,7 +1205,7 @@ export function sectionStep<N extends string>(
       summary: `write ${section.policyClass} of the chain record of ${selector}`,
       writeSet: [keys.chain(ctx.ref.group, selector)],
       guardReads: [],
-      signer: groupSigner(ctx, ['policyAdmin', ...roles]),
+      signer: groupSigner(ctx, sectionGate(section, detach)),
     },
     POOL_GROUP_CHAIN_OPERATIONS.setPoolGroupChainPolicy,
     {
