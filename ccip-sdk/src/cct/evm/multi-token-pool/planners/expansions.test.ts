@@ -275,6 +275,11 @@ describe('onboarding expansion goldens', () => {
       assert.ok(check!.step.dependsOn.includes(s.step.id), `check waits for ${s.step.name}`)
   })
 
+  it('M1b: the switch requires the outbound pause (setPool requireOutboundPause)', async () => {
+    const { specs } = await onboard(stateOf([openC1]))
+    assert.equal(byName(specs, 'setPool')[0]?.step.inputs.requireOutboundPause, true)
+  })
+
   it('M1: refuses a token the registry routes through another pool', async () => {
     await assert.rejects(
       onboard(stateOf([openC1]), [token()], { registryPool: getAddress('0x' + 'f0'.repeat(20)) }),
@@ -371,6 +376,26 @@ describe('enable-chain expansion goldens', () => {
     )
   })
 
+  it('M3a: subset adds are chunked by evm.chunkSize, one step per chunk keyed by its first token', async () => {
+    const T3 = getAddress('0x' + 'a3'.repeat(20))
+    const assigned = [T1, T2, T3].map((t): MultiTokenPoolRecordChange => ({
+      kind: 'assignPolicy',
+      type: 'connection',
+      tokenAddress: t,
+      policyName: 'p',
+    }))
+    const r = await enable(
+      stateOf(assigned, [T1, T2, T3]),
+      enableParams({ tokenAddresses: [T1, T2, T3], evm: { rateLimitDecimals: 18, chunkSize: 2 } }),
+    )
+    const adds = byName(r.specs, 'addSubsetTokens')
+    assert.deepEqual(
+      adds.map((a) => (a.step.inputs.add as { tokenAddress: string }[]).map((x) => x.tokenAddress)),
+      [[T1, T2], [T3]],
+    )
+    assert.ok(adds[0]!.step.id.endsWith(T1) && adds[1]!.step.id.endsWith(T3))
+  })
+
   it('N7: a listed token the policy cannot take yet gets no subset add and no inline connection', async () => {
     const r = await enable(
       stateOf([], [T2]),
@@ -418,6 +443,40 @@ describe('removal expansion goldens', () => {
       /confirmInFlightDrained/,
     )
     assert.equal(await blockOf(attested, 'awaitDrain'), null)
+  })
+
+  it('R2: the remote-stop attestation alone never passes the drain', async () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const r = await removeLane({}, { confirmRemoteOutboundStopped: [lane] })
+    assert.match(
+      (await byName(r.specs, 'awaitDrain')[0]!.evaluate!())?.reason ?? '',
+      /confirmInFlightDrained/,
+    )
+  })
+
+  it('R3b: with a connection policy, the other records wait for its clear', async () => {
+    const r = await expandRemoval(
+      ctxOf(
+        stateOf(
+          [
+            ...inlineLane(T1, { skip: ['connection'] }),
+            { kind: 'assignPolicy', type: 'connection', tokenAddress: T1, policyName: 'p' },
+            openC1,
+          ],
+          [T1],
+        ),
+      ),
+      parseRemoval('op', { poolAddress: POOL, tokenAddress: T1 }),
+    )
+    const clear = byName(r.specs, 'clearConnectionPolicy')[0]!
+    for (const s of [
+      ...byName(r.specs, 'removeInlineRecords'),
+      ...byName(r.specs, 'clearOtherPolicies'),
+    ])
+      assert.ok(
+        s.step.dependsOn.includes(clear.step.id),
+        `${s.step.name} waits for the connection clear`,
+      )
   })
 
   it('R3: the other records wait for the connection to close', async () => {

@@ -18,6 +18,7 @@ import {
 } from '../../../multi-token-pool-plan-engine.ts'
 import type {
   MultiTokenPoolActors,
+  MultiTokenPoolLane,
   MultiTokenPoolLaneFinding,
   MultiTokenPoolPlanBlock,
   MultiTokenPoolRemoteAttestation,
@@ -25,6 +26,7 @@ import type {
 } from '../../../multi-token-pool.ts'
 import { latestBlock } from '../../mined-block.ts'
 import type { EVMExecuteParams } from '../../operation.ts'
+import { GetMultiTokenPoolLane } from '../../pool-config-manager/operations/index.ts'
 import {
   fillProviderAnswers,
   readMultiTokenPoolRecordState,
@@ -71,6 +73,11 @@ export type PlannerReads = {
   readProviderAnswers: typeof readProviderAnswers
   isMinter: (chain: EVMChain, tokenAddress: string, account: string) => Promise<boolean>
   isBurner: (chain: EVMChain, tokenAddress: string, account: string) => Promise<boolean>
+  /** A remote multi-token pool's lane (the remote-stop read). */
+  remoteLane: (
+    remote: EVMChain,
+    lane: { poolAddress: string; tokenAddress: string; remoteChainSelector: bigint },
+  ) => Promise<MultiTokenPoolLane>
 }
 
 /** The live reads. @internal */
@@ -83,6 +90,7 @@ export const PLANNER_READS: PlannerReads = {
     new IsMinter().query(chain, { tokenAddress, account }),
   isBurner: (chain, tokenAddress, account) =>
     new IsBurner().query(chain, { tokenAddress, account }),
+  remoteLane: (remote, lane) => new GetMultiTokenPoolLane().query(remote, lane),
 }
 
 /** A run's reads: the live ones, with the context's overrides. @internal */
