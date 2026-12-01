@@ -41,6 +41,7 @@ import {
 } from './operations/member-admin.ts'
 import { requireJoinFees, tokenAccountAmount } from './operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './operations/membership.ts'
+import { POOL_GROUP_POLICY_OPERATIONS } from './operations/policies.ts'
 import { type RoleHolders, roleTable } from './roles.test.helpers.ts'
 import { type PoolGroupRole, POOL_GROUP_ROLES } from './types.ts'
 
@@ -70,17 +71,34 @@ const groupAccount = (patch: (v: Record<string, unknown>) => void = () => {}) =>
   )
 
 /** A linked lane of GROUP toward Sepolia (class sources as given), with the group and its record. */
-function linkedChain(opts: { sources?: [number, number, number, number]; driven?: boolean } = {}) {
+function linkedChain(
+  opts: {
+    sources?: [number, number, number, number]
+    driven?: boolean
+    /** The lane's inline allowed-finality flags (`ChainConfigV2` byte 50). */
+    finalityFlags?: number
+    /** Extra holders of the group's roles. */
+    extraHolders?: RoleHolders
+  } = {},
+) {
+  const v2 = chainConfigV2Data({
+    group: GROUP,
+    sources: opts.sources ?? [0, 0, 0, 0],
+    ...(opts.driven && { driven: true }),
+  })
+  if (opts.finalityFlags !== undefined) v2.writeUInt16LE(opts.finalityFlags, 50)
   const accounts: Accounts = lane({
     cc: chainConfigData(opts.driven ? LANE_DRIVEN_MARKER : LANE_LINKED_MARKER),
-    v2: chainConfigV2Data({
-      group: GROUP,
-      sources: opts.sources ?? [0, 0, 0, 0],
-      ...(opts.driven && { driven: true }),
-    }),
+    v2,
     extra: [[GCP, groupChainData()]],
   })
-  accounts.set(GROUP.toBase58(), { data: groupAccount(), owner: PROGRAM })
+  const roles = Object.fromEntries(
+    POOL_GROUP_ROLES.map((r) => [r, [...(holders[r] ?? []), ...(opts.extraHolders?.[r] ?? [])]]),
+  )
+  accounts.set(GROUP.toBase58(), {
+    data: groupAccount((v) => Object.assign(v, { roles: roleTable(roles) })),
+    owner: PROGRAM,
+  })
   accounts.set(SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER })
   return chainWith(accounts, { getProgramAccounts: async () => [] })
 }
@@ -244,6 +262,35 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
       ),
       ['CONFIG_ROLE', 'SECURITY_ROLE', 'TOKEN_MANAGER_ROLE'],
     )
+  })
+
+  it('review S7 O6: an assignment that changes the effective finality is CONFIG or TOKEN_MANAGER only', async () => {
+    const COMBO = Keypair.generate().publicKey
+    const extraHolders = { CONNECTION_ROLE: [COMBO], REMOTE_POOL_ROLE: [COMBO] }
+    const assign = POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies
+    const classSource = {
+      connection: { kind: 'default' },
+      fee: { kind: 'inline' },
+      rateLimit: { kind: 'inline' },
+      security: { kind: 'inline' },
+    } as const
+    const run = (chain: ReturnType<typeof linkedChain>, k: PublicKey) =>
+      assign.generate(chain, {
+        ...asAuthority(k),
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: [MINT.toBase58()],
+        classSource,
+      })
+    // the lane's inline finality (flags 1) differs from the record's (0): a finality change
+    const changes = linkedChain({ finalityFlags: 1, extraHolders })
+    await assert.rejects(
+      run(changes, COMBO),
+      isParam('authority', /CONFIG_ROLE or TOKEN_MANAGER_ROLE/),
+    )
+    assert.deepEqual(await preflight((k) => run(changes, k)), ['CONFIG_ROLE', 'TOKEN_MANAGER_ROLE'])
+    // the same finality: the CONNECTION class roles suffice
+    const same = linkedChain({ finalityFlags: 0, extraHolders })
+    assert.equal(await passes(() => run(same, COMBO)), true)
   })
 
   it('review S7 M5 (O3): CCVs of a lane with SECURITY from a policy are ignored, so need no SECURITY_ROLE', async () => {
@@ -453,7 +500,8 @@ describe('the token owner on a member mint, and the join fee rules', () => {
 // ─── membership and pool-data gates ──────────────────────────────────────────────────────────
 
 const POOL_OWNER = Keypair.generate().publicKey
-const REMOTE_TOKEN = Buffer.from('6666666666666666666666666666666666666666', 'hex')
+/** The member's remote token as `set_member_remote_tokens` stores it (32-byte abi word). */
+const REMOTE_TOKEN = Buffer.from(`${'00'.repeat(12)}${'66'.repeat(20)}`, 'hex')
 const u64 = (n: bigint) => {
   const b = Buffer.alloc(8)
   b.writeBigUInt64LE(n)
@@ -570,14 +618,18 @@ describe('2g membership gates', () => {
             remoteTokens: [
               {
                 remoteChainSelectors: [SEPOLIA],
-                token: `0x${REMOTE_TOKEN.toString('hex')}`,
+                token: `0x${'66'.repeat(20)}`,
                 decimals: 6,
               },
             ],
           },
         ],
       })
-    assert.equal(await passes(() => redecimal(POOL_OWNER)), false)
+    // refused as more than a drop (the decimals differ), not for any other reason
+    await assert.rejects(
+      redecimal(POOL_OWNER),
+      isParam('authority', /set_member_remote_tokens beyond dropping chains/),
+    )
     assert.equal(await passes(() => redecimal(holder('CONNECTION_ROLE'))), true)
   })
 
