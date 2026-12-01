@@ -28,7 +28,7 @@ import type {
   MultiTokenPoolFeeConfig,
   MultiTokenPoolSecurityConfig,
 } from '../../pool-config-manager/records.ts'
-import type { MultiTokenPoolOperationName } from '../contracts.ts'
+import type { MultiTokenPoolOperationName, PoolConfigManagerGrantableRole } from '../contracts.ts'
 import type { MultiTokenPoolFollowUp, MultiTokenPoolWriteImpact } from '../write-operation.ts'
 
 /** Token onboarding steps, in the spec's order (token expansion, spec:1531-1577). */
@@ -90,6 +90,36 @@ export const MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS = [
 /** One token removal step name. */
 export type MultiTokenPoolTokenRemovalStepName =
   (typeof MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS)[number]
+
+/**
+ * Lane close steps (design §8.2, spec "Lane close"). `removeAllSubsetMemberships` drops the token
+ * from every subset of its connection policy before the clear, including subsets stored while
+ * `onlySubsetTokens` is `false` (else the clear reverts `TokenHasConfig`).
+ */
+export const MULTI_TOKEN_POOL_LANE_CLOSURE_STEPS = [
+  'stopOutboundBuckets',
+  'awaitRemoteOutboundStop',
+  'awaitDrain',
+  'moveOtherLanesInline',
+  'removeAllSubsetMemberships',
+  'clearConnectionPolicy',
+  'removeInlineConnection',
+  'verifyClosed',
+] as const
+/** One lane close step name. */
+export type MultiTokenPoolLaneClosureStepName = (typeof MULTI_TOKEN_POOL_LANE_CLOSURE_STEPS)[number]
+
+/** PoolConfigManager swap steps (design §8.2). */
+export const POOL_CONFIG_MANAGER_REPLACEMENT_STEPS = [
+  'authorizeNewPoolConfigManager',
+  'grantNewPoolConfigManagerRoles',
+  'setPoolConfigManager',
+  'awaitOtherPools',
+  'removeOldPoolConfigManagerFromStores',
+] as const
+/** One PoolConfigManager swap step name. */
+export type PoolConfigManagerReplacementStepName =
+  (typeof POOL_CONFIG_MANAGER_REPLACEMENT_STEPS)[number]
 
 /**
  * A built step's transaction: an MTTP op's carries its impact (and `snapshot` when sealed); a
@@ -319,6 +349,85 @@ export type RemoveMultiTokenPoolTokenParams = MultiTokenPoolPlanOptions & {
   maxTransferFeeBps?: number
   /** EVM options: execution, and more tokens to batch. */
   evm?: EVMMultiTokenPoolTokenRemovalOptions
+  /** Solana only. */
+  solana?: never
+  /** The default actor (unsigned path). */
+  sender?: string
+}
+
+/**
+ * Parameters of `closeMultiTokenPoolLane` (EVM, one token on one chain). Destructive: the lane
+ * closes for good; the token's other lanes stay open. The await steps give `blockedBy` until the
+ * remote side stops sending and the messages in flight drain (`evm.confirmClosing`).
+ */
+export type CloseMultiTokenPoolLaneParams = MultiTokenPoolPlanOptions & {
+  /** The multi-token pool. */
+  poolAddress: string
+  /** The token. */
+  tokenAddress: string
+  /** The remote chain whose lane closes. */
+  remoteChainSelector: bigint
+  /** Lowest resolved `destGasOverhead` the lane checks accept, toward EVM destinations only. */
+  minDestGasOverhead?: number
+  /** Highest resolved transfer fee the lane checks accept, in bps. */
+  maxTransferFeeBps?: number
+  /** EVM execution options (`confirmClosing` confirms the drain). */
+  evm?: EVMMultiTokenPoolPlannerExecutionOptions
+  /** Solana only. */
+  solana?: never
+  /** The default actor (unsigned path). */
+  sender?: string
+}
+
+/** One role grant on the new PoolConfigManager of a swap. */
+export type PoolConfigManagerReplacementGrant = {
+  /** The role; `DEFAULT_ADMIN_ROLE` moves only by the two-step admin transfer. */
+  role: PoolConfigManagerGrantableRole
+  /** The account. */
+  account: string
+}
+
+/** The roles of a swap: explicit grants. */
+export type PoolConfigManagerReplacementGrants = {
+  /** Each role to grant on the new PCM. */
+  grants: PoolConfigManagerReplacementGrant[]
+}
+
+/** The roles of a swap: a copy of the old PCM's holders, reviewed. */
+export type PoolConfigManagerReplacementCopy = {
+  /** Copy every holder of the old PCM's grantable roles. */
+  copyFrom: 'old-pool-config-manager'
+  /** Holders not copied (a compromised or departed one); required, so the copy is reviewed. */
+  excludeAccounts: string[]
+  /** The old PCM's deployment block, when the RPC cannot find it (the scan must be complete). */
+  fromBlock?: number
+}
+
+/**
+ * Parameters of `replacePoolConfigManager` (EVM). The old PCM is de-authorized on its stores only
+ * when no other pool calls it (`awaitOtherPools` gives `blockedBy` until then). A new PCM over other
+ * stores starts with none of the configuration: refused while the pool serves lanes.
+ */
+export type ReplacePoolConfigManagerParams = MultiTokenPoolPlanOptions & {
+  /** The multi-token pool. */
+  poolAddress: string
+  /** The PoolConfigManager the pool will call. */
+  newPoolConfigManager: string
+  /**
+   * Roles on the new PCM. Nothing carries over by itself: a swap is the usual answer to a
+   * compromised or departed role holder. List the grants, or copy the old holders with an exclude
+   * list (refused unless the role scan is complete); the grant steps show each one.
+   */
+  roles: PoolConfigManagerReplacementGrants | PoolConfigManagerReplacementCopy
+  /**
+   * The replaced PoolConfigManager, on calls after the switch landed (the pool then names the new
+   * one); the plan's steps name it in their inputs (`oldPoolConfigManager`).
+   */
+  previousPoolConfigManager?: string
+  /** Lowest resolved `destGasOverhead` the lane checks accept, toward EVM destinations only. */
+  minDestGasOverhead?: number
+  /** Highest resolved transfer fee the lane checks accept, in bps. */
+  maxTransferFeeBps?: number
   /** Solana only. */
   solana?: never
   /** The default actor (unsigned path). */

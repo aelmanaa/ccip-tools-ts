@@ -12,7 +12,8 @@ import { getAddress } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
 import { withForkRetry } from '../../../../evm/fork-retry.test.helpers.ts'
-import { mined } from '../../pool-config-manager/operations/fork.test.helpers.ts'
+import { readAllAuthorizedCallers } from '../../advanced-pool-hooks/contracts.ts'
+import { deployed, mined } from '../../pool-config-manager/operations/fork.test.helpers.ts'
 import {
   type Fork,
   FUJI_POOL,
@@ -260,5 +261,141 @@ describe('EVM shared planners (Sepolia and Fuji forks)', { skip, timeout: 1_800_
     assert.deepEqual(done.steps, [])
     const { tokens } = await s.cct.getMultiTokenPoolConfiguredTokens({ poolAddress: SEPOLIA_POOL })
     assert.ok(!tokens.map((t) => getAddress(t)).includes(sToken), 'deregistered')
+  })
+
+  it('closes one lane: stops it, waits for the remote stop and the confirmed drain, closes only its connection', async () => {
+    const [s, f] = [await side(sepolia, SEPOLIA_POOL), await side(fuji, FUJI_POOL)]
+    const [sToken, fToken] = [await s.newToken(3), await f.newToken(3)]
+    const FUJI = fuji.chain.network.chainSelector
+    const SEPOLIA = sepolia.chain.network.chainSelector
+    // a live pair first (as the onboarding case)
+    const sParams = onboarding(s, [sToken], [fToken], FUJI, getChain)
+    const first = await settled(sepolia.provider, (r) =>
+      s.cct.onboardMultiTokenPoolTokens({ ...sParams, ...r, wallet: s.wallet }),
+    )
+    await settled(fuji.provider, (r) =>
+      f.cct.onboardMultiTokenPoolTokens({
+        ...onboarding(f, [fToken], [sToken], SEPOLIA, getChain),
+        ...r,
+        wallet: f.wallet,
+      }),
+    )
+    const live = await settled(
+      sepolia.provider,
+      (r) => s.cct.onboardMultiTokenPoolTokens({ ...sParams, ...r, wallet: s.wallet }),
+      { runId: first.runId, landedStepIds: first.steps.map((st) => st.id) },
+    )
+    assert.equal(live.blockedBy, undefined, live.blockedBy?.reason ?? '')
+
+    const close = {
+      poolAddress: SEPOLIA_POOL,
+      tokenAddress: sToken,
+      remoteChainSelector: FUJI,
+      getChain,
+    }
+    // 1. it stops the lane outbound, then waits: Fuji still sends the counterpart here
+    const r1 = await settled(sepolia.provider, (r) =>
+      s.cct.closeMultiTokenPoolLane({ ...close, ...r, wallet: s.wallet }),
+    )
+    assert.deepEqual(opsOf(r1.steps), ['stopMultiTokenPoolLanes'])
+    assert.match(r1.blockedBy?.reason ?? '', /still sends toward this chain/)
+    // 2. Fuji stops sending: the plan now waits for the drain both ways, which the caller confirms
+    assert.equal(
+      await mined(
+        fuji.provider,
+        f.cct.pauseMultiTokenPoolTokens({
+          poolAddress: FUJI_POOL,
+          tokenAddresses: [fToken],
+          direction: 'outbound',
+          wallet: f.wallet,
+        }),
+      ),
+      1,
+    )
+    const r2 = await s.cct.getMultiTokenPoolLaneClosurePlan({ ...close, sender: s.operator })
+    assert.match(r2.blockedBy?.reason ?? '', /in flight to or from .* evm\.confirmClosing/)
+    // 3. confirmed: the connection goes (the open policy record by the assignment, the inline record)
+    const confirmClosing = [{ tokenAddress: sToken, remoteChainSelector: FUJI }]
+    const r3 = await settled(sepolia.provider, (r) =>
+      s.cct.closeMultiTokenPoolLane({ ...close, evm: { confirmClosing }, ...r, wallet: s.wallet }),
+    )
+    assert.equal(r3.blockedBy, undefined, r3.blockedBy?.reason ?? '')
+    assert.deepEqual(opsOf(r3.steps), [
+      'applyMultiTokenPoolTokenPolicyUpdates',
+      'applyMultiTokenPoolInlineConnectionConfigUpdates',
+    ])
+    const done = await s.cct.getMultiTokenPoolLaneClosurePlan({ ...close, evm: { confirmClosing } })
+    assert.deepEqual(done.steps, [])
+    const lane = await s.cct.getMultiTokenPoolLane({
+      poolAddress: SEPOLIA_POOL,
+      tokenAddress: sToken,
+      remoteChainSelector: FUJI,
+    })
+    assert.equal(lane.remoteToken, null)
+    // the token stays in the pool: only the lane closed
+    const { tokens } = await s.cct.getMultiTokenPoolConfiguredTokens({ poolAddress: SEPOLIA_POOL })
+    assert.ok(tokens.map((t) => getAddress(t)).includes(sToken), 'still registered')
+  })
+
+  it('replaces the PoolConfigManager: authorizes and grants on the new one, switches, then de-authorizes the old one', async () => {
+    const stack = await freshStack(sepolia, SEPOLIA_POOL)
+    const fromBlock = await sepolia.provider.getBlockNumber()
+    // a second PCM over the same stores and registry (nothing authorizes it yet, no role but its admin)
+    const next = await deployed(
+      sepolia.chain,
+      sepolia.provider,
+      stack.cct.deployPoolConfigManager({
+        tokenAdminRegistry: stack.tar,
+        connectionPolicyStore: stack.stores.ConnectionPolicyStore,
+        feePolicyStore: stack.stores.FeePolicyStore,
+        securityPolicyStore: stack.stores.SecurityPolicyStore,
+        wallet: stack.wallet,
+      }),
+    )
+    const swap = {
+      poolAddress: stack.poolAddress,
+      newPoolConfigManager: next,
+      // a reviewed copy of the old holders: the operator's roles (the scan starts before the deploy)
+      roles: {
+        copyFrom: 'old-pool-config-manager' as const,
+        excludeAccounts: [],
+        fromBlock: fromBlock - 50,
+      },
+      getChain,
+    }
+    const r = await settled(sepolia.provider, (x) =>
+      stack.cct.replacePoolConfigManager({ ...swap, ...x, wallet: stack.wallet }),
+    )
+    assert.equal(r.blockedBy, undefined, r.blockedBy?.reason ?? '')
+    const ops = opsOf(r.steps)
+    assert.deepEqual(ops.slice(0, 3), Array(3).fill('updatePolicyStoreAuthorizedCallers'))
+    assert.ok(ops.includes('grantMultiTokenPoolRole'), ops.join(', '))
+    assert.equal(ops.at(-4), 'setPoolConfigManager')
+    assert.deepEqual(ops.slice(-3), Array(3).fill('updatePolicyStoreAuthorizedCallers'))
+    // the pool calls the new PCM; the old one is gone from every store; the operator holds its roles
+    const { poolConfigManager } = await stack.cct.getMultiTokenPoolState({
+      poolAddress: stack.poolAddress,
+    })
+    assert.equal(getAddress(poolConfigManager), next)
+    for (const store of Object.values(stack.stores)) {
+      const callers = await readAllAuthorizedCallers(sepolia.chain, store)
+      assert.deepEqual(
+        callers.map((c) => getAddress(c)),
+        [next],
+        store,
+      )
+    }
+    const { holders } = await stack.cct.getMultiTokenPoolRoleHolders({
+      poolConfigManager: next,
+      fromBlock,
+    })
+    assert.ok(holders.PAUSER_ROLE.includes(getAddress(stack.operator)))
+    // done: the plan, given the replaced PCM, is empty
+    const done = await stack.cct.getPoolConfigManagerReplacementPlan({
+      ...swap,
+      previousPoolConfigManager: stack.pcm,
+      sender: stack.operator,
+    })
+    assert.deepEqual(done.steps, [])
   })
 })

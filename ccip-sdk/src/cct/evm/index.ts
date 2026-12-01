@@ -120,16 +120,21 @@ import {
   TransferPolicyStoreOwnership,
 } from './multi-token-pool/operations/index.ts'
 import {
+  type CloseMultiTokenPoolLaneParams,
   type EVMMultiTokenPoolPlan,
   type EnableMultiTokenPoolChainParams,
   type ExecuteMultiTokenPoolPlanResult,
   type GenerateMultiTokenPoolPlanResult,
   type MultiTokenPoolChainEnablementStepName,
+  type MultiTokenPoolLaneClosureStepName,
   type MultiTokenPoolTokenOnboardingStepName,
   type MultiTokenPoolTokenRemovalStepName,
   type OnboardMultiTokenPoolTokensParams,
+  type PoolConfigManagerReplacementStepName,
   type RemoveMultiTokenPoolTokenParams,
+  type ReplacePoolConfigManagerParams,
   EVM_MULTI_TOKEN_POOL_PLANNERS,
+  EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS,
 } from './multi-token-pool/planners/index.ts'
 import type {
   MultiTokenPoolUnsealedTransactionResult,
@@ -8985,6 +8990,130 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     return EVM_MULTI_TOKEN_POOL_PLANNERS.tokenRemoval.execute(this.chain, opts)
   }
 
+  // ── EVM-only planners (lane close, PoolConfigManager swap, migration) ──
+  /**
+   * Plans closing one token's lane to one chain (destructive) from chain state; builds nothing.
+   * @remarks The lane's outbound buckets stop (a full inline rate limit record, never lifted); it
+   * then waits (`blockedBy`) until its remote side stops sending here (read through `getChain` for
+   * an EVM multi-token pool remote) and the messages in flight either way drained, which the caller
+   * confirms by listing the lane in `evm.confirmClosing`. Then its connection goes, and only its: an
+   * inline connection is removed; a subset-only policy record drops the token from that subset; a
+   * policy record open to every token closes for this token only with its policy assignment, so the
+   * token's other lanes from that policy first move to inline connections (same remote token) and
+   * every subset of the policy drops it. The last step verifies the lane resolves no connection.
+   * Each step is an existing op with its guards. To take the token out of the pool, use
+   * {@link getMultiTokenPoolTokenRemovalPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolLaneClosurePlan({
+   *   poolAddress: '0xMultiTokenPool...', tokenAddress: '0xToken...',
+   *   remoteChainSelector: 14767482510784806043n, getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getMultiTokenPoolLaneClosurePlan(
+    opts: CloseMultiTokenPoolLaneParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolLaneClosureStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.laneClosure.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of a lane close (up to `maxReadySteps`, default 20), each with its own
+   * op on current state, as the step's actor.
+   * @remarks Same plan as {@link getMultiTokenPoolLaneClosurePlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready } = await cct.generateUnsignedCloseMultiTokenPoolLane({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedCloseMultiTokenPoolLane(
+    opts: CloseMultiTokenPoolLaneParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolLaneClosureStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.laneClosure.generate(this.chain, opts)
+  }
+
+  /**
+   * Closes one token's lane to one chain with `opts.wallet` (destructive): lands each ready step the
+   * wallet is the actor of, re-planning after each one, until done or blocked (a remote side still
+   * sending, an unconfirmed drain, a step for another actor).
+   * @remarks Same plan as {@link getMultiTokenPoolLaneClosurePlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.closeMultiTokenPoolLane({ ...params, evm: { confirmClosing }, wallet })
+   * ```
+   */
+  closeMultiTokenPoolLane(
+    opts: EVMExecuteParams<CloseMultiTokenPoolLaneParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolLaneClosureStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.laneClosure.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans pointing a multi-token pool at another PoolConfigManager from chain state; builds nothing.
+   * @remarks Five steps, each an existing op with its guards: each store of the new PCM authorizes it
+   * (store owner); the roles in `roles` are granted on it (its admin; nothing carries over by
+   * itself, and a copy of the old holders needs `excludeAccounts` and a complete role scan); the
+   * pool switches (pool owner: the same registry, refused over other stores while the pool serves
+   * lanes, every lane the new PCM resolves checked); it waits (`blockedBy`) until no other pool the
+   * registry names calls the old PCM; the old PCM leaves its stores (F4). After the switch, pass the
+   * replaced PCM as `previousPoolConfigManager` (the steps name it as `oldPoolConfigManager`).
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the new PCM is not
+   *   one, uses other stores while the pool serves lanes, or a role copy's scan is incomplete
+   * @example
+   * ```typescript
+   * const plan = await cct.getPoolConfigManagerReplacementPlan({
+   *   poolAddress: '0xMultiTokenPool...', newPoolConfigManager: '0xNewPcm...',
+   *   roles: { grants: [{ role: 'CONFIG_ROLE', account: '0xSafe...' }] }, getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getPoolConfigManagerReplacementPlan(
+    opts: ReplacePoolConfigManagerParams,
+  ): Promise<EVMMultiTokenPoolPlan<PoolConfigManagerReplacementStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.pcmReplacement.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of a PoolConfigManager swap (up to `maxReadySteps`, default 20), each
+   * with its own op on current state, as the step's actor (store owners, the new PCM's admin, the
+   * pool owner).
+   * @remarks Same plan as {@link getPoolConfigManagerReplacementPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready } = await cct.generateUnsignedReplacePoolConfigManager({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedReplacePoolConfigManager(
+    opts: ReplacePoolConfigManagerParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<PoolConfigManagerReplacementStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.pcmReplacement.generate(this.chain, opts)
+  }
+
+  /**
+   * Points a multi-token pool at another PoolConfigManager with `opts.wallet`: lands each ready step
+   * the wallet is the actor of, re-planning after each one, until done or blocked (another pool
+   * still calls the old PCM, a step for another actor).
+   * @remarks Same plan as {@link getPoolConfigManagerReplacementPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.replacePoolConfigManager({ ...params, wallet })
+   * ```
+   */
+  replacePoolConfigManager(
+    opts: EVMExecuteParams<ReplacePoolConfigManagerParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<PoolConfigManagerReplacementStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.pcmReplacement.execute(this.chain, opts)
+  }
+
   // ── Deploys ──
   /**
    * Builds an unsigned deployment of a multi-token pool policy store. `type` selects it (`ConnectionPolicyStore`, `FeePolicyStore` or `SecurityPolicyStore`); `authorizedCallers` (its PoolConfigManager) are a constructor argument. The deployed address is only known once mined; use
@@ -10606,8 +10735,10 @@ export type * from './pool-config-manager/records.ts'
 export type * from './multi-token-pool/planners/index.ts'
 export {
   MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS,
+  MULTI_TOKEN_POOL_LANE_CLOSURE_STEPS,
   MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS,
   MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS,
+  POOL_CONFIG_MANAGER_REPLACEMENT_STEPS,
   toSafeTransactions,
 } from './multi-token-pool/planners/index.ts'
 export type {

@@ -14,21 +14,27 @@ import type { MultiTokenPoolPlanOptions } from '../../../multi-token-pool.ts'
 import type { EVMExecuteParams } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
 import { validateAddress } from '../../validate.ts'
+import { expandLaneClosure, parseLaneClosure } from './close-lane.ts'
 import type { Expansion, PlannerContext } from './context.ts'
 import { expandEnablement, parseEnablement } from './enable-chain.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
 import { expandRemoval, parseRemoval } from './remove-token.ts'
+import { expandReplacement, parseReplacement } from './replace-pcm.ts'
 import { type RunOptions, executeFlow, generateFlow, planFlow, walletAddressOf } from './run.ts'
 import type {
+  CloseMultiTokenPoolLaneParams,
   EVMMultiTokenPoolPlan,
   EnableMultiTokenPoolChainParams,
   ExecuteMultiTokenPoolPlanResult,
   GenerateMultiTokenPoolPlanResult,
   MultiTokenPoolChainEnablementStepName,
+  MultiTokenPoolLaneClosureStepName,
   MultiTokenPoolTokenOnboardingStepName,
   MultiTokenPoolTokenRemovalStepName,
   OnboardMultiTokenPoolTokensParams,
+  PoolConfigManagerReplacementStepName,
   RemoveMultiTokenPoolTokenParams,
+  ReplacePoolConfigManagerParams,
 } from './types.ts'
 
 /** The plan options and thresholds every EVM planner takes. */
@@ -149,6 +155,28 @@ const tokenRemoval: Flow<MultiTokenPoolTokenRemovalStepName, RemoveMultiTokenPoo
   },
 }
 
+const laneClosure: Flow<MultiTokenPoolLaneClosureStepName, CloseMultiTokenPoolLaneParams> = {
+  name: 'closeMultiTokenPoolLane',
+  parse(params) {
+    const parsed = parseLaneClosure(this.name, params)
+    return (ctx) => expandLaneClosure(ctx, parsed)
+  },
+}
+
+const pcmReplacement: Flow<PoolConfigManagerReplacementStepName, ReplacePoolConfigManagerParams> = {
+  name: 'replacePoolConfigManager',
+  parse(params) {
+    const parsed = parseReplacement(this.name, params)
+    return (ctx) => expandReplacement(ctx, parsed)
+  },
+}
+
+/** The EVM-only planners (no Solana counterpart: design addendum §8), by flow. @internal */
+export const EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS = {
+  laneClosure: forms(laneClosure),
+  pcmReplacement: forms(pcmReplacement),
+} as const
+
 /** The shared planners, by flow; the facade on `EVMTokenManager` delegates here. @internal */
 export const EVM_MULTI_TOKEN_POOL_PLANNERS = {
   onboarding: forms(onboarding),
@@ -159,8 +187,10 @@ export const EVM_MULTI_TOKEN_POOL_PLANNERS = {
 export type * from './types.ts'
 export {
   MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS,
+  MULTI_TOKEN_POOL_LANE_CLOSURE_STEPS,
   MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS,
   MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS,
+  POOL_CONFIG_MANAGER_REPLACEMENT_STEPS,
 } from './types.ts'
 export {
   type SafeOtherActorSteps,
