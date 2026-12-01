@@ -8,7 +8,7 @@
  * @packageDocumentation
  */
 
-import { ZeroAddress, getAddress } from 'ethers'
+import { ZeroAddress, getAddress, id as keccakId } from 'ethers'
 
 import type { LaneRecordType } from '../../../../chain.ts'
 import {
@@ -427,16 +427,35 @@ export async function expandOnboarding(
     fullChunkOf(key)
       .reduce((m, t, i) => (paused.includes(t) ? m | (1n << BigInt(i)) : m), 0n)
       .toString(16)
+  // the mask is bound to the chunk's token list (R-M2): a resume whose chunk lists other tokens never
+  // maps the mask's bits onto them
+  const listHashOf = (key: string) =>
+    keccakId(
+      fullChunkOf(key)
+        .map((t) => t.tokenAddress.toLowerCase())
+        .join(','),
+    ).slice(2, 10)
   const pauseIdOf = (key: string, mask: string) =>
-    runScopedId(ctx, 'pauseMultiTokenPoolTokens', key, `m${mask}`)
-  // a landed pause of this run for the chunk: the tokens its mask names
-  const landedPauseOf = (key: string) => {
+    runScopedId(ctx, 'pauseMultiTokenPoolTokens', key, `m${mask}`, `c${listHashOf(key)}`)
+  // a landed pause of this run for the chunk: the tokens its mask names, or `changed` when the
+  // chunk's token list is not the one the pause was planned on
+  const landedPauseOf = (
+    key: string,
+  ):
+    | { id: string; tokens: ParsedOnboardingToken[] }
+    | { id: string; changed: true }
+    | undefined => {
     const prefix = stepId(ctx, 'pauseMultiTokenPoolTokens', key, 'm')
     const suffix = `/run-${ctx.runId}`
-    for (const id of ctx.landed)
-      if (id.startsWith(prefix) && id.endsWith(suffix)) {
-        const mask = BigInt(`0x${id.slice(prefix.length, -suffix.length)}`)
-        return { id, tokens: fullChunkOf(key).filter((_, i) => (mask >> BigInt(i)) & 1n) }
+    for (const landedId of ctx.landed)
+      if (landedId.startsWith(prefix) && landedId.endsWith(suffix)) {
+        const [mask, list] = landedId.slice(prefix.length, -suffix.length).split('/c')
+        if (list !== listHashOf(key)) return { id: landedId, changed: true }
+        const bits = BigInt(`0x${mask}`)
+        return {
+          id: landedId,
+          tokens: fullChunkOf(key).filter((_, i) => (bits >> BigInt(i)) & 1n),
+        }
       }
     return undefined
   }
@@ -1030,8 +1049,25 @@ export async function expandOnboarding(
       // lift only the tokens this run's pause step paused: planned now, or named by its landed id;
       // a pause another party set, on any token of the chunk, is never lifted (B2)
       const plannedId = plannedPauseOf.get(chunk.key)
-      const landed = plannedId ? undefined : landedPauseOf(chunk.key)
+      const found = plannedId ? undefined : landedPauseOf(chunk.key)
       const unpauseStepId = runScopedId(ctx, 'unpauseMultiTokenPoolTokens', chunk.key)
+      if (found && 'changed' in found) {
+        blocks.push({
+          reason: `this run's pause ${found.id} was planned on another token list for this chunk: resume with the same tokens in the same order, or lift its pause yourself`,
+        })
+        continue
+      }
+      const landed = found
+      // no pause of this run is known for the chunk, yet some of its tokens are paused: this run's,
+      // if landedStepIds were not passed, or someone else's; never a silent end (R-M1)
+      if (!plannedId && !landed) {
+        const pausedNow = chunk.items.filter((t) => isPaused(t.tokenAddress))
+        if (pausedNow.length)
+          blocks.push({
+            reason: `${pausedNow.map((t) => t.tokenAddress).join(', ')} paused outbound, by no pause this call knows of: if this run paused them, pass its runId and landedStepIds to lift them; a pause this run did not set is never lifted`,
+          })
+        continue
+      }
       // a landed pause covers its tokens still paused: none left once this run's unpause landed
       const paused = plannedId
         ? chunk.items.filter(needsPause)
