@@ -18,6 +18,7 @@ import {
 } from '../../../multi-token-pool-plan-engine.ts'
 import type {
   MultiTokenPoolActors,
+  MultiTokenPoolInlineRemotePoolDrop,
   MultiTokenPoolLane,
   MultiTokenPoolLaneFinding,
   MultiTokenPoolPlanBlock,
@@ -59,6 +60,11 @@ export type PlannerContext = {
    * by the migration planner, for its own lanes (every step's guards and the check step take it).
    */
   migrationWindowChains?: bigint[]
+  /**
+   * Remote-pool drops a step's write may make (`confirmDropped` of the ops' guards): set only by the
+   * migration planner, for the legacy receive it turns off once the caller confirmed the drain.
+   */
+  confirmDropped?: MultiTokenPoolInlineRemotePoolDrop[]
   /** This run's landed step ids (`landedStepIds`, plus what the signed run landed). */
   landed: Set<string>
   /** This run's id: every pause step id carries it, so a landed list never crosses runs. */

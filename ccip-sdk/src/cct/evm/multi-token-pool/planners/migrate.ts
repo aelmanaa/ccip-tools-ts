@@ -499,6 +499,14 @@ export async function expandMigration(
     chains.push(overrides)
   }
   ctx.migrationWindowChains = window
+  // the legacy receive a confirmed drain turns off (phase 3, second switcher): a drop the caller
+  // confirmed by evm.confirmLegacyDrained
+  ctx.confirmDropped = parsed.remotes
+    .filter((r) => r.order === 'second' && switched && !window.includes(r.chain))
+    .map((r) => ({
+      lane: { tokenAddress: T, remoteChainSelector: r.chain },
+      flags: ['allowLegacyPoolData' as const],
+    }))
 
   // ── phase 1 extras: thresholds, hooks, the legacy pool's trust in each remote multi-token pool ──
   const extraIds: string[] = []
