@@ -250,7 +250,7 @@ export type OnboardMultiTokenPoolTokensParams = MultiTokenPoolPlanOptions & {
   tokens: OnboardMultiTokenPoolTokensToken[]
   /** Defaults to `false`. Lifts the new-token pause only when this run's pause step landed. */
   unpause?: boolean
-  /** Lowest resolved `destGasOverhead` the lane checks accept. */
+  /** Lowest resolved `destGasOverhead` the lane checks accept, toward EVM destinations only. */
   minDestGasOverhead?: number
   /** Highest resolved transfer fee the lane checks accept, in bps. */
   maxTransferFeeBps?: number
@@ -293,7 +293,7 @@ export type EnableMultiTokenPoolChainParams = MultiTokenPoolPlanOptions & {
   remoteTokens?: MultiTokenPoolChainRemoteToken[]
   /** Defaults to `false`. Lifts the new-chain pause only when this run's pause step landed. */
   unpause?: boolean
-  /** Lowest resolved `destGasOverhead` the lane checks accept. */
+  /** Lowest resolved `destGasOverhead` the lane checks accept, toward EVM destinations only. */
   minDestGasOverhead?: number
   /** Highest resolved transfer fee the lane checks accept, in bps. */
   maxTransferFeeBps?: number
@@ -313,7 +313,7 @@ export type RemoveMultiTokenPoolTokenParams = MultiTokenPoolPlanOptions & {
   registryAddress?: string
   /** The token (with `evm.tokenAddresses`, the first of them). */
   tokenAddress: string
-  /** Lowest resolved `destGasOverhead` the lane checks accept. */
+  /** Lowest resolved `destGasOverhead` the lane checks accept, toward EVM destinations only. */
   minDestGasOverhead?: number
   /** Highest resolved transfer fee the lane checks accept, in bps. */
   maxTransferFeeBps?: number

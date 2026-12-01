@@ -177,6 +177,18 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.deepEqual(judge(inlineLane(T1, legacy)).errors, [])
   })
 
+  it('applies the destination gas floor to EVM destinations only (A27): toward Solana it is not EVM gas', () => {
+    const SOLANA_DEVNET = 16423721717087811551n
+    const gasFindings = (r: ReturnType<typeof judge>) =>
+      r.findings.filter((f) => f.check === 'DEST_GAS_OVERHEAD_TOO_LOW')
+    // a Solana destination: no error below 200,000, no unread-hook warning below 300,000
+    for (const gas of [5_000, 250_000])
+      assert.deepEqual(gasFindings(judge(inlineLane(T1, { gas, chain: SOLANA_DEVNET }))), [])
+    // the same values toward an EVM destination keep A27
+    assert.deepEqual(judge(inlineLane(T1, { gas: 5_000 })).errors, ['DEST_GAS_OVERHEAD_TOO_LOW'])
+    assert.equal(gasFindings(judge(inlineLane(T1, { gas: 250_000 })))[0]?.severity, 'warning')
+  })
+
   it('refuses gas below the minimum, raised when a hook resolves on the releasing side (G1, A26)', () => {
     const remote = (o: { remoteHasHook?: boolean; remoteDestGasOverhead?: number }) =>
       goodFacts({
