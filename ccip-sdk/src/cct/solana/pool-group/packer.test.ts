@@ -289,6 +289,11 @@ describe('packPoolGroupTransactions', () => {
     const placed = withPoolGroupDurableNonce(tx!, nonce)
     assert.equal(placed.durableNonce, nonce)
     assert.ok(placed.instructions[0]!.programId.equals(SystemProgram.programId))
+    // review minors 4-5: the main instruction keeps its place; the limit counts the advance
+    assert.equal(placed.mainIndex, tx!.mainIndex! + 1)
+    assert.equal(placed.instructions[placed.mainIndex!], tx!.instructions[tx!.mainIndex!])
+    assert.equal(placed.computeUnitLimit, tx!.computeUnitLimit + 300)
+    assert.equal(readComputeUnitLimit(placed.instructions), placed.computeUnitLimit)
     assert.ok(placed.requiredSigners.some((s) => s.address === nonce.nonceAuthority))
     const bytes = new VersionedTransactionClass(
       new TransactionMessage({
