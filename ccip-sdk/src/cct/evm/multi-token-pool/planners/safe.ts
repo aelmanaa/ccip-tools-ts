@@ -8,6 +8,7 @@
 import { dataLength, getAddress } from 'ethers'
 
 import { CCTParamsInvalidError } from '../../../errors.ts'
+import { MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT } from '../write-operation.ts'
 import type { GenerateMultiTokenPoolPlanResult } from './types.ts'
 
 /** One Safe MultiSend call. `operation` is `0` (call). */
@@ -32,6 +33,11 @@ export type ToSafeTransactionsParams = {
   maxGasPerBatch?: bigint
   /** Calldata cap of one batch, in MultiSend-packed bytes; defaults to 120,000. */
   maxBytesPerBatch?: number
+  /**
+   * Gas of the Safe's own execution per batch; defaults to 100,000 (a 1-of-1 Safe measured about
+   * 50,000). Raise it for a Safe with many owners: each signature check adds gas.
+   */
+  batchOverheadGas?: bigint
 }
 
 /** One MultiSend batch: its calls and the step ids it carries. */
@@ -42,6 +48,11 @@ export type SafeTransactionBatch = {
   calls: SafeTransactionCall[]
   /** The estimated gas of the batch: its calls' estimates, MultiSend's dispatch and the Safe execution. */
   gas: bigint
+  /**
+   * The gas limit to sign with: `gas` plus the MTTP write margin (20%). Never use `gas` itself as a
+   * limit: an estimate has no headroom.
+   */
+  gasLimit: bigint
 }
 
 /** Result of {@link toSafeTransactions}. */
@@ -87,6 +98,7 @@ export function toSafeTransactions({
   safe,
   maxGasPerBatch = DEFAULT_SAFE_BATCH_GAS,
   maxBytesPerBatch = DEFAULT_SAFE_BATCH_BYTES,
+  batchOverheadGas = SAFE_BATCH_OVERHEAD_GAS,
 }: ToSafeTransactionsParams): ToSafeTransactionsResult {
   const owner = getAddress(safe)
   const batches: SafeTransactionBatch[] = []
@@ -123,7 +135,7 @@ export function toSafeTransactions({
     // MultiSend packs each call as operation (1) + to (20) + value (32) + length (32) + data
     const bytes = calls.reduce((n, c) => n + 85 + dataLength(c.data), 0)
     if (!open || open.gas + gas > maxGasPerBatch || openBytes + bytes > maxBytesPerBatch) {
-      open = { stepIds: [], calls: [], gas: SAFE_BATCH_OVERHEAD_GAS }
+      open = { stepIds: [], calls: [], gas: batchOverheadGas, gasLimit: 0n }
       batches.push(open)
       openBytes = 0
     }
@@ -132,6 +144,7 @@ export function toSafeTransactions({
     open.gas += gas
     openBytes += bytes
   }
+  for (const b of batches) b.gasLimit = (b.gas * MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT) / 100n
   return {
     batches,
     otherActorSteps: [...others].map(([address, stepIds]) => ({ address, stepIds })),

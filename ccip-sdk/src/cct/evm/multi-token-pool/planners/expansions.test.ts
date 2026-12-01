@@ -232,6 +232,33 @@ describe('onboarding expansion goldens', () => {
     assert.deepEqual(byName(landed.specs, 'unpauseTokens')[0]?.step.inputs.tokenAddresses, [T1])
   })
 
+  it('R-M1: a paused token no known pause of this run explains blocks, naming landedStepIds (never a silent end)', async () => {
+    const found = stateOf([openC1, { kind: 'setTokenPause', tokenAddress: T1, outbound: true }])
+    const r = await onboard(found)
+    assert.deepEqual(byName(r.specs, 'unpauseTokens'), [])
+    assert.match(r.blockedBy?.reason ?? '', /landedStepIds/)
+  })
+
+  it('R-M2: a resume whose chunk lists other tokens never maps the pause onto them', async () => {
+    const T0 = getAddress('0x' + 'a0'.repeat(20))
+    const T3 = getAddress('0x' + 'a3'.repeat(20))
+    const pause = (t: string): MultiTokenPoolRecordChange => ({
+      kind: 'setTokenPause',
+      tokenAddress: t,
+      outbound: true,
+    })
+    // T0 is paused by someone else; the run pauses T1 (the mask's second bit)
+    const plan = await onboard(stateOf([openC1, pause(T0)]), [token(T0), token(T1)])
+    const pauseId = byName(plan.specs, 'pauseNewTokens')[0]!.step.id
+    // resumed with T3 (paused by someone else) inserted before T1: the same chunk key, so a positional
+    // mask would now name T3, lift it, and leave T1 paused
+    const after = stateOf([openC1, pause(T0), pause(T1), pause(T3)])
+    const r = await onboard(after, [token(T0), token(T3), token(T1)], { landed: [pauseId] })
+    for (const u of byName(r.specs, 'unpauseTokens'))
+      assert.ok(!(u.step.inputs.tokenAddresses as string[]).includes(T3), 'never lifts T3')
+    assert.match(r.blockedBy?.reason ?? '', /another token list/)
+  })
+
   it('O6: the connection assignment confirms the lanes it opens', async () => {
     const { specs } = await onboard(stateOf([openC1]))
     const [assign] = byName(specs, 'assignConnectionPolicy')
@@ -246,6 +273,11 @@ describe('onboarding expansion goldens', () => {
     assert.ok(unpause!.step.dependsOn.includes(check!.step.id))
     for (const s of specs.filter((x) => x.run && x.step.name !== 'unpauseTokens'))
       assert.ok(check!.step.dependsOn.includes(s.step.id), `check waits for ${s.step.name}`)
+  })
+
+  it('M1b: the switch requires the outbound pause (setPool requireOutboundPause)', async () => {
+    const { specs } = await onboard(stateOf([openC1]))
+    assert.equal(byName(specs, 'setPool')[0]?.step.inputs.requireOutboundPause, true)
   })
 
   it('M1: refuses a token the registry routes through another pool', async () => {
@@ -319,6 +351,8 @@ describe('enable-chain expansion goldens', () => {
     const r = await enable(paused)
     assert.deepEqual(byName(r.specs, 'pauseNewChain'), [])
     assert.deepEqual(byName(r.specs, 'unpauseNewChain'), [])
+    // never a silent end (R-M1): the block names landedStepIds
+    assert.match(r.blockedBy?.reason ?? '', /landedStepIds/)
   })
 
   it('N5: refuses rateLimitDecimals that differ from the policy record that fixed them', async () => {
@@ -340,6 +374,26 @@ describe('enable-chain expansion goldens', () => {
       expandEnablement(ctxOf(stateOf([])), parseEnablement('op', enableParams())),
       refusedAt(/^remoteChain\.remotePools\[0\]/),
     )
+  })
+
+  it('M3a: subset adds are chunked by evm.chunkSize, one step per chunk keyed by its first token', async () => {
+    const T3 = getAddress('0x' + 'a3'.repeat(20))
+    const assigned = [T1, T2, T3].map((t): MultiTokenPoolRecordChange => ({
+      kind: 'assignPolicy',
+      type: 'connection',
+      tokenAddress: t,
+      policyName: 'p',
+    }))
+    const r = await enable(
+      stateOf(assigned, [T1, T2, T3]),
+      enableParams({ tokenAddresses: [T1, T2, T3], evm: { rateLimitDecimals: 18, chunkSize: 2 } }),
+    )
+    const adds = byName(r.specs, 'addSubsetTokens')
+    assert.deepEqual(
+      adds.map((a) => (a.step.inputs.add as { tokenAddress: string }[]).map((x) => x.tokenAddress)),
+      [[T1, T2], [T3]],
+    )
+    assert.ok(adds[0]!.step.id.endsWith(T1) && adds[1]!.step.id.endsWith(T3))
   })
 
   it('N7: a listed token the policy cannot take yet gets no subset add and no inline connection', async () => {
@@ -389,6 +443,40 @@ describe('removal expansion goldens', () => {
       /confirmInFlightDrained/,
     )
     assert.equal(await blockOf(attested, 'awaitDrain'), null)
+  })
+
+  it('R2: the remote-stop attestation alone never passes the drain', async () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const r = await removeLane({}, { confirmRemoteOutboundStopped: [lane] })
+    assert.match(
+      (await byName(r.specs, 'awaitDrain')[0]!.evaluate!())?.reason ?? '',
+      /confirmInFlightDrained/,
+    )
+  })
+
+  it('R3b: with a connection policy, the other records wait for its clear', async () => {
+    const r = await expandRemoval(
+      ctxOf(
+        stateOf(
+          [
+            ...inlineLane(T1, { skip: ['connection'] }),
+            { kind: 'assignPolicy', type: 'connection', tokenAddress: T1, policyName: 'p' },
+            openC1,
+          ],
+          [T1],
+        ),
+      ),
+      parseRemoval('op', { poolAddress: POOL, tokenAddress: T1 }),
+    )
+    const clear = byName(r.specs, 'clearConnectionPolicy')[0]!
+    for (const s of [
+      ...byName(r.specs, 'removeInlineRecords'),
+      ...byName(r.specs, 'clearOtherPolicies'),
+    ])
+      assert.ok(
+        s.step.dependsOn.includes(clear.step.id),
+        `${s.step.name} waits for the connection clear`,
+      )
   })
 
   it('R3: the other records wait for the connection to close', async () => {

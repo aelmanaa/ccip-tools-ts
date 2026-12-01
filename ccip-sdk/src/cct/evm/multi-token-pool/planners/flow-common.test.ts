@@ -120,4 +120,54 @@ describe("removal's remote stop: the remote registry's pool, judged as Solana do
     assert.match(remoteStopBlockOf(notAttestable, lane, true)!.reason, /pass getChain/)
     assert.match(remoteStopBlockOf(sending, lane, true)!.reason, /still sends/)
   })
+
+  it('R1b: a remote multi-token pool is judged by its lane back: no lane is not stopped, paused or stopped is', async () => {
+    const mttp = Object.assign(Object.create(EVMChain.prototype) as EVMChain, {
+      network: networkInfo(FUJI),
+      getTokenAdminRegistryFor: async () => TAR,
+      getRegistryTokenConfig: async () => ({ administrator: T, tokenPool: REMOTE_POOL }),
+      typeAndVersion: async () => [
+        'BurnMintMultiTokenPool',
+        '2.1.0-dev',
+        'BurnMintMultiTokenPool 2.1.0-dev',
+      ],
+    })
+    const withLane = (view: object) =>
+      ({
+        ...ctxOf(mttp),
+        reads: { remoteLane: async () => view },
+      }) as unknown as PlannerContext
+    const stopped = (r: RemoteStop) => ('stopped' in r ? r.stopped : 'unread')
+    const ok = { status: 'ok' }
+    assert.equal(
+      stopped(
+        await read(withLane({ exists: false, outboundStatus: ok, stopped: { outbound: false } })),
+      ),
+      false,
+    )
+    assert.equal(
+      stopped(
+        await read(withLane({ exists: true, outboundStatus: ok, stopped: { outbound: false } })),
+      ),
+      false,
+    )
+    assert.equal(
+      stopped(
+        await read(
+          withLane({
+            exists: true,
+            outboundStatus: { status: 'paused' },
+            stopped: { outbound: false },
+          }),
+        ),
+      ),
+      true,
+    )
+    assert.equal(
+      stopped(
+        await read(withLane({ exists: true, outboundStatus: ok, stopped: { outbound: true } })),
+      ),
+      true,
+    )
+  })
 })
