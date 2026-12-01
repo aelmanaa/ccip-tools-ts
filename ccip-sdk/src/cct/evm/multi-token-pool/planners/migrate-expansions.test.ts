@@ -1,0 +1,177 @@
+/**
+ * Migration expansion goldens (E11 review): each rule of `expandMigration` on an injected legacy
+ * side, remote side and record state, through the planners' read table (`PlannerContext.reads`),
+ * no RPC. One case per rule the review's mutants break.
+ */
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+
+import { ZeroAddress, getAddress } from 'ethers'
+
+import type { EVMChain } from '../../../../evm/index.ts'
+import { empty } from '../../pool-config-manager/projection.test.helpers.ts'
+import type { MultiTokenPoolRecordState } from '../../pool-config-manager/projection.ts'
+import type { PlannerContext, PlannerReads, StepSpec } from './context.ts'
+import type { MigrationLegacy } from './legacy-reads.ts'
+import { expandMigration, parseMigration } from './migrate.ts'
+import type { MigrationRemote } from './remote-reads.ts'
+import type { MigrateTokenPoolToMultiTokenPoolParams } from './types.ts'
+
+const POOL = getAddress('0x' + '91'.repeat(20))
+const LEGACY = getAddress('0x' + '1e'.repeat(20))
+const PCM = getAddress('0x' + 'cc'.repeat(20))
+const TAR = getAddress('0x' + 'ad'.repeat(20))
+const ROUTER = getAddress('0x' + '0b'.repeat(20))
+const OPERATOR = getAddress('0x' + 'e0'.repeat(20))
+const T = getAddress('0x' + 'a1'.repeat(20))
+const REMOTE_TOKEN = getAddress('0x' + 'b1'.repeat(20))
+const REMOTE_LEGACY = getAddress('0x' + 'c1'.repeat(20))
+const REMOTE_MTTP = getAddress('0x' + '6f'.repeat(20))
+const HOOKS = getAddress('0x' + 'ab'.repeat(20))
+const FUJI = 14767482510784806043n
+const SEPOLIA = 16015286601757825753n
+const off = { isEnabled: false, capacity: 0n, rate: 0n, tokens: 0n, lastUpdated: 0 }
+
+/** A 2.0 legacy pool the registry names, one lane to Fuji, no hooks. */
+export function legacyOf(over: Partial<MigrationLegacy> = {}): MigrationLegacy {
+  return {
+    tar: TAR,
+    registryPool: LEGACY,
+    administrator: OPERATOR,
+    remotes: {
+      [String(FUJI)]: {
+        remoteToken: REMOTE_TOKEN,
+        remotePools: [REMOTE_LEGACY],
+        outboundRateLimiterState: off as never,
+        inboundRateLimiterState: off as never,
+      },
+    },
+    fees: [
+      {
+        remoteChainSelector: FUJI,
+        destGasOverhead: 300_000,
+        destBytesOverhead: 32,
+        finalityFeeUSDCents: 0,
+        fastFinalityFeeUSDCents: 0,
+        finalityTransferFeeBps: 0,
+        fastFinalityTransferFeeBps: 0,
+        isEnabled: true,
+      },
+    ],
+    hooks: ZeroAddress,
+    ccvs: [],
+    threshold: 0n,
+    hooksCallers: [],
+    decimals: 18,
+    finality: { finalityDepth: 0 },
+    burnAddress: null,
+    mints: true,
+    burns: true,
+    ...over,
+  }
+}
+
+/** A context answering from injected reads; the remote side defaults to read, not switched, ready. */
+export function migrationCtx(
+  o: {
+    legacy?: MigrationLegacy
+    remote?: MigrationRemote
+    state?: MultiTokenPoolRecordState
+    reads?: Partial<PlannerReads>
+    landed?: string[]
+  } = {},
+): PlannerContext {
+  const chain = {
+    network: { name: 'ethereum-testnet-sepolia', chainSelector: SEPOLIA },
+    getTokenAdminRegistryFor: async () => TAR,
+    getRegistryTokenConfig: async () => ({ administrator: OPERATOR, tokenPool: LEGACY }),
+  } as unknown as EVMChain
+  const legacy = o.legacy ?? legacyOf()
+  return {
+    operation: 'op',
+    chain,
+    pool: POOL,
+    pcm: { address: PCM, version: '2.1.0-dev' as never },
+    actor: OPERATOR,
+    thresholds: {},
+    landed: new Set(o.landed ?? []),
+    runId: 'r1',
+    reads: {
+      latestBlock: async () => 100,
+      recordState: async () =>
+        ({ state: structuredClone(o.state ?? empty()), staticConfig: {} as never }) as never,
+      fillProviderAnswers: async () => {},
+      readProviderAnswers: async () => [],
+      isMinter: async () => false,
+      isBurner: async () => false,
+      registryEntry: async () => ({
+        administrator: OPERATOR,
+        ...(legacy.registryPool && { tokenPool: legacy.registryPool }),
+      }),
+      providerData: async () => ({ data: '0x' }),
+      migrationLegacyPool: async () => ({ type: 'BurnMintTokenPool', version: '2.0.0' }),
+      migrationLegacy: async () => legacy,
+      migrationRemote: async () => o.remote ?? { switched: false, ready: true },
+      ...o.reads,
+    },
+  }
+}
+
+/** The migration params: Sepolia switches `order` on its lane to Fuji. */
+export const migrationParams = (
+  over: Partial<MigrateTokenPoolToMultiTokenPoolParams> = {},
+  order: 'first' | 'second' = 'first',
+): MigrateTokenPoolToMultiTokenPoolParams => ({
+  legacyPoolAddress: LEGACY,
+  poolAddress: POOL,
+  tokenAddress: T,
+  registryAddress: ROUTER,
+  remotes: [{ remoteChainSelector: FUJI, remoteMultiTokenPool: REMOTE_MTTP, switchOrder: order }],
+  records: {
+    rateLimit: 'copy-legacy',
+    fee: {
+      inline: {
+        finalityFeeUSDCents: 0,
+        fastFinalityFeeUSDCents: 0,
+        finalityTransferFeeBps: 0,
+        fastFinalityTransferFeeBps: 0,
+      },
+    },
+    destOverhead: { inline: { destGasOverhead: 300_000, destBytesOverhead: 32 } },
+    security: 'copy-legacy',
+  },
+  foldLegacyThresholdCCVs: false,
+  ...over,
+})
+
+export const migrate = (ctx: PlannerContext, params = migrationParams()) =>
+  expandMigration(ctx, parseMigration('op', params))
+export const byName = (specs: StepSpec<string>[], name: string) =>
+  specs.filter((s) => s.step.name === name)
+export const names = (specs: StepSpec<string>[]) => specs.map((s) => s.step.name)
+export { FUJI, HOOKS, LEGACY, POOL, REMOTE_LEGACY, REMOTE_MTTP, SEPOLIA, T }
+
+describe('migration expansion goldens (E11 review)', () => {
+  it('phase 1 on a readable remote: the legacy pool trusts the remote multi-token pool, the connection waits for trust', async () => {
+    const r = await migrate(migrationCtx())
+    assert.equal(r.blockedBy, undefined, r.blockedBy?.reason ?? '')
+    assert.equal(
+      byName(r.specs, 'p1AddRemoteMultiTokenPoolToLegacy').length,
+      1,
+      names(r.specs).join(),
+    )
+    assert.equal(byName(r.specs, 'p1AwaitRemoteTrust').length, 1)
+  })
+
+  it('M5/B1: an unread remote side, not attested, holds every step: never read as "not switched"', async () => {
+    const r = await migrate(
+      migrationCtx({ remote: { unread: 'pass getChain', attestable: false } }),
+    )
+    assert.match(r.blockedBy?.reason ?? '', /cannot be read/)
+    assert.deepEqual(
+      [...(r.blockedBy?.steps ?? [])].sort(),
+      r.specs.map((s) => s.step.id).sort(),
+      'every step is held',
+    )
+  })
+})
