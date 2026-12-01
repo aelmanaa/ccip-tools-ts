@@ -24,6 +24,7 @@ import { expandOnboarding, parseOnboarding } from './onboard.ts'
 import { expandRemoval, parseRemoval } from './remove-token.ts'
 import { expandReplacement, parseReplacement } from './replace-pcm.ts'
 import { type RunOptions, executeFlow, generateFlow, planFlow, walletAddressOf } from './run.ts'
+import { expandDataProvider, parseDataProvider } from './set-provider.ts'
 import type {
   CloseMultiTokenPoolLaneParams,
   DeployMultiTokenPoolStackParams,
@@ -33,6 +34,7 @@ import type {
   GenerateMultiTokenPoolPlanResult,
   MigrateTokenPoolToMultiTokenPoolParams,
   MultiTokenPoolChainEnablementStepName,
+  MultiTokenPoolDataProviderStepName,
   MultiTokenPoolLaneClosureStepName,
   MultiTokenPoolMigrationStepName,
   MultiTokenPoolStackDeploymentStepName,
@@ -42,6 +44,7 @@ import type {
   PoolConfigManagerReplacementStepName,
   RemoveMultiTokenPoolTokenParams,
   ReplacePoolConfigManagerParams,
+  SetMultiTokenPoolTokenDataProviderParams,
 } from './types.ts'
 
 /** The plan options and thresholds every EVM planner takes. */
@@ -256,12 +259,24 @@ function stackForms() {
   }
 }
 
+const dataProvider: Flow<
+  MultiTokenPoolDataProviderStepName,
+  SetMultiTokenPoolTokenDataProviderParams
+> = {
+  name: 'setMultiTokenPoolTokenDataProvider',
+  parse(params) {
+    const parsed = parseDataProvider(this.name, params)
+    return (ctx) => expandDataProvider(ctx, parsed)
+  },
+}
+
 /** The EVM-only planners (no Solana counterpart: design addendum §8), by flow. @internal */
 export const EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS = {
   laneClosure: forms(laneClosure),
   pcmReplacement: forms(pcmReplacement),
   migration: forms(migration),
   stackDeployment: stackForms(),
+  dataProvider: forms(dataProvider),
 } as const
 
 /** The shared planners, by flow; the facade on `EVMTokenManager` delegates here. @internal */
@@ -274,6 +289,7 @@ export const EVM_MULTI_TOKEN_POOL_PLANNERS = {
 export type * from './types.ts'
 export {
   MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS,
+  MULTI_TOKEN_POOL_DATA_PROVIDER_STEPS,
   MULTI_TOKEN_POOL_LANE_CLOSURE_STEPS,
   MULTI_TOKEN_POOL_MIGRATION_STEPS,
   MULTI_TOKEN_POOL_STACK_DEPLOYMENT_STEPS,

@@ -26,6 +26,7 @@ import type { PlannerContext, StepSpec } from './context.ts'
 import { expandEnablement, parseEnablement } from './enable-chain.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
 import { expandRemoval, parseRemoval } from './remove-token.ts'
+import { expandDataProvider, parseDataProvider } from './set-provider.ts'
 import type { EnableMultiTokenPoolChainParams, OnboardMultiTokenPoolTokensParams } from './types.ts'
 
 const POOL = getAddress('0x' + '91'.repeat(20))
@@ -92,6 +93,11 @@ function ctxOf(
     pendingAdmin?: string
     getChain?: PlannerContext['getChain']
     providerData?: string
+    /** A31: the peer's side; whether the new provider accepts what the peer sends; the peer's stop. */
+    peer?: { sends: string; acceptsOurs: boolean } | { unread: string }
+    accepts?: boolean
+    peerStopped?: boolean
+    providerRefused?: string
   } = {},
 ): PlannerContext {
   const chain = {
@@ -115,7 +121,21 @@ function ctxOf(
         ({ state: structuredClone(state), staticConfig: {} as never }) as never,
       fillProviderAnswers: async () => {},
       readProviderAnswers: async () => [],
-      providerData: async () => ({ data: o.providerData ?? '0x' }),
+      providerData: async () =>
+        o.providerRefused !== undefined
+          ? ({ refused: o.providerRefused } as never)
+          : { data: o.providerData ?? '0x' },
+      peerProviderSide: async () =>
+        o.peer && 'unread' in o.peer
+          ? o.peer
+          : { registryPool: RPOOL, ...(o.peer ?? { sends: '0x', acceptsOurs: true }) },
+      providerAccepts: async () => o.accepts ?? true,
+      ...(o.peerStopped !== undefined && {
+        remoteStop: async () =>
+          o.peerStopped
+            ? { stopped: true as const }
+            : { stopped: false as const, reason: 'still sends' },
+      }),
       isMinter: async () => true,
       isBurner: async () => true,
       registryEntry: async () => ({
@@ -558,5 +578,118 @@ describe('removal expansion goldens', () => {
       ...byName(specs, 'clearOtherPolicies'),
     ])
       assert.ok(s.step.dependsOn.includes(clear.step.id), `${s.step.name} waits for the connection`)
+  })
+})
+
+// ─── data provider change (A31) ──────────────────────────────────────────────────────────────
+
+describe('data provider change expansion goldens (A31)', () => {
+  const UID = getAddress('0x' + 'd1'.repeat(20))
+  const registered = () => stateOf(inlineLane(T1), [T1])
+  const drained = {
+    evm: { confirmInFlightDrained: [{ tokenAddress: T1, remoteChainSelector: C1 }] },
+  }
+  const change = (o: Parameters<typeof ctxOf>[1] = {}, over: object = drained) =>
+    expandDataProvider(
+      ctxOf(registered(), o),
+      parseDataProvider('op', { poolAddress: POOL, tokenAddress: T1, provider: UID, ...over }),
+    )
+  const transitions = (specs: StepSpec<string>[]) =>
+    byName(specs, 'setProvider')[0]?.step.inputs.confirmProviderTransition
+
+  it('inbound mismatch: waits for the peer to stop sending, and for the drain', async () => {
+    // the new provider refuses the peer's empty data, and the peer still sends
+    const live = await change({ accepts: false, peerStopped: false })
+    assert.deepEqual(byName(live.specs, 'setProvider'), [])
+    assert.match(live.blockedBy?.reason ?? '', /stopped/)
+    // stopped, but no drain confirmed: blocked, naming both
+    const notDrained = await change({ accepts: false, peerStopped: true }, {})
+    assert.deepEqual(byName(notDrained.specs, 'setProvider'), [])
+    assert.match(notDrained.blockedBy?.reason ?? '', /evm\.confirmInFlightDrained/)
+    // stopped and drained: set with the inbound transition of that lane only; nothing of ours paused
+    const ready = await change({ accepts: false, peerStopped: true })
+    assert.deepEqual(transitions(ready.specs), [
+      { tokenAddress: T1, remoteChainSelector: C1, directions: ['inbound'] },
+    ])
+    assert.deepEqual(byName(ready.specs, 'pauseOutbound'), [])
+    assert.ok(
+      ready.findings.some((f) => f.check === 'UID_MISMATCH' && /stays paused/.test(f.reason)),
+    )
+  })
+
+  it('outbound mismatch: this run pauses, sets with the outbound transition, unpauses only after the check', async () => {
+    const r = await change({ peer: { sends: '0x', acceptsOurs: false } })
+    const [pause] = byName(r.specs, 'pauseOutbound')
+    const [set] = byName(r.specs, 'setProvider')
+    const [check] = byName(r.specs, 'checkLanes')
+    const [unpause] = byName(r.specs, 'unpauseOutbound')
+    assert.ok(pause && set && check && unpause, names(r.specs).join(', '))
+    assert.match(pause.step.id, /\/run-r1$/)
+    assert.deepEqual(set.step.dependsOn, [pause.step.id])
+    assert.deepEqual(transitions(r.specs), [
+      { tokenAddress: T1, remoteChainSelector: C1, directions: ['outbound'] },
+    ])
+    assert.deepEqual(check.step.dependsOn, [set.step.id])
+    assert.ok(
+      unpause.step.dependsOn.includes(check.step.id),
+      'the unpause waits for the clean check',
+    )
+  })
+
+  it('no mismatch: a changed validator still waits for the drain (messages sent before the peer changed)', async () => {
+    const r = await change({}, {})
+    assert.deepEqual(byName(r.specs, 'setProvider'), [])
+    assert.match(r.blockedBy?.reason ?? '', /evm\.confirmInFlightDrained/)
+    const ok = await change()
+    assert.equal(transitions(ok.specs), undefined)
+    assert.equal(ok.blockedBy, undefined)
+  })
+
+  it('A18: a UID provider the factory does not map the token to is refused first, before any step', async () => {
+    let peerRead = false
+    const ctx = ctxOf(registered(), { providerRefused: 'TokenNotFromFactory' })
+    ctx.reads = {
+      ...ctx.reads,
+      peerProviderSide: async () => {
+        peerRead = true
+        return { sends: '0x', acceptsOurs: true, registryPool: RPOOL }
+      },
+    }
+    await assert.rejects(
+      expandDataProvider(
+        ctx,
+        parseDataProvider('op', { poolAddress: POOL, tokenAddress: T1, provider: UID, ...drained }),
+      ),
+      (e: unknown) => refusedAt(/^provider$/)(e) && /TokenNotFromFactory/.test(String(e)),
+    )
+    assert.equal(peerRead, false, 'refused before the peer is read')
+  })
+
+  it('an unread peer blocks; the provider already set plans nothing', async () => {
+    const unread = await change({ peer: { unread: 'no getChain' } })
+    assert.deepEqual(byName(unread.specs, 'setProvider'), [])
+    assert.match(unread.blockedBy?.reason ?? '', /cannot be read/)
+    const already = await expandDataProvider(
+      ctxOf(registered()),
+      parseDataProvider('op', { poolAddress: POOL, tokenAddress: T1, provider: null }),
+    )
+    assert.deepEqual(already.specs, [])
+  })
+
+  it('refuses a drain attestation for another token, and a missing provider', () => {
+    assert.throws(
+      () =>
+        parseDataProvider('op', {
+          poolAddress: POOL,
+          tokenAddress: T1,
+          provider: UID,
+          evm: { confirmInFlightDrained: [{ tokenAddress: T2, remoteChainSelector: C1 }] },
+        }),
+      refusedAt(/^evm\.confirmInFlightDrained\[0\]\.tokenAddress$/),
+    )
+    assert.throws(
+      () => parseDataProvider('op', { poolAddress: POOL, tokenAddress: T1 } as never),
+      refusedAt(/^provider$/),
+    )
   })
 })
