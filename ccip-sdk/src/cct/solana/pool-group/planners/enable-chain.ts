@@ -386,7 +386,10 @@ export function expandEnablementFrom(
         : section
     if (record && sectionHolds(record.policy, update)) continue
     const inherits = record?.inheritsDefault.includes(update.policyClass) ?? true
-    if (record && inherits && !parsed.detach)
+    // a record this run added (its addPoolGroupChain landed) is still "created by this plan": its
+    // sections detach on their own, on the call after the add as on the first (live P7-S2)
+    const ours = !record || ctx.landed.has(stepId(ctx, 'addPoolGroupChain', C))
+    if (record && !ours && inherits && !parsed.detach)
       throw new CCTParamsInvalidError(
         NAME,
         'solana.detachFromPoolGroupDefault',
@@ -431,7 +434,9 @@ export function expandEnablementFrom(
       if (!carried.includes(section.policyClass)) continue
       if (existing && sectionHolds(existing.sections, section)) continue
       const inherits = existing?.inheritsDefault.includes(section.policyClass) ?? true
-      if (existing && inherits && !parsed.detach)
+      const policyOurs =
+        !existing || ctx.landed.has(stepId(ctx, 'initPoolGroupPolicyChainRecord', C, parsed.policy))
+      if (existing && !policyOurs && inherits && !parsed.detach)
         throw new CCTParamsInvalidError(
           NAME,
           'solana.detachFromPoolGroupDefault',

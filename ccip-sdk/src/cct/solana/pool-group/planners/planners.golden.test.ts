@@ -457,6 +457,40 @@ describe('enablement goldens', () => {
     lookupTables: [],
   })
 
+  it('live P7-S2: a record this run added needs no detach on the next call', () => {
+    const ms = mints(1)
+    const noDetach = enable({ solana: {} })
+    // the record exists, inheriting every class, as a fresh addPoolGroupChain leaves it
+    const state = stateOf(
+      record({
+        laneMode: 'off',
+        inheritsDefault: ['connection', 'fee', 'rateLimit', 'security'],
+        // another remote pool than the plan's: the connection section must be written
+        policy: {
+          ...record().policy,
+          connection: { ...record().policy.connection, remotePools: [] },
+        },
+      }),
+      ms.map((m, i) => member(m, i)),
+      [],
+      ms,
+    )
+    // somebody else's record: writing it detaches it, so the caller must agree
+    assert.throws(
+      () => expandEnablementFrom(ctxOf(), noDetach, enableInputs(state, ms)),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        e.context.param === 'solana.detachFromPoolGroupDefault',
+    )
+    // this run's own add landed: its sections detach on their own, as on the first call
+    const ours = expandEnablementFrom(
+      ctxOf([id('addPoolGroupChain', SEPOLIA)]),
+      noDetach,
+      enableInputs(state, ms),
+    )
+    assert.ok(names(ours.specs).includes('setPoolGroupChainPolicy'))
+  })
+
   it("from 'off': pause (run-scoped), materialize, check, unpause", () => {
     const ms = mints(3)
     const members = ms.map((m, i) => member(m, i))
