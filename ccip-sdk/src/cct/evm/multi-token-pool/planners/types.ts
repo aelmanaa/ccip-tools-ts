@@ -122,6 +122,44 @@ export type PoolConfigManagerReplacementStepName =
   (typeof POOL_CONFIG_MANAGER_REPLACEMENT_STEPS)[number]
 
 /**
+ * Migration steps, phase-indexed (chainlink-ccip `multi-token-pool-spec.md` "Token pool migration",
+ * c950d9bc). Phase 3 applies per lane by `switchOrder`: `p3First*` on the chain that switched first;
+ * `p3SecondDisableLegacyReceive` on the chain that switched second, once the first chain's legacy
+ * send is off and drained, keeping every legacy pool's permission.
+ */
+export const MULTI_TOKEN_POOL_MIGRATION_STEPS = [
+  'p1FoldLegacyThresholdCCVs',
+  'p1ClearLegacyThreshold',
+  'p1RegisterProfile',
+  'p1AssignPolicies',
+  'p1SetInlineRemotePool',
+  'p1SetInlineRateLimits',
+  'p1SetInlineFee',
+  'p1SetInlineDestOverhead',
+  'p1SetInlineSecurity',
+  'p1SetInlineConnection',
+  'p1GrantMintAndBurn',
+  'p1AuthorizeHooks',
+  'p1AddRemoteMultiTokenPoolToLegacy',
+  'p2CompareCCVs',
+  'p2PauseOutbound',
+  'p2SecondSwitchRaiseOverhead',
+  'p2SecondSwitchLongSend',
+  'p2SetPool',
+  'p2CheckLanes',
+  'p2UnpauseOutbound',
+  'p2RevokeLegacyMint',
+  'p2RevokeLegacyBurn',
+  'p2WithdrawLegacyFees',
+  'p3FirstRaiseOverhead',
+  'p3FirstDisableLegacySend',
+  'p3AwaitLegacyDrain',
+  'p3SecondDisableLegacyReceive',
+] as const
+/** One migration step name. */
+export type MultiTokenPoolMigrationStepName = (typeof MULTI_TOKEN_POOL_MIGRATION_STEPS)[number]
+
+/**
  * A built step's transaction: an MTTP op's carries its impact (and `snapshot` when sealed); a
  * registry or token op's (`registerAdmin`, `grantMintAndBurnRoles`) is a plain unsigned transaction.
  */
@@ -449,6 +487,92 @@ export type ReplacePoolConfigManagerParams = MultiTokenPoolPlanOptions & {
   minDestGasOverhead?: number
   /** Highest resolved transfer fee the lane checks accept, in bps. */
   maxTransferFeeBps?: number
+  /** Solana only. */
+  solana?: never
+  /** The default actor (unsigned path). */
+  sender?: string
+}
+
+/** Where a migrated lane takes a record type from. Required: nothing is copied silently. */
+export type MultiTokenPoolMigrationRecordSource<T> =
+  | 'copy-legacy'
+  | {
+      /** A policy of this record type. */
+      policy: PolicyName
+    }
+  | {
+      /** The same inline record on every migrated lane. */
+      inline: T
+    }
+
+/** One remote multi-token pool of a migration. */
+export type MultiTokenPoolMigrationRemote = {
+  /** The remote chain. */
+  remoteChainSelector: bigint
+  /** The multi-token pool the token moves to there. */
+  remoteMultiTokenPool: string
+  /** Which side of this lane switches its registry first (the spec's switch order). */
+  switchOrder: 'first' | 'second'
+}
+
+/** The EVM options of a migration: execution, and what the caller attests where the SDK cannot read. */
+export type EVMMultiTokenPoolMigrationOptions = EVMMultiTokenPoolPlannerExecutionOptions & {
+  /**
+   * Remote chains whose side the caller confirms ready for this chain's switch (its legacy pool
+   * trusts this multi-token pool, or it switched): only where the SDK cannot read it.
+   */
+  confirmRemoteReady?: bigint[]
+  /**
+   * Remote chains whose legacy-format messages for this token, sent by their multi-token pool, the
+   * caller confirms executed here (phase 3, the second switcher's legacy receive goes off).
+   */
+  confirmLegacyDrained?: bigint[]
+}
+
+/**
+ * Parameters of `migrateTokenPoolToMultiTokenPool` (EVM; one burn-and-mint token on this chain).
+ * Each call plans from chain state where the migration stands: phase 1 while the registry names the
+ * legacy pool, the switch, then phase 3 per lane.
+ */
+export type MigrateTokenPoolToMultiTokenPoolParams = MultiTokenPoolPlanOptions & {
+  /** The token's legacy single-token pool (1.5.1 or later). */
+  legacyPoolAddress: string
+  /** The multi-token pool the token moves to. */
+  poolAddress: string
+  /** The token. */
+  tokenAddress: string
+  /** TAR or Router. */
+  registryAddress: string
+  /** The remote multi-token pools, with the switch order of each lane. */
+  remotes: MultiTokenPoolMigrationRemote[]
+  /** Where each record type comes from. */
+  records: {
+    /** Buckets. */
+    rateLimit: MultiTokenPoolMigrationRecordSource<MultiTokenPoolRateLimits>
+    /** Fees. */
+    fee: MultiTokenPoolMigrationRecordSource<MultiTokenPoolFeeConfig>
+    /** Destination overheads (the bytes follow the data each lane sends). */
+    destOverhead: MultiTokenPoolMigrationRecordSource<MultiTokenPoolDestOverheadConfig>
+    /** CCVs and hook. */
+    security: MultiTokenPoolMigrationRecordSource<MultiTokenPoolSecurityConfig>
+  }
+  /** Fold the legacy hooks' threshold CCVs into its base lists (changes the live legacy pool). Required. */
+  foldLegacyThresholdCCVs: boolean
+  /** The legacy pool's fees to withdraw after the switch (a 2.0 pool). */
+  legacyFees?: {
+    /** Fee tokens to withdraw. */
+    feeTokens: string[]
+    /** Their recipient. */
+    recipient: string
+  }
+  /** A `MultiTokenPoolHooks` deployed for a pre-2.0 pool's allowlist (its security hook). */
+  hooks?: string
+  /** Lowest resolved `destGasOverhead` the lane checks accept, toward EVM destinations only. */
+  minDestGasOverhead?: number
+  /** Highest resolved transfer fee the lane checks accept, in bps. */
+  maxTransferFeeBps?: number
+  /** EVM options. */
+  evm?: EVMMultiTokenPoolMigrationOptions
   /** Solana only. */
   solana?: never
   /** The default actor (unsigned path). */

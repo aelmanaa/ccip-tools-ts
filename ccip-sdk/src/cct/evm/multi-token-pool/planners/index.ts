@@ -17,6 +17,7 @@ import { validateAddress } from '../../validate.ts'
 import { expandLaneClosure, parseLaneClosure } from './close-lane.ts'
 import type { Expansion, PlannerContext } from './context.ts'
 import { expandEnablement, parseEnablement } from './enable-chain.ts'
+import { expandMigration, parseMigration } from './migrate.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
 import { expandRemoval, parseRemoval } from './remove-token.ts'
 import { expandReplacement, parseReplacement } from './replace-pcm.ts'
@@ -27,8 +28,10 @@ import type {
   EnableMultiTokenPoolChainParams,
   ExecuteMultiTokenPoolPlanResult,
   GenerateMultiTokenPoolPlanResult,
+  MigrateTokenPoolToMultiTokenPoolParams,
   MultiTokenPoolChainEnablementStepName,
   MultiTokenPoolLaneClosureStepName,
+  MultiTokenPoolMigrationStepName,
   MultiTokenPoolTokenOnboardingStepName,
   MultiTokenPoolTokenRemovalStepName,
   OnboardMultiTokenPoolTokensParams,
@@ -171,10 +174,19 @@ const pcmReplacement: Flow<PoolConfigManagerReplacementStepName, ReplacePoolConf
   },
 }
 
+const migration: Flow<MultiTokenPoolMigrationStepName, MigrateTokenPoolToMultiTokenPoolParams> = {
+  name: 'migrateTokenPoolToMultiTokenPool',
+  parse(params) {
+    const parsed = parseMigration(this.name, params)
+    return (ctx) => expandMigration(ctx, parsed)
+  },
+}
+
 /** The EVM-only planners (no Solana counterpart: design addendum §8), by flow. @internal */
 export const EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS = {
   laneClosure: forms(laneClosure),
   pcmReplacement: forms(pcmReplacement),
+  migration: forms(migration),
 } as const
 
 /** The shared planners, by flow; the facade on `EVMTokenManager` delegates here. @internal */
@@ -188,6 +200,7 @@ export type * from './types.ts'
 export {
   MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS,
   MULTI_TOKEN_POOL_LANE_CLOSURE_STEPS,
+  MULTI_TOKEN_POOL_MIGRATION_STEPS,
   MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS,
   MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS,
   POOL_CONFIG_MANAGER_REPLACEMENT_STEPS,
