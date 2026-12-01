@@ -342,6 +342,50 @@ describe('EVM shared planners (Sepolia and Fuji forks)', { skip, timeout: 1_800_
     )
   })
 
+  it('P5-E1: refuses a legacy send toward an EVM multi-token pool that refuses legacy data from this chain', async () => {
+    const [s, f] = [await side(sepolia, SEPOLIA_POOL), await side(fuji, FUJI_POOL)]
+    const [sToken, fToken] = [await s.newToken(51), await f.newToken(51)]
+    const FUJI = fuji.chain.network.chainSelector
+    const SEPOLIA = sepolia.chain.network.chainSelector
+    const sParams = onboarding(s, [sToken], [fToken], FUJI, getChain)
+    // the pair onboarded both ways, live
+    const first = await settled(sepolia.provider, (r) =>
+      s.cct.onboardMultiTokenPoolTokens({ ...sParams, ...r, wallet: s.wallet }),
+    )
+    await settled(fuji.provider, (r) =>
+      f.cct.onboardMultiTokenPoolTokens({
+        ...onboarding(f, [fToken], [sToken], SEPOLIA, getChain),
+        ...r,
+        wallet: f.wallet,
+      }),
+    )
+    await settled(
+      sepolia.provider,
+      (r) => s.cct.onboardMultiTokenPoolTokens({ ...sParams, ...r, wallet: s.wallet }),
+      { runId: first.runId, landedStepIds: first.steps.map((st) => st.id) },
+    )
+    // Sepolia's lane switched to legacy data: Fuji's lane back does not accept it from Sepolia's pool
+    await assert.rejects(
+      s.cct.applyMultiTokenPoolInlineRemotePoolConfigUpdates({
+        poolAddress: SEPOLIA_POOL,
+        set: [
+          {
+            tokenAddress: sToken,
+            remoteChainSelector: FUJI,
+            trustPolicyRemotePools: false,
+            poolDataFormat: 'legacy',
+            remotePools: [{ address: FUJI_POOL, allowLegacyPoolData: false }],
+          },
+        ],
+        getChain,
+        wallet: s.wallet,
+      }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        /POOL_DATA_FORMAT_MISMATCH.*refuses from this chain's pools/s.test(e.message),
+    )
+  })
+
   it('P4-E1: admits an existing token to a chain: its inline connection lands before its subset add', async () => {
     // the sdk-a stack (P3/P4 live fixture, the same pool on both chains): policy p4's connection is
     // subset-only, so an assigned token reaches a chain only through its subset add
