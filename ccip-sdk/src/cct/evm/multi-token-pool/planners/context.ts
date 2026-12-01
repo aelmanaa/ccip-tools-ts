@@ -49,7 +49,7 @@ import {
 } from '../contracts.ts'
 import type { MultiTokenPoolFollowUp } from '../write-operation.ts'
 import { readMigrationLegacy, readMigrationLegacyPool } from './legacy-reads.ts'
-import { readMigrationRemote, readRemoteGasBudget } from './remote-reads.ts'
+import { readMigrationRemote, readRemoteGasBudget, readRemoteOutboundFold } from './remote-reads.ts'
 import type { EVMMultiTokenPoolPlanStep, MultiTokenPoolPlannerTx } from './types.ts'
 
 /** The parsed context of one planner call. @internal */
@@ -148,6 +148,8 @@ export type PlannerReads = {
   ) => Promise<{ hook: string | null; outboundCCVs: string[]; inboundCCVs: string[] }[]>
   /** A remote side's gas budget toward this chain (D10). */
   remoteGasBudget: typeof readRemoteGasBudget
+  /** Whether a remote side requests this chain's threshold CCVs for every amount (S11). */
+  remoteOutboundFold: typeof readRemoteOutboundFold
   /** Where a migration's remote side stands (E11 review M5). */
   migrationRemote: typeof readMigrationRemote
   /** A remote multi-token pool's lane (the remote-stop read). */
@@ -167,6 +169,7 @@ export const PLANNER_READS: PlannerReads = {
   peerProviderSide: readPeerProviderSide,
   remoteStop: readRemoteOutboundStop,
   migrationRemote: readMigrationRemote,
+  remoteOutboundFold: readRemoteOutboundFold,
   remoteGasBudget: readRemoteGasBudget,
   hooksAllowlist: async (chain, hooks) => {
     const state = await new GetMultiTokenPoolHooksState().query(chain, { hooks })

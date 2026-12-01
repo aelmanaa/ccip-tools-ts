@@ -285,7 +285,7 @@ describe(
     })
 
     it('B3 (E11 review): folds the threshold outbound first, holds the inbound fold until the drain is confirmed', async () => {
-      const { S, s, sToken, sLegacy, FUJI } = await legacyPair(31)
+      const { S, F, s, f, sToken, sLegacy, fLegacy, SEP, FUJI } = await legacyPair(31)
       const X = '0x' + '7c'.repeat(20)
       const Y = '0x' + '7d'.repeat(20)
       const BASE_OUT = '0x' + '7e'.repeat(20)
@@ -355,7 +355,8 @@ describe(
         s.cct.migrateTokenPoolToMultiTokenPool({ ...params, ...r, wallet: s.wallet }),
       )
       assert.ok(opsOf(r1.steps).includes('applyCCVConfigUpdates'), opsOf(r1.steps).join())
-      assert.match(r1.blockedBy?.reason ?? '', /evm\.confirmThresholdFoldDrained/)
+      // S11: the inbound fold waits on Fuji, which (no hooks yet) requests no CCVs
+      assert.match(r1.blockedBy?.reason ?? '', /requests no CCVs/)
       const mid = await ccvs()
       assert.deepEqual(
         mid.outboundCCVs.map((a) => getAddress(a)),
@@ -370,7 +371,46 @@ describe(
         [getAddress(Y)],
       )
       assert.equal(await s.cct.getThresholdAmount({ advancedPoolHooks: hooks }), 1000n * 10n ** 18n)
-      // 2. the drain confirmed: the inbound fold, then the threshold cleared
+      // S11: Fuji's legacy pool has no hooks, so it requests no CCVs: the drain confirmation does
+      //   not stand in for that read
+      const held = await settled(S.provider, (r) =>
+        s.cct.migrateTokenPoolToMultiTokenPool({
+          ...params,
+          evm: { confirmThresholdFoldDrained: [FUJI] },
+          ...r,
+          wallet: s.wallet,
+        }),
+      )
+      assert.match(held.blockedBy?.reason ?? '', /requests no CCVs/)
+      // Fuji's legacy pool gets hooks that request its CCVs for every amount (no threshold)
+      const fHooks = await deployed(
+        F.chain,
+        F.provider,
+        f.cct.deployAdvancedPoolHooks({ authorizedCallers: [fLegacy], wallet: f.wallet }),
+      )
+      for (const write of [
+        f.cct.applyCCVConfigUpdates({
+          advancedPoolHooks: fHooks,
+          ccvConfigArgs: [
+            {
+              remoteChainSelector: SEP,
+              outboundCCVs: [BASE_OUT],
+              thresholdOutboundCCVs: [],
+              inboundCCVs: [BASE_IN],
+              thresholdInboundCCVs: [],
+            },
+          ],
+          wallet: f.wallet,
+        }),
+        f.cct.updateAdvancedPoolHooks({
+          poolAddress: fLegacy,
+          advancedPoolHooks: fHooks,
+          wallet: f.wallet,
+        }),
+      ])
+        assert.equal(await mined(F.provider, write), 1)
+      // 2. the remote folded (read) and the drain confirmed: the inbound fold, then the threshold
+      //    cleared
       await settled(S.provider, (r) =>
         s.cct.migrateTokenPoolToMultiTokenPool({
           ...params,
