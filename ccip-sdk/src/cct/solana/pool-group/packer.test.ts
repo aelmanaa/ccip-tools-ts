@@ -712,6 +712,31 @@ describe('Squads export', () => {
       /more than a batch/,
     )
   })
+
+  it('live P7: packs steps of different sizes first fit, largest first; a batch keeps the ready order', async () => {
+    const tx = await squadsTx()
+    const step = (id: string, n: number) => ({
+      id,
+      transactions: Array.from({ length: n }, () => tx),
+    })
+    // filled in order: [5, 12], [8, 8], [7] = 3 batches; largest first: [12, 8], [8, 7, 5] = 2
+    const { batches } = toPoolGroupSquadsBatch({
+      ready: [step('a', 5), step('b', 12), step('c', 8), step('d', 8), step('e', 7)],
+      vault,
+      maxTransactionsPerBatch: 20,
+    })
+    assert.deepEqual(
+      batches.map((b) => b.stepIds),
+      [
+        ['a', 'd', 'e'],
+        ['b', 'c'],
+      ],
+    )
+    assert.deepEqual(
+      batches.map((b) => b.transactions.length),
+      [20, 20],
+    )
+  })
 })
 
 describe('Squads multi-transaction step snapshot (B-4)', () => {
