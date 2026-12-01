@@ -97,8 +97,14 @@ export function toPoolGroupSquadsTransaction(
  * Groups the vault-signed ready steps into Squads v4 batches, so a vault-owned onboarding needs one
  * approval round per batch, not one per transaction. A step's transactions stay together and in
  * order (a step is never split: its transactions may depend on each other, and Squads may execute
- * two batches in either order). Ready steps commute, so they are packed first fit, largest first,
- * and the batches of one wave are independent: propose and approve them in the same round. A wave
+ * two batches in either order). Ready steps commute: the planners' `selectReady` never puts two
+ * steps that write the same account in one wave, except joins, which all append to the group
+ * registry. A join's snapshot seals the registry's next index only when a listed chain runs its
+ * driven lanes over a subset (admission by index), and the onboarding planner never lists a running
+ * chain in a join (a live chain's lanes come from the paused-creation step), so its joins land in
+ * any order without a stale re-check (review M2). Steps are packed first fit, largest first, and
+ * the batches of one wave are independent: propose and approve them in the same round, so rounds =
+ * waves. A wave
  * of T vault transactions in steps of at most `max` takes at least ceil(T / max) batches (live P7:
  * 30 joins under the 2g fee accounts are 25 transactions, so 2 batches whatever the split). Steps
  * that need any other signer come back in `otherActorSteps`, grouped by that signer.
