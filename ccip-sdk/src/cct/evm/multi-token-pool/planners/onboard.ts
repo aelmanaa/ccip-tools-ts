@@ -360,6 +360,26 @@ export async function expandOnboarding(
           `tokens[${i}].remoteTokens`,
           `policy ${policy} opens chain ${r.remoteChainSelector} to every assigned token; list ${r.remoteChainSelector}, or make its record subset-only`,
         )
+    // lanes the token already has outside the list: an inline connection, or a subset membership of
+    // its policy (m6): refused at plan time, not at the step's build
+    for (const c of inlineChains)
+      if (!listed.has(c))
+        throw new CCTParamsInvalidError(
+          ctx.operation,
+          `tokens[${i}].remoteTokens`,
+          `${t.tokenAddress} has an inline connection to chain ${c}, which the list leaves out; list ${c}, or close that lane first (closeMultiTokenPoolLane)`,
+        )
+    for (const r of recordsOf)
+      if (
+        r.onlySubsetTokens &&
+        !listed.has(r.remoteChainSelector) &&
+        r.subsetTokens.some((x) => getAddress(x) === t.tokenAddress)
+      )
+        throw new CCTParamsInvalidError(
+          ctx.operation,
+          `tokens[${i}].remoteTokens`,
+          `${t.tokenAddress} is in the subset of chain ${r.remoteChainSelector} of policy ${policy}, which the list leaves out; list ${r.remoteChainSelector}, or close that lane first`,
+        )
     t.remoteTokens.forEach((rt, j) => {
       const record = recordsOf.find((r) => r.remoteChainSelector === rt.remoteChainSelector)
       if (!record && !inlineChains.has(rt.remoteChainSelector))
