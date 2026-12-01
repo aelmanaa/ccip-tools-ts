@@ -469,7 +469,15 @@ describe(
         await setGroupRolesOnFork(fork.connection!, new PublicKey(LINKED_GROUP), {
           PAUSER_ROLE: [other.publicKey],
         })
-        await cct.setPoolGroupLanePause({ ...l, pausedInbound: true, wallet: wallet(other) })
+        const paused = await cct.setPoolGroupLanePause({
+          ...l,
+          pausedInbound: true,
+          wallet: wallet(other),
+        })
+        // live P2 O-S2: the pure pause is not judged, yet it lists the lane it changes
+        assert.deepEqual(paused.affectedLanes, [
+          { tokenAddress: lane.tokenAddress, remoteChainSelector: SEPOLIA },
+        ])
         assert.equal((await cct.getPoolGroupLane({ ...ref, ...lane })).pausedInbound, true)
         await assert.rejects(
           cct.generateUnsignedSetPoolGroupLanePause({

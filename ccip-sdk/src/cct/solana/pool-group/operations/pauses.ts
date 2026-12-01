@@ -612,6 +612,13 @@ export class SetPoolGroupLanePause extends PoolGroupWriteOperation<
       items,
       judge: cleared.some(Boolean) ? { failsClosedSeverity: 'error' } : null,
       judgeEach: true,
+      // a pure pause is not judged, but it changes these lanes (live P2 O-S2)
+      affectedLanes: [...byFlags.values()].flatMap(({ selectors }) =>
+        selectors.map((remoteChainSelector) => ({
+          tokenAddress: mint.toBase58(),
+          remoteChainSelector,
+        })),
+      ),
       expected,
       extra: {},
     }
