@@ -26,6 +26,7 @@
 import { ZeroAddress, getAddress } from 'ethers'
 
 import { EVMChain } from '../../../../evm/index.ts'
+import { networkInfo } from '../../../../networks.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
   type MultiTokenPoolLaneFinding,
@@ -354,7 +355,13 @@ export async function expandMigration(
     )
 
   // ── the legacy configuration ──
-  const legacyRemotes = await chain.getTokenPoolRemotes(legacy)
+  // core keys the remotes by chain name; the planner works by selector
+  const legacyRemotes = Object.fromEntries(
+    Object.entries(await chain.getTokenPoolRemotes(legacy)).map(([name, r]) => [
+      String(networkInfo(name).chainSelector),
+      r,
+    ]),
+  )
   for (const r of parsed.remotes)
     if (!(String(r.chain) in legacyRemotes))
       throw new CCTParamsInvalidError(
@@ -641,6 +648,11 @@ export async function expandMigration(
   const parsedOnboarding = { ...parseOnboarding(op, onboardingParams), migratingFrom: legacy }
   const onboarding = await expandOnboarding(ctx, parsedOnboarding)
   const setPoolSpec = onboarding.specs.find((s) => s.step.name === 'setPool')
+  const trustId = stepId(ctx, 'await', 'remoteTrust', T)
+  const overheadIds = onboarding.specs
+    .filter((x) => x.step.name === 'setInlineDestOverheads')
+    .map((x) => x.step.id)
+  const readyId = stepId(ctx, 'await', 'migrationReady', T)
   for (const s of onboarding.specs) {
     const from = s.step.name as MultiTokenPoolTokenOnboardingStepName
     let name = NAME_OF[from]
@@ -661,26 +673,49 @@ export async function expandMigration(
       parsed.remotes.some((r) => r.order === 'second' && remoteState.get(r.chain)?.switched)
     )
       name = 'p2SecondSwitchLongSend'
+    // the connection waits for every remote side's trust (its write runs the lane check); the switch
+    // also for the CCV comparison and the switch order
     const dependsOn =
       s === setPoolSpec
-        ? [...s.step.dependsOn, ...extraIds, stepId(ctx, 'await', 'migrationReady', T)]
-        : s.step.dependsOn
+        ? [...s.step.dependsOn, ...extraIds, trustId, readyId]
+        : CONNECTION_STEPS.has(from)
+          ? [...s.step.dependsOn, trustId]
+          : // the bytes go up before the send turns long (spec steps 8 and 10)
+            from === 'setInlineRemotePools'
+            ? [...s.step.dependsOn, ...overheadIds]
+            : s.step.dependsOn
     specs.push({ ...s, step: { ...s.step, name, dependsOn } } as StepSpec<Name>)
   }
   if (onboarding.blockedBy) blocks.push(onboarding.blockedBy)
   findings.push(...onboarding.findings)
 
-  // ── phase 2: before the switch, the CCVs compared and every remote side ready ──
+  // ── phase 1: every remote side trusts this pool before the connection; phase 2: the CCVs and the
+  //    switch order before the switch ──
   if (!switched) {
     specs.push(
       specOf(
         ctx,
         {
-          id: stepId(ctx, 'await', 'migrationReady', T),
-          name: 'p2CompareCCVs',
+          id: trustId,
+          name: 'p1AwaitRemoteTrust',
           operation: 'await',
           dependsOn: extraIds,
-          summary: `before ${T} switches: the copied CCVs match the legacy pool's, and every remote side trusts ${pool}`,
+          summary: `before ${T}'s lanes connect: every remote side trusts ${pool} (its phase 1 addRemotePool)`,
+          inputs: { tokenAddress: T, legacyPoolAddress: legacy },
+          writeSet: [],
+          guardReads: parsed.remotes.map((r) => `remote:${r.chain}:${r.pool}`),
+          signer: { kind: 'anyone' },
+        },
+        { evaluate: () => Promise.resolve(trustBlock(parsed, remoteState)) },
+      ),
+      specOf(
+        ctx,
+        {
+          id: readyId,
+          name: 'p2CompareCCVs',
+          operation: 'await',
+          dependsOn: [...extraIds, trustId],
+          summary: `before ${T} switches: the copied CCVs match the legacy pool's, and the switch order holds`,
           inputs: { tokenAddress: T, legacyPoolAddress: legacy },
           writeSet: [],
           guardReads: parsed.remotes.map((r) => `remote:${r.chain}:${r.pool}`),
@@ -860,8 +895,12 @@ async function readRemote(
   let ready = parsed.confirmRemoteReady.has(r.chain)
   if (!ready && registryPool) {
     // ready: the remote side's serving pool trusts this chain's multi-token pool
-    const serving = await remote.getTokenPoolRemotes(registryPool).catch(() => undefined)
-    ready = !!serving?.[String(self)]?.remotePools.some((p) => sameAddress(p, pool))
+    // the serving pool's lane back toward this chain (core keys remotes by chain name: ask for one)
+    const back = await remote
+      .getTokenPoolRemotes(registryPool, self, { token })
+      .then((r) => Object.values(r)[0])
+      .catch(() => undefined)
+    ready = !!back?.remotePools.some((p) => sameAddress(p, pool))
   }
   return {
     switched,
@@ -894,12 +933,6 @@ function readinessBlock(
     )
       return {
         reason: `this chain switches second on the lane to ${r.chain}: ${r.chain} switches its registry first (its long data would reach a legacy pool here otherwise)`,
-        remoteChainSelector: r.chain,
-      }
-  for (const r of parsed.remotes)
-    if (!remoteState.get(r.chain)!.ready)
-      return {
-        reason: `${r.chain} does not trust this chain's multi-token pool yet (its phase 1, step 7: addRemotePool on its legacy pool), so a message from here would fail there: finish phase 1 there first, or list ${r.chain} in evm.confirmRemoteReady`,
         remoteChainSelector: r.chain,
       }
   if (!copied) return null
@@ -980,4 +1013,25 @@ async function remoteDecimals(
   const remote = ctx.getChain && (await ctx.getChain(remoteChainSelector).catch(() => undefined))
   if (!(remote instanceof EVMChain)) return local
   return (await remote.getTokenInfo(decodeRemoteAddress(remoteToken, remoteChainSelector))).decimals
+}
+
+/** Onboarding's steps that open a lane's connection. */
+const CONNECTION_STEPS = new Set<MultiTokenPoolTokenOnboardingStepName>([
+  'setInlineConnections',
+  'assignConnectionPolicy',
+  'addSubsetTokens',
+])
+
+/** The block of the remote-trust wait: a remote side whose serving pool does not trust this pool yet. */
+function trustBlock(
+  parsed: ParsedMigration,
+  remoteState: Map<bigint, RemoteState>,
+): MultiTokenPoolPlanBlock | null {
+  for (const r of parsed.remotes)
+    if (!remoteState.get(r.chain)!.ready)
+      return {
+        reason: `${r.chain} does not trust this chain's multi-token pool yet (its phase 1: addRemotePool on its legacy pool), so a message from here would fail there: run its phase 1 first, or list ${r.chain} in evm.confirmRemoteReady`,
+        remoteChainSelector: r.chain,
+      }
+  return null
 }

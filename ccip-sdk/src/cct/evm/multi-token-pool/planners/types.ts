@@ -141,6 +141,7 @@ export const MULTI_TOKEN_POOL_MIGRATION_STEPS = [
   'p1GrantMintAndBurn',
   'p1AuthorizeHooks',
   'p1AddRemoteMultiTokenPoolToLegacy',
+  'p1AwaitRemoteTrust',
   'p2CompareCCVs',
   'p2PauseOutbound',
   'p2SecondSwitchRaiseOverhead',

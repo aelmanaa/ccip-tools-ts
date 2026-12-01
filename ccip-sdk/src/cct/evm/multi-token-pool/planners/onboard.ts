@@ -61,7 +61,13 @@ import {
   specOf,
   stepId,
 } from './context.ts'
-import { checkThenGoingLive, mergeAll, refuseSolanaOptions, sameRemote } from './flow-common.ts'
+import {
+  checkThenGoingLive,
+  guardsOf,
+  mergeAll,
+  refuseSolanaOptions,
+  sameRemote,
+} from './flow-common.ts'
 import type {
   MultiTokenPoolTokenChainOverrides,
   MultiTokenPoolTokenOnboardingStepName,
@@ -297,17 +303,8 @@ export async function expandOnboarding(
     ...(tokenAddress && { tokenAddress }),
   })
   const base = { poolAddress: parsed.pool }
-  const guards = {
-    ...(ctx.getChain && { getChain: ctx.getChain }),
-    ...(ctx.remoteAttestations && { remoteAttestations: ctx.remoteAttestations }),
-    ...(ctx.thresholds.minDestGasOverhead !== undefined && {
-      minDestGasOverhead: ctx.thresholds.minDestGasOverhead,
-    }),
-    ...(ctx.thresholds.maxTransferFeeBps !== undefined && {
-      maxTransferFeeBps: ctx.thresholds.maxTransferFeeBps,
-    }),
-    ...(parsed.allowDroppingDefaultCCVs && { allowDroppingDefaultCCVs: true }),
-  }
+  // the shared guard options (the migration window included)
+  const guards = guardsOf(ctx, parsed.allowDroppingDefaultCCVs)
 
   // ── per-token state ──
   const records = new Map(
@@ -392,7 +389,8 @@ export async function expandOnboarding(
         )
     t.remoteTokens.forEach((rt, j) => {
       const record = recordsOf.find((r) => r.remoteChainSelector === rt.remoteChainSelector)
-      if (!record && !inlineChains.has(rt.remoteChainSelector))
+      // a migration connects each legacy lane inline (its records come from the legacy pool)
+      if (!record && !inlineChains.has(rt.remoteChainSelector) && !parsed.migratingFrom)
         throw new CCTParamsInvalidError(
           ctx.operation,
           `tokens[${i}].remoteTokens[${j}]`,
