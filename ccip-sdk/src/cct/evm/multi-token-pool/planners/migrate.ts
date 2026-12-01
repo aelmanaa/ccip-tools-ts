@@ -507,58 +507,60 @@ export async function expandMigration(
 
   // ── phase 1 extras: thresholds, hooks, the legacy pool's trust in each remote multi-token pool ──
   const extraIds: string[] = []
-  if (hasHooks && threshold > 0n && !switched) {
-    if (!parsed.fold)
-      blocks.push({
-        reason: `the legacy hooks ${legacyHooks} apply threshold CCVs above ${threshold}; the multi-token pool has no threshold: pass foldLegacyThresholdCCVs: true to move them into the base lists (every amount then needs them), or clear them yourself`,
-      })
-    else {
-      const folded = [...ccvByChain.values()]
-        .filter((c) => c.thresholdOutboundCCVs.length || c.thresholdInboundCCVs.length)
-        .map((c) => ({
-          remoteChainSelector: c.remoteChainSelector,
-          outboundCCVs: union(c.outboundCCVs, c.thresholdOutboundCCVs),
-          thresholdOutboundCCVs: [],
-          inboundCCVs: union(c.inboundCCVs, c.thresholdInboundCCVs),
-          thresholdInboundCCVs: [],
-        }))
-      const foldId = stepId(ctx, 'applyCCVConfigUpdates', 'fold', legacyHooks)
-      if (folded.length) {
-        const inputs = { advancedPoolHooks: legacyHooks, ccvConfigArgs: folded }
-        specs.push(
-          spec(
-            ctx,
-            foldId,
-            'p1FoldLegacyThresholdCCVs',
-            'applyCCVConfigUpdates',
-            [],
-            `fold the threshold CCVs of ${folded.length} chain(s) into the base lists of ${legacyHooks} (live legacy pool)`,
-            inputs,
-            [`hooks:${legacyHooks}:ccvs`],
-            { kind: 'contract-owner', on: legacyHooks },
-            bindOp(chain, OPS.applyCcvs, inputs as never),
-          ),
-        )
-        extraIds.push(foldId)
-      }
-      const clearId = stepId(ctx, 'setThresholdAmount', legacyHooks)
-      const inputs = { advancedPoolHooks: legacyHooks, thresholdAmount: 0n }
+  // a live threshold the caller does not fold: the switch waits (p2CompareCCVs holds setPool), so the
+  // threshold CCVs are never dropped by a switch (E11 review B2)
+  const unfolded =
+    hasHooks && threshold > 0n && !switched && !parsed.fold
+      ? {
+          reason: `the legacy hooks ${legacyHooks} apply threshold CCVs above ${threshold}; the multi-token pool has no threshold: pass foldLegacyThresholdCCVs: true to move them into the base lists (every amount then needs them), or clear them yourself`,
+        }
+      : null
+  if (hasHooks && threshold > 0n && !switched && parsed.fold) {
+    const folded = [...ccvByChain.values()]
+      .filter((c) => c.thresholdOutboundCCVs.length || c.thresholdInboundCCVs.length)
+      .map((c) => ({
+        remoteChainSelector: c.remoteChainSelector,
+        outboundCCVs: union(c.outboundCCVs, c.thresholdOutboundCCVs),
+        thresholdOutboundCCVs: [],
+        inboundCCVs: union(c.inboundCCVs, c.thresholdInboundCCVs),
+        thresholdInboundCCVs: [],
+      }))
+    const foldId = stepId(ctx, 'applyCCVConfigUpdates', 'fold', legacyHooks)
+    if (folded.length) {
+      const inputs = { advancedPoolHooks: legacyHooks, ccvConfigArgs: folded }
       specs.push(
         spec(
           ctx,
-          clearId,
-          'p1ClearLegacyThreshold',
-          'setThresholdAmount',
-          folded.length ? [foldId] : [],
-          `clear the threshold of ${legacyHooks}`,
+          foldId,
+          'p1FoldLegacyThresholdCCVs',
+          'applyCCVConfigUpdates',
+          [],
+          `fold the threshold CCVs of ${folded.length} chain(s) into the base lists of ${legacyHooks} (live legacy pool)`,
           inputs,
-          [`hooks:${legacyHooks}:threshold`],
+          [`hooks:${legacyHooks}:ccvs`],
           { kind: 'contract-owner', on: legacyHooks },
-          bindOp(chain, OPS.setThreshold, inputs as never),
+          bindOp(chain, OPS.applyCcvs, inputs as never),
         ),
       )
-      extraIds.push(clearId)
+      extraIds.push(foldId)
     }
+    const clearId = stepId(ctx, 'setThresholdAmount', legacyHooks)
+    const inputs = { advancedPoolHooks: legacyHooks, thresholdAmount: 0n }
+    specs.push(
+      spec(
+        ctx,
+        clearId,
+        'p1ClearLegacyThreshold',
+        'setThresholdAmount',
+        folded.length ? [foldId] : [],
+        `clear the threshold of ${legacyHooks}`,
+        inputs,
+        [`hooks:${legacyHooks}:threshold`],
+        { kind: 'contract-owner', on: legacyHooks },
+        bindOp(chain, OPS.setThreshold, inputs as never),
+      ),
+    )
+    extraIds.push(clearId)
   }
   // the hooks the security records name authorize the multi-token pool (an AdvancedPoolHooks only:
   // a MultiTokenPoolHooks is authorized by its deploy)
@@ -716,13 +718,14 @@ export async function expandMigration(
         {
           evaluate: () =>
             Promise.resolve(
-              readinessBlock(
-                parsed,
-                remoteState,
-                chains,
-                ccvByChain,
-                parsed.records.security === 'copy-legacy',
-              ),
+              unfolded ??
+                readinessBlock(
+                  parsed,
+                  remoteState,
+                  chains,
+                  ccvByChain,
+                  parsed.records.security === 'copy-legacy',
+                ),
             ),
         },
       ),

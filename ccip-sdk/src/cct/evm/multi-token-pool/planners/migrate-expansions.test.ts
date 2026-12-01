@@ -202,4 +202,31 @@ describe('migration expansion goldens (E11 review)', () => {
     )
     assert.ok(!formats.includes('legacy'), `planned ${formats.join()}`)
   })
+
+  it('B2: a live threshold not folded holds the switch: setPool waits on the CCV step, which refuses', async () => {
+    const r = await migrate(
+      migrationCtx({
+        legacy: legacyOf({
+          hooks: HOOKS,
+          hooksCallers: [POOL],
+          threshold: 1000n * 10n ** 18n,
+          ccvs: [
+            {
+              remoteChainSelector: FUJI,
+              outboundCCVs: [],
+              thresholdOutboundCCVs: [],
+              inboundCCVs: [],
+              thresholdInboundCCVs: [getAddress('0x' + '7c'.repeat(20))],
+            },
+          ],
+        }),
+      }),
+    )
+    const [ready] = byName(r.specs, 'p2CompareCCVs')
+    const [setPool] = byName(r.specs, 'p2SetPool')
+    assert.ok(ready && setPool, names(r.specs).join())
+    assert.ok(setPool.step.dependsOn.includes(ready.step.id))
+    const block = await ready.evaluate!()
+    assert.match(block?.reason ?? '', /foldLegacyThresholdCCVs/)
+  })
 })
