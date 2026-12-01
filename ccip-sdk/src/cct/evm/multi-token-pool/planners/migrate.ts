@@ -650,7 +650,7 @@ export async function expandMigration(
           inputs,
           [`hooks:${legacyHooks}:ccvs`],
           hooksOwner,
-          bindOp(chain, OPS.applyCcvs, inputs as never),
+          bindOp(chain, OPS.applyCcvs, inputs),
         ),
       )
       extraIds.push(outboundId)
@@ -702,7 +702,7 @@ export async function expandMigration(
           inputs,
           [`hooks:${legacyHooks}:ccvs`],
           hooksOwner,
-          bindOp(chain, OPS.applyCcvs, inputs as never),
+          bindOp(chain, OPS.applyCcvs, inputs),
         ),
       )
       extraIds.push(inboundId)
@@ -720,7 +720,7 @@ export async function expandMigration(
         inputs,
         [`hooks:${legacyHooks}:threshold`],
         hooksOwner,
-        bindOp(chain, OPS.setThreshold, inputs as never),
+        bindOp(chain, OPS.setThreshold, inputs),
       ),
     )
     extraIds.push(clearId)
@@ -741,7 +741,7 @@ export async function expandMigration(
         inputs,
         [`hooks:${legacyHooks}:callers`],
         { kind: 'contract-owner', on: legacyHooks, ...(L.hooksOwner && { address: L.hooksOwner }) },
-        bindOp(chain, OPS.authorizeHooks, inputs as never),
+        bindOp(chain, OPS.authorizeHooks, inputs),
       ),
     )
     extraIds.push(id)
@@ -790,7 +790,7 @@ export async function expandMigration(
         ),
         evm: {
           lockOrBurnFlavor: flavor,
-          allowedFinality: finality as never,
+          allowedFinality: finality,
           lockOrBurnAddress: burnAddress,
           additionalPoolDataProvider: null,
           ...(Object.keys(policies).length && { policies }),
@@ -936,7 +936,7 @@ export async function expandMigration(
           inputs,
           [`token:${T}:roles`],
           { kind: 'token-role-admin', tokenAddress: T },
-          bindOp(chain, OPS.revokeBurn, inputs as never),
+          bindOp(chain, OPS.revokeBurn, inputs),
         ),
       )
     }
