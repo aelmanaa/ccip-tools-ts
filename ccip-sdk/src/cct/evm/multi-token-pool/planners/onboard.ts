@@ -8,10 +8,11 @@
  * @packageDocumentation
  */
 
-import { ZeroAddress, getAddress, id as keccakId } from 'ethers'
+import { ZeroAddress, dataLength, getAddress, id as keccakId } from 'ethers'
 
 import type { LaneRecordType } from '../../../../chain.ts'
 import { EVMChain } from '../../../../evm/index.ts'
+import { LANE_RECORD_TYPES } from '../../../../evm/multi-token-pool.ts'
 import { encodeFinality } from '../../../../extra-args.ts'
 import { canonicalHash } from '../../../canonical.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
@@ -22,6 +23,7 @@ import type {
   MultiTokenPoolRemoteToken,
 } from '../../../multi-token-pool.ts'
 import { encodePolicyName } from '../../pool-config-manager/contracts.ts'
+import { shortBytesOverhead } from '../../pool-config-manager/guards.ts'
 import type { MultiTokenPoolTokenProfile } from '../../pool-config-manager/operations/apply-multi-token-pool-token-profile-updates.ts'
 import {
   ApplyMultiTokenPoolInlineConnectionConfigUpdates,
@@ -36,7 +38,14 @@ import {
   PauseMultiTokenPoolTokens,
   UnpauseMultiTokenPoolTokens,
 } from '../../pool-config-manager/operations/index.ts'
-import { tokenRecordsOf } from '../../pool-config-manager/projection.ts'
+import {
+  type MultiTokenPoolInlineRecord,
+  type MultiTokenPoolRecordChange,
+  type MultiTokenPoolRecordState,
+  applyMultiTokenPoolRecordChanges,
+  resolveMultiTokenPoolLanes,
+  tokenRecordsOf,
+} from '../../pool-config-manager/projection.ts'
 import { readRegistryPool } from '../../pool-config-manager/serving-pools.ts'
 import { isMissingFunction } from '../../query.ts'
 import { AcceptAdmin, RegisterAdmin, SetPool } from '../../token-admin-registry/operations/index.ts'
@@ -805,6 +814,10 @@ export async function expandOnboarding(
         remoteToken: r.remoteTokenAddress,
       }))
   })
+  // ── the pool data each lane will send fits its destBytesOverhead (the lane guard's rule, foreseen
+  // now on the records after the plan: a UID provider's 32 bytes make long pool data 224 bytes) ──
+  await refuseShortBytesOverhead(ctx, parsed, state, connections, blockTag)
+
   const connectionStepOf = new Map<string, string>()
   for (const chunk of stableChunks(
     connections,
@@ -1194,4 +1207,81 @@ export async function checkRemoteDecimals(
 function missingAsFalse(err: unknown): false {
   if (isMissingFunction(err)) return false
   throw err
+}
+
+/**
+ * Refuses at plan time a lane whose pool data will not fit its `destBytesOverhead` once the plan
+ * lands, as the lane guard would at `setPool` or the lane check (P4): the records after the plan's
+ * policy assignments, inline records and inline connections, resolved as the PCM does, against the
+ * token's provider data. Lanes of tokens without a provider fit any overhead the guard accepts today.
+ * @throws {@link CCTParamsInvalidError} naming the token and the bytes needed
+ */
+async function refuseShortBytesOverhead(
+  ctx: PlannerContext,
+  parsed: ParsedOnboarding,
+  state: MultiTokenPoolRecordState,
+  connections: MultiTokenPoolInlineRecord['connection'][],
+  blockTag: number,
+): Promise<void> {
+  const reads = readsOf(ctx)
+  const lanes = parsed.tokens.flatMap((t, i) =>
+    t.profile.additionalPoolDataProvider
+      ? t.remoteTokens.map((r) => ({
+          i,
+          provider: t.profile.additionalPoolDataProvider!,
+          key: { tokenAddress: t.tokenAddress, remoteChainSelector: r.remoteChainSelector },
+        }))
+      : [],
+  )
+  if (!lanes.length) return
+  const changes: MultiTokenPoolRecordChange[] = []
+  for (const t of parsed.tokens) {
+    for (const type of LANE_RECORD_TYPES)
+      if (t.policies[type] !== undefined)
+        changes.push({
+          kind: 'assignPolicy',
+          type,
+          tokenAddress: t.tokenAddress,
+          policyName: t.policies[type],
+        })
+    for (const type of RECORD_TYPES)
+      for (const c of t.chains) {
+        const field = INLINE_FIELD[type]
+        if (c[field] === undefined) continue
+        changes.push({
+          kind: 'setInline',
+          type,
+          record: {
+            tokenAddress: t.tokenAddress,
+            remoteChainSelector: c.remoteChainSelector,
+            ...(type === 'remotePool' ? c.remotePool : { [field]: c[field] }),
+          },
+        } as MultiTokenPoolRecordChange)
+      }
+  }
+  for (const r of connections) changes.push({ kind: 'setInline', type: 'connection', record: r })
+  const after = applyMultiTokenPoolRecordChanges(state, changes)
+  const keys = lanes.map((l) => l.key)
+  await reads.fillProviderAnswers(ctx.chain, after, keys, blockTag)
+  const resolved = resolveMultiTokenPoolLanes(after, keys)
+  for (const [k, l] of lanes.entries()) {
+    const lane = resolved[k]!
+    if (!lane.connection.hasConnection || lane.connection.remoteToken === null) continue
+    const data = await reads.providerData(
+      ctx.chain,
+      l.provider,
+      l.key.tokenAddress,
+      l.key.remoteChainSelector,
+      blockTag,
+    )
+    // a provider that refuses the token is the guard's own refusal (PROVIDER_REFUSES) at the check
+    if (!('data' in data)) continue
+    const short = shortBytesOverhead(lane, dataLength(data.data))
+    if (short)
+      throw new CCTParamsInvalidError(
+        ctx.operation,
+        `tokens[${l.i}]`,
+        `the lane toward ${l.key.remoteChainSelector} would send ${short.needed} bytes of ${lane.connection.poolDataFormat} pool data (its provider adds ${dataLength(data.data)}) but its destBytesOverhead is ${lane.tokenTransferFeeConfig.destBytesOverhead}: every send would revert. Set an inline destOverheadConfig with destBytesOverhead >= ${short.needed} for that chain, or a destOverhead policy that has one`,
+      )
+  }
 }

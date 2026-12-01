@@ -141,7 +141,14 @@ describe("removal's remote stop: the remote registry's pool, judged as Solana do
     const ok = { status: 'ok' }
     assert.equal(
       stopped(
-        await read(withLane({ exists: false, outboundStatus: ok, stopped: { outbound: false } })),
+        // a pool with no lane reads `incomplete`: the no-lane rule, not the status, keeps it unstopped
+        await read(
+          withLane({
+            exists: false,
+            outboundStatus: { status: 'incomplete', missing: ['connection'] },
+            stopped: { outbound: false },
+          }),
+        ),
       ),
       false,
     )
