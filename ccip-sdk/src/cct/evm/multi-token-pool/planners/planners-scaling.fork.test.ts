@@ -12,7 +12,7 @@
  * It prints, per flow and mode: steps, transactions, signatures and approval rounds (EOA: one
  * signature per transaction, no rounds; Safe: per batch one round, 2 owner signatures and the execute).
  *
- * Run: `SCALING=1 SCALING_N=2,10,30 with-private-rpcs.sh node --test
+ * Run (`SCALING_MODES=EOA|Safe` for one mode, `SCALING_TIMEOUT_MS` past 4 h): `SCALING=1 SCALING_N=2,10,30 with-private-rpcs.sh node --test
  * src/cct/evm/multi-token-pool/planners/planners-scaling.fork.test.ts` from `ccip-sdk` (long).
  */
 
@@ -41,6 +41,8 @@ import { toSafeTransactions } from './safe.ts'
 import type { EnableMultiTokenPoolChainParams, GenerateMultiTokenPoolPlanResult } from './types.ts'
 
 const NS = (process.env.SCALING_N ?? '2').split(',').map(Number)
+/** `SCALING_MODES=Safe` (or `EOA`) measures one mode; both by default. */
+const MODES = (process.env.SCALING_MODES ?? 'EOA,Safe').split(',') as ('EOA' | 'Safe')[]
 
 type Row = { flow: string; steps: number; txs: number; signatures: number; rounds: number }
 
@@ -92,7 +94,10 @@ async function safeRun<Nm extends string>(
 
 describe(
   'EVM planner scaling (Sepolia and Fuji forks)',
-  { skip: skip || !process.env.SCALING, timeout: 14_400_000 },
+  {
+    skip: skip || !process.env.SCALING,
+    timeout: Number(process.env.SCALING_TIMEOUT_MS ?? 14_400_000),
+  },
   () => {
     let sepolia: Fork
     let fuji: Fork
@@ -116,7 +121,7 @@ describe(
         const FUJI = fuji.chain.network.chainSelector
         const SEPOLIA = sepolia.chain.network.chainSelector
         const rows: Row[] = []
-        for (const mode of ['EOA', 'Safe'] as const) {
+        for (const mode of MODES) {
           // ── 1. enable Fuji on a fresh stack, admitting N tokens ──
           const stack = await freshStack(sepolia, SEPOLIA_POOL)
           const admitted: string[] = []
