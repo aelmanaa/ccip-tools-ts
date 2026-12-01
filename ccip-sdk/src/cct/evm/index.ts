@@ -121,6 +121,7 @@ import {
 } from './multi-token-pool/operations/index.ts'
 import {
   type CloseMultiTokenPoolLaneParams,
+  type DeployMultiTokenPoolStackParams,
   type EVMMultiTokenPoolPlan,
   type EnableMultiTokenPoolChainParams,
   type ExecuteMultiTokenPoolPlanResult,
@@ -129,6 +130,8 @@ import {
   type MultiTokenPoolChainEnablementStepName,
   type MultiTokenPoolLaneClosureStepName,
   type MultiTokenPoolMigrationStepName,
+  type MultiTokenPoolStackAddresses,
+  type MultiTokenPoolStackDeploymentStepName,
   type MultiTokenPoolTokenOnboardingStepName,
   type MultiTokenPoolTokenRemovalStepName,
   type OnboardMultiTokenPoolTokensParams,
@@ -9188,6 +9191,72 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     opts: EVMExecuteParams<MigrateTokenPoolToMultiTokenPoolParams>,
   ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolMigrationStepName>> {
     return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.migration.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans deploying and wiring a multi-token pool stack (design §8.2), without building any
+   * transaction: the three policy stores, the PoolConfigManager over them, the pool over the PCM,
+   * the providers, the PCM authorized on its stores, the role grants, then the hand-over to
+   * `newOwner` (pool and stores two-step, the PCM default admin after its delay) and the deployer's
+   * renounces. Each step is an existing op.
+   * @remarks Resumes without saved addresses: the deployer's (`sender`'s) last `nonceWindow` CREATE
+   * addresses are matched by type and wiring (the pool names the PCM, the PCM names the stores);
+   * `deployed` anchors are checked the same way. The TAR and the RMN proxy come from the Router
+   * unless given. Steps whose contracts do not exist yet carry `ZeroAddress` placeholders and depend
+   * on their deploys; the result's `deployed` lists what exists.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is missing,
+   *   or an anchor's wiring does not match
+   * @throws {@link CCTContractTypeInvalidError} if an anchor is not the expected contract type
+   * @example
+   * ```typescript
+   * const { steps, deployed } = await cct.getMultiTokenPoolStackDeploymentPlan({ router: '0xRouter...', newOwner: '0xSafe...', sender: '0xDeployer...' })
+   * ```
+   */
+  getMultiTokenPoolStackDeploymentPlan(opts: DeployMultiTokenPoolStackParams): Promise<
+    EVMMultiTokenPoolPlan<MultiTokenPoolStackDeploymentStepName> & {
+      deployed: MultiTokenPoolStackAddresses
+    }
+  > {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of a stack deployment (up to `maxReadySteps`, default 20), each with its
+   * own op on current state, as the step's actor (the deployer, then `newOwner` for the accepts).
+   * @remarks Same plan as {@link getMultiTokenPoolStackDeploymentPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready, deployed } = await cct.generateUnsignedDeployMultiTokenPoolStack({ router: '0xRouter...', newOwner: '0xSafe...', sender: '0xDeployer...' })
+   * ```
+   */
+  generateUnsignedDeployMultiTokenPoolStack(opts: DeployMultiTokenPoolStackParams): Promise<
+    GenerateMultiTokenPoolPlanResult<MultiTokenPoolStackDeploymentStepName> & {
+      deployed: MultiTokenPoolStackAddresses
+    }
+  > {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.generate(this.chain, opts)
+  }
+
+  /**
+   * Deploys and wires a stack with `opts.wallet` as the deployer, re-reading and re-planning after
+   * every step, until done or blocked (an accept for `newOwner`, the admin delay).
+   * @remarks Same plan as {@link getMultiTokenPoolStackDeploymentPlan}; a rerun resumes from chain
+   * state.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { deployed, blockedBy } = await cct.deployMultiTokenPoolStack({ router: '0xRouter...', newOwner: '0xSafe...', wallet })
+   * ```
+   */
+  deployMultiTokenPoolStack(opts: EVMExecuteParams<DeployMultiTokenPoolStackParams>): Promise<
+    ExecuteMultiTokenPoolPlanResult<MultiTokenPoolStackDeploymentStepName> & {
+      deployed: MultiTokenPoolStackAddresses
+    }
+  > {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.execute(this.chain, opts)
   }
 
   // ── Deploys ──

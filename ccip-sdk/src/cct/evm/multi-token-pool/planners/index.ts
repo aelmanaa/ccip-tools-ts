@@ -5,7 +5,7 @@
  * @packageDocumentation
  */
 
-import { getAddress } from 'ethers'
+import { ZeroAddress, getAddress } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
@@ -14,8 +14,10 @@ import type { MultiTokenPoolPlanOptions } from '../../../multi-token-pool.ts'
 import type { EVMExecuteParams } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
 import { validateAddress } from '../../validate.ts'
+import { MultiTokenPoolVersion } from '../contracts.ts'
 import { expandLaneClosure, parseLaneClosure } from './close-lane.ts'
 import type { Expansion, PlannerContext } from './context.ts'
+import { discoverStack, expandStack, parseStack } from './deploy-stack.ts'
 import { expandEnablement, parseEnablement } from './enable-chain.ts'
 import { expandMigration, parseMigration } from './migrate.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
@@ -24,6 +26,7 @@ import { expandReplacement, parseReplacement } from './replace-pcm.ts'
 import { type RunOptions, executeFlow, generateFlow, planFlow, walletAddressOf } from './run.ts'
 import type {
   CloseMultiTokenPoolLaneParams,
+  DeployMultiTokenPoolStackParams,
   EVMMultiTokenPoolPlan,
   EnableMultiTokenPoolChainParams,
   ExecuteMultiTokenPoolPlanResult,
@@ -32,6 +35,7 @@ import type {
   MultiTokenPoolChainEnablementStepName,
   MultiTokenPoolLaneClosureStepName,
   MultiTokenPoolMigrationStepName,
+  MultiTokenPoolStackDeploymentStepName,
   MultiTokenPoolTokenOnboardingStepName,
   MultiTokenPoolTokenRemovalStepName,
   OnboardMultiTokenPoolTokensParams,
@@ -42,11 +46,34 @@ import type {
 
 /** The plan options and thresholds every EVM planner takes. */
 type CommonParams = MultiTokenPoolPlanOptions & {
-  poolAddress: string
+  poolAddress?: string
   sender?: string
   minDestGasOverhead?: number
   maxTransferFeeBps?: number
 }
+
+/** The pool and the PCM a run acts on (the id anchor of its steps). */
+type Target = (
+  chain: EVMChain,
+  params: CommonParams,
+  actor: string,
+) => Promise<Pick<PlannerContext, 'pool' | 'pcm'>>
+
+/** The pool's run: the pool named by `poolAddress`, and its PCM. */
+const poolTarget: Target = async (chain, params) => {
+  const pool = getAddress(params.poolAddress!)
+  const { address, version } = await resolvePoolConfigManagerTarget(chain, { poolAddress: pool })
+  return { pool, pcm: { address: getAddress(address), version } }
+}
+
+/**
+ * The stack deployment's run: no pool exists yet, so its steps are anchored on the deployer
+ * (`stack-<deployer>`), stable while the contracts appear; the PCM is unused by the flow.
+ */
+const stackTarget: Target = async (_chain, _params, actor) => ({
+  pool: `stack-${actor}`,
+  pcm: { address: ZeroAddress, version: MultiTokenPoolVersion.V2_1_0_DEV },
+})
 
 /** Builds the run context of one planner call (the PCM is the pool's). */
 async function contextOf(
@@ -54,20 +81,20 @@ async function contextOf(
   chain: EVMChain,
   params: CommonParams,
   actor: string,
+  target: Target = poolTarget,
 ): Promise<{ ctx: PlannerContext; options: RunOptions }> {
   if (
     params.maxReadySteps !== undefined &&
     (!Number.isInteger(params.maxReadySteps) || params.maxReadySteps < 1)
   )
     throw new CCTParamsInvalidError(operation, 'maxReadySteps', 'must be a positive integer')
-  const pool = getAddress(params.poolAddress)
-  const { address, version } = await resolvePoolConfigManagerTarget(chain, { poolAddress: pool })
+  const { pool, pcm } = await target(chain, params, actor)
   return {
     ctx: {
       operation,
       chain,
       pool,
-      pcm: { address: getAddress(address), version },
+      pcm,
       actor,
       ...(params.actors && { actors: params.actors }),
       ...(params.getChain && { getChain: params.getChain }),
@@ -95,6 +122,8 @@ async function contextOf(
 /** A flow: how to parse its params and expand them from one state read. */
 type Flow<Name extends string, P extends CommonParams> = {
   name: string
+  /** What the run acts on; the pool named by `poolAddress` by default. */
+  target?: Target
   parse(params: P): (ctx: PlannerContext) => Promise<Expansion<Name>>
 }
 
@@ -102,7 +131,7 @@ type Flow<Name extends string, P extends CommonParams> = {
 function forms<Name extends string, P extends CommonParams>(flow: Flow<Name, P>) {
   const prepare = async (chain: EVMChain, params: P, actor: string) => {
     const expandWith = flow.parse(params)
-    const { ctx, options } = await contextOf(flow.name, chain, params, actor)
+    const { ctx, options } = await contextOf(flow.name, chain, params, actor, flow.target)
     return { ctx, options, expand: () => expandWith(ctx) }
   }
   const unsignedActor = (params: P) => {
@@ -182,11 +211,57 @@ const migration: Flow<MultiTokenPoolMigrationStepName, MigrateTokenPoolToMultiTo
   },
 }
 
+const stackDeployment: Flow<
+  MultiTokenPoolStackDeploymentStepName,
+  DeployMultiTokenPoolStackParams
+> = {
+  name: 'deployMultiTokenPoolStack',
+  target: stackTarget,
+  parse(params) {
+    const parsed = parseStack(this.name, params)
+    return (ctx) => expandStack(ctx, parsed)
+  },
+}
+
+/** The stack deployment's three forms, each result carrying the stack's addresses. */
+function stackForms() {
+  const f = forms(stackDeployment)
+  const deployedOf = async (
+    chain: EVMChain,
+    params: DeployMultiTokenPoolStackParams,
+    actor: string,
+  ) => {
+    const parsed = parseStack(stackDeployment.name, params)
+    return discoverStack(chain, parsed.deployer ?? actor, parsed)
+  }
+  const actorOf = (params: { sender?: string }) =>
+    params.sender === undefined ? '' : getAddress(params.sender)
+  return {
+    async plan(chain: EVMChain, params: DeployMultiTokenPoolStackParams) {
+      const r = await f.plan(chain, params)
+      return { ...r, deployed: await deployedOf(chain, params, actorOf(params)) }
+    },
+    async generate(chain: EVMChain, params: DeployMultiTokenPoolStackParams) {
+      const r = await f.generate(chain, params)
+      return { ...r, deployed: await deployedOf(chain, params, actorOf(params)) }
+    },
+    async execute(chain: EVMChain, params: EVMExecuteParams<DeployMultiTokenPoolStackParams>) {
+      const r = await f.execute(chain, params)
+      const { wallet: _w, ...rest } = params
+      return {
+        ...r,
+        deployed: await deployedOf(chain, rest, await walletAddressOf(params.wallet)),
+      }
+    },
+  }
+}
+
 /** The EVM-only planners (no Solana counterpart: design addendum §8), by flow. @internal */
 export const EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS = {
   laneClosure: forms(laneClosure),
   pcmReplacement: forms(pcmReplacement),
   migration: forms(migration),
+  stackDeployment: stackForms(),
 } as const
 
 /** The shared planners, by flow; the facade on `EVMTokenManager` delegates here. @internal */
@@ -201,6 +276,7 @@ export {
   MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS,
   MULTI_TOKEN_POOL_LANE_CLOSURE_STEPS,
   MULTI_TOKEN_POOL_MIGRATION_STEPS,
+  MULTI_TOKEN_POOL_STACK_DEPLOYMENT_STEPS,
   MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS,
   MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS,
   POOL_CONFIG_MANAGER_REPLACEMENT_STEPS,
