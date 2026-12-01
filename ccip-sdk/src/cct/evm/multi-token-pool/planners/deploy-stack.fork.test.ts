@@ -92,9 +92,10 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       assert.ok(d[k], k)
     assert.equal(d.providers?.length, 1)
     // M3 (E12 review): each landed deploy carries its address and its verification input
-    const deploys = r1.steps.filter((st) => st.operation.startsWith('deploy'))
-    assert.ok(deploys.length >= 6, deploys.map((st) => st.operation).join())
-    for (const st of deploys) {
+    // (a step recovered after a confirmation timeout carries its id only: counted, not inspected)
+    const deploys = r1.steps.filter((st) => opsOf([st])[0]!.startsWith('deploy'))
+    assert.ok(deploys.length >= 6, opsOf(deploys).join())
+    for (const st of deploys.filter((x) => 'operation' in x)) {
       assert.ok(st.contractAddress && st.verification, `${st.id} carries its deploy`)
       assert.deepEqual(Object.values(st.created ?? {}), [st.contractAddress])
     }
@@ -230,6 +231,18 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       }),
       (e: unknown) =>
         e instanceof CCTParamsInvalidError && /match the request.*name the one/s.test(e.message),
+    )
+    // M3 (E12 review): anchors that do not wire together are refused (A's pool, B's PCM)
+    await assert.rejects(
+      cct.getMultiTokenPoolStackDeploymentPlan({
+        ...base,
+        deployed: { pool: a.deployed.pool!, poolConfigManager: b.deployed.poolConfigManager! },
+        sender: deployer,
+      }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        e.context.param === 'deployed.pool' &&
+        /names PoolConfigManager/.test(e.message),
     )
     // anchors are held to the request: another RMN proxy, a provider of another kind
     await assert.rejects(
