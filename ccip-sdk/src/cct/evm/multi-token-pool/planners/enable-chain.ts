@@ -13,12 +13,12 @@ import { EVMChain } from '../../../../evm/index.ts'
 import { ChainFamily } from '../../../../networks.ts'
 import { canonicalHash } from '../../../canonical.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
-import { unpauseDecision } from '../../../multi-token-pool-plan-engine.ts'
+import { stableChunks, unpauseDecision } from '../../../multi-token-pool-plan-engine.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolPlanBlock,
 } from '../../../multi-token-pool.ts'
-import { laneFamilyOf } from '../../../remote-address.ts'
+import { laneFamilyOf, parseRemoteAddress } from '../../../remote-address.ts'
 import { latestBlock } from '../../mined-block.ts'
 import { encodePolicyName } from '../../pool-config-manager/contracts.ts'
 import {
@@ -56,7 +56,14 @@ import {
   specOf,
   stepId,
 } from './context.ts'
-import { checkThenGoingLive, guardsOf, mergeAll, pcmSigner, sameRemote } from './flow-common.ts'
+import {
+  checkThenGoingLive,
+  guardsOf,
+  mergeAll,
+  pcmSigner,
+  refuseSolanaOptions,
+  sameRemote,
+} from './flow-common.ts'
 import type {
   EVMMultiTokenPoolRemoteChainConfig,
   EnableMultiTokenPoolChainParams,
@@ -100,6 +107,8 @@ export type ParsedEnablement = {
   provider?: string | null
   unpause: boolean
   allowDroppingDefaultCCVs?: boolean
+  /** Tokens per chunked PCM call (subset adds, inline connections). */
+  chunkSize: number
 }
 
 /**
@@ -113,8 +122,7 @@ export function parseEnablement(
   params: EnableMultiTokenPoolChainParams,
 ): ParsedEnablement {
   validateNonZeroAddress(operation, 'poolAddress', params.poolAddress)
-  if ((params as { solana?: unknown }).solana !== undefined)
-    throw new CCTParamsInvalidError(operation, 'solana', 'is a Solana option: use evm on EVM')
+  refuseSolanaOptions(operation, params)
   if (!(params.evm as unknown) || typeof params.evm !== 'object')
     throw new CCTParamsInvalidError(operation, 'evm', 'is required: its rateLimitDecimals')
   encodePolicyName(operation, 'policy', params.policy)
@@ -138,8 +146,17 @@ export function parseEnablement(
       'remoteChain.remotePools',
       'must list the remote pool(s) to trust',
     )
+  // a remote pool in the remote chain's own format (F1): base58 or 32-byte hex for Solana, `0x…` for EVM
+  const remotePools = chain.remotePools.map((p, i) => ({
+    ...p,
+    address: parseRemoteAddress(
+      operation,
+      `remoteChain.remotePools[${i}].address`,
+      p.address,
+      chain.remoteChainSelector,
+    ),
+  }))
   chain.remotePools.forEach((p, i) => {
-    validateNonZeroAddress(operation, `remoteChain.remotePools[${i}].address`, p.address)
     if ((p.allowLegacyPoolData as boolean) !== false)
       throw new CCTParamsInvalidError(
         operation,
@@ -159,11 +176,20 @@ export function parseEnablement(
       'remoteChain.tokenTransferFeeConfig.isEnabled',
       'must be true: a fee policy record has no disabled state',
     )
+  const chunkSize = params.evm.chunkSize ?? 50
+  if (!Number.isInteger(chunkSize) || chunkSize < 1)
+    throw new CCTParamsInvalidError(operation, 'evm.chunkSize', 'must be a positive integer')
   const decimals = params.evm.rateLimitDecimals
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 255)
     throw new CCTParamsInvalidError(operation, 'evm.rateLimitDecimals', 'must be an integer 0-255')
   let admitted: ParsedEnablement['admitted']
   if (params.tokenAddresses === 'all-policy-tokens') admitted = 'all-policy-tokens'
+  else if ((params.tokenAddresses as unknown) === 'all-members')
+    throw new CCTParamsInvalidError(
+      operation,
+      'tokenAddresses',
+      "is Solana's literal ('all-members'): on EVM, every token of the policy is 'all-policy-tokens'",
+    )
   else {
     validateArray(operation, 'tokenAddresses', params.tokenAddresses)
     const seen = new Set<string>()
@@ -200,7 +226,7 @@ export function parseEnablement(
   return {
     pool: getAddress(params.poolAddress),
     policies,
-    chain,
+    chain: { ...chain, remotePools },
     admitted,
     remoteTokens,
     rateLimitDecimals: decimals,
@@ -209,6 +235,7 @@ export function parseEnablement(
       provider: params.evm.remoteTokenAddressProvider,
     }),
     unpause: !!params.unpause,
+    chunkSize,
     ...(params.evm.allowDroppingDefaultCCVs && { allowDroppingDefaultCCVs: true }),
   }
 }
@@ -276,17 +303,33 @@ export async function expandEnablement(
     multiTokenPoolSupportedChains(state, t.tokenAddress).includes(C),
   )
   const pauseNow = state.chainPauses.find((p) => p.remoteChainSelector === C)
-  const chainPaused = !!pauseNow?.outbound && !!pauseNow.inbound
-  const pauseId = runScopedId(ctx, 'pauseMultiTokenPoolChains', C)
+  const isPausedNow = (d: 'outbound' | 'inbound') => !!pauseNow?.[d]
+  // only the directions not paused yet: a pause someone else set is never this run's to lift (M4);
+  // the pause id names its direction, so the unpause lifts exactly that one
+  const missing =
+    !isPausedNow('outbound') && !isPausedNow('inbound')
+      ? ('both' as const)
+      : !isPausedNow('outbound')
+        ? ('outbound' as const)
+        : !isPausedNow('inbound')
+          ? ('inbound' as const)
+          : undefined
+  const pauseIdOf = (d: 'both' | 'outbound' | 'inbound') =>
+    runScopedId(ctx, 'pauseMultiTokenPoolChains', C, d)
+  const landedDirection = (['both', 'outbound', 'inbound'] as const).find((d) =>
+    ctx.landed.has(pauseIdOf(d)),
+  )
   const unpauseId = runScopedId(ctx, 'unpauseMultiTokenPoolChains', C)
   // the pause goes first, only when this plan writes something to a chain no token reaches yet; the
   // writes depend on its id either way (an id not in the plan counts as landed)
-  const canPause = !reached && !chainPaused && !ctx.landed.has(unpauseId)
+  const canPause =
+    !reached && missing !== undefined && !landedDirection && !ctx.landed.has(unpauseId)
+  const pauseId = pauseIdOf(landedDirection ?? missing ?? 'both')
   const afterPause = [pauseId]
 
   // ── 2. the chain's records in the policy, each only when it differs; the connection last ──
   const desired = {
-    remotePool: { remotePoolAddresses: parsed.chain.remotePools.map((p) => getAddress(p.address)) },
+    remotePool: { remotePoolAddresses: parsed.chain.remotePools.map((p) => p.address) },
     rateLimit: { localDecimals: parsed.rateLimitDecimals, rateLimits: parsed.chain.rateLimits },
     fee: {
       feeConfig: {
@@ -367,6 +410,8 @@ export async function expandEnablement(
     recordIds.push(id)
   }
   const openToAll = parsed.admitted === 'all-policy-tokens'
+  // a listed token the policy cannot take yet: nothing of this run opens its lane (8f3e0a9f follow-up)
+  const deferred = openToAll ? [] : admitted.filter((t) => !assigned.includes(t))
   const connectionNow = state.policies.connection.find(
     (r) => r.policyName === P.connection && r.remoteChainSelector === C,
   )
@@ -414,38 +459,44 @@ export async function expandEnablement(
     // the store adds only a token assigned the connection policy (TokenNotInPolicy): a listed token
     // not assigned yet is admitted when it is onboarded with the policy (its subset add)
     const add = admitted.filter((t) => !subset.includes(t) && assigned.includes(t))
-    for (const t of admitted.filter((x) => !subset.includes(x) && !assigned.includes(x)))
+    for (const t of deferred)
       findings.push({
-        check: 'TOKEN_NOT_REGISTERED',
+        check: 'LANE_NOT_ADMITTED',
         severity: 'warning',
         tokenAddress: t,
         remoteChainSelector: C,
-        reason: `${t} is not assigned connection policy ${P.connection} yet: it is admitted to chain ${C} when onboarded with that policy (onboardMultiTokenPoolTokens adds it to the subset)`,
+        reason: `${t} is not assigned connection policy ${P.connection} (unassigned, or assigned another policy), so the store refuses its subset add (TokenNotInPolicy): no lane to chain ${C} opens for it in this run, its inline connection included; onboarding it with that policy (onboardMultiTokenPoolTokens) admits it`,
       })
-    if (add.length) {
+    // chunked over the input order (M3): one call per chunk, its id stable as chunks land
+    for (const chunk of stableChunks(
+      admitted,
+      parsed.chunkSize,
+      (t) => add.includes(t),
+      (t) => t,
+    ).chunks) {
       const inputs = {
         ...base,
-        add: add.map((tokenAddress) => ({
+        add: chunk.items.map((tokenAddress) => ({
           policyName: P.connection,
           remoteChainSelector: C,
           tokenAddress,
         })),
-        confirmOpening: opening(add.filter((t) => assigned.includes(t))),
+        confirmOpening: opening(chunk.items),
       }
       specs.push(
         specOf(
           ctx,
           {
-            id: stepId(ctx, 'applyMultiTokenPoolSubsetTokenUpdates', C),
+            id: stepId(ctx, 'applyMultiTokenPoolSubsetTokenUpdates', C, chunk.key),
             name: 'addSubsetTokens',
             operation: 'applyMultiTokenPoolSubsetTokenUpdates',
             dependsOn: afterRecords,
-            summary: `admit ${add.length} token(s) to chain ${C}`,
+            summary: `admit ${chunk.items.length} token(s) to chain ${C}`,
             inputs,
             writeSet: [keys.subset(pcm.address, P.connection, C)],
-            guardReads: add.map((t) => keys.assign(pcm.address, 'connection', t)),
+            guardReads: chunk.items.map((t) => keys.assign(pcm.address, 'connection', t)),
             signer: pcmSigner(ctx, policyRolesGate('connection')),
-            progress: add.length,
+            progress: chunk.items.length,
           },
           { run: bindOp(chain, OPS.subset, { ...inputs, ...guards } as never) },
         ),
@@ -455,35 +506,43 @@ export async function expandEnablement(
 
   // ── 4. inline connections for counterparts the provider does not answer ──
   const inline = parsed.remoteTokens.filter((r) => {
+    if (deferred.includes(r.tokenAddress)) return false
     const now = state.tokens
       .find((t) => getAddress(t.tokenAddress) === r.tokenAddress)
       ?.inline.connection?.find((c) => c.remoteChainSelector === C)
     return !now || !sameRemote(now.remoteToken, r.remoteTokenAddress)
   })
-  if (inline.length) {
+  for (const chunk of stableChunks(
+    parsed.remoteTokens,
+    parsed.chunkSize,
+    (r) => inline.includes(r),
+    (r) => r.tokenAddress,
+  ).chunks) {
     const inputs = {
       ...base,
-      set: inline.map((r) => ({
+      set: chunk.items.map((r) => ({
         tokenAddress: r.tokenAddress,
         remoteChainSelector: C,
         remoteToken: r.remoteTokenAddress,
       })),
-      confirmOpening: opening(inline.map((r) => r.tokenAddress)),
+      confirmOpening: opening(chunk.items.map((r) => r.tokenAddress)),
     }
     specs.push(
       specOf(
         ctx,
         {
-          id: stepId(ctx, 'applyMultiTokenPoolInlineConnectionConfigUpdates', C),
+          id: stepId(ctx, 'applyMultiTokenPoolInlineConnectionConfigUpdates', C, chunk.key),
           name: 'setInlineConnections',
           operation: 'applyMultiTokenPoolInlineConnectionConfigUpdates',
           dependsOn: afterRecords,
-          summary: `set ${inline.length} inline connection(s) to chain ${C}`,
+          summary: `set ${chunk.items.length} inline connection(s) to chain ${C}`,
           inputs,
-          writeSet: inline.map((r) => keys.inline(pcm.address, 'connection', r.tokenAddress, C)),
+          writeSet: chunk.items.map((r) =>
+            keys.inline(pcm.address, 'connection', r.tokenAddress, C),
+          ),
           guardReads: [],
           signer: pcmSigner(ctx, tokenRolesGate('connection')),
-          progress: inline.length,
+          progress: chunk.items.length,
         },
         { run: bindOp(chain, OPS.inline, { ...inputs, ...guards } as never) },
       ),
@@ -493,7 +552,7 @@ export async function expandEnablement(
   // ── 1. (now that the writes are known) pause the chain first ──
   const pausing = canPause && specs.length > 0
   if (pausing) {
-    const inputs = { ...base, remoteChainSelectors: [C], direction: 'both' as const }
+    const inputs = { ...base, remoteChainSelectors: [C], direction: missing! }
     specs.unshift(
       specOf(
         ctx,
@@ -501,7 +560,7 @@ export async function expandEnablement(
           id: pauseId,
           name: 'pauseNewChain',
           operation: 'pauseMultiTokenPoolChains',
-          summary: `pause chain ${C} both ways before its lanes open (no token reaches it yet)`,
+          summary: `pause chain ${C} ${missing === 'both' ? 'both ways' : missing} before its lanes open (no token reaches it yet)`,
           inputs,
           writeSet: [keys.pauseChain(pcm.address, C)],
           guardReads: [],
@@ -538,17 +597,31 @@ export async function expandEnablement(
   )
 
   // ── 6. lift this run's new-chain pause ──
-  if (parsed.unpause && (pausing || chainPaused)) {
+  const stillPaused = (d: 'both' | 'outbound' | 'inbound') =>
+    d === 'both' ? isPausedNow('outbound') && isPausedNow('inbound') : isPausedNow(d)
+  // a landed pause is done once this run's unpause landed and the chain is no longer held
+  const lifting = pausing
+    ? missing!
+    : landedDirection && !(ctx.landed.has(unpauseId) && !stillPaused(landedDirection))
+      ? landedDirection
+      : undefined
+  if (parsed.unpause && lifting) {
+    const still = stillPaused(lifting)
     const decision = unpauseDecision({
       pauseStepIds: [pauseId],
       pausePlanned: pausing ? [pauseId] : [],
       unpauseStepId: unpauseId,
       landed: ctx.landed,
-      what: `chain ${C}`,
+      what: `chain ${C} (${lifting})`,
+      ...(!pausing && {
+        onChain: still
+          ? { ok: true as const }
+          : { ok: false as const, reason: `chain ${C} is no longer paused ${lifting}` },
+      }),
     })
     if (!decision.lift) blocks.push(decision.block)
     else {
-      const inputs = { ...base, remoteChainSelectors: [C], direction: 'both' as const }
+      const inputs = { ...base, remoteChainSelectors: [C], direction: lifting }
       const spec = specOf(
         ctx,
         {
@@ -556,7 +629,7 @@ export async function expandEnablement(
           name: 'unpauseNewChain',
           operation: 'unpauseMultiTokenPoolChains',
           dependsOn: [checkId, ...decision.dependsOn],
-          summary: `lift this run's pause of chain ${C}`,
+          summary: `lift this run's ${lifting} pause of chain ${C}`,
           inputs,
           writeSet: [keys.pauseChain(pcm.address, C)],
           guardReads: [],
