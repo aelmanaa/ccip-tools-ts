@@ -86,6 +86,7 @@ import {
   fillProviderAnswers,
   readMultiTokenPoolRecordState,
 } from './record-state.ts'
+import { readRemoteOutboundStop } from './remote-stop.ts'
 
 /** Inputs of {@link runMultiTokenPoolGuards}. @internal */
 export type RunMultiTokenPoolGuardsInput = MultiTokenPoolGuardOptions & {
@@ -218,6 +219,13 @@ export async function runMultiTokenPoolGuards(
           ),
         ),
       })
+  // a confirmed inbound provider transition is judged on the remote side's stop, read now (A31)
+  if (judge && input.confirmProviderTransition?.length)
+    facts.transitionInboundStopped = await readTransitionInboundStops(
+      chain,
+      input,
+      judged.map((l) => l.after),
+    )
   const chainLanes = multiTokenPoolChainLanes(after, [
     ...new Set(afterLanes.map((l) => l.remoteChainSelector)),
   ])
@@ -420,6 +428,15 @@ export function guardOptionsOf(
       migrationWindowChains: [...o.migrationWindowChains].sort((a, b) =>
         a < b ? -1 : a > b ? 1 : 0,
       ),
+    }),
+    ...(o.confirmProviderTransition && {
+      confirmProviderTransition: [...o.confirmProviderTransition]
+        .map(({ tokenAddress, remoteChainSelector, directions }) => ({
+          tokenAddress: getAddress(tokenAddress),
+          remoteChainSelector,
+          directions: [...new Set(directions)].sort(),
+        }))
+        .sort((a, b) => guardLaneKey(a).localeCompare(guardLaneKey(b))),
     }),
   }
 }
@@ -915,4 +932,39 @@ export function revertRefusal(
       },
     },
   )
+}
+
+/**
+ * The remote stop of each judged open lane whose inbound a provider transition confirms (A31), read as
+ * the planners read a close: `true` only when read stopped, so an unreadable remote stays live.
+ * @internal
+ */
+export async function readTransitionInboundStops(
+  chain: EVMChain,
+  input: { getChain?: ChainGetter; confirmProviderTransition?: MultiTokenPoolLaneDirections[] },
+  lanes: readonly ProjectedMultiTokenPoolLane[],
+): Promise<Map<string, boolean>> {
+  const inbound = new Set(
+    (input.confirmProviderTransition ?? [])
+      .filter((l) => l.directions.includes('inbound'))
+      .map(guardLaneKey),
+  )
+  const out = new Map<string, boolean>()
+  await Promise.all(
+    lanes
+      .filter((l) => inbound.has(guardLaneKey(l)) && l.connection.hasConnection)
+      .map(async (l) => {
+        const stop = await readRemoteOutboundStop(
+          { chain, ...(input.getChain && { getChain: input.getChain }) },
+          {
+            tokenAddress: l.tokenAddress,
+            remoteChainSelector: l.remoteChainSelector,
+            remoteToken: l.connection.remoteToken,
+            remotePools: l.connection.remotePools.map((p) => p.address),
+          },
+        )
+        out.set(guardLaneKey(l), 'stopped' in stop && stop.stopped)
+      }),
+  )
+  return out
 }

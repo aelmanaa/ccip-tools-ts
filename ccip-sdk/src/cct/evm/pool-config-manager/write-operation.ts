@@ -382,6 +382,7 @@ const WRITE_GUARD_KEYS: Record<keyof MultiTokenPoolWriteGuards, true> = {
   confirmOpening: true,
   confirmDropped: true,
   migrationWindowChains: true,
+  confirmProviderTransition: true,
 }
 
 /** The guard options a write's params carry (unset ones left out). */

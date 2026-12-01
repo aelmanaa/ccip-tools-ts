@@ -11,7 +11,7 @@ import { sealMultiTokenPoolSnapshot } from '../../canonical.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
 import type { MultiTokenPoolRemoteAttestation } from '../../multi-token-pool.ts'
 import { MAX_ATTESTATION_SECONDS, attestationRefusal, remoteChainOf } from './guard-facts.ts'
-import { assertSnapshotHolds, guardOptionsOf } from './guard-run.ts'
+import { assertSnapshotHolds, guardOptionsOf, readTransitionInboundStops } from './guard-run.ts'
 
 const OP = 'applyMultiTokenPoolInlineFeeConfigUpdates'
 const T = getAddress('0x' + 'a1'.repeat(20))
@@ -141,5 +141,38 @@ describe('getChain failures (cct/evm pool-config-manager)', () => {
     const fact = await remoteChainOf({ getChain: () => Promise.reject(timeout) }, FUJI)
     assert.ok('status' in fact)
     assert.ok(isError(fact.cause, 'TIMEOUT'))
+  })
+})
+
+describe('readTransitionInboundStops (A31)', () => {
+  it('reads an unreadable remote as live, and only confirmed inbound lanes', async () => {
+    const T = getAddress('0x' + 'a1'.repeat(20))
+    const SEP = 16015286601757825753n
+    const FUJI = 14767482510784806043n
+    const chain = { network: { chainSelector: SEP } } as never
+    const lane = (tokenAddress: string) =>
+      ({
+        tokenAddress,
+        remoteChainSelector: FUJI,
+        connection: {
+          hasConnection: true,
+          remoteToken: getAddress('0x' + 'b1'.repeat(20)),
+          remotePools: [{ address: getAddress('0x' + 'c1'.repeat(20)) }],
+        },
+      }) as never
+    const other = getAddress('0x' + 'a2'.repeat(20))
+    // an EVM remote with no getChain cannot be read: not stopped
+    const stops = await readTransitionInboundStops(
+      chain,
+      {
+        confirmProviderTransition: [
+          { tokenAddress: T, remoteChainSelector: FUJI, directions: ['inbound'] },
+          { tokenAddress: other, remoteChainSelector: FUJI, directions: ['outbound'] },
+        ],
+      },
+      [lane(T), lane(other)],
+    )
+    assert.deepEqual([...stops.values()], [false])
+    assert.equal(stops.size, 1)
   })
 })

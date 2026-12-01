@@ -105,6 +105,15 @@ export type MultiTokenPoolGuardOptions = {
    * a migration window.
    */
   migrationWindowChains?: bigint[]
+  /**
+   * Lanes, per direction, where the caller agrees a provider change leaves the two tokens' providers
+   * mismatched while that direction is stopped (A31): the UID_MISMATCH of that lane and direction
+   * is a warning, only while the guard reads the direction stopped (inbound: the remote side's
+   * outbound toward this chain, read as the planners' close reads it, unreadable counting as live;
+   * outbound: this token's outbound paused). The lane stays paused until the providers match: its
+   * unpause and the lane check take no such confirmation.
+   */
+  confirmProviderTransition?: MultiTokenPoolLaneDirections[]
 }
 
 // the family-neutral remote fact and the lane directions; re-exported so importers keep their path
@@ -196,6 +205,11 @@ export type MultiTokenPoolGuardFacts = {
   localAcceptsInbound?: ReadonlyMap<string, boolean>
   /** Whether the token's provider accepts the empty data of legacy receive, per lane key. */
   localAcceptsLegacy?: ReadonlyMap<string, boolean>
+  /**
+   * Whether the remote side stopped sending toward this chain, per lane key, for lanes whose inbound
+   * a provider transition confirms (`true` only when read stopped).
+   */
+  transitionInboundStopped?: ReadonlyMap<string, boolean>
 }
 
 /** The facts to read for a set of projected lanes. @internal */
@@ -397,6 +411,9 @@ export function evaluateMultiTokenPoolGuards({
   const maxBps = options.maxTransferFeeBps ?? DEFAULT_MAX_TRANSFER_FEE_BPS
   const confirmed = new Set((options.confirmClosing ?? []).map(guardLaneKey))
   const migration = new Set(options.migrationWindowChains ?? [])
+  const transitions = new Map(
+    (options.confirmProviderTransition ?? []).map((l) => [guardLaneKey(l), new Set(l.directions)]),
+  )
   const serving = facts.servingPools.map((p) => getAddress(p))
 
   for (const { before, after: lane } of lanes) {
@@ -703,18 +720,27 @@ export function evaluateMultiTokenPoolGuards({
         `this token's additional pool data provider refuses to produce data for it (${refused}): every send reverts; use a provider that maps the token (a UID factory must have deployed it)`,
         'connection',
       )
+    // a provider transition the caller confirmed for a direction read stopped (A31): a warning that
+    // names the lane; any other lane, a live direction or an unread remote stays an error
+    const transition = (direction: TransferDirection) =>
+      transitions.get(laneKeyStr)?.has(direction) === true &&
+      (direction === 'outbound'
+        ? c.isOutboundPaused
+        : facts.transitionInboundStopped?.get(laneKeyStr) === true)
+    const stays = (direction: TransferDirection) =>
+      ` (confirmed in confirmProviderTransition while the ${direction} is stopped: the lane stays paused until the providers match)`
     if (remote.remoteAcceptsOutbound === false)
       add(
         'UID_MISMATCH',
-        'error',
-        `the remote token's provider refuses the additional pool data this lane sends (${c.poolDataFormat === 'legacy' ? 'none: the lane sends legacy data' : (facts.additionalPoolData?.get(laneKeyStr) ?? 'none')}): the release there reverts (InvalidAdditionalPoolData) and the burned tokens are stuck; pair the providers, or send long data`,
+        transition('outbound') ? 'warning' : 'error',
+        `the remote token's provider refuses the additional pool data this lane sends (${c.poolDataFormat === 'legacy' ? 'none: the lane sends legacy data' : (facts.additionalPoolData?.get(laneKeyStr) ?? 'none')}): the release there reverts (InvalidAdditionalPoolData) and the burned tokens are stuck; pair the providers, or send long data${transition('outbound') ? stays('outbound') : ''}`,
         'connection',
       )
     if (facts.localAcceptsInbound?.get(laneKeyStr) === false)
       add(
         'UID_MISMATCH',
-        'error',
-        `this token's provider refuses the additional pool data the remote side sends (${remote.remoteSendsData}): inbound releases revert here (InvalidAdditionalPoolData); pair the providers`,
+        transition('inbound') ? 'warning' : 'error',
+        `this token's provider refuses the additional pool data the remote side sends (${remote.remoteSendsData}): inbound releases revert here (InvalidAdditionalPoolData); pair the providers${transition('inbound') ? stays('inbound') : ''}`,
         'connection',
       )
     if (facts.localAcceptsLegacy?.get(laneKeyStr) === false)
@@ -872,6 +898,21 @@ export function validateMultiTokenPoolGuardOptions(
       (d) => guardLaneKey(d.lane),
       'lane',
     )
+  }
+  if (o.confirmProviderTransition !== undefined) {
+    validateLaneKeys(operation, at('confirmProviderTransition'), o.confirmProviderTransition, 0)
+    o.confirmProviderTransition.forEach((l, i) => {
+      const { directions } = l as { directions?: unknown }
+      validateArray(operation, at(`confirmProviderTransition[${i}].directions`), directions)
+      Array.from(directions, (d, j) =>
+        validateOneOf(
+          operation,
+          at(`confirmProviderTransition[${i}].directions[${j}]`),
+          d,
+          DIRECTIONS,
+        ),
+      )
+    })
   }
   if (o.migrationWindowChains !== undefined) {
     validateArray(operation, at('migrationWindowChains'), o.migrationWindowChains)
