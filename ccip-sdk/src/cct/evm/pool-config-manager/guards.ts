@@ -212,6 +212,23 @@ export type MultiTokenPoolGuardFactRequests = {
   poolServes?: { remoteChainSelector: bigint; address: string; remoteToken: string }[]
 }
 
+/**
+ * The pool data a lane sends against its `destBytesOverhead`: the bytes needed when they do not fit
+ * (pool data longer than the overhead reverts every send), else `undefined`. `extra` is the
+ * provider's additional data length (0 without one). The lane guard and the planners share it.
+ * @internal
+ */
+export function shortBytesOverhead(
+  lane: ProjectedMultiTokenPoolLane,
+  extra: number,
+): { needed: number } | undefined {
+  const fee = lane.tokenTransferFeeConfig
+  if (!fee.isEnabled) return undefined
+  const needed =
+    lane.connection.poolDataFormat === 'legacy' ? LEGACY_POOL_DATA_BYTES : longPoolDataBytes(extra)
+  return fee.destBytesOverhead < needed ? { needed } : undefined
+}
+
 /** The lane key the facts maps use. @internal */
 export const guardLaneKey = ({ tokenAddress, remoteChainSelector }: MultiTokenPoolLaneKey) =>
   laneKey(tokenAddress, remoteChainSelector)
@@ -433,15 +450,15 @@ export function evaluateMultiTokenPoolGuards({
 
     const fee = lane.tokenTransferFeeConfig
     if (fee.isEnabled) {
-      // pool data longer than destBytesOverhead reverts the send
-      const extra = facts.additionalPoolDataBytes.get(guardLaneKey(key)) ?? 0
-      const needed =
-        c.poolDataFormat === 'legacy' ? LEGACY_POOL_DATA_BYTES : longPoolDataBytes(extra)
-      if (fee.destBytesOverhead < needed)
+      const short = shortBytesOverhead(
+        lane,
+        facts.additionalPoolDataBytes.get(guardLaneKey(key)) ?? 0,
+      )
+      if (short)
         add(
           'DEST_BYTES_OVERHEAD_TOO_LOW',
           'error',
-          `destBytesOverhead ${fee.destBytesOverhead} is below the ${needed} bytes of ${c.poolDataFormat} pool data this lane sends: every send reverts`,
+          `destBytesOverhead ${fee.destBytesOverhead} is below the ${short.needed} bytes of ${c.poolDataFormat} pool data this lane sends: every send reverts`,
           'destOverhead',
         )
       // too little gas for the destination releaseOrMint: it runs on the remote chain, with the
