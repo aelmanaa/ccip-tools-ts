@@ -15,6 +15,7 @@ import type { EVMExecuteParams } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
 import { validateAddress } from '../../validate.ts'
 import { MultiTokenPoolVersion } from '../contracts.ts'
+import { GetMultiTokenPoolStack } from '../operations/get-multi-token-pool-stack.ts'
 import { expandLaneClosure, parseLaneClosure } from './close-lane.ts'
 import type { Expansion, PlannerContext } from './context.ts'
 import { expandStack, parseStack } from './deploy-stack.ts'
@@ -253,18 +254,38 @@ function stackForms() {
     })
     return { f, deployed: () => deployed }
   }
+  /**
+   * The stack's audit once its pool exists (`getMultiTokenPoolStack`: e.g. ZERO_ADMIN_DELAY,
+   * OWNER_MISMATCH), so the caller sees it with the plan (E12 review m7).
+   */
+  const audit = async (chain: EVMChain, deployed: MultiTokenPoolStackAddresses) =>
+    deployed.pool
+      ? (await new GetMultiTokenPoolStack().query(chain, { poolAddress: deployed.pool })).findings
+      : []
+  const finish = async <R extends object>(
+    chain: EVMChain,
+    r: R,
+    deployed: MultiTokenPoolStackAddresses,
+  ) => ({
+    ...r,
+    deployed,
+    stackFindings: await audit(chain, deployed),
+  })
   return {
     async plan(chain: EVMChain, params: DeployMultiTokenPoolStackParams) {
       const c = call()
-      return { ...(await c.f.plan(chain, params)), deployed: c.deployed() }
+      const r = await c.f.plan(chain, params)
+      return finish(chain, r, c.deployed())
     },
     async generate(chain: EVMChain, params: DeployMultiTokenPoolStackParams) {
       const c = call()
-      return { ...(await c.f.generate(chain, params)), deployed: c.deployed() }
+      const r = await c.f.generate(chain, params)
+      return finish(chain, r, c.deployed())
     },
     async execute(chain: EVMChain, params: EVMExecuteParams<DeployMultiTokenPoolStackParams>) {
       const c = call()
-      return { ...(await c.f.execute(chain, params)), deployed: c.deployed() }
+      const r = await c.f.execute(chain, params)
+      return finish(chain, r, c.deployed())
     },
   }
 }

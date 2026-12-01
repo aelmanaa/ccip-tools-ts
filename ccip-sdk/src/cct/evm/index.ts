@@ -100,6 +100,7 @@ import {
   type GetMultiTokenPoolStackResult,
   type GetMultiTokenPoolStateResult,
   type MultiTokenPoolReadParams,
+  type MultiTokenPoolStackFinding,
   type SetMultiTokenPoolRouterParams,
   type SetPoolConfigManagerParams,
   type TransferMultiTokenPoolHooksOwnershipParams,
@@ -9285,8 +9286,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * that fails is refused; a scanned candidate that fails is skipped, and two that pass are refused.
    * The TAR and the RMN proxy come from the Router unless given. Steps whose contracts do not exist
    * yet carry `ZeroAddress` placeholders and depend on their deploys (never ready); the result's
-   * `deployed` lists what exists. The plan audits nothing beyond its steps: once deployed, read
-   * {@link getMultiTokenPoolStack} for the stack's findings (e.g. `ZERO_ADMIN_DELAY`).
+   * `deployed` lists what exists, and `stackFindings` the stack's audit once its pool exists (as
+   * {@link getMultiTokenPoolStack} reports it: e.g. `ZERO_ADMIN_DELAY`, `OWNER_MISMATCH`).
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is missing,
    *   an anchor is not this stack's (wiring, request, owner or code), or `resume` finds two
    *   candidates of a type
@@ -9300,6 +9301,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     EVMMultiTokenPoolPlan<MultiTokenPoolStackDeploymentStepName> & {
       /** The stack's addresses as deployed so far. */
       deployed: MultiTokenPoolStackAddresses
+      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it. */
+      stackFindings: MultiTokenPoolStackFinding[]
     }
   > {
     return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.plan(this.chain, opts)
@@ -9320,6 +9323,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     GenerateMultiTokenPoolPlanResult<MultiTokenPoolStackDeploymentStepName> & {
       /** The stack's addresses as deployed so far. */
       deployed: MultiTokenPoolStackAddresses
+      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it. */
+      stackFindings: MultiTokenPoolStackFinding[]
     }
   > {
     return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.generate(this.chain, opts)
@@ -9342,6 +9347,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     ExecuteMultiTokenPoolPlanResult<MultiTokenPoolStackDeploymentStepName> & {
       /** The stack's addresses as deployed so far. */
       deployed: MultiTokenPoolStackAddresses
+      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it. */
+      stackFindings: MultiTokenPoolStackFinding[]
     }
   > {
     return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.execute(this.chain, opts)
