@@ -63,6 +63,7 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     // 0. the plan, before anything exists: every step, on placeholders
     const plan0 = await cct.getMultiTokenPoolStackDeploymentPlan({ ...params, sender: deployer })
     assert.deepEqual(plan0.deployed, {})
+    assert.deepEqual(plan0.stackFindings, [])
     const names0 = new Set<string>(plan0.steps.map((s) => s.name))
     for (const n of [
       'deployConnectionPolicyStore',
@@ -101,6 +102,11 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       assert.ok(st.contractAddress && st.verification, `${st.id} carries its deploy`)
       assert.deepEqual(Object.values(st.created ?? {}), [st.contractAddress])
     }
+    // m7 (E12 review): the stack's audit reaches the caller (a fresh PCM has a zero admin delay)
+    assert.ok(
+      r1.stackFindings.some((x) => x.check === 'ZERO_ADMIN_DELAY'),
+      r1.stackFindings.map((x) => x.check).join(),
+    )
     const ops1 = opsOf(r1.steps)
     assert.ok(ops1.includes('beginMultiTokenPoolDefaultAdminTransfer'))
     // the wiring is the chain's: the pool names the PCM, the PCM its stores, the TAR, the Router
