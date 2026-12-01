@@ -1,8 +1,8 @@
 /**
- * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2f): the shared
+ * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2g: EVM-parity RBAC): the shared
  * types, events and errors of the pool-groups burn-mint program. Has no instructions.
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@7558722,
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@61671e4 (branch solana-groups-2g),
  * contracts/target/idl/base_token_pool.json.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
@@ -99,41 +99,27 @@ export type BaseTokenPoolGroups = {
       }
     },
     {
-      name: 'GroupRoles'
+      name: 'GroupRole'
       docs: [
-        'Group roles (EVM PoolConfigManager roles). Only the group owner sets them, and the owner can act',
-        'in every role. `Pubkey::default()` leaves a role unassigned.',
+        'The EVM `PoolConfigManager` roles (`PoolConfigManager.sol:39-66`), same names and meanings. The',
+        'group owner is `DEFAULT_ADMIN_ROLE`: it grants and revokes these, but holds none of them unless',
+        'it grants itself one. Stored order (the discriminant) is the index into [`GroupRoleTable`].',
       ]
       type: {
-        kind: 'struct'
-        fields: [
-          {
-            name: 'policyAdmin'
-            docs: ['Any class of any chain record, and chain record lifecycle.']
-            type: 'publicKey'
-          },
-          {
-            name: 'connectionAdmin'
-            docs: ['`CONNECTION` (EVM `CONNECTION` + `REMOTE_POOL`).']
-            type: 'publicKey'
-          },
-          {
-            name: 'feeAdmin'
-            docs: [
-              '`FEE` (EVM `FEE` + `DEST_OVERHEAD`), capped by `Group.max_bps_fee`. The only role that',
-              'writes fees: neither the owner nor `policy_admin` can (MultiTokenPool finding F6); the owner',
-              'can assign this role, which is evented.',
-            ]
-            type: 'publicKey'
-          },
-          {
-            name: 'rateLimitAdmin'
-            docs: ["`RATE_LIMIT`, and resetting member lanes' buckets."]
-            type: 'publicKey'
-          },
-          { name: 'securityAdmin'; docs: ['`SECURITY` (CCVs, hooks).']; type: 'publicKey' },
-          { name: 'pauser'; type: 'publicKey' },
-          { name: 'unpauser'; type: 'publicKey' },
+        kind: 'enum'
+        variants: [
+          { name: 'Config' },
+          { name: 'Policy' },
+          { name: 'Connection' },
+          { name: 'RemotePool' },
+          { name: 'RateLimit' },
+          { name: 'Fee' },
+          { name: 'DestOverhead' },
+          { name: 'Security' },
+          { name: 'TokenManager' },
+          { name: 'Pauser' },
+          { name: 'Unpauser' },
+          { name: 'FeeCollector' },
         ]
       }
     },
@@ -146,6 +132,26 @@ export type BaseTokenPoolGroups = {
           { name: 'allowlist'; type: { option: 'publicKey' } },
           { name: 'blocklist'; type: { option: 'publicKey' } },
           { name: 'policyEngine'; type: { option: { defined: 'PolicyEngineConfig' } } },
+        ]
+      }
+    },
+    {
+      name: 'LegacyGroupRoles'
+      docs: [
+        'The 2a-2f group roles: one key each, set together by the owner. Kept in `Group.legacy_roles`',
+        'only as the input of `migrate_group` (increment 2g), which maps them onto [`GroupRoleTable`]',
+        'and clears them; nothing reads them after that. `Pubkey::default()` leaves a role unassigned.',
+      ]
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'policyAdmin'; type: 'publicKey' },
+          { name: 'connectionAdmin'; type: 'publicKey' },
+          { name: 'feeAdmin'; type: 'publicKey' },
+          { name: 'rateLimitAdmin'; type: 'publicKey' },
+          { name: 'securityAdmin'; type: 'publicKey' },
+          { name: 'pauser'; type: 'publicKey' },
+          { name: 'unpauser'; type: 'publicKey' },
         ]
       }
     },
@@ -365,6 +371,15 @@ export type BaseTokenPoolGroups = {
       ]
     },
     {
+      name: 'GroupAdminDelayChangeScheduled'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'newDelay'; type: 'u64'; index: false },
+        { name: 'effectAt'; type: 'i64'; index: false },
+        { name: 'cancelled'; type: 'bool'; index: false },
+      ]
+    },
+    {
       name: 'GroupCcvsScheduled'
       fields: [
         { name: 'group'; type: 'publicKey'; index: false },
@@ -442,6 +457,14 @@ export type BaseTokenPoolGroups = {
       ]
     },
     {
+      name: 'GroupFeeRecipientSet'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'feeRecipient'; type: 'publicKey'; index: false },
+        { name: 'sender'; type: 'publicKey'; index: false },
+      ]
+    },
+    {
       name: 'GroupLaneClosed'
       fields: [
         { name: 'group'; type: 'publicKey'; index: false },
@@ -500,11 +523,38 @@ export type BaseTokenPoolGroups = {
       ]
     },
     {
+      name: 'GroupMigrated'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'owner'; type: 'publicKey'; index: false },
+        { name: 'legacyRoles'; type: { defined: 'LegacyGroupRoles' }; index: false },
+      ]
+    },
+    {
+      name: 'GroupOwnershipTransferCanceled'
+      fields: [{ name: 'group'; type: 'publicKey'; index: false }]
+    },
+    {
       name: 'GroupOwnershipTransferRequested'
       fields: [
         { name: 'group'; type: 'publicKey'; index: false },
         { name: 'owner'; type: 'publicKey'; index: false },
-        { name: 'proposedOwner'; type: 'publicKey'; index: false },
+        {
+          name: 'proposedOwner'
+          docs: [
+            '`Pubkey::default()`: a renounce, completed by the owner (`renounce_group_ownership`).',
+          ]
+          type: 'publicKey'
+          index: false
+        },
+        {
+          name: 'acceptAfter'
+          docs: [
+            'When it can be accepted (now + the admin delay; OpenZeppelin `DefaultAdminTransferScheduled`).',
+          ]
+          type: 'i64'
+          index: false
+        },
       ]
     },
     {
@@ -545,11 +595,21 @@ export type BaseTokenPoolGroups = {
       ]
     },
     {
-      name: 'GroupRolesSet'
+      name: 'GroupRoleGranted'
       fields: [
         { name: 'group'; type: 'publicKey'; index: false },
-        { name: 'previousRoles'; type: { defined: 'GroupRoles' }; index: false },
-        { name: 'roles'; type: { defined: 'GroupRoles' }; index: false },
+        { name: 'role'; type: { defined: 'GroupRole' }; index: false },
+        { name: 'account'; type: 'publicKey'; index: false },
+        { name: 'sender'; type: 'publicKey'; index: false },
+      ]
+    },
+    {
+      name: 'GroupRoleRevoked'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'role'; type: { defined: 'GroupRole' }; index: false },
+        { name: 'account'; type: 'publicKey'; index: false },
+        { name: 'sender'; type: 'publicKey'; index: false },
       ]
     },
     {
@@ -744,6 +804,17 @@ export type BaseTokenPoolGroups = {
         { name: 'remoteChainSelector'; type: 'u64'; index: false },
         { name: 'sender'; type: 'publicKey'; index: false },
         { name: 'amount'; type: 'u64'; index: false },
+      ]
+    },
+    {
+      name: 'MemberFeesWithdrawn'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'mint'; type: 'publicKey'; index: false },
+        { name: 'feeTokenMint'; type: 'publicKey'; index: false },
+        { name: 'amount'; type: 'u64'; index: false },
+        { name: 'recipient'; type: 'publicKey'; index: false },
+        { name: 'feeCollector'; type: 'publicKey'; index: false },
       ]
     },
     {
@@ -1107,7 +1178,7 @@ export type BaseTokenPoolGroups = {
     {
       code: 6054
       name: 'GroupOwnerSignatureRequired'
-      msg: "Joining this group needs the group owner's signature"
+      msg: "Joining this group needs a CONFIG or TOKEN_MANAGER holder's signature"
     },
     {
       code: 6055
@@ -1286,6 +1357,38 @@ export type BaseTokenPoolGroups = {
       name: 'InvalidRentReceiver'
       msg: 'A rent receiver must be a writable, non-executable system account'
     },
+    { code: 6104; name: 'TooManyRoleHolders'; msg: 'A role has at most four holders' },
+    {
+      code: 6105
+      name: 'GroupNotMigrated'
+      msg: 'The group must be migrated to the 2g layout first (migrate_group)'
+    },
+    { code: 6106; name: 'GroupAlreadyMigrated'; msg: 'The group is already migrated' },
+    {
+      code: 6107
+      name: 'LaneConfiguredByGroup'
+      msg: "A lane linked to a group is configured by the group's roles (set_member_lane_inline)"
+    },
+    {
+      code: 6108
+      name: 'MintIsGroupMember'
+      msg: "A group member's fees are withdrawn by the group's fee collector"
+    },
+    {
+      code: 6109
+      name: 'FeeVaultNotEmpty'
+      msg: "The mint's fee vault holds fees: its pool owner withdraws them (withdraw_fee_tokens) before joining"
+    },
+    {
+      code: 6110
+      name: 'AdminDelayNotPassed'
+      msg: 'The admin delay has not passed, or nothing is scheduled'
+    },
+    {
+      code: 6111
+      name: 'GroupFeeRecipientRequired'
+      msg: 'No group fee recipient: the FEE_COLLECTOR sets one (set_group_fee_recipient) before joins and before a renounce'
+    },
   ]
 }
 
@@ -1382,41 +1485,27 @@ export const IDL: BaseTokenPoolGroups = {
       },
     },
     {
-      name: 'GroupRoles',
+      name: 'GroupRole',
       docs: [
-        'Group roles (EVM PoolConfigManager roles). Only the group owner sets them, and the owner can act',
-        'in every role. `Pubkey::default()` leaves a role unassigned.',
+        'The EVM `PoolConfigManager` roles (`PoolConfigManager.sol:39-66`), same names and meanings. The',
+        'group owner is `DEFAULT_ADMIN_ROLE`: it grants and revokes these, but holds none of them unless',
+        'it grants itself one. Stored order (the discriminant) is the index into [`GroupRoleTable`].',
       ],
       type: {
-        kind: 'struct',
-        fields: [
-          {
-            name: 'policyAdmin',
-            docs: ['Any class of any chain record, and chain record lifecycle.'],
-            type: 'publicKey',
-          },
-          {
-            name: 'connectionAdmin',
-            docs: ['`CONNECTION` (EVM `CONNECTION` + `REMOTE_POOL`).'],
-            type: 'publicKey',
-          },
-          {
-            name: 'feeAdmin',
-            docs: [
-              '`FEE` (EVM `FEE` + `DEST_OVERHEAD`), capped by `Group.max_bps_fee`. The only role that',
-              'writes fees: neither the owner nor `policy_admin` can (MultiTokenPool finding F6); the owner',
-              'can assign this role, which is evented.',
-            ],
-            type: 'publicKey',
-          },
-          {
-            name: 'rateLimitAdmin',
-            docs: ["`RATE_LIMIT`, and resetting member lanes' buckets."],
-            type: 'publicKey',
-          },
-          { name: 'securityAdmin', docs: ['`SECURITY` (CCVs, hooks).'], type: 'publicKey' },
-          { name: 'pauser', type: 'publicKey' },
-          { name: 'unpauser', type: 'publicKey' },
+        kind: 'enum',
+        variants: [
+          { name: 'Config' },
+          { name: 'Policy' },
+          { name: 'Connection' },
+          { name: 'RemotePool' },
+          { name: 'RateLimit' },
+          { name: 'Fee' },
+          { name: 'DestOverhead' },
+          { name: 'Security' },
+          { name: 'TokenManager' },
+          { name: 'Pauser' },
+          { name: 'Unpauser' },
+          { name: 'FeeCollector' },
         ],
       },
     },
@@ -1429,6 +1518,26 @@ export const IDL: BaseTokenPoolGroups = {
           { name: 'allowlist', type: { option: 'publicKey' } },
           { name: 'blocklist', type: { option: 'publicKey' } },
           { name: 'policyEngine', type: { option: { defined: 'PolicyEngineConfig' } } },
+        ],
+      },
+    },
+    {
+      name: 'LegacyGroupRoles',
+      docs: [
+        'The 2a-2f group roles: one key each, set together by the owner. Kept in `Group.legacy_roles`',
+        'only as the input of `migrate_group` (increment 2g), which maps them onto [`GroupRoleTable`]',
+        'and clears them; nothing reads them after that. `Pubkey::default()` leaves a role unassigned.',
+      ],
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'policyAdmin', type: 'publicKey' },
+          { name: 'connectionAdmin', type: 'publicKey' },
+          { name: 'feeAdmin', type: 'publicKey' },
+          { name: 'rateLimitAdmin', type: 'publicKey' },
+          { name: 'securityAdmin', type: 'publicKey' },
+          { name: 'pauser', type: 'publicKey' },
+          { name: 'unpauser', type: 'publicKey' },
         ],
       },
     },
@@ -1651,6 +1760,15 @@ export const IDL: BaseTokenPoolGroups = {
       ],
     },
     {
+      name: 'GroupAdminDelayChangeScheduled',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'newDelay', type: 'u64', index: false },
+        { name: 'effectAt', type: 'i64', index: false },
+        { name: 'cancelled', type: 'bool', index: false },
+      ],
+    },
+    {
       name: 'GroupCcvsScheduled',
       fields: [
         { name: 'group', type: 'publicKey', index: false },
@@ -1728,6 +1846,14 @@ export const IDL: BaseTokenPoolGroups = {
       ],
     },
     {
+      name: 'GroupFeeRecipientSet',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'feeRecipient', type: 'publicKey', index: false },
+        { name: 'sender', type: 'publicKey', index: false },
+      ],
+    },
+    {
       name: 'GroupLaneClosed',
       fields: [
         { name: 'group', type: 'publicKey', index: false },
@@ -1786,11 +1912,38 @@ export const IDL: BaseTokenPoolGroups = {
       ],
     },
     {
+      name: 'GroupMigrated',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'owner', type: 'publicKey', index: false },
+        { name: 'legacyRoles', type: { defined: 'LegacyGroupRoles' }, index: false },
+      ],
+    },
+    {
+      name: 'GroupOwnershipTransferCanceled',
+      fields: [{ name: 'group', type: 'publicKey', index: false }],
+    },
+    {
       name: 'GroupOwnershipTransferRequested',
       fields: [
         { name: 'group', type: 'publicKey', index: false },
         { name: 'owner', type: 'publicKey', index: false },
-        { name: 'proposedOwner', type: 'publicKey', index: false },
+        {
+          name: 'proposedOwner',
+          docs: [
+            '`Pubkey::default()`: a renounce, completed by the owner (`renounce_group_ownership`).',
+          ],
+          type: 'publicKey',
+          index: false,
+        },
+        {
+          name: 'acceptAfter',
+          docs: [
+            'When it can be accepted (now + the admin delay; OpenZeppelin `DefaultAdminTransferScheduled`).',
+          ],
+          type: 'i64',
+          index: false,
+        },
       ],
     },
     {
@@ -1831,11 +1984,21 @@ export const IDL: BaseTokenPoolGroups = {
       ],
     },
     {
-      name: 'GroupRolesSet',
+      name: 'GroupRoleGranted',
       fields: [
         { name: 'group', type: 'publicKey', index: false },
-        { name: 'previousRoles', type: { defined: 'GroupRoles' }, index: false },
-        { name: 'roles', type: { defined: 'GroupRoles' }, index: false },
+        { name: 'role', type: { defined: 'GroupRole' }, index: false },
+        { name: 'account', type: 'publicKey', index: false },
+        { name: 'sender', type: 'publicKey', index: false },
+      ],
+    },
+    {
+      name: 'GroupRoleRevoked',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'role', type: { defined: 'GroupRole' }, index: false },
+        { name: 'account', type: 'publicKey', index: false },
+        { name: 'sender', type: 'publicKey', index: false },
       ],
     },
     {
@@ -2030,6 +2193,17 @@ export const IDL: BaseTokenPoolGroups = {
         { name: 'remoteChainSelector', type: 'u64', index: false },
         { name: 'sender', type: 'publicKey', index: false },
         { name: 'amount', type: 'u64', index: false },
+      ],
+    },
+    {
+      name: 'MemberFeesWithdrawn',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'mint', type: 'publicKey', index: false },
+        { name: 'feeTokenMint', type: 'publicKey', index: false },
+        { name: 'amount', type: 'u64', index: false },
+        { name: 'recipient', type: 'publicKey', index: false },
+        { name: 'feeCollector', type: 'publicKey', index: false },
       ],
     },
     {
@@ -2393,7 +2567,7 @@ export const IDL: BaseTokenPoolGroups = {
     {
       code: 6054,
       name: 'GroupOwnerSignatureRequired',
-      msg: "Joining this group needs the group owner's signature",
+      msg: "Joining this group needs a CONFIG or TOKEN_MANAGER holder's signature",
     },
     {
       code: 6055,
@@ -2571,6 +2745,38 @@ export const IDL: BaseTokenPoolGroups = {
       code: 6103,
       name: 'InvalidRentReceiver',
       msg: 'A rent receiver must be a writable, non-executable system account',
+    },
+    { code: 6104, name: 'TooManyRoleHolders', msg: 'A role has at most four holders' },
+    {
+      code: 6105,
+      name: 'GroupNotMigrated',
+      msg: 'The group must be migrated to the 2g layout first (migrate_group)',
+    },
+    { code: 6106, name: 'GroupAlreadyMigrated', msg: 'The group is already migrated' },
+    {
+      code: 6107,
+      name: 'LaneConfiguredByGroup',
+      msg: "A lane linked to a group is configured by the group's roles (set_member_lane_inline)",
+    },
+    {
+      code: 6108,
+      name: 'MintIsGroupMember',
+      msg: "A group member's fees are withdrawn by the group's fee collector",
+    },
+    {
+      code: 6109,
+      name: 'FeeVaultNotEmpty',
+      msg: "The mint's fee vault holds fees: its pool owner withdraws them (withdraw_fee_tokens) before joining",
+    },
+    {
+      code: 6110,
+      name: 'AdminDelayNotPassed',
+      msg: 'The admin delay has not passed, or nothing is scheduled',
+    },
+    {
+      code: 6111,
+      name: 'GroupFeeRecipientRequired',
+      msg: 'No group fee recipient: the FEE_COLLECTOR sets one (set_group_fee_recipient) before joins and before a renounce',
     },
   ],
 }

@@ -1,14 +1,16 @@
 /**
- * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2f).
+ * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2g: EVM-parity RBAC).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@7558722,
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@61671e4 (branch solana-groups-2g),
  * contracts/target/idl/burnmint_token_pool.json (Devnet program
  * 22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7; pass it as the pool program address).
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * instruction and account discriminator checked against the IDL's; regenerate rather than edit.
  * Newtypes are inlined as their single field (identical Borsh layout). `GroupMember` and
- * `GroupRegistry` are not IDL accounts in the program and are decoded by hand.
+ * `GroupRegistry` are not IDL accounts in the program and are decoded by hand. The `event_cpi`
+ * instruction (the `emit_cpi!` self-CPI target, discriminator = Anchor's event tag) is left out:
+ * clients never call it.
  */
 export type BurnmintTokenPoolGroups = {
   version: '2.1.0'
@@ -17,9 +19,8 @@ export type BurnmintTokenPoolGroups = {
     {
       name: 'acceptGroupOwnership'
       docs: [
-        'Accepts a pending group ownership transfer.',
-        "(All the group's chain records as remaining accounts: the previous team's CCV opt-outs and",
-        'pending sets are reset.)',
+        'Accepts a pending group ownership transfer once the admin delay has passed. Roles and',
+        'security state are kept.',
       ]
       accounts: [
         { name: 'group'; isMut: true; isSigner: false },
@@ -79,7 +80,9 @@ export type BurnmintTokenPoolGroups = {
           name: 'authority'
           isMut: false
           isSigner: true
-          docs: ['Checked by each handler: the security admin schedules, the owner does the rest.']
+          docs: [
+            'Checked by each handler: `CONFIG`, `POLICY` or `SECURITY` (2g), except the policy engine (owner).',
+          ]
         },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
@@ -145,19 +148,40 @@ export type BurnmintTokenPoolGroups = {
       accounts: [
         { name: 'group'; isMut: false; isSigner: false },
         { name: 'groupChainPolicy'; isMut: true; isSigner: false },
-        {
-          name: 'groupOwner'
-          isMut: false
-          isSigner: true
-          isOptional: true
-          docs: ['Required unless the group has open membership.']
-        },
         { name: 'authority'; isMut: true; isSigner: true },
         { name: 'systemProgram'; isMut: false; isSigner: false },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'params'; type: { defined: 'AssignLanePoliciesParams' } }]
+    },
+    {
+      name: 'cancelGroupOwnershipTransfer'
+      docs: [
+        'Cancels a pending group ownership transfer or renounce (OpenZeppelin',
+        '`cancelDefaultAdminTransfer`). Owner only.',
+      ]
+      accounts: [
+        { name: 'group'; isMut: true; isSigner: false },
+        { name: 'authority'; isMut: false; isSigner: true },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: []
+    },
+    {
+      name: 'changeGroupAdminDelay'
+      docs: [
+        'Schedules an admin delay change (OpenZeppelin `changeDefaultAdminDelay`), or rolls a pending',
+        'one back with `None` (`rollbackDefaultAdminDelay`). Owner only.',
+      ]
+      accounts: [
+        { name: 'group'; isMut: true; isSigner: false },
+        { name: 'authority'; isMut: false; isSigner: true },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'newDelay'; type: { option: 'u64' } }]
     },
     {
       name: 'closeGroupLanes'
@@ -198,11 +222,14 @@ export type BurnmintTokenPoolGroups = {
           docs: ['join. Loaded and checked by the handlers.']
         },
         {
-          name: 'groupOwner'
+          name: 'groupApprover'
           isMut: false
           isSigner: true
           isOptional: true
-          docs: ['`join_group` only: required unless the group has open membership.']
+          docs: [
+            '`join_group` only: a `CONFIG` or `TOKEN_MANAGER` holder (EVM token registration), required',
+            'unless the group has open membership.',
+          ]
         },
         { name: 'authority'; isMut: true; isSigner: true },
         { name: 'systemProgram'; isMut: false; isSigner: false },
@@ -223,7 +250,8 @@ export type BurnmintTokenPoolGroups = {
           isMut: true
           isSigner: false
           docs: [
-            "The group owner receives the closed account's rent, whoever closes it (review 2d N8).",
+            "The group owner receives the closed account's rent, whoever closes it (review 2d N8); the",
+            'closing signer once the owner has renounced (2g B6).',
           ]
         },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
@@ -244,7 +272,8 @@ export type BurnmintTokenPoolGroups = {
           isMut: true
           isSigner: false
           docs: [
-            "The group owner receives the closed account's rent, whoever closes it (review 2d N8).",
+            "The group owner receives the closed account's rent, whoever closes it (review 2d N8); the",
+            'closing signer once the owner has renounced (2g B6).',
           ]
         },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
@@ -427,7 +456,15 @@ export type BurnmintTokenPoolGroups = {
         { name: 'group'; isMut: false; isSigner: false },
         { name: 'policy'; isMut: false; isSigner: false },
         { name: 'policyChainRecord'; isMut: true; isSigner: false },
-        { name: 'authority'; isMut: false; isSigner: true },
+        {
+          name: 'authority'
+          isMut: false
+          isSigner: true
+          docs: [
+            '`CONFIG`, `POLICY`, or the type roles of the fields the write changes (checked by the',
+            'handler).',
+          ]
+        },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
       ]
@@ -468,12 +505,34 @@ export type BurnmintTokenPoolGroups = {
       returns: { defined: 'GetRequiredCCVsOut' }
     },
     {
+      name: 'grantRole'
+      docs: [
+        'Grants a group role (EVM `PoolConfigManager` role names). Owner (`DEFAULT_ADMIN_ROLE`) only.',
+      ]
+      accounts: [
+        { name: 'group'; isMut: true; isSigner: false },
+        { name: 'authority'; isMut: false; isSigner: true },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'params'; type: { defined: 'GroupRoleParams' } }]
+    },
+    {
       name: 'inheritGroupDefault'
       docs: ['Makes one chain record follow the group default again for one class.']
       accounts: [
         { name: 'group'; isMut: false; isSigner: false },
         { name: 'groupChainPolicy'; isMut: true; isSigner: false },
-        { name: 'authority'; isMut: false; isSigner: true },
+        {
+          name: 'authority'
+          isMut: false
+          isSigner: true
+          docs: [
+            'Following the default again moves every field of the class: `CONFIG`, `POLICY`, or every',
+            'type role of the class (and `CONFIG` alone when it changes the allowed finality, checked by',
+            'the handler).',
+          ]
+        },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
       ]
@@ -575,11 +634,14 @@ export type BurnmintTokenPoolGroups = {
         { name: 'group'; isMut: false; isSigner: false },
         { name: 'groupChainPolicy'; isMut: true; isSigner: false },
         {
-          name: 'groupOwner'
+          name: 'groupApprover'
           isMut: false
           isSigner: true
           isOptional: true
-          docs: ['Required unless the group has open membership.']
+          docs: [
+            'A `CONFIG` or `TOKEN_MANAGER` holder approving the lanes (EVM token registration),',
+            'required unless the group has open membership.',
+          ]
         },
         { name: 'authority'; isMut: true; isSigner: true },
         { name: 'systemProgram'; isMut: false; isSigner: false },
@@ -660,11 +722,14 @@ export type BurnmintTokenPoolGroups = {
           docs: ['join. Loaded and checked by the handlers.']
         },
         {
-          name: 'groupOwner'
+          name: 'groupApprover'
           isMut: false
           isSigner: true
           isOptional: true
-          docs: ['`join_group` only: required unless the group has open membership.']
+          docs: [
+            '`join_group` only: a `CONFIG` or `TOKEN_MANAGER` holder (EVM token registration), required',
+            'unless the group has open membership.',
+          ]
         },
         { name: 'authority'; isMut: true; isSigner: true },
         { name: 'systemProgram'; isMut: false; isSigner: false },
@@ -680,11 +745,14 @@ export type BurnmintTokenPoolGroups = {
         { name: 'group'; isMut: false; isSigner: false },
         { name: 'groupChainPolicy'; isMut: true; isSigner: false },
         {
-          name: 'groupOwner'
+          name: 'groupApprover'
           isMut: false
           isSigner: true
           isOptional: true
-          docs: ['Required unless the group has open membership.']
+          docs: [
+            'A `CONFIG` or `TOKEN_MANAGER` holder approving the lanes (EVM token registration),',
+            'required unless the group has open membership.',
+          ]
         },
         { name: 'authority'; isMut: true; isSigner: true },
         { name: 'systemProgram'; isMut: false; isSigner: false },
@@ -778,6 +846,21 @@ export type BurnmintTokenPoolGroups = {
       args: [{ name: 'remoteChainSelector'; type: 'u64' }]
     },
     {
+      name: 'migrateGroup'
+      docs: [
+        'Migrates a 2a-2f group to the 2g role table in place (permissionless; the payer pays the',
+        "role table's rent).",
+      ]
+      accounts: [
+        { name: 'group'; isMut: true; isSigner: false },
+        { name: 'payer'; isMut: true; isSigner: true },
+        { name: 'systemProgram'; isMut: false; isSigner: false },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: []
+    },
+    {
       name: 'nestedResolveAccountsStart'
       docs: [
         'Resolves the accounts needed for V2 lock_or_burn or release_or_mint',
@@ -845,6 +928,13 @@ export type BurnmintTokenPoolGroups = {
       accounts: [{ name: 'groupChainPolicy'; isMut: false; isSigner: false }]
       args: []
       returns: { defined: 'GroupChainPolicyObservation' }
+    },
+    {
+      name: 'observeGroupRole'
+      docs: ['Returns the holders of one group role. Read-only.']
+      accounts: [{ name: 'group'; isMut: false; isSigner: false }]
+      args: [{ name: 'params'; type: { defined: 'ObserveGroupRoleParams' } }]
+      returns: { vec: 'publicKey' }
     },
     {
       name: 'observeHooks'
@@ -993,13 +1083,39 @@ export type BurnmintTokenPoolGroups = {
           isMut: true
           isSigner: false
           docs: [
-            "The group owner receives the closed account's rent, whoever closes it (review 2d N8).",
+            "The group owner receives the closed account's rent, whoever closes it (review 2d N8); the",
+            'closing signer once the owner has renounced (2g B6).',
           ]
         },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'params'; type: { defined: 'RemoveGroupChainParams' } }]
+    },
+    {
+      name: 'renounceGroupOwnership'
+      docs: [
+        'Completes a renounce scheduled by `transfer_group_ownership(Pubkey::default())`, after the',
+        'admin delay (OpenZeppelin `renounceRole(DEFAULT_ADMIN_ROLE)`). Owner only.',
+      ]
+      accounts: [
+        { name: 'group'; isMut: true; isSigner: false },
+        { name: 'authority'; isMut: false; isSigner: true },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: []
+    },
+    {
+      name: 'renounceRole'
+      docs: ['Gives up a group role the signer holds.']
+      accounts: [
+        { name: 'group'; isMut: true; isSigner: false },
+        { name: 'authority'; isMut: false; isSigner: true },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'params'; type: { defined: 'RenounceGroupRoleParams' } }]
     },
     {
       name: 'resetLaneBuckets'
@@ -1025,12 +1141,25 @@ export type BurnmintTokenPoolGroups = {
           name: 'authority'
           isMut: false
           isSigner: true
-          docs: ['Checked by each handler: the security admin schedules, the owner does the rest.']
+          docs: [
+            'Checked by each handler: `CONFIG`, `POLICY` or `SECURITY` (2g), except the policy engine (owner).',
+          ]
         },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'params'; type: { defined: 'ResetPolicySecurityParams' } }]
+    },
+    {
+      name: 'revokeRole'
+      docs: ['Revokes a group role. Owner only.']
+      accounts: [
+        { name: 'group'; isMut: true; isSigner: false },
+        { name: 'authority'; isMut: false; isSigner: true },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'params'; type: { defined: 'GroupRoleParams' } }]
     },
     {
       name: 'scheduleGroupCcvs'
@@ -1045,7 +1174,9 @@ export type BurnmintTokenPoolGroups = {
           name: 'authority'
           isMut: false
           isSigner: true
-          docs: ['Checked by each handler: the security admin schedules, the owner does the rest.']
+          docs: [
+            'Checked by each handler: `CONFIG`, `POLICY` or `SECURITY` (2g), except the policy engine (owner).',
+          ]
         },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
@@ -1061,7 +1192,9 @@ export type BurnmintTokenPoolGroups = {
           name: 'authority'
           isMut: false
           isSigner: true
-          docs: ['Checked by each handler: the security admin schedules, the owner does the rest.']
+          docs: [
+            'Checked by each handler: `CONFIG`, `POLICY` or `SECURITY` (2g), except the policy engine (owner).',
+          ]
         },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
@@ -1141,7 +1274,15 @@ export type BurnmintTokenPoolGroups = {
       accounts: [
         { name: 'group'; isMut: false; isSigner: false },
         { name: 'groupChainPolicy'; isMut: true; isSigner: false },
-        { name: 'authority'; isMut: false; isSigner: true },
+        {
+          name: 'authority'
+          isMut: false
+          isSigner: true
+          docs: [
+            '`CONFIG`, `POLICY`, or the type roles of the fields the write changes (checked by the',
+            'handler against the record).',
+          ]
+        },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
       ]
@@ -1155,11 +1296,33 @@ export type BurnmintTokenPoolGroups = {
       ]
       accounts: [
         { name: 'group'; isMut: true; isSigner: false },
-        { name: 'authority'; isMut: false; isSigner: true },
+        {
+          name: 'authority'
+          isMut: false
+          isSigner: true
+          docs: [
+            '`CONFIG`, `POLICY`, or the type roles of the fields the write changes (checked by the',
+            'handler against the default).',
+          ]
+        },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'params'; type: { defined: 'SetGroupDefaultParams' } }]
+    },
+    {
+      name: 'setGroupFeeRecipient'
+      docs: [
+        "Sets the group fee recipient (a leaving member's fee vault balance goes to it).",
+        '`FEE_COLLECTOR` only.',
+      ]
+      accounts: [
+        { name: 'group'; isMut: true; isSigner: false },
+        { name: 'authority'; isMut: false; isSigner: true },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'feeRecipient'; type: 'publicKey' }]
     },
     {
       name: 'setGroupPause'
@@ -1173,17 +1336,6 @@ export type BurnmintTokenPoolGroups = {
         { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'params'; type: { defined: 'SetGroupPauseParams' } }]
-    },
-    {
-      name: 'setGroupRoles'
-      docs: ['Sets every group role. Owner only.']
-      accounts: [
-        { name: 'group'; isMut: true; isSigner: false },
-        { name: 'authority'; isMut: false; isSigner: true },
-        { name: 'eventAuthority'; isMut: false; isSigner: false },
-        { name: 'program'; isMut: false; isSigner: false },
-      ]
-      args: [{ name: 'params'; type: { defined: 'SetGroupRolesParams' } }]
     },
     {
       name: 'setGroupSettings'
@@ -1208,7 +1360,10 @@ export type BurnmintTokenPoolGroups = {
           name: 'authority'
           isMut: false
           isSigner: true
-          docs: ['The owner, or (only to add hooks where there were none) the security admin.']
+          docs: [
+            '`CONFIG`, `POLICY` or `SECURITY`; or the owner, for the blocklist only (checked by the',
+            'handler).',
+          ]
         },
         { name: 'allowlist'; isMut: false; isSigner: false; isOptional: true },
         { name: 'blocklist'; isMut: false; isSigner: false; isOptional: true },
@@ -1239,9 +1394,9 @@ export type BurnmintTokenPoolGroups = {
           isMut: true
           isSigner: true
           docs: [
-            "The lane owner (`State.owner`) may always set its lanes' flags. Otherwise setting a flag",
-            'needs the group owner or pauser and clearing one the group owner or unpauser; checked per',
-            'lane in the handler.',
+            'Setting a flag needs the group owner or `PAUSER`, clearing one the group owner or',
+            "`UNPAUSER` (checked per lane in the handler). The lane's token owner has no pause power on a",
+            'linked lane (increment 2g, EVM parity: no token-admin pause); it can always unlink.',
           ]
         },
         { name: 'systemProgram'; isMut: false; isSigner: false },
@@ -1280,12 +1435,47 @@ export type BurnmintTokenPoolGroups = {
             '`LANE_EXTENDED_MARKER`). Loaded and checked at its PDA by the handler (it keeps no bump).',
           ]
         },
-        { name: 'authority'; isMut: true; isSigner: true },
+        {
+          name: 'group'
+          isMut: false
+          isSigner: false
+          isOptional: true
+          docs: [
+            "The lane's group, when the lane is linked (increment 2g): its roles authorize the write.",
+          ]
+        },
+        {
+          name: 'authority'
+          isMut: true
+          isSigner: true
+          docs: [
+            'An unlinked lane: its token owner (`State.owner`). A linked lane: `CONFIG` or',
+            '`TOKEN_MANAGER` for the UID (EVM token profile), or `REMOTE_POOL` for the format (EVM',
+            '`useLegacyPoolDataOnSend`); checked by the handler.',
+          ]
+        },
         { name: 'systemProgram'; isMut: false; isSigner: false },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'params'; type: { defined: 'SetLanePoolDataParams' } }]
+    },
+    {
+      name: 'setMemberLaneInline'
+      docs: [
+        'Writes one inline record of a lane linked to the group: `CONFIG`, `TOKEN_MANAGER` or the',
+        'type role of the fields it changes.',
+      ]
+      accounts: [
+        { name: 'group'; isMut: false; isSigner: false },
+        { name: 'chainConfig'; isMut: true; isSigner: false },
+        { name: 'chainConfigV2'; isMut: true; isSigner: false; docs: ['handler.'] },
+        { name: 'authority'; isMut: true; isSigner: true },
+        { name: 'systemProgram'; isMut: false; isSigner: false },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'params'; type: { defined: 'SetMemberLaneInlineParams' } }]
     },
     {
       name: 'setMemberRemoteTokens'
@@ -1299,11 +1489,14 @@ export type BurnmintTokenPoolGroups = {
           docs: ['join. Loaded and checked by the handlers.']
         },
         {
-          name: 'groupOwner'
+          name: 'groupApprover'
           isMut: false
           isSigner: true
           isOptional: true
-          docs: ['`join_group` only: required unless the group has open membership.']
+          docs: [
+            '`join_group` only: a `CONFIG` or `TOKEN_MANAGER` holder (EVM token registration), required',
+            'unless the group has open membership.',
+          ]
         },
         { name: 'authority'; isMut: true; isSigner: true },
         { name: 'systemProgram'; isMut: false; isSigner: false },
@@ -1321,7 +1514,15 @@ export type BurnmintTokenPoolGroups = {
       accounts: [
         { name: 'group'; isMut: false; isSigner: false },
         { name: 'policy'; isMut: true; isSigner: false },
-        { name: 'authority'; isMut: false; isSigner: true },
+        {
+          name: 'authority'
+          isMut: false
+          isSigner: true
+          docs: [
+            '`CONFIG`, `POLICY`, or the type roles of the fields the write changes (checked by the',
+            'handler).',
+          ]
+        },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
       ]
@@ -1339,7 +1540,9 @@ export type BurnmintTokenPoolGroups = {
           name: 'authority'
           isMut: false
           isSigner: true
-          docs: ['Checked by each handler: the security admin schedules, the owner does the rest.']
+          docs: [
+            'Checked by each handler: `CONFIG`, `POLICY` or `SECURITY` (2g), except the policy engine (owner).',
+          ]
         },
         { name: 'eventAuthority'; isMut: false; isSigner: false },
         { name: 'program'; isMut: false; isSigner: false },
@@ -1438,7 +1641,10 @@ export type BurnmintTokenPoolGroups = {
     },
     {
       name: 'transferGroupOwnership'
-      docs: ['Proposes a new group owner, who must call `accept_group_ownership`.']
+      docs: [
+        'Proposes a new group owner, who calls `accept_group_ownership` once the admin delay has',
+        'passed; `Pubkey::default()` schedules a renounce (`renounce_group_ownership`).',
+      ]
       accounts: [
         { name: 'group'; isMut: true; isSigner: false },
         { name: 'authority'; isMut: false; isSigner: true },
@@ -1634,6 +1840,38 @@ export type BurnmintTokenPoolGroups = {
         },
         { name: 'feeTokenProgram'; isMut: false; isSigner: false },
         { name: 'authority'; isMut: false; isSigner: true },
+        {
+          name: 'groupMember'
+          isMut: false
+          isSigner: false
+          docs: [
+            "member whose fees only the group's `FEE_COLLECTOR` withdraws (`withdraw_member_fee_tokens`),",
+            'as on EVM. Not read otherwise.',
+          ]
+        },
+      ]
+      args: [{ name: 'amount'; type: { option: 'u64' } }]
+    },
+    {
+      name: 'withdrawMemberFeeTokens'
+      docs: ["Withdraws a group member's fees in one fee token. `FEE_COLLECTOR` only."]
+      accounts: [
+        { name: 'group'; isMut: false; isSigner: false },
+        { name: 'groupMember'; isMut: false; isSigner: false },
+        { name: 'mint'; isMut: false; isSigner: false },
+        { name: 'feeVault'; isMut: false; isSigner: false },
+        { name: 'feeVaultTokenAccount'; isMut: true; isSigner: false },
+        {
+          name: 'recipient'
+          isMut: true
+          isSigner: false
+          docs: ['Any account of the fee token (EVM `withdrawFeeTokens` recipient).']
+        },
+        { name: 'feeTokenMint'; isMut: false; isSigner: false },
+        { name: 'feeTokenProgram'; isMut: false; isSigner: false },
+        { name: 'authority'; isMut: false; isSigner: true },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'amount'; type: { option: 'u64' } }]
     },
@@ -1724,7 +1962,14 @@ export type BurnmintTokenPoolGroups = {
           },
           { name: 'owner'; type: 'publicKey' },
           { name: 'proposedOwner'; type: 'publicKey' },
-          { name: 'roles'; type: { defined: 'GroupRoles' } },
+          {
+            name: 'legacyRoles'
+            docs: [
+              'The 2a-2f roles, read only by `migrate_group`, which clears them. Kept in place so every',
+              'later field keeps its offset (the resolvers read `hook_lookup_table` from a version-1 group).',
+            ]
+            type: { defined: 'LegacyGroupRoles' }
+          },
           {
             name: 'maxBpsFee'
             docs: [
@@ -1806,6 +2051,22 @@ export type BurnmintTokenPoolGroups = {
               'Chains the group has a `GroupChainPolicy` for. Group-wide writes take all of them.',
             ]
             type: { vec: 'u64' }
+          },
+          {
+            name: 'roles'
+            docs: [
+              'The EVM roles and their holders (increment 2g). Appended after the variable-size',
+              '`chain_selectors`: a version-1 account is shorter than any table, so it never decodes as one.',
+            ]
+            type: { defined: 'GroupRoleTable' }
+          },
+          {
+            name: 'admin'
+            docs: [
+              "The owner's `DEFAULT_ADMIN_ROLE` rules (admin delay, transfer schedule) and the group fee",
+              'recipient (2g B5, B6), after the role table.',
+            ]
+            type: { defined: 'GroupAdminRules' }
           },
         ]
       }
@@ -2463,7 +2724,14 @@ export type BurnmintTokenPoolGroups = {
           },
           { name: 'owner'; type: 'publicKey' },
           { name: 'proposedOwner'; type: 'publicKey' },
-          { name: 'roles'; type: { defined: 'GroupRoles' } },
+          {
+            name: 'legacyRoles'
+            docs: [
+              'The 2a-2f roles, read only by `migrate_group`, which clears them. Kept in place so every',
+              'later field keeps its offset (the resolvers read `hook_lookup_table` from a version-1 group).',
+            ]
+            type: { defined: 'LegacyGroupRoles' }
+          },
           {
             name: 'maxBpsFee'
             docs: [
@@ -2545,6 +2813,68 @@ export type BurnmintTokenPoolGroups = {
               'Chains the group has a `GroupChainPolicy` for. Group-wide writes take all of them.',
             ]
             type: { vec: 'u64' }
+          },
+          {
+            name: 'roles'
+            docs: [
+              'The EVM roles and their holders (increment 2g). Appended after the variable-size',
+              '`chain_selectors`: a version-1 account is shorter than any table, so it never decodes as one.',
+            ]
+            type: { defined: 'GroupRoleTable' }
+          },
+          {
+            name: 'admin'
+            docs: [
+              "The owner's `DEFAULT_ADMIN_ROLE` rules (admin delay, transfer schedule) and the group fee",
+              'recipient (2g B5, B6), after the role table.',
+            ]
+            type: { defined: 'GroupAdminRules' }
+          },
+        ]
+      }
+    },
+    {
+      name: 'GroupAdminRules'
+      docs: [
+        "The group owner's `DEFAULT_ADMIN_ROLE` rules (OpenZeppelin `AccessControlDefaultAdminRules`,",
+        "EVM `PoolConfigManager` parity, 2g B6) and the group's fee recipient (2g B5). Stored after the",
+        'role table. Schedules are unix seconds; 0 = none. A schedule has passed once `at < now`,',
+        "exactly OpenZeppelin's `_hasSchedulePassed` (`schedule < block.timestamp`): at `now == at` it has",
+        'not, so even a zero delay is accepted only from the next second.',
+      ]
+      type: {
+        kind: 'struct'
+        fields: [
+          {
+            name: 'delay'
+            docs: [
+              'The admin delay (`defaultAdminDelay`) until `pending_delay_at`; 0 for a new or migrated',
+              'group, as the EVM `PoolConfigManager`.',
+            ]
+            type: 'u64'
+          },
+          {
+            name: 'pendingDelay'
+            docs: ['The delay that applies from `pending_delay_at` (`pendingDefaultAdminDelay`).']
+            type: 'u64'
+          },
+          { name: 'pendingDelayAt'; type: 'i64' },
+          {
+            name: 'transferAt'
+            docs: [
+              'When the pending ownership transfer (`Group.proposed_owner`) can be accepted, or, with no',
+              'proposed owner, when the owner can renounce (`pendingDefaultAdmin` schedule); 0 = none.',
+            ]
+            type: 'i64'
+          },
+          {
+            name: 'feeRecipient'
+            docs: [
+              "Receives a leaving member's fee vault balance (`close_group_members`); set only by",
+              '`FEE_COLLECTOR` (EVM: only it collects fees). Required before any join and before a',
+              'renounce; never cleared once set.',
+            ]
+            type: 'publicKey'
           },
         ]
       }
@@ -2663,7 +2993,14 @@ export type BurnmintTokenPoolGroups = {
           { name: 'groupId'; type: 'publicKey' },
           { name: 'owner'; type: 'publicKey' },
           { name: 'proposedOwner'; type: 'publicKey' },
-          { name: 'roles'; type: { defined: 'GroupRoles' } },
+          {
+            name: 'roleHolderCounts'
+            docs: [
+              'Holders per role, by `GroupRole` index (increment 2g); `observe_group_role` lists them.',
+              'The full table does not fit the 1,024-byte return data.',
+            ]
+            type: { array: ['u8', 12] }
+          },
           { name: 'maxBpsFee'; type: 'u16' },
           { name: 'openMembership'; type: 'bool' },
           { name: 'paused'; type: 'bool' },
@@ -2690,42 +3027,62 @@ export type BurnmintTokenPoolGroups = {
       }
     },
     {
-      name: 'GroupRoles'
+      name: 'GroupRole'
       docs: [
-        'Group roles (EVM PoolConfigManager roles). Only the group owner sets them, and the owner can act',
-        'in every role. `Pubkey::default()` leaves a role unassigned.',
+        'The EVM `PoolConfigManager` roles (`PoolConfigManager.sol:39-66`), same names and meanings. The',
+        'group owner is `DEFAULT_ADMIN_ROLE`: it grants and revokes these, but holds none of them unless',
+        'it grants itself one. Stored order (the discriminant) is the index into [`GroupRoleTable`].',
       ]
+      type: {
+        kind: 'enum'
+        variants: [
+          { name: 'Config' },
+          { name: 'Policy' },
+          { name: 'Connection' },
+          { name: 'RemotePool' },
+          { name: 'RateLimit' },
+          { name: 'Fee' },
+          { name: 'DestOverhead' },
+          { name: 'Security' },
+          { name: 'TokenManager' },
+          { name: 'Pauser' },
+          { name: 'Unpauser' },
+          { name: 'FeeCollector' },
+        ]
+      }
+    },
+    {
+      name: 'GroupRoleParams'
+      docs: ['`grant_role` and `revoke_role` (OpenZeppelin `grantRole(role, account)`).']
       type: {
         kind: 'struct'
         fields: [
-          {
-            name: 'policyAdmin'
-            docs: ['Any class of any chain record, and chain record lifecycle.']
-            type: 'publicKey'
-          },
-          {
-            name: 'connectionAdmin'
-            docs: ['`CONNECTION` (EVM `CONNECTION` + `REMOTE_POOL`).']
-            type: 'publicKey'
-          },
-          {
-            name: 'feeAdmin'
-            docs: [
-              '`FEE` (EVM `FEE` + `DEST_OVERHEAD`), capped by `Group.max_bps_fee`. The only role that',
-              'writes fees: neither the owner nor `policy_admin` can (MultiTokenPool finding F6); the owner',
-              'can assign this role, which is evented.',
-            ]
-            type: 'publicKey'
-          },
-          {
-            name: 'rateLimitAdmin'
-            docs: ["`RATE_LIMIT`, and resetting member lanes' buckets."]
-            type: 'publicKey'
-          },
-          { name: 'securityAdmin'; docs: ['`SECURITY` (CCVs, hooks).']; type: 'publicKey' },
-          { name: 'pauser'; type: 'publicKey' },
-          { name: 'unpauser'; type: 'publicKey' },
+          { name: 'role'; type: { defined: 'GroupRole' } },
+          { name: 'account'; type: 'publicKey' },
         ]
+      }
+    },
+    {
+      name: 'GroupRoleSet'
+      docs: ['The holders of one role: the first `count` entries of `holders`.']
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'count'; type: 'u8' },
+          { name: 'holders'; type: { array: ['publicKey', 4] } },
+        ]
+      }
+    },
+    {
+      name: 'GroupRoleTable'
+      docs: [
+        "Every role's holders, indexed by [`GroupRole::index`] (increment 2g, EVM `AccessControl`",
+        'parity). Bounded at `MAX_ROLE_HOLDERS` per role: a fixed 1,548 bytes, so the group never moves',
+        'on a grant, and a check is at most four 32-byte compares.',
+      ]
+      type: {
+        kind: 'struct'
+        fields: [{ name: 'sets'; type: { array: [{ defined: 'GroupRoleSet' }, 12] } }]
       }
     },
     {
@@ -2890,6 +3247,26 @@ export type BurnmintTokenPoolGroups = {
       }
     },
     {
+      name: 'LegacyGroupRoles'
+      docs: [
+        'The 2a-2f group roles: one key each, set together by the owner. Kept in `Group.legacy_roles`',
+        'only as the input of `migrate_group` (increment 2g), which maps them onto [`GroupRoleTable`]',
+        'and clears them; nothing reads them after that. `Pubkey::default()` leaves a role unassigned.',
+      ]
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'policyAdmin'; type: 'publicKey' },
+          { name: 'connectionAdmin'; type: 'publicKey' },
+          { name: 'feeAdmin'; type: 'publicKey' },
+          { name: 'rateLimitAdmin'; type: 'publicKey' },
+          { name: 'securityAdmin'; type: 'publicKey' },
+          { name: 'pauser'; type: 'publicKey' },
+          { name: 'unpauser'; type: 'publicKey' },
+        ]
+      }
+    },
+    {
       name: 'LinkLanesParams'
       type: {
         kind: 'struct'
@@ -2982,6 +3359,38 @@ export type BurnmintTokenPoolGroups = {
           { name: 'destTokenAddress'; type: { defined: 'RemoteAddress' } },
           { name: 'destPoolData'; type: 'bytes' },
           { name: 'destTokenAmount'; type: 'u64' },
+        ]
+      }
+    },
+    {
+      name: 'MemberLaneInlineUpdate'
+      docs: ['One inline record of a linked lane.']
+      type: {
+        kind: 'enum'
+        variants: [
+          { name: 'Remote'; fields: [{ defined: 'RemoteConfig' }] },
+          {
+            name: 'RateLimits'
+            fields: [
+              { name: 'inbound'; type: { defined: 'RateLimitConfig' } },
+              { name: 'outbound'; type: { defined: 'RateLimitConfig' } },
+            ]
+          },
+          {
+            name: 'FtfRateLimits'
+            fields: [
+              { name: 'inbound'; type: { defined: 'RateLimitConfig' } },
+              { name: 'outbound'; type: { defined: 'RateLimitConfig' } },
+            ]
+          },
+          {
+            name: 'ConfigV2'
+            fields: [
+              { name: 'allowedFinalityConfig'; type: { defined: 'FinalityConfig' } },
+              { name: 'tokenTransferFeeConfig'; type: { defined: 'TokenTransferFeeConfig' } },
+              { name: 'ccvConfig'; type: { defined: 'CCVConfig' } },
+            ]
+          },
         ]
       }
     },
@@ -3084,6 +3493,11 @@ export type BurnmintTokenPoolGroups = {
           },
         ]
       }
+    },
+    {
+      name: 'ObserveGroupRoleParams'
+      docs: ['`observe_group_role`: the role whose holders are returned.']
+      type: { kind: 'struct'; fields: [{ name: 'role'; type: { defined: 'GroupRole' } }] }
     },
     {
       name: 'ObserveLaneGroupParams'
@@ -3610,6 +4024,11 @@ export type BurnmintTokenPoolGroups = {
       type: { kind: 'struct'; fields: [{ name: 'remoteChainSelector'; type: 'u64' }] }
     },
     {
+      name: 'RenounceGroupRoleParams'
+      docs: ['`renounce_role`: the signer gives up `role` (OpenZeppelin `renounceRole`).']
+      type: { kind: 'struct'; fields: [{ name: 'role'; type: { defined: 'GroupRole' } }] }
+    },
+    {
       name: 'ResetLaneBucketsParams'
       type: {
         kind: 'struct'
@@ -3805,10 +4224,6 @@ export type BurnmintTokenPoolGroups = {
       type: { kind: 'struct'; fields: [{ name: 'paused'; type: 'bool' }] }
     },
     {
-      name: 'SetGroupRolesParams'
-      type: { kind: 'struct'; fields: [{ name: 'roles'; type: { defined: 'GroupRoles' } }] }
-    },
-    {
       name: 'SetGroupSettingsParams'
       type: {
         kind: 'struct'
@@ -3898,6 +4313,17 @@ export type BurnmintTokenPoolGroups = {
             ]
             type: { option: { array: ['u8', 32] } }
           },
+        ]
+      }
+    },
+    {
+      name: 'SetMemberLaneInlineParams'
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'mint'; type: 'publicKey' },
+          { name: 'remoteChainSelector'; type: 'u64' },
+          { name: 'update'; type: { defined: 'MemberLaneInlineUpdate' } },
         ]
       }
     },
@@ -4103,9 +4529,8 @@ export const IDL: BurnmintTokenPoolGroups = {
     {
       name: 'acceptGroupOwnership',
       docs: [
-        'Accepts a pending group ownership transfer.',
-        "(All the group's chain records as remaining accounts: the previous team's CCV opt-outs and",
-        'pending sets are reset.)',
+        'Accepts a pending group ownership transfer once the admin delay has passed. Roles and',
+        'security state are kept.',
       ],
       accounts: [
         { name: 'group', isMut: true, isSigner: false },
@@ -4165,7 +4590,9 @@ export const IDL: BurnmintTokenPoolGroups = {
           name: 'authority',
           isMut: false,
           isSigner: true,
-          docs: ['Checked by each handler: the security admin schedules, the owner does the rest.'],
+          docs: [
+            'Checked by each handler: `CONFIG`, `POLICY` or `SECURITY` (2g), except the policy engine (owner).',
+          ],
         },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
@@ -4231,19 +4658,40 @@ export const IDL: BurnmintTokenPoolGroups = {
       accounts: [
         { name: 'group', isMut: false, isSigner: false },
         { name: 'groupChainPolicy', isMut: true, isSigner: false },
-        {
-          name: 'groupOwner',
-          isMut: false,
-          isSigner: true,
-          isOptional: true,
-          docs: ['Required unless the group has open membership.'],
-        },
         { name: 'authority', isMut: true, isSigner: true },
         { name: 'systemProgram', isMut: false, isSigner: false },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
       ],
       args: [{ name: 'params', type: { defined: 'AssignLanePoliciesParams' } }],
+    },
+    {
+      name: 'cancelGroupOwnershipTransfer',
+      docs: [
+        'Cancels a pending group ownership transfer or renounce (OpenZeppelin',
+        '`cancelDefaultAdminTransfer`). Owner only.',
+      ],
+      accounts: [
+        { name: 'group', isMut: true, isSigner: false },
+        { name: 'authority', isMut: false, isSigner: true },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [],
+    },
+    {
+      name: 'changeGroupAdminDelay',
+      docs: [
+        'Schedules an admin delay change (OpenZeppelin `changeDefaultAdminDelay`), or rolls a pending',
+        'one back with `None` (`rollbackDefaultAdminDelay`). Owner only.',
+      ],
+      accounts: [
+        { name: 'group', isMut: true, isSigner: false },
+        { name: 'authority', isMut: false, isSigner: true },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'newDelay', type: { option: 'u64' } }],
     },
     {
       name: 'closeGroupLanes',
@@ -4284,11 +4732,14 @@ export const IDL: BurnmintTokenPoolGroups = {
           docs: ['join. Loaded and checked by the handlers.'],
         },
         {
-          name: 'groupOwner',
+          name: 'groupApprover',
           isMut: false,
           isSigner: true,
           isOptional: true,
-          docs: ['`join_group` only: required unless the group has open membership.'],
+          docs: [
+            '`join_group` only: a `CONFIG` or `TOKEN_MANAGER` holder (EVM token registration), required',
+            'unless the group has open membership.',
+          ],
         },
         { name: 'authority', isMut: true, isSigner: true },
         { name: 'systemProgram', isMut: false, isSigner: false },
@@ -4309,7 +4760,8 @@ export const IDL: BurnmintTokenPoolGroups = {
           isMut: true,
           isSigner: false,
           docs: [
-            "The group owner receives the closed account's rent, whoever closes it (review 2d N8).",
+            "The group owner receives the closed account's rent, whoever closes it (review 2d N8); the",
+            'closing signer once the owner has renounced (2g B6).',
           ],
         },
         { name: 'eventAuthority', isMut: false, isSigner: false },
@@ -4330,7 +4782,8 @@ export const IDL: BurnmintTokenPoolGroups = {
           isMut: true,
           isSigner: false,
           docs: [
-            "The group owner receives the closed account's rent, whoever closes it (review 2d N8).",
+            "The group owner receives the closed account's rent, whoever closes it (review 2d N8); the",
+            'closing signer once the owner has renounced (2g B6).',
           ],
         },
         { name: 'eventAuthority', isMut: false, isSigner: false },
@@ -4519,7 +4972,15 @@ export const IDL: BurnmintTokenPoolGroups = {
         { name: 'group', isMut: false, isSigner: false },
         { name: 'policy', isMut: false, isSigner: false },
         { name: 'policyChainRecord', isMut: true, isSigner: false },
-        { name: 'authority', isMut: false, isSigner: true },
+        {
+          name: 'authority',
+          isMut: false,
+          isSigner: true,
+          docs: [
+            '`CONFIG`, `POLICY`, or the type roles of the fields the write changes (checked by the',
+            'handler).',
+          ],
+        },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
       ],
@@ -4560,12 +5021,34 @@ export const IDL: BurnmintTokenPoolGroups = {
       returns: { defined: 'GetRequiredCCVsOut' },
     },
     {
+      name: 'grantRole',
+      docs: [
+        'Grants a group role (EVM `PoolConfigManager` role names). Owner (`DEFAULT_ADMIN_ROLE`) only.',
+      ],
+      accounts: [
+        { name: 'group', isMut: true, isSigner: false },
+        { name: 'authority', isMut: false, isSigner: true },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'params', type: { defined: 'GroupRoleParams' } }],
+    },
+    {
       name: 'inheritGroupDefault',
       docs: ['Makes one chain record follow the group default again for one class.'],
       accounts: [
         { name: 'group', isMut: false, isSigner: false },
         { name: 'groupChainPolicy', isMut: true, isSigner: false },
-        { name: 'authority', isMut: false, isSigner: true },
+        {
+          name: 'authority',
+          isMut: false,
+          isSigner: true,
+          docs: [
+            'Following the default again moves every field of the class: `CONFIG`, `POLICY`, or every',
+            'type role of the class (and `CONFIG` alone when it changes the allowed finality, checked by',
+            'the handler).',
+          ],
+        },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
       ],
@@ -4667,11 +5150,14 @@ export const IDL: BurnmintTokenPoolGroups = {
         { name: 'group', isMut: false, isSigner: false },
         { name: 'groupChainPolicy', isMut: true, isSigner: false },
         {
-          name: 'groupOwner',
+          name: 'groupApprover',
           isMut: false,
           isSigner: true,
           isOptional: true,
-          docs: ['Required unless the group has open membership.'],
+          docs: [
+            'A `CONFIG` or `TOKEN_MANAGER` holder approving the lanes (EVM token registration),',
+            'required unless the group has open membership.',
+          ],
         },
         { name: 'authority', isMut: true, isSigner: true },
         { name: 'systemProgram', isMut: false, isSigner: false },
@@ -4752,11 +5238,14 @@ export const IDL: BurnmintTokenPoolGroups = {
           docs: ['join. Loaded and checked by the handlers.'],
         },
         {
-          name: 'groupOwner',
+          name: 'groupApprover',
           isMut: false,
           isSigner: true,
           isOptional: true,
-          docs: ['`join_group` only: required unless the group has open membership.'],
+          docs: [
+            '`join_group` only: a `CONFIG` or `TOKEN_MANAGER` holder (EVM token registration), required',
+            'unless the group has open membership.',
+          ],
         },
         { name: 'authority', isMut: true, isSigner: true },
         { name: 'systemProgram', isMut: false, isSigner: false },
@@ -4772,11 +5261,14 @@ export const IDL: BurnmintTokenPoolGroups = {
         { name: 'group', isMut: false, isSigner: false },
         { name: 'groupChainPolicy', isMut: true, isSigner: false },
         {
-          name: 'groupOwner',
+          name: 'groupApprover',
           isMut: false,
           isSigner: true,
           isOptional: true,
-          docs: ['Required unless the group has open membership.'],
+          docs: [
+            'A `CONFIG` or `TOKEN_MANAGER` holder approving the lanes (EVM token registration),',
+            'required unless the group has open membership.',
+          ],
         },
         { name: 'authority', isMut: true, isSigner: true },
         { name: 'systemProgram', isMut: false, isSigner: false },
@@ -4870,6 +5362,21 @@ export const IDL: BurnmintTokenPoolGroups = {
       args: [{ name: 'remoteChainSelector', type: 'u64' }],
     },
     {
+      name: 'migrateGroup',
+      docs: [
+        'Migrates a 2a-2f group to the 2g role table in place (permissionless; the payer pays the',
+        "role table's rent).",
+      ],
+      accounts: [
+        { name: 'group', isMut: true, isSigner: false },
+        { name: 'payer', isMut: true, isSigner: true },
+        { name: 'systemProgram', isMut: false, isSigner: false },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [],
+    },
+    {
       name: 'nestedResolveAccountsStart',
       docs: [
         'Resolves the accounts needed for V2 lock_or_burn or release_or_mint',
@@ -4943,6 +5450,13 @@ export const IDL: BurnmintTokenPoolGroups = {
       accounts: [{ name: 'groupChainPolicy', isMut: false, isSigner: false }],
       args: [],
       returns: { defined: 'GroupChainPolicyObservation' },
+    },
+    {
+      name: 'observeGroupRole',
+      docs: ['Returns the holders of one group role. Read-only.'],
+      accounts: [{ name: 'group', isMut: false, isSigner: false }],
+      args: [{ name: 'params', type: { defined: 'ObserveGroupRoleParams' } }],
+      returns: { vec: 'publicKey' },
     },
     {
       name: 'observeHooks',
@@ -5091,13 +5605,39 @@ export const IDL: BurnmintTokenPoolGroups = {
           isMut: true,
           isSigner: false,
           docs: [
-            "The group owner receives the closed account's rent, whoever closes it (review 2d N8).",
+            "The group owner receives the closed account's rent, whoever closes it (review 2d N8); the",
+            'closing signer once the owner has renounced (2g B6).',
           ],
         },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
       ],
       args: [{ name: 'params', type: { defined: 'RemoveGroupChainParams' } }],
+    },
+    {
+      name: 'renounceGroupOwnership',
+      docs: [
+        'Completes a renounce scheduled by `transfer_group_ownership(Pubkey::default())`, after the',
+        'admin delay (OpenZeppelin `renounceRole(DEFAULT_ADMIN_ROLE)`). Owner only.',
+      ],
+      accounts: [
+        { name: 'group', isMut: true, isSigner: false },
+        { name: 'authority', isMut: false, isSigner: true },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [],
+    },
+    {
+      name: 'renounceRole',
+      docs: ['Gives up a group role the signer holds.'],
+      accounts: [
+        { name: 'group', isMut: true, isSigner: false },
+        { name: 'authority', isMut: false, isSigner: true },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'params', type: { defined: 'RenounceGroupRoleParams' } }],
     },
     {
       name: 'resetLaneBuckets',
@@ -5123,12 +5663,25 @@ export const IDL: BurnmintTokenPoolGroups = {
           name: 'authority',
           isMut: false,
           isSigner: true,
-          docs: ['Checked by each handler: the security admin schedules, the owner does the rest.'],
+          docs: [
+            'Checked by each handler: `CONFIG`, `POLICY` or `SECURITY` (2g), except the policy engine (owner).',
+          ],
         },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
       ],
       args: [{ name: 'params', type: { defined: 'ResetPolicySecurityParams' } }],
+    },
+    {
+      name: 'revokeRole',
+      docs: ['Revokes a group role. Owner only.'],
+      accounts: [
+        { name: 'group', isMut: true, isSigner: false },
+        { name: 'authority', isMut: false, isSigner: true },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'params', type: { defined: 'GroupRoleParams' } }],
     },
     {
       name: 'scheduleGroupCcvs',
@@ -5143,7 +5696,9 @@ export const IDL: BurnmintTokenPoolGroups = {
           name: 'authority',
           isMut: false,
           isSigner: true,
-          docs: ['Checked by each handler: the security admin schedules, the owner does the rest.'],
+          docs: [
+            'Checked by each handler: `CONFIG`, `POLICY` or `SECURITY` (2g), except the policy engine (owner).',
+          ],
         },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
@@ -5159,7 +5714,9 @@ export const IDL: BurnmintTokenPoolGroups = {
           name: 'authority',
           isMut: false,
           isSigner: true,
-          docs: ['Checked by each handler: the security admin schedules, the owner does the rest.'],
+          docs: [
+            'Checked by each handler: `CONFIG`, `POLICY` or `SECURITY` (2g), except the policy engine (owner).',
+          ],
         },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
@@ -5239,7 +5796,15 @@ export const IDL: BurnmintTokenPoolGroups = {
       accounts: [
         { name: 'group', isMut: false, isSigner: false },
         { name: 'groupChainPolicy', isMut: true, isSigner: false },
-        { name: 'authority', isMut: false, isSigner: true },
+        {
+          name: 'authority',
+          isMut: false,
+          isSigner: true,
+          docs: [
+            '`CONFIG`, `POLICY`, or the type roles of the fields the write changes (checked by the',
+            'handler against the record).',
+          ],
+        },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
       ],
@@ -5253,11 +5818,33 @@ export const IDL: BurnmintTokenPoolGroups = {
       ],
       accounts: [
         { name: 'group', isMut: true, isSigner: false },
-        { name: 'authority', isMut: false, isSigner: true },
+        {
+          name: 'authority',
+          isMut: false,
+          isSigner: true,
+          docs: [
+            '`CONFIG`, `POLICY`, or the type roles of the fields the write changes (checked by the',
+            'handler against the default).',
+          ],
+        },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
       ],
       args: [{ name: 'params', type: { defined: 'SetGroupDefaultParams' } }],
+    },
+    {
+      name: 'setGroupFeeRecipient',
+      docs: [
+        "Sets the group fee recipient (a leaving member's fee vault balance goes to it).",
+        '`FEE_COLLECTOR` only.',
+      ],
+      accounts: [
+        { name: 'group', isMut: true, isSigner: false },
+        { name: 'authority', isMut: false, isSigner: true },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'feeRecipient', type: 'publicKey' }],
     },
     {
       name: 'setGroupPause',
@@ -5271,17 +5858,6 @@ export const IDL: BurnmintTokenPoolGroups = {
         { name: 'program', isMut: false, isSigner: false },
       ],
       args: [{ name: 'params', type: { defined: 'SetGroupPauseParams' } }],
-    },
-    {
-      name: 'setGroupRoles',
-      docs: ['Sets every group role. Owner only.'],
-      accounts: [
-        { name: 'group', isMut: true, isSigner: false },
-        { name: 'authority', isMut: false, isSigner: true },
-        { name: 'eventAuthority', isMut: false, isSigner: false },
-        { name: 'program', isMut: false, isSigner: false },
-      ],
-      args: [{ name: 'params', type: { defined: 'SetGroupRolesParams' } }],
     },
     {
       name: 'setGroupSettings',
@@ -5306,7 +5882,10 @@ export const IDL: BurnmintTokenPoolGroups = {
           name: 'authority',
           isMut: false,
           isSigner: true,
-          docs: ['The owner, or (only to add hooks where there were none) the security admin.'],
+          docs: [
+            '`CONFIG`, `POLICY` or `SECURITY`; or the owner, for the blocklist only (checked by the',
+            'handler).',
+          ],
         },
         { name: 'allowlist', isMut: false, isSigner: false, isOptional: true },
         { name: 'blocklist', isMut: false, isSigner: false, isOptional: true },
@@ -5337,9 +5916,9 @@ export const IDL: BurnmintTokenPoolGroups = {
           isMut: true,
           isSigner: true,
           docs: [
-            "The lane owner (`State.owner`) may always set its lanes' flags. Otherwise setting a flag",
-            'needs the group owner or pauser and clearing one the group owner or unpauser; checked per',
-            'lane in the handler.',
+            'Setting a flag needs the group owner or `PAUSER`, clearing one the group owner or',
+            "`UNPAUSER` (checked per lane in the handler). The lane's token owner has no pause power on a",
+            'linked lane (increment 2g, EVM parity: no token-admin pause); it can always unlink.',
           ],
         },
         { name: 'systemProgram', isMut: false, isSigner: false },
@@ -5378,12 +5957,47 @@ export const IDL: BurnmintTokenPoolGroups = {
             '`LANE_EXTENDED_MARKER`). Loaded and checked at its PDA by the handler (it keeps no bump).',
           ],
         },
-        { name: 'authority', isMut: true, isSigner: true },
+        {
+          name: 'group',
+          isMut: false,
+          isSigner: false,
+          isOptional: true,
+          docs: [
+            "The lane's group, when the lane is linked (increment 2g): its roles authorize the write.",
+          ],
+        },
+        {
+          name: 'authority',
+          isMut: true,
+          isSigner: true,
+          docs: [
+            'An unlinked lane: its token owner (`State.owner`). A linked lane: `CONFIG` or',
+            '`TOKEN_MANAGER` for the UID (EVM token profile), or `REMOTE_POOL` for the format (EVM',
+            '`useLegacyPoolDataOnSend`); checked by the handler.',
+          ],
+        },
         { name: 'systemProgram', isMut: false, isSigner: false },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
       ],
       args: [{ name: 'params', type: { defined: 'SetLanePoolDataParams' } }],
+    },
+    {
+      name: 'setMemberLaneInline',
+      docs: [
+        'Writes one inline record of a lane linked to the group: `CONFIG`, `TOKEN_MANAGER` or the',
+        'type role of the fields it changes.',
+      ],
+      accounts: [
+        { name: 'group', isMut: false, isSigner: false },
+        { name: 'chainConfig', isMut: true, isSigner: false },
+        { name: 'chainConfigV2', isMut: true, isSigner: false, docs: ['handler.'] },
+        { name: 'authority', isMut: true, isSigner: true },
+        { name: 'systemProgram', isMut: false, isSigner: false },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'params', type: { defined: 'SetMemberLaneInlineParams' } }],
     },
     {
       name: 'setMemberRemoteTokens',
@@ -5397,11 +6011,14 @@ export const IDL: BurnmintTokenPoolGroups = {
           docs: ['join. Loaded and checked by the handlers.'],
         },
         {
-          name: 'groupOwner',
+          name: 'groupApprover',
           isMut: false,
           isSigner: true,
           isOptional: true,
-          docs: ['`join_group` only: required unless the group has open membership.'],
+          docs: [
+            '`join_group` only: a `CONFIG` or `TOKEN_MANAGER` holder (EVM token registration), required',
+            'unless the group has open membership.',
+          ],
         },
         { name: 'authority', isMut: true, isSigner: true },
         { name: 'systemProgram', isMut: false, isSigner: false },
@@ -5419,7 +6036,15 @@ export const IDL: BurnmintTokenPoolGroups = {
       accounts: [
         { name: 'group', isMut: false, isSigner: false },
         { name: 'policy', isMut: true, isSigner: false },
-        { name: 'authority', isMut: false, isSigner: true },
+        {
+          name: 'authority',
+          isMut: false,
+          isSigner: true,
+          docs: [
+            '`CONFIG`, `POLICY`, or the type roles of the fields the write changes (checked by the',
+            'handler).',
+          ],
+        },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
       ],
@@ -5437,7 +6062,9 @@ export const IDL: BurnmintTokenPoolGroups = {
           name: 'authority',
           isMut: false,
           isSigner: true,
-          docs: ['Checked by each handler: the security admin schedules, the owner does the rest.'],
+          docs: [
+            'Checked by each handler: `CONFIG`, `POLICY` or `SECURITY` (2g), except the policy engine (owner).',
+          ],
         },
         { name: 'eventAuthority', isMut: false, isSigner: false },
         { name: 'program', isMut: false, isSigner: false },
@@ -5543,7 +6170,10 @@ export const IDL: BurnmintTokenPoolGroups = {
     },
     {
       name: 'transferGroupOwnership',
-      docs: ['Proposes a new group owner, who must call `accept_group_ownership`.'],
+      docs: [
+        'Proposes a new group owner, who calls `accept_group_ownership` once the admin delay has',
+        'passed; `Pubkey::default()` schedules a renounce (`renounce_group_ownership`).',
+      ],
       accounts: [
         { name: 'group', isMut: true, isSigner: false },
         { name: 'authority', isMut: false, isSigner: true },
@@ -5739,6 +6369,38 @@ export const IDL: BurnmintTokenPoolGroups = {
         },
         { name: 'feeTokenProgram', isMut: false, isSigner: false },
         { name: 'authority', isMut: false, isSigner: true },
+        {
+          name: 'groupMember',
+          isMut: false,
+          isSigner: false,
+          docs: [
+            "member whose fees only the group's `FEE_COLLECTOR` withdraws (`withdraw_member_fee_tokens`),",
+            'as on EVM. Not read otherwise.',
+          ],
+        },
+      ],
+      args: [{ name: 'amount', type: { option: 'u64' } }],
+    },
+    {
+      name: 'withdrawMemberFeeTokens',
+      docs: ["Withdraws a group member's fees in one fee token. `FEE_COLLECTOR` only."],
+      accounts: [
+        { name: 'group', isMut: false, isSigner: false },
+        { name: 'groupMember', isMut: false, isSigner: false },
+        { name: 'mint', isMut: false, isSigner: false },
+        { name: 'feeVault', isMut: false, isSigner: false },
+        { name: 'feeVaultTokenAccount', isMut: true, isSigner: false },
+        {
+          name: 'recipient',
+          isMut: true,
+          isSigner: false,
+          docs: ['Any account of the fee token (EVM `withdrawFeeTokens` recipient).'],
+        },
+        { name: 'feeTokenMint', isMut: false, isSigner: false },
+        { name: 'feeTokenProgram', isMut: false, isSigner: false },
+        { name: 'authority', isMut: false, isSigner: true },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
       ],
       args: [{ name: 'amount', type: { option: 'u64' } }],
     },
@@ -5829,7 +6491,14 @@ export const IDL: BurnmintTokenPoolGroups = {
           },
           { name: 'owner', type: 'publicKey' },
           { name: 'proposedOwner', type: 'publicKey' },
-          { name: 'roles', type: { defined: 'GroupRoles' } },
+          {
+            name: 'legacyRoles',
+            docs: [
+              'The 2a-2f roles, read only by `migrate_group`, which clears them. Kept in place so every',
+              'later field keeps its offset (the resolvers read `hook_lookup_table` from a version-1 group).',
+            ],
+            type: { defined: 'LegacyGroupRoles' },
+          },
           {
             name: 'maxBpsFee',
             docs: [
@@ -5911,6 +6580,22 @@ export const IDL: BurnmintTokenPoolGroups = {
               'Chains the group has a `GroupChainPolicy` for. Group-wide writes take all of them.',
             ],
             type: { vec: 'u64' },
+          },
+          {
+            name: 'roles',
+            docs: [
+              'The EVM roles and their holders (increment 2g). Appended after the variable-size',
+              '`chain_selectors`: a version-1 account is shorter than any table, so it never decodes as one.',
+            ],
+            type: { defined: 'GroupRoleTable' },
+          },
+          {
+            name: 'admin',
+            docs: [
+              "The owner's `DEFAULT_ADMIN_ROLE` rules (admin delay, transfer schedule) and the group fee",
+              'recipient (2g B5, B6), after the role table.',
+            ],
+            type: { defined: 'GroupAdminRules' },
           },
         ],
       },
@@ -6574,7 +7259,14 @@ export const IDL: BurnmintTokenPoolGroups = {
           },
           { name: 'owner', type: 'publicKey' },
           { name: 'proposedOwner', type: 'publicKey' },
-          { name: 'roles', type: { defined: 'GroupRoles' } },
+          {
+            name: 'legacyRoles',
+            docs: [
+              'The 2a-2f roles, read only by `migrate_group`, which clears them. Kept in place so every',
+              'later field keeps its offset (the resolvers read `hook_lookup_table` from a version-1 group).',
+            ],
+            type: { defined: 'LegacyGroupRoles' },
+          },
           {
             name: 'maxBpsFee',
             docs: [
@@ -6656,6 +7348,68 @@ export const IDL: BurnmintTokenPoolGroups = {
               'Chains the group has a `GroupChainPolicy` for. Group-wide writes take all of them.',
             ],
             type: { vec: 'u64' },
+          },
+          {
+            name: 'roles',
+            docs: [
+              'The EVM roles and their holders (increment 2g). Appended after the variable-size',
+              '`chain_selectors`: a version-1 account is shorter than any table, so it never decodes as one.',
+            ],
+            type: { defined: 'GroupRoleTable' },
+          },
+          {
+            name: 'admin',
+            docs: [
+              "The owner's `DEFAULT_ADMIN_ROLE` rules (admin delay, transfer schedule) and the group fee",
+              'recipient (2g B5, B6), after the role table.',
+            ],
+            type: { defined: 'GroupAdminRules' },
+          },
+        ],
+      },
+    },
+    {
+      name: 'GroupAdminRules',
+      docs: [
+        "The group owner's `DEFAULT_ADMIN_ROLE` rules (OpenZeppelin `AccessControlDefaultAdminRules`,",
+        "EVM `PoolConfigManager` parity, 2g B6) and the group's fee recipient (2g B5). Stored after the",
+        'role table. Schedules are unix seconds; 0 = none. A schedule has passed once `at < now`,',
+        "exactly OpenZeppelin's `_hasSchedulePassed` (`schedule < block.timestamp`): at `now == at` it has",
+        'not, so even a zero delay is accepted only from the next second.',
+      ],
+      type: {
+        kind: 'struct',
+        fields: [
+          {
+            name: 'delay',
+            docs: [
+              'The admin delay (`defaultAdminDelay`) until `pending_delay_at`; 0 for a new or migrated',
+              'group, as the EVM `PoolConfigManager`.',
+            ],
+            type: 'u64',
+          },
+          {
+            name: 'pendingDelay',
+            docs: ['The delay that applies from `pending_delay_at` (`pendingDefaultAdminDelay`).'],
+            type: 'u64',
+          },
+          { name: 'pendingDelayAt', type: 'i64' },
+          {
+            name: 'transferAt',
+            docs: [
+              'When the pending ownership transfer (`Group.proposed_owner`) can be accepted, or, with no',
+              'proposed owner, when the owner can renounce (`pendingDefaultAdmin` schedule); 0 = none.',
+            ],
+            type: 'i64',
+          },
+          {
+            name: 'feeRecipient',
+            docs: [
+              "Receives a leaving member's fee vault balance (`close_group_members`); set only by",
+              '`FEE_COLLECTOR` (EVM: only it collects fees). Required before any join and before a',
+              'renounce; never cleared once set.',
+            ],
+            type: 'publicKey',
           },
         ],
       },
@@ -6774,7 +7528,14 @@ export const IDL: BurnmintTokenPoolGroups = {
           { name: 'groupId', type: 'publicKey' },
           { name: 'owner', type: 'publicKey' },
           { name: 'proposedOwner', type: 'publicKey' },
-          { name: 'roles', type: { defined: 'GroupRoles' } },
+          {
+            name: 'roleHolderCounts',
+            docs: [
+              'Holders per role, by `GroupRole` index (increment 2g); `observe_group_role` lists them.',
+              'The full table does not fit the 1,024-byte return data.',
+            ],
+            type: { array: ['u8', 12] },
+          },
           { name: 'maxBpsFee', type: 'u16' },
           { name: 'openMembership', type: 'bool' },
           { name: 'paused', type: 'bool' },
@@ -6801,42 +7562,62 @@ export const IDL: BurnmintTokenPoolGroups = {
       },
     },
     {
-      name: 'GroupRoles',
+      name: 'GroupRole',
       docs: [
-        'Group roles (EVM PoolConfigManager roles). Only the group owner sets them, and the owner can act',
-        'in every role. `Pubkey::default()` leaves a role unassigned.',
+        'The EVM `PoolConfigManager` roles (`PoolConfigManager.sol:39-66`), same names and meanings. The',
+        'group owner is `DEFAULT_ADMIN_ROLE`: it grants and revokes these, but holds none of them unless',
+        'it grants itself one. Stored order (the discriminant) is the index into [`GroupRoleTable`].',
       ],
+      type: {
+        kind: 'enum',
+        variants: [
+          { name: 'Config' },
+          { name: 'Policy' },
+          { name: 'Connection' },
+          { name: 'RemotePool' },
+          { name: 'RateLimit' },
+          { name: 'Fee' },
+          { name: 'DestOverhead' },
+          { name: 'Security' },
+          { name: 'TokenManager' },
+          { name: 'Pauser' },
+          { name: 'Unpauser' },
+          { name: 'FeeCollector' },
+        ],
+      },
+    },
+    {
+      name: 'GroupRoleParams',
+      docs: ['`grant_role` and `revoke_role` (OpenZeppelin `grantRole(role, account)`).'],
       type: {
         kind: 'struct',
         fields: [
-          {
-            name: 'policyAdmin',
-            docs: ['Any class of any chain record, and chain record lifecycle.'],
-            type: 'publicKey',
-          },
-          {
-            name: 'connectionAdmin',
-            docs: ['`CONNECTION` (EVM `CONNECTION` + `REMOTE_POOL`).'],
-            type: 'publicKey',
-          },
-          {
-            name: 'feeAdmin',
-            docs: [
-              '`FEE` (EVM `FEE` + `DEST_OVERHEAD`), capped by `Group.max_bps_fee`. The only role that',
-              'writes fees: neither the owner nor `policy_admin` can (MultiTokenPool finding F6); the owner',
-              'can assign this role, which is evented.',
-            ],
-            type: 'publicKey',
-          },
-          {
-            name: 'rateLimitAdmin',
-            docs: ["`RATE_LIMIT`, and resetting member lanes' buckets."],
-            type: 'publicKey',
-          },
-          { name: 'securityAdmin', docs: ['`SECURITY` (CCVs, hooks).'], type: 'publicKey' },
-          { name: 'pauser', type: 'publicKey' },
-          { name: 'unpauser', type: 'publicKey' },
+          { name: 'role', type: { defined: 'GroupRole' } },
+          { name: 'account', type: 'publicKey' },
         ],
+      },
+    },
+    {
+      name: 'GroupRoleSet',
+      docs: ['The holders of one role: the first `count` entries of `holders`.'],
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'count', type: 'u8' },
+          { name: 'holders', type: { array: ['publicKey', 4] } },
+        ],
+      },
+    },
+    {
+      name: 'GroupRoleTable',
+      docs: [
+        "Every role's holders, indexed by [`GroupRole::index`] (increment 2g, EVM `AccessControl`",
+        'parity). Bounded at `MAX_ROLE_HOLDERS` per role: a fixed 1,548 bytes, so the group never moves',
+        'on a grant, and a check is at most four 32-byte compares.',
+      ],
+      type: {
+        kind: 'struct',
+        fields: [{ name: 'sets', type: { array: [{ defined: 'GroupRoleSet' }, 12] } }],
       },
     },
     {
@@ -7003,6 +7784,26 @@ export const IDL: BurnmintTokenPoolGroups = {
       },
     },
     {
+      name: 'LegacyGroupRoles',
+      docs: [
+        'The 2a-2f group roles: one key each, set together by the owner. Kept in `Group.legacy_roles`',
+        'only as the input of `migrate_group` (increment 2g), which maps them onto [`GroupRoleTable`]',
+        'and clears them; nothing reads them after that. `Pubkey::default()` leaves a role unassigned.',
+      ],
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'policyAdmin', type: 'publicKey' },
+          { name: 'connectionAdmin', type: 'publicKey' },
+          { name: 'feeAdmin', type: 'publicKey' },
+          { name: 'rateLimitAdmin', type: 'publicKey' },
+          { name: 'securityAdmin', type: 'publicKey' },
+          { name: 'pauser', type: 'publicKey' },
+          { name: 'unpauser', type: 'publicKey' },
+        ],
+      },
+    },
+    {
       name: 'LinkLanesParams',
       type: {
         kind: 'struct',
@@ -7095,6 +7896,38 @@ export const IDL: BurnmintTokenPoolGroups = {
           { name: 'destTokenAddress', type: { defined: 'RemoteAddress' } },
           { name: 'destPoolData', type: 'bytes' },
           { name: 'destTokenAmount', type: 'u64' },
+        ],
+      },
+    },
+    {
+      name: 'MemberLaneInlineUpdate',
+      docs: ['One inline record of a linked lane.'],
+      type: {
+        kind: 'enum',
+        variants: [
+          { name: 'Remote', fields: [{ defined: 'RemoteConfig' }] },
+          {
+            name: 'RateLimits',
+            fields: [
+              { name: 'inbound', type: { defined: 'RateLimitConfig' } },
+              { name: 'outbound', type: { defined: 'RateLimitConfig' } },
+            ],
+          },
+          {
+            name: 'FtfRateLimits',
+            fields: [
+              { name: 'inbound', type: { defined: 'RateLimitConfig' } },
+              { name: 'outbound', type: { defined: 'RateLimitConfig' } },
+            ],
+          },
+          {
+            name: 'ConfigV2',
+            fields: [
+              { name: 'allowedFinalityConfig', type: { defined: 'FinalityConfig' } },
+              { name: 'tokenTransferFeeConfig', type: { defined: 'TokenTransferFeeConfig' } },
+              { name: 'ccvConfig', type: { defined: 'CCVConfig' } },
+            ],
+          },
         ],
       },
     },
@@ -7197,6 +8030,11 @@ export const IDL: BurnmintTokenPoolGroups = {
           },
         ],
       },
+    },
+    {
+      name: 'ObserveGroupRoleParams',
+      docs: ['`observe_group_role`: the role whose holders are returned.'],
+      type: { kind: 'struct', fields: [{ name: 'role', type: { defined: 'GroupRole' } }] },
     },
     {
       name: 'ObserveLaneGroupParams',
@@ -7729,6 +8567,11 @@ export const IDL: BurnmintTokenPoolGroups = {
       type: { kind: 'struct', fields: [{ name: 'remoteChainSelector', type: 'u64' }] },
     },
     {
+      name: 'RenounceGroupRoleParams',
+      docs: ['`renounce_role`: the signer gives up `role` (OpenZeppelin `renounceRole`).'],
+      type: { kind: 'struct', fields: [{ name: 'role', type: { defined: 'GroupRole' } }] },
+    },
+    {
       name: 'ResetLaneBucketsParams',
       type: {
         kind: 'struct',
@@ -7926,10 +8769,6 @@ export const IDL: BurnmintTokenPoolGroups = {
       type: { kind: 'struct', fields: [{ name: 'paused', type: 'bool' }] },
     },
     {
-      name: 'SetGroupRolesParams',
-      type: { kind: 'struct', fields: [{ name: 'roles', type: { defined: 'GroupRoles' } }] },
-    },
-    {
       name: 'SetGroupSettingsParams',
       type: {
         kind: 'struct',
@@ -8019,6 +8858,17 @@ export const IDL: BurnmintTokenPoolGroups = {
             ],
             type: { option: { array: ['u8', 32] } },
           },
+        ],
+      },
+    },
+    {
+      name: 'SetMemberLaneInlineParams',
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'mint', type: 'publicKey' },
+          { name: 'remoteChainSelector', type: 'u64' },
+          { name: 'update', type: { defined: 'MemberLaneInlineUpdate' } },
         ],
       },
     },
