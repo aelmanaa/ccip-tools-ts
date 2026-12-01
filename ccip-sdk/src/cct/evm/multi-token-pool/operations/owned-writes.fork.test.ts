@@ -42,7 +42,10 @@ import {
 } from '../../multi-token-pool-hooks/operations/hooks-config-writes.ts'
 import { UpdateMultiTokenPoolHooksAuthorizedCallers } from '../../multi-token-pool-hooks/operations/update-multi-token-pool-hooks-authorized-callers.ts'
 import { UpdatePolicyStoreAuthorizedCallers } from '../../policy-store/operations/update-policy-store-authorized-callers.ts'
-import { mined as minedOn } from '../../pool-config-manager/operations/fork.test.helpers.ts'
+import {
+  mined as minedOn,
+  mttpForkOptions,
+} from '../../pool-config-manager/operations/fork.test.helpers.ts'
 import { readOwnership } from '../contracts.ts'
 import { GetMultiTokenPoolStack } from './get-multi-token-pool-stack.ts'
 import { GetMultiTokenPoolState } from './get-multi-token-pool-state.ts'
@@ -90,9 +93,7 @@ async function fork(rpc: RpcEnvName, chainId: number) {
       forkUrl: rpcEndpoint(rpc),
       chainId,
       port: await freePort(),
-      retries: 8,
-      timeout: 15_000,
-      forkRetryBackoff: 1_000,
+      ...mttpForkOptions(rpc),
     },
     {},
   )

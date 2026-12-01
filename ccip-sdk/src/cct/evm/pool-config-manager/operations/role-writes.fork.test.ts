@@ -28,7 +28,7 @@ import { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { EVMTokenManager } from '../../index.ts'
 import { noteMinedBlock } from '../../mined-block.ts'
-import { mined as minedOn } from './fork.test.helpers.ts'
+import { mined as minedOn, mttpForkOptions } from './fork.test.helpers.ts'
 
 /** A port the OS reports free right now (the fork binds it immediately after). */
 async function freePort(): Promise<number> {
@@ -73,9 +73,7 @@ describe('MTTP role, admin and fee writes (Sepolia fork)', { skip, timeout: 600_
         chainId: 11155111,
         // a free port: several sessions run these forks on one machine, a fixed one collides
         port: await freePort(),
-        retries: 8,
-        timeout: 15_000,
-        forkRetryBackoff: 1_000,
+        ...mttpForkOptions('RPC_SEPOLIA'),
       },
       {},
     )

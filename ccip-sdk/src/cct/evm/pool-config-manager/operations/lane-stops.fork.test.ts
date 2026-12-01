@@ -34,7 +34,7 @@ import { EVMTokenManager } from '../../index.ts'
 import { noteMinedBlock } from '../../mined-block.ts'
 import { ApplyMultiTokenPoolInlineRateLimitBucketUpdates } from './apply-multi-token-pool-inline-rate-limit-bucket-updates.ts'
 import { ApplyMultiTokenPoolRateLimitPolicyBucketUpdates } from './apply-multi-token-pool-rate-limit-policy-bucket-updates.ts'
-import { mined as minedOn, skipOnLaneDrift } from './fork.test.helpers.ts'
+import { mined as minedOn, mttpForkOptions, skipOnLaneDrift } from './fork.test.helpers.ts'
 import {
   LiftMultiTokenPoolLaneStops,
   StopMultiTokenPoolLanes,
@@ -86,9 +86,7 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
         chainId: 11155111,
         // a free port: several sessions run these forks on one machine, a fixed one collides
         port: await freePort(),
-        retries: 8,
-        timeout: 15_000,
-        forkRetryBackoff: 1_000,
+        ...mttpForkOptions('RPC_SEPOLIA'),
       },
       {},
     )
