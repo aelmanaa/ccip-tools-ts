@@ -236,10 +236,10 @@ describe(
       assert.equal(await provider(b, bU2), getAddress(UID_PROVIDER))
       // B's pause is not this run's: never lifted by it
       assert.match(b1.blockedBy?.reason ?? '', /by no pause this call knows of/)
-      // 5. both lanes check clean; B's pause lifts (the unpause op's guard judges the lane live)
+      // 5. B's pause lifts (the unpause op's guard judges the lane live), then both lanes check clean
+      assert.equal(await pauseOutbound(b, bU2, 'unpause'), 1)
       assert.deepEqual(await check(a, aU2, FUJI), [])
       assert.deepEqual(await check(b, bU2, SEP), [])
-      assert.equal(await pauseOutbound(b, bU2, 'unpause'), 1)
 
       // ── the mirror removal: the receiver of the other's data first (B), then A ──
       // 1. B removes: A would refuse B's empty data, so B's run pauses B's outbound, sets, and
