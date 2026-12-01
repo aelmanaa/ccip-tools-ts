@@ -232,6 +232,33 @@ describe('onboarding expansion goldens', () => {
     assert.deepEqual(byName(landed.specs, 'unpauseTokens')[0]?.step.inputs.tokenAddresses, [T1])
   })
 
+  it('R-M1: a paused token no known pause of this run explains blocks, naming landedStepIds (never a silent end)', async () => {
+    const found = stateOf([openC1, { kind: 'setTokenPause', tokenAddress: T1, outbound: true }])
+    const r = await onboard(found)
+    assert.deepEqual(byName(r.specs, 'unpauseTokens'), [])
+    assert.match(r.blockedBy?.reason ?? '', /landedStepIds/)
+  })
+
+  it('R-M2: a resume whose chunk lists other tokens never maps the pause onto them', async () => {
+    const T0 = getAddress('0x' + 'a0'.repeat(20))
+    const T3 = getAddress('0x' + 'a3'.repeat(20))
+    const pause = (t: string): MultiTokenPoolRecordChange => ({
+      kind: 'setTokenPause',
+      tokenAddress: t,
+      outbound: true,
+    })
+    // T0 is paused by someone else; the run pauses T1 (the mask's second bit)
+    const plan = await onboard(stateOf([openC1, pause(T0)]), [token(T0), token(T1)])
+    const pauseId = byName(plan.specs, 'pauseNewTokens')[0]!.step.id
+    // resumed with T3 (paused by someone else) inserted before T1: the same chunk key, so a positional
+    // mask would now name T3, lift it, and leave T1 paused
+    const after = stateOf([openC1, pause(T0), pause(T1), pause(T3)])
+    const r = await onboard(after, [token(T0), token(T3), token(T1)], { landed: [pauseId] })
+    for (const u of byName(r.specs, 'unpauseTokens'))
+      assert.ok(!(u.step.inputs.tokenAddresses as string[]).includes(T3), 'never lifts T3')
+    assert.match(r.blockedBy?.reason ?? '', /another token list/)
+  })
+
   it('O6: the connection assignment confirms the lanes it opens', async () => {
     const { specs } = await onboard(stateOf([openC1]))
     const [assign] = byName(specs, 'assignConnectionPolicy')
@@ -319,6 +346,8 @@ describe('enable-chain expansion goldens', () => {
     const r = await enable(paused)
     assert.deepEqual(byName(r.specs, 'pauseNewChain'), [])
     assert.deepEqual(byName(r.specs, 'unpauseNewChain'), [])
+    // never a silent end (R-M1): the block names landedStepIds
+    assert.match(r.blockedBy?.reason ?? '', /landedStepIds/)
   })
 
   it('N5: refuses rateLimitDecimals that differ from the policy record that fixed them', async () => {
