@@ -246,6 +246,33 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     )
   })
 
+  it('review S7 M5 (O3): CCVs of a lane with SECURITY from a policy are ignored, so need no SECURITY_ROLE', async () => {
+    const chain = linkedChain({ sources: [0, 0, 0, 1] })
+    assert.deepEqual(
+      await preflight((k) =>
+        inline.generate(chain, {
+          ...asAuthority(k),
+          ...lanePart,
+          update: {
+            kind: 'configV2',
+            ccvConfig: { outboundCCVs: [Keypair.generate().publicKey.toBase58()] },
+          },
+        }),
+      ),
+      // nothing changes on chain: any one type role, or a broad token role
+      [
+        'CONFIG_ROLE',
+        'CONNECTION_ROLE',
+        'REMOTE_POOL_ROLE',
+        'RATE_LIMIT_ROLE',
+        'FEE_ROLE',
+        'DEST_OVERHEAD_ROLE',
+        'SECURITY_ROLE',
+        'TOKEN_MANAGER_ROLE',
+      ],
+    )
+  })
+
   it('refuses rate limits from a policy, a remote write on a driven lane and an unlinked lane', async () => {
     const payer = holder('CONFIG_ROLE').toBase58()
     await assert.rejects(
@@ -530,6 +557,28 @@ describe('2g membership gates', () => {
       }),
       isParam('rentReceiver', /pool owner/),
     )
+  })
+
+  it('review S7 M5 (O4): a decimals change on a listed chain is no drop: the pool owner is refused', async () => {
+    const chain = memberChain()
+    const redecimal = (k: PublicKey) =>
+      ops.setPoolGroupMemberRemoteTokens.generate(chain, {
+        ...asAuthority(k),
+        upsert: [
+          {
+            tokenAddress: MINT.toBase58(),
+            remoteTokens: [
+              {
+                remoteChainSelectors: [SEPOLIA],
+                token: `0x${REMOTE_TOKEN.toString('hex')}`,
+                decimals: 6,
+              },
+            ],
+          },
+        ],
+      })
+    assert.equal(await passes(() => redecimal(POOL_OWNER)), false)
+    assert.equal(await passes(() => redecimal(holder('CONNECTION_ROLE'))), true)
   })
 
   it('closePoolGroupMembers: CONFIG or TOKEN_MANAGER (removing), or the pool owner (leaving)', async () => {

@@ -174,6 +174,8 @@ async function lastDeploySlot(chain: SolanaChain, poolProgram: PublicKey): Promi
   })
   if (
     !info ||
+    // a malformed answer (no data) is no program data either
+    !Buffer.isBuffer(info.data) ||
     info.data.length < PROGRAM_DATA_SLOT_OFFSET + 8 ||
     info.data.readUInt32LE(0) !== PROGRAM_DATA_VARIANT
   )

@@ -150,6 +150,7 @@ export const keys = {
     `pool-group-policy-chain:${g.toBase58()}:${id}:${c}`,
   registry: (g: PublicKey) => `pool-group-registry:${g.toBase58()}`,
   member: (mint: string) => `pool-group-member:${mint}`,
+  feeVault: (mint: string, feeToken: string) => `fee-vault:${mint}:${feeToken}`,
   lane: (mint: string, c: bigint) => `lane:${mint}:${c}`,
   mintAuthority: (mint: string) => `mint:${mint}:authority`,
   poolState: (mint: string) => `pool-state:${mint}`,

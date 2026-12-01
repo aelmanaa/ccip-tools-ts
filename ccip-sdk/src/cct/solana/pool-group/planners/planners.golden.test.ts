@@ -9,6 +9,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
+import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from '@solana/spl-token'
 import { Keypair, PublicKey } from '@solana/web3.js'
 
 import '../../../../index.ts'
@@ -16,6 +17,8 @@ import { networkInfo } from '../../../../networks.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { selectReady } from '../../../multi-token-pool-plan-engine.ts'
+import { deriveTokenPoolFeeVaultPda } from '../../programs/token-pool.ts'
+import type { PoolState } from '../remote-lane.ts'
 import type {
   GetPoolGroupChainResult,
   GetPoolGroupLaneResult,
@@ -34,6 +37,7 @@ import {
 import {
   type RemovalInputs,
   expandRemovalFrom,
+  feeVaultOf,
   parseRemoval,
   remoteStopOf,
 } from './remove-token.ts'
@@ -230,8 +234,17 @@ describe('onboarding goldens', () => {
       'POLICY_ROLE',
       'FEE_ROLE+DEST_OVERHEAD_ROLE',
     ])
+    // review S7 m6: an existing group (a resume) is never re-granted CONFIG_ROLE
     const create = x.specs.find((s) => s.step.operation === 'createPoolGroup')
-    assert.deepEqual(create?.step.inputs.initialRoles, { CONFIG_ROLE: [OWNER] })
+    assert.equal(create?.step.inputs.initialRoles, undefined)
+    // a new group: the creator gets CONFIG_ROLE for the chains it adds
+    const fresh = expandOnboardingFrom(
+      ctxOf([pauseId()]),
+      onboardParams(ms, { solana: { create: { chains: [{ remoteChainSelector: 999n }] } } }),
+      inputs({ ...stateOf(record({ drivenLanesPaused: true }), [], [], ms), group: null }),
+    )
+    const created = fresh.specs.find((s) => s.step.operation === 'createPoolGroup')
+    assert.deepEqual(created?.step.inputs.initialRoles, { CONFIG_ROLE: [OWNER] })
   })
 
   it('leaves a foreign pause in place, and another run’s landed id lifts nothing (M2)', () => {
@@ -537,33 +550,52 @@ describe('removal goldens', () => {
     assert.equal(wave.ready.length, 4)
   })
 
-  it('D11: other fee tokens are swept by FEE_COLLECTOR_ROLE before the close; no recipient blocks it', () => {
+  it('D11 / review S7 M2: billed fee tokens swept best-effort first; the leave never waits; dust is reported', () => {
     const ms = mints(1)
     const LINK = 'LinkhB3afbBKb2EQQu7s7umdZceV3wcvAUJhQAfQ23L'
+    const DUST = 'DustB3afbBKb2EQQu7s7umdZceV3wcvAUJhQAfQ23L'
     const withFees = (feeRecipient: string | null): RemovalInputs => ({
       ...leaving(ms),
       feeRecipient,
       tokens: leaving(ms).tokens.map((t) => ({
         ...t,
         feeBalances: [{ feeTokenAddress: LINK, amount: 5n }],
+        unswept: [
+          {
+            tokenAccount: DUST,
+            feeTokenAddress: DUST,
+            amount: 1n,
+            why: 'not the fee vault ATA of its mint',
+          },
+        ],
+        inTokenFees: 9n,
       })),
     })
     const x = expandRemovalFrom(ctxOf(), removal(ms), withFees(OWNER), () =>
       Promise.resolve({ stopped: true }),
     )
     const sweep = x.specs.find((s) => s.step.name === 'withdrawMemberFeeTokens')!
+    assert.equal(x.specs[0], sweep, 'the sweep is listed first')
+    assert.deepEqual(sweep.step.dependsOn, [])
     assert.deepEqual(sweep.step.signer.anyOf, ['FEE_COLLECTOR_ROLE'])
     assert.equal(sweep.step.inputs.recipient, OWNER)
     const close = x.specs.find((s) => s.step.name === 'closePoolGroupMembers')!
-    assert.ok(close.step.dependsOn.includes(sweep.step.id))
+    assert.ok(
+      !close.step.dependsOn.includes(sweep.step.id),
+      'the leave never waits on FEE_COLLECTOR',
+    )
+    assert.equal(x.blockedBy, undefined)
+    assert.ok(x.findings.some((f) => f.severity === 'warning' && f.reason.includes(DUST)))
     const pause = x.specs.find((s) => s.step.name === 'pauseLaneOutbound')!
     assert.deepEqual(pause.step.signer.anyOf, ['DEFAULT_ADMIN_ROLE', 'PAUSER_ROLE'])
-    const blocked = expandRemovalFrom(ctxOf(), removal(ms), withFees(null), () =>
+    // no recipient: no sweep, no block; the fees left are reported (m5: in-token fees included)
+    const none = expandRemovalFrom(ctxOf(), removal(ms), withFees(null), () =>
       Promise.resolve({ stopped: true }),
     )
-    assert.ok(blocked.blockedBy)
-    assert.deepEqual(blocked.blockedBy.steps, [sweep.step.id])
-    assert.match(blocked.blockedBy.reason, /setPoolGroupFeeRecipient/)
+    assert.ok(!none.specs.some((s) => s.step.name === 'withdrawMemberFeeTokens'))
+    assert.equal(none.blockedBy, undefined)
+    assert.ok(none.findings.some((f) => /in-token fee vault holds 9/.test(f.reason)))
+    assert.ok(none.findings.some((f) => /setPoolGroupFeeRecipient/.test(f.reason)))
   })
 
   it('the remote stop: a readable EVM side is never attested; an unreadable one is (M3, M4)', async () => {
@@ -712,5 +744,58 @@ describe('the plan reports what vanished from the pending set', () => {
     assert.deepEqual(plan.plan.vanishedPendingSteps, ['gone'])
     assert.equal(plan.plan.runId, 'r1')
     void PublicKey
+  })
+})
+
+describe('review S7 M2: the fee vault read', () => {
+  const mint = Keypair.generate().publicKey
+  const router = Keypair.generate().publicKey
+  const LINK = Keypair.generate().publicKey
+  const OTHER = Keypair.generate().publicKey
+  const vault = deriveTokenPoolFeeVaultPda(PROGRAM, mint)
+  const ataOf = (m: PublicKey) => getAssociatedTokenAddressSync(m, vault, true, TOKEN_PROGRAM_ID)
+  const tokenAccount = (m: PublicKey, amount: bigint) => {
+    const data = Buffer.alloc(165)
+    m.toBuffer().copy(data, 0)
+    vault.toBuffer().copy(data, 32)
+    data.writeBigUInt64LE(amount, 64)
+    return { data, owner: TOKEN_PROGRAM_ID, lamports: 1, executable: false }
+  }
+  const chainWith = (billed: string[] | null) =>
+    ({
+      network: networkInfo('solana-devnet'),
+      connection: {
+        getTokenAccountsByOwner: async (_: PublicKey, { programId }: { programId: PublicKey }) => ({
+          value: programId.equals(TOKEN_PROGRAM_ID)
+            ? [
+                { pubkey: ataOf(mint), account: tokenAccount(mint, 9n) },
+                { pubkey: ataOf(LINK), account: tokenAccount(LINK, 5n) },
+                { pubkey: ataOf(OTHER), account: tokenAccount(OTHER, 1n) },
+                { pubkey: Keypair.generate().publicKey, account: tokenAccount(LINK, 7n) },
+              ]
+            : [],
+        }),
+      },
+      getFeeTokens: async () => {
+        if (!billed) throw new Error('getProgramAccounts refused')
+        return Object.fromEntries(billed.map((t) => [t, {}]))
+      },
+    }) as unknown as SolanaChain
+  const pool = { state: { router } } as unknown as PoolState
+
+  it('sweeps only billed fee tokens from the vault ATA; dust and non-ATA accounts are reported', async () => {
+    const r = await feeVaultOf({ ...ctxOf(), chain: chainWith([LINK.toBase58()]) }, mint, pool)
+    assert.deepEqual(r.sweep, [{ feeTokenAddress: LINK.toBase58(), amount: 5n }])
+    assert.equal(r.inToken, 9n)
+    const reported = new Map(r.unswept.map((u) => [u.feeTokenAddress, u.why]))
+    assert.equal(reported.get(LINK.toBase58()), 'not the fee vault ATA of its mint')
+    assert.equal(reported.get(OTHER.toBase58()), "not a fee token the pool's Router bills in")
+    assert.equal(r.unswept.length, 2)
+  })
+
+  it('an unreadable Router fee-token list sweeps nothing (reported)', async () => {
+    const r = await feeVaultOf({ ...ctxOf(), chain: chainWith(null) }, mint, pool)
+    assert.deepEqual(r.sweep, [])
+    assert.equal(r.unswept.length, 3)
   })
 })

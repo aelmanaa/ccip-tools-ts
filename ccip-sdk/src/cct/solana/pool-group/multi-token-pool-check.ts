@@ -125,8 +125,6 @@ export type SolanaLaneLocalFacts = {
   servingPool: string
   /** The mint's decimals. */
   localDecimals: number
-  /** The caller's `minDestGasOverhead`, which replaces the SDK minimum (A27). */
-  minDestGasOverhead?: number
 }
 
 type Add = (
@@ -529,20 +527,10 @@ export function evaluateSolanaLaneRemote(
         'rateLimit',
       )
   }
-  // the reverse (A26, as the EVM guard): this lane's hook runs in this chain's release, under the
-  // remote lane back's destGasOverhead, which only the remote side can raise
-  const remoteGas = side.multiTokenPoolSide?.remoteDestGasOverhead
-  if (lane.hasHooks && remoteGas !== undefined) {
-    const minInbound =
-      local.minDestGasOverhead ?? DEFAULT_MIN_DEST_GAS_OVERHEAD + HOOK_DEST_GAS_OVERHEAD
-    if (remoteGas < minInbound)
-      add(
-        'DEST_GAS_OVERHEAD_TOO_LOW',
-        'error',
-        `the remote lane back's destGasOverhead ${remoteGas} is below the SDK minimum ${minInbound}${local.minDestGasOverhead === undefined ? ' (200,000, +100,000 when a hook resolves)' : ''} for a safety margin, and this lane's SECURITY hook runs in this chain's release (a release that runs short needs manual execution). Only the remote side can raise it: raise its destGasOverhead toward this chain first, then retry`,
-        'destOverhead',
-      )
-  }
+  // No reverse destination-gas rule here (review S7 M4): the remote record's destGasOverhead is
+  // EVM gas toward this chain, and the Solana OffRamp (61671e4) applies no per-token gas limit to a
+  // release (compute comes from the transaction's budget), so A27's minimum protects nothing on a
+  // Solana destination. The EVM guard keeps the reverse rule for EVM destinations.
   return 'known'
 }
 
@@ -618,7 +606,10 @@ async function programHasPoolGroups(chain: SolanaChain, program: PublicKey): Pro
  * the lane's own accounts and view are judged as a simulated write leaves them (the make-live check
  * of a write); the registry, the mint and the remote side are read as they are, since no
  * pool-group write changes them. The send lock budget is measured on the current state: the write
- * guard warns when a write changes the records a send passes (S3b N3).
+ * guard warns when a write changes the records a send passes (S3b N3). Destination gas: this lane's
+ * `destGasOverhead` must meet A27's SDK minimum for the EVM release (+ the remote hook); there is no
+ * reverse rule on the remote record, since a Solana release has no per-token gas limit (61671e4
+ * OffRamp; review S7 M4): the EVM guard judges EVM destinations only.
  * @internal
  */
 export async function checkSolanaMultiTokenPoolLane(
@@ -810,9 +801,6 @@ export async function checkSolanaMultiTokenPoolLane(
           readsLongData: localReadsLong,
           servingPool: pool.address.toBase58(),
           localDecimals: pool.state.decimals,
-          ...(params.minDestGasOverhead !== undefined && {
-            minDestGasOverhead: params.minDestGasOverhead,
-          }),
         },
         side,
         add,

@@ -11,6 +11,7 @@
 
 import { PublicKey } from '@solana/web3.js'
 
+import type { FinalityAllowed } from '../../../../extra-args.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
   mergeBlocks,
@@ -671,10 +672,12 @@ export function expandOnboardingFrom(
             minCCVActivationDelay: c.minCCVActivationDelay,
           }),
           // a new group's owner holds no role (2g): the chains it adds need CONFIG_ROLE, which the
-          // run grants the creator unless the caller passes its own initialRoles
+          // run grants the creator of a NEW group unless the caller passes initialRoles; an existing
+          // group's owner may have revoked it on purpose, so a resume grants nothing (review S7 m6)
           ...(c.initialRoles
             ? { initialRoles: c.initialRoles }
-            : created.size && {
+            : created.size > 0 &&
+              !state.group && {
                 initialRoles: {
                   CONFIG_ROLE: [
                     resolvedAddress(ctx, { kind: 'pool-group-owner', on: g.toBase58() }),
@@ -707,7 +710,20 @@ export function expandOnboardingFrom(
       if (record && sectionHolds(record.policy, section)) continue
       const id = stepId(ctx, 'setPoolGroupChainPolicy', selector, section.policyClass)
       sectionIds.set(selector, [...(sectionIds.get(selector) ?? []), id])
-      specs.push(sectionStep(ctx, 'setPoolGroupDefaults', id, selector, section, afterCreate))
+      // a new record copies the group default (its finality included)
+      const finality = (record?.policy ?? state.group?.defaultPolicy)?.connection.allowedFinality
+      specs.push(
+        sectionStep(
+          ctx,
+          'setPoolGroupDefaults',
+          id,
+          selector,
+          section,
+          afterCreate,
+          true,
+          finality,
+        ),
+      )
     }
 
   // ── per token: onboardToken's steps ──
@@ -1194,6 +1210,7 @@ export function sectionStep<N extends string>(
   section: PoolGroupSectionUpdate,
   dependsOn: string[],
   detach = true,
+  currentFinality?: FinalityAllowed,
 ): StepSpec<N> {
   return opStep(
     ctx,
@@ -1205,7 +1222,7 @@ export function sectionStep<N extends string>(
       summary: `write ${section.policyClass} of the chain record of ${selector}`,
       writeSet: [keys.chain(ctx.ref.group, selector)],
       guardReads: [],
-      signer: groupSigner(ctx, sectionGate(section, detach)),
+      signer: groupSigner(ctx, sectionGate(section, detach, currentFinality)),
     },
     POOL_GROUP_CHAIN_OPERATIONS.setPoolGroupChainPolicy,
     {

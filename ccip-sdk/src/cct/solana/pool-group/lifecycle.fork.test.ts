@@ -530,13 +530,22 @@ describe(
       const g = await cct.getPoolGroup({ ...ref, poolGroupAddress: created.poolGroupAddress })
       assert.deepEqual(g.roles.FEE_COLLECTOR_ROLE, [owner.publicKey.toBase58()])
       assert.equal(g.admin.feeRecipient, owner.publicKey.toBase58())
-      // a rerun has nothing left to run
+      // the collector moves the recipient to a treasury; a rerun keeps it (review S7 M3)
+      const treasury = Keypair.generate().publicKey.toBase58()
+      await cct.setPoolGroupFeeRecipient({
+        ...ref,
+        poolGroupAddress: created.poolGroupAddress,
+        feeRecipient: treasury,
+        wallet: new AnchorWallet(owner),
+      })
       const again = await cct.runPoolGroupMigrationRunbook({
         ...ref,
         poolGroupAddress: created.poolGroupAddress,
         wallet: new AnchorWallet(owner),
       })
       assert.deepEqual(again.ran, [])
+      const after = await cct.getPoolGroup({ ...ref, poolGroupAddress: created.poolGroupAddress })
+      assert.equal(after.admin.feeRecipient, treasury)
     })
 
     it('a group with linked lanes: a lower cap judges their lanes; an accept changes none', async () => {
