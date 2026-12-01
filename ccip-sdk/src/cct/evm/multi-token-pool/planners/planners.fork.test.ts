@@ -11,9 +11,10 @@ import { after, before, describe, it } from 'node:test'
 import { Contract, getAddress } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
+import { withForkRetry } from '../../../../evm/fork-retry.test.helpers.ts'
 // the Solana family, as the package entry registers it (F1's remote pool parses by family)
 import '../../../../solana/index.ts'
-import { withForkRetry } from '../../../../evm/fork-retry.test.helpers.ts'
+import { LANE_RECORD_TYPES } from '../../../../evm/multi-token-pool.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { mined } from '../../pool-config-manager/operations/fork.test.helpers.ts'
 import {
@@ -339,6 +340,109 @@ describe('EVM shared planners (Sepolia and Fuji forks)', { skip, timeout: 1_800_
       ),
       solana.steps.map((st) => st.operation).join(', '),
     )
+  })
+
+  it('P4-E1: admits an existing token to a chain: its inline connection lands before its subset add', async () => {
+    // the sdk-a stack (P3/P4 live fixture, the same pool on both chains): policy p4's connection is
+    // subset-only, so an assigned token reaches a chain only through its subset add
+    const SDKA = '0x0Ca7c8ddFba890a4aC3398DB9E22FA11462D1589'
+    const [s, f] = [await side(sepolia, SDKA), await side(fuji, SDKA)]
+    const [x, y] = [await s.newToken(41), await f.newToken(41)]
+    const FUJI = fuji.chain.network.chainSelector
+    const SEPOLIA = sepolia.chain.network.chainSelector
+    const p4 = (o: ReturnType<typeof onboarding>) => ({
+      ...o,
+      tokens: o.tokens.map((t) => ({ ...t, policy: 'p4' })),
+    })
+    // Fuji: the counterpart onboarded toward Sepolia (its check waits for X's side)
+    await settled(fuji.provider, (r) =>
+      f.cct.onboardMultiTokenPoolTokens({
+        ...p4(onboarding(f, [y], [x], SEPOLIA, getChain)),
+        ...r,
+        wallet: f.wallet,
+      }),
+    )
+    // Sepolia: X registered and assigned every p4 policy, with no lane yet: no inline connection,
+    // no subset add (an existing token the policy has not admitted to Fuji)
+    assert.equal(
+      await mined(
+        sepolia.provider,
+        s.cct.grantMintAndBurnRoles({ tokenAddress: x, burnAndMinter: SDKA, wallet: s.wallet }),
+      ),
+      1,
+    )
+    assert.equal(
+      await mined(
+        sepolia.provider,
+        s.cct.applyMultiTokenPoolTokenProfileUpdates({
+          poolAddress: SDKA,
+          profilesToSet: [
+            {
+              tokenAddress: x,
+              localDecimals: 18,
+              lockOrBurnFlavor: 'burn',
+              allowedFinality: { finalityDepth: 0 },
+              lockOrBurnAddress: null,
+              additionalPoolDataProvider: null,
+            },
+          ],
+          wallet: s.wallet,
+        }),
+      ),
+      1,
+    )
+    for (const recordType of LANE_RECORD_TYPES)
+      assert.equal(
+        await mined(
+          sepolia.provider,
+          s.cct.applyMultiTokenPoolTokenPolicyUpdates({
+            poolAddress: SDKA,
+            recordType,
+            assignments: [{ tokenAddress: x, policyName: 'p4' }],
+            wallet: s.wallet,
+          }),
+        ),
+        1,
+      )
+    // enable Fuji for p4 with X admitted (P4's live records, so only X's admission is planned)
+    const params: EnableMultiTokenPoolChainParams = {
+      poolAddress: SDKA,
+      policy: 'p4',
+      remoteChain: {
+        remoteChainSelector: FUJI,
+        remotePools: [{ address: SDKA, allowLegacyPoolData: false }],
+        rateLimits: OPEN_BUCKETS,
+        tokenTransferFeeConfig: {
+          destGasOverhead: 200_000,
+          destBytesOverhead: 192,
+          finalityFeeUSDCents: 0,
+          fastFinalityFeeUSDCents: 0,
+          finalityTransferFeeBps: 0,
+          fastFinalityTransferFeeBps: 0,
+          isEnabled: true,
+        },
+      },
+      tokenAddresses: [x],
+      remoteTokens: [{ tokenAddress: x, remoteTokenAddress: y, remoteTokenDecimals: 18 }],
+      unpause: false,
+      evm: { rateLimitDecimals: 18 },
+      getChain,
+    }
+    const run = await settled(sepolia.provider, (r) =>
+      s.cct.enableMultiTokenPoolChain({ ...params, ...r, wallet: s.wallet }),
+    )
+    const ops = opsOf(run.steps)
+    const inlineAt = ops.indexOf('applyMultiTokenPoolInlineConnectionConfigUpdates')
+    const addAt = ops.indexOf('applyMultiTokenPoolSubsetTokenUpdates')
+    assert.ok(inlineAt >= 0 && addAt > inlineAt, ops.join(', '))
+    assert.equal(run.blockedBy, undefined, run.blockedBy?.reason ?? '')
+    const lane = await s.cct.checkMultiTokenPoolLane({
+      poolAddress: SDKA,
+      tokenAddress: x,
+      remoteChainSelector: FUJI,
+      getChain,
+    })
+    assert.equal(lane.ok, true, lane.findings.map((z) => z.reason).join('; '))
   })
 
   it('removes a token: stops sending, waits for the remote stop and the confirmed drain, then clears it to the delist', async () => {
