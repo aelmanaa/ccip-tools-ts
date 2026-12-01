@@ -6,7 +6,7 @@
  * @packageDocumentation
  */
 
-import { getAddress } from 'ethers'
+import { ZeroAddress, getAddress } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
@@ -32,6 +32,7 @@ import {
   readMultiTokenPoolRecordState,
   readProviderAnswers,
 } from '../../pool-config-manager/record-state.ts'
+import { readTokenAdminRegistryConfig } from '../../token-admin-registry/contracts.ts'
 import { IsBurner, IsMinter } from '../../token/operations/index.ts'
 import type { MultiTokenPoolVersion } from '../contracts.ts'
 import type { MultiTokenPoolFollowUp } from '../write-operation.ts'
@@ -73,6 +74,16 @@ export type PlannerReads = {
   readProviderAnswers: typeof readProviderAnswers
   isMinter: (chain: EVMChain, tokenAddress: string, account: string) => Promise<boolean>
   isBurner: (chain: EVMChain, tokenAddress: string, account: string) => Promise<boolean>
+  /**
+   * A token's TAR entry, each field `undefined` when unset (zero): the administrator, the proposed one
+   * not yet accepted, and the pool.
+   */
+  registryEntry: (
+    chain: EVMChain,
+    registry: string,
+    token: string,
+    blockTag: number,
+  ) => Promise<{ administrator?: string; pendingAdministrator?: string; tokenPool?: string }>
   /** A remote multi-token pool's lane (the remote-stop read). */
   remoteLane: (
     remote: EVMChain,
@@ -91,6 +102,15 @@ export const PLANNER_READS: PlannerReads = {
   isBurner: (chain, tokenAddress, account) =>
     new IsBurner().query(chain, { tokenAddress, account }),
   remoteLane: (remote, lane) => new GetMultiTokenPoolLane().query(remote, lane),
+  registryEntry: async (chain, registry, token, blockTag) => {
+    const entry = await readTokenAdminRegistryConfig(chain, registry, token, { blockTag })
+    const set = (a: string) => (a === ZeroAddress ? undefined : a)
+    return {
+      ...(set(entry.administrator) && { administrator: entry.administrator }),
+      ...(set(entry.pendingAdministrator) && { pendingAdministrator: entry.pendingAdministrator }),
+      ...(set(entry.tokenPool) && { tokenPool: entry.tokenPool }),
+    }
+  },
 }
 
 /** A run's reads: the live ones, with the context's overrides. @internal */

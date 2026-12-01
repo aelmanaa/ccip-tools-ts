@@ -86,7 +86,12 @@ function stateOf(
 /** A context whose reads answer from `state`; the registry names `registryPool` (default: none). */
 function ctxOf(
   state: MultiTokenPoolRecordState,
-  o: { landed?: string[]; registryPool?: string; getChain?: PlannerContext['getChain'] } = {},
+  o: {
+    landed?: string[]
+    registryPool?: string
+    pendingAdmin?: string
+    getChain?: PlannerContext['getChain']
+  } = {},
 ): PlannerContext {
   const chain = {
     network: { name: 'ethereum-testnet-sepolia', chainSelector: SEPOLIA },
@@ -111,6 +116,12 @@ function ctxOf(
       readProviderAnswers: async () => [],
       isMinter: async () => true,
       isBurner: async () => true,
+      registryEntry: async () => ({
+        ...(o.pendingAdmin
+          ? { pendingAdministrator: o.pendingAdmin }
+          : { administrator: OPERATOR }),
+        ...(o.registryPool && { tokenPool: o.registryPool }),
+      }),
     },
   }
 }
@@ -273,6 +284,16 @@ describe('onboarding expansion goldens', () => {
     assert.ok(unpause!.step.dependsOn.includes(check!.step.id))
     for (const s of specs.filter((x) => x.run && x.step.name !== 'unpauseTokens'))
       assert.ok(check!.step.dependsOn.includes(s.step.id), `check waits for ${s.step.name}`)
+  })
+
+  it('P4-B1: a proposed administrator is seen: accept it as that address, never register again', async () => {
+    const { specs } = await onboard(stateOf([openC1]), [token()], { pendingAdmin: OPERATOR })
+    assert.deepEqual(byName(specs, 'registerAdmin'), [])
+    assert.equal(byName(specs, 'acceptAdmin')[0]?.step.signer.address, OPERATOR)
+    // a proposed administrator who is not this run's actor signs it: the step is theirs
+    const other = getAddress('0x' + 'e1'.repeat(20))
+    const r = await onboard(stateOf([openC1]), [token()], { pendingAdmin: other })
+    assert.equal(byName(r.specs, 'acceptAdmin')[0]?.step.signer.address, other)
   })
 
   it('M1b: the switch requires the outbound pause (setPool requireOutboundPause)', async () => {
