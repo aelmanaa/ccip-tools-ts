@@ -40,7 +40,7 @@ export type SafeTransactionBatch = {
   stepIds: string[]
   /** The calls, in step order. */
   calls: SafeTransactionCall[]
-  /** The estimated gas of the batch (the sum of its calls' estimates). */
+  /** The estimated gas of the batch: its calls' estimates, MultiSend's dispatch and the Safe execution. */
   gas: bigint
 }
 
@@ -64,6 +64,14 @@ export type SafeOtherActorSteps = {
 export const DEFAULT_SAFE_BATCH_GAS = 10_000_000n
 /** Estimate of one call when its step carries none (a PCM write with its guards' store calls). */
 export const DEFAULT_CALL_GAS = 1_000_000n
+/**
+ * What a batch costs on top of its calls' own estimates: the Safe's `execTransaction` (signature
+ * check, nonce, events) and the MultiSend dispatch; measured on a Sepolia fork at about 50k for a
+ * 1-of-1 Safe 1.4.1, so 100k leaves room for more owners.
+ */
+export const SAFE_BATCH_OVERHEAD_GAS = 100_000n
+/** MultiSend's dispatch per call (decode, delegate frame). */
+export const MULTISEND_CALL_OVERHEAD_GAS = 5_000n
 /** Default calldata cap of one MultiSend batch: under Ethereum's 128 KB transaction size limit. */
 export const DEFAULT_SAFE_BATCH_BYTES = 120_000
 
@@ -106,15 +114,16 @@ export function toSafeTransactions({
       }
     })
     const gas =
-      step.estimate?.gas ??
-      transaction.transactions.reduce(
-        (sum, tx) => sum + (tx.gasLimit != null ? BigInt(tx.gasLimit) : DEFAULT_CALL_GAS),
-        0n,
-      )
+      MULTISEND_CALL_OVERHEAD_GAS * BigInt(calls.length) +
+      (step.estimate?.gas ??
+        transaction.transactions.reduce(
+          (sum, tx) => sum + (tx.gasLimit != null ? BigInt(tx.gasLimit) : DEFAULT_CALL_GAS),
+          0n,
+        ))
     // MultiSend packs each call as operation (1) + to (20) + value (32) + length (32) + data
     const bytes = calls.reduce((n, c) => n + 85 + dataLength(c.data), 0)
     if (!open || open.gas + gas > maxGasPerBatch || openBytes + bytes > maxBytesPerBatch) {
-      open = { stepIds: [], calls: [], gas: 0n }
+      open = { stepIds: [], calls: [], gas: SAFE_BATCH_OVERHEAD_GAS }
       batches.push(open)
       openBytes = 0
     }

@@ -142,9 +142,10 @@ describe('toSafeTransactions', () => {
     const { batches, otherActorSteps } = toSafeTransactions({ ready, safe: SAFE })
     assert.deepEqual(
       batches.map((b) => [b.stepIds.length, b.gas, b.calls[0]!.operation]),
+      // each batch: the calls (4M each), 5k MultiSend dispatch per call, 100k Safe execution
       [
-        [2, 8_000_000n, 0],
-        [1, 4_000_000n, 0],
+        [2, 8_110_000n, 0],
+        [1, 4_105_000n, 0],
       ],
     )
     assert.deepEqual(otherActorSteps, [{ address: EOA, stepIds: [stepId(ctx, 'd')] }])
