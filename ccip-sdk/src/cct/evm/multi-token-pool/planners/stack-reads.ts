@@ -6,7 +6,7 @@
  * @packageDocumentation
  */
 
-import { ZeroAddress, getAddress, getCreateAddress } from 'ethers'
+import { ZeroAddress, getAddress, getCreateAddress, isError, keccak256 } from 'ethers'
 
 import RouterABI from '../../../../evm/abi/Router.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
@@ -20,9 +20,11 @@ import {
 } from '../../pool-config-manager/contracts.ts'
 import { getTypedContract, readContractTypeOrNull } from '../../query.ts'
 import {
+  type MultiTokenPoolContractType,
   type PolicyStoreType,
   type PoolConfigManagerGrantableRole,
   MULTI_TOKEN_POOL_TYPES,
+  MultiTokenPoolVersion,
   POLICY_STORE_TYPES,
   POOL_CONFIG_MANAGER_ROLES,
   POOL_CONFIG_MANAGER_TYPE,
@@ -32,6 +34,7 @@ import {
   readPoolConfigManagerRolesHeld,
   resolveMultiTokenPoolContract,
 } from '../contracts.ts'
+import { getMultiTokenPoolArtifact } from '../deploy-artifacts.ts'
 import { GetMultiTokenPoolState } from '../operations/get-multi-token-pool-state.ts'
 import type { MultiTokenPoolStackAddresses, MultiTokenPoolStackProvider } from './types.ts'
 
@@ -75,6 +78,48 @@ const ownsIt = (req: StackRequest, account: string) =>
   (!!req.newOwner && getAddress(account) === getAddress(req.newOwner))
 
 /** Why a pool is not this request's (`undefined`: it is), and the PCM it names. */
+/** Contracts already found to carry the vendored code, per chain (code never changes). */
+const VERIFIED = new WeakMap<EVMChain, Set<string>>()
+
+/**
+ * Whether `address` runs the SDK's vendored bytecode of `type` (E12 review M1, A28): its init code,
+ * rebuilt from the artifact of each known version with the constructor args its getters return, run
+ * through `eth_call`, yields exactly the runtime code at the address (immutables included). A
+ * contract built from other source that answers the same `typeAndVersion()` fails it. Transport
+ * errors propagate.
+ * @internal
+ */
+export async function runsVendoredCode(
+  chain: EVMChain,
+  address: string,
+  type: MultiTokenPoolContractType,
+  constructorArgs: unknown[],
+): Promise<boolean> {
+  const seen = VERIFIED.get(chain) ?? new Set<string>()
+  VERIFIED.set(chain, seen)
+  const key = `${type}:${getAddress(address)}`
+  if (seen.has(key)) return true
+  const code = await chain.provider.getCode(address)
+  if (code === '0x') return false
+  for (const version of Object.values(MultiTokenPoolVersion)) {
+    const { bytecode, iface } = getMultiTokenPoolArtifact(type, version)
+    const runtime = await chain.provider
+      // from a non-zero sender: the constructors take it as the owner (in storage, not the code)
+      .call({ from: address, data: bytecode + iface.encodeDeploy(constructorArgs).slice(2) })
+      .catch((err: unknown) => {
+        if (isError(err, 'CALL_EXCEPTION')) return undefined
+        throw err
+      })
+    if (runtime !== undefined && keccak256(runtime) === keccak256(code)) {
+      seen.add(key)
+      return true
+    }
+  }
+  return false
+}
+
+const NOT_VENDORED = "its code is not the SDK's vendored bytecode (2.1.0 or 2.1.0-dev)"
+
 async function poolMismatch(
   chain: EVMChain,
   pool: string,
@@ -85,6 +130,13 @@ async function poolMismatch(
     ...(getAddress(state.router) !== req.router ? [`its Router is ${state.router}`] : []),
     ...(getAddress(state.rmnProxy) !== req.rmnProxy ? [`its RMN proxy is ${state.rmnProxy}`] : []),
     ...(ownsIt(req, state.owner) ? [] : [`it is owned by ${state.owner}`]),
+    ...((await runsVendoredCode(chain, pool, MULTI_TOKEN_POOL_TYPES[0], [
+      state.rmnProxy,
+      state.router,
+      state.poolConfigManager,
+    ]))
+      ? []
+      : [NOT_VENDORED]),
   ].join(', ')
   return { pcm: getAddress(state.poolConfigManager), ...(why && { why }) }
 }
@@ -108,6 +160,14 @@ async function pcmMismatch(
       ? [`its TokenAdminRegistry is ${config.tokenAdminRegistry}`]
       : []),
     ...(ownsIt(req, admin.defaultAdmin) ? [] : [`its default admin is ${admin.defaultAdmin}`]),
+    ...((await runsVendoredCode(chain, pcm, POOL_CONFIG_MANAGER_TYPE, [
+      config.tokenAdminRegistry,
+      ...POLICY_STORE_TYPES.map((t) => new Map(policyStoresOf(config)).get(t) ?? ZeroAddress),
+      // the admin lives in storage: any non-zero account rebuilds the same runtime code
+      admin.defaultAdmin === ZeroAddress ? req.deployer : admin.defaultAdmin,
+    ]))
+      ? []
+      : [NOT_VENDORED]),
   ].join(', ')
   return {
     stores: new Map(
@@ -135,6 +195,8 @@ async function storeMismatch(
     [
       ...(ownsIt(req, owner) ? [] : [`it is owned by ${owner}`]),
       ...(foreign.length ? [`it authorizes ${foreign.join(', ')}`] : []),
+      // the callers live in storage: an empty list rebuilds the same runtime code
+      ...((await runsVendoredCode(chain, store, type, [[]])) ? [] : [NOT_VENDORED]),
     ].join(', ') || undefined
   )
 }
@@ -153,6 +215,9 @@ async function providerMismatch(
     getAddress(read.tokenFactory ?? ZeroAddress) !== want.tokenFactory
   )
     return `its token factory is ${read.tokenFactory}`
+  const args = typeof want === 'string' ? [] : [want.tokenFactory]
+  if (!(await runsVendoredCode(chain, address, type as MultiTokenPoolContractType, args)))
+    return NOT_VENDORED
   return undefined
 }
 
