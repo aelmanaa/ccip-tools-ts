@@ -55,8 +55,25 @@ describe('resolveMultiTokenPoolContract', () => {
     )
   })
 
-  it('refuses a released or other pre-release version instead of floor-matching -dev', async () => {
-    for (const raw of ['BurnMintMultiTokenPool 2.1.0', 'BurnMintMultiTokenPool 2.1.0-rc1'])
+  it('reads the release 2.1.0 beside 2.1.0-dev, with the same ABI (chainlink-ccip#2426)', async () => {
+    for (const type of ['BurnMintMultiTokenPool', 'PoolConfigManager'] as const) {
+      const released = await resolveMultiTokenPoolContract(chainReporting(`${type} 2.1.0`), ADDR, [
+        type,
+      ])
+      assert.deepEqual(released, { type, version: MultiTokenPoolVersion.V2_1_0 })
+      assert.deepEqual(
+        getMultiTokenPoolInterface(type, MultiTokenPoolVersion.V2_1_0).fragments.map((f) =>
+          f.format('full'),
+        ),
+        getMultiTokenPoolInterface(type, MultiTokenPoolVersion.V2_1_0_DEV).fragments.map((f) =>
+          f.format('full'),
+        ),
+      )
+    }
+  })
+
+  it('refuses any other version instead of floor-matching', async () => {
+    for (const raw of ['BurnMintMultiTokenPool 2.1.0-rc1', 'BurnMintMultiTokenPool 2.2.0'])
       await assert.rejects(
         resolveMultiTokenPoolContract(chainReporting(raw), ADDR, ['BurnMintMultiTokenPool']),
         CCTContractVersionUnsupportedError,
