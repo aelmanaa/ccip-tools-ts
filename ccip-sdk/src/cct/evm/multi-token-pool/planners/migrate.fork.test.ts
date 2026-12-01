@@ -190,6 +190,8 @@ describe(
       const s1 = await migrate(s, S, sParams)
       assert.match(s1.blockedBy?.reason ?? '', /does not trust this chain's multi-token pool/)
       assert.equal(await registryPool(s, S, sToken), sLegacy)
+      // X9: in phase 1 the legacy pool still serves, so it keeps its mint and burn roles
+      assert.equal(await s.cct.isMinter({ tokenAddress: sToken, account: sLegacy }), true)
       // 2. Fuji, phase 1: its switch waits for Sepolia (Sepolia switches first)
       const f1 = await migrate(f, F, fParams)
       assert.match(f1.blockedBy?.reason ?? '', /switches its registry first/)
@@ -200,6 +202,21 @@ describe(
       })
       assert.equal(s2.blockedBy, undefined, s2.blockedBy?.reason ?? '')
       assert.equal(await registryPool(s, S, sToken), SEPOLIA_POOL)
+      // X1: Sepolia switches first, so its lane never accepts legacy data from Fuji's multi-token pool
+      const sFirst = await s.cct.getMultiTokenPoolLane({
+        poolAddress: SEPOLIA_POOL,
+        tokenAddress: sToken,
+        remoteChainSelector: FUJI,
+      })
+      const sPools = new Map(
+        sFirst.remotePools.map((p) => [getAddress(p.address), p.allowLegacyPoolData]),
+      )
+      assert.equal(
+        sPools.get(FUJI_POOL),
+        false,
+        'the first switcher never takes legacy data from it',
+      )
+      assert.equal(sPools.get(fLegacy), true)
       // 4. Fuji switches second: long data out (overhead first), then the switch, check and unpause
       const f2 = await migrate(f, F, fParams, {
         runId: f1.runId,
