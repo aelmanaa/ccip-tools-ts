@@ -491,6 +491,8 @@ export async function expandMigration(
       .map((r) => r.remoteChainSelector),
   )
 
+  const shortPolicyBytes: string[] = []
+
   // ── the desired records, per legacy lane, for where the migration stands ──
   const sourceOf = <T>(s: MultiTokenPoolMigrationRecordSource<T>) => s
   const chains: MultiTokenPoolTokenChainOverrides[] = []
@@ -564,15 +566,19 @@ export async function expandMigration(
       policies.destOverhead = over.policy
       // a policy's bytes stay at legacy size while a destination is legacy; a long-data lane needs
       // its own record (spec step 8.1 / 10)
-      if (long)
-        findings.push({
-          check: 'DEST_BYTES_OVERHEAD_TOO_LOW',
-          severity: 'warning',
-          tokenAddress: T,
-          remoteChainSelector: c,
-          recordType: 'destOverhead',
-          reason: `this lane sends long pool data now: give it an inline destination overhead of at least ${bytes} bytes (records.destOverhead { inline })`,
-        })
+      // (E11 review minor 3: a block naming the remedy, never a warning followed by the guard's throw)
+      if (long) {
+        const named = records.policies.destOverhead.filter(
+          (r) => r.policyName.toLowerCase() === over.policy.toLowerCase(),
+        )
+        const record =
+          named.find((r) => r.remoteChainSelector === c) ??
+          named.find((r) => r.remoteChainSelector === 0n)
+        if ((record?.destOverheadConfig.destBytesOverhead ?? 0) < bytes)
+          shortPolicyBytes.push(
+            `the lane to ${c} sends long pool data now, but destOverhead policy ${over.policy} gives ${record?.destOverheadConfig.destBytesOverhead ?? 'no'} bytes: give it an inline destination overhead of at least ${bytes} bytes (records.destOverhead { inline }), or raise the policy's record`,
+          )
+      }
     }
     // security
     const sec = sourceOf(parsed.records.security)
@@ -986,6 +992,8 @@ export async function expandMigration(
 
   if (unreadBlocks.length)
     blocks.unshift({ reason: unreadBlocks.join('; '), steps: specs.map((x) => x.step.id) })
+  if (shortPolicyBytes.length)
+    blocks.unshift({ reason: shortPolicyBytes.join('; '), steps: specs.map((x) => x.step.id) })
   return {
     specs,
     ...(blocks.length && { blockedBy: mergeAll(blocks) }),
