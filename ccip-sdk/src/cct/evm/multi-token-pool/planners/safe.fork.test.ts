@@ -174,6 +174,8 @@ describe(
             ZeroAddress,
             ZeroAddress,
             signatures,
+            // the batch's limit: its estimate plus the margin, never the estimate itself
+            { gasLimit: b.gasLimit },
           )
           const receipt = await f().provider.waitForTransaction(tx.hash, 1, 600_000)
           assert.equal(receipt?.status, 1)
@@ -184,6 +186,7 @@ describe(
           )
           // the build-time estimates cover what the batch used (each counts its own 21k base)
           assert.ok(receipt!.gasUsed <= b.gas, `batch used ${receipt!.gasUsed}, estimated ${b.gas}`)
+          assert.ok(b.gasLimit > b.gas)
           landedStepIds.push(...b.stepIds)
           batchesRun++
         }
