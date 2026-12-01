@@ -43,6 +43,8 @@ import {
   uidProviderContract,
 } from '../contracts.ts'
 import type { MultiTokenPoolFollowUp } from '../write-operation.ts'
+import { readMigrationLegacy, readMigrationLegacyPool } from './legacy-reads.ts'
+import { readMigrationRemote } from './remote-reads.ts'
 import type { EVMMultiTokenPoolPlanStep, MultiTokenPoolPlannerTx } from './types.ts'
 
 /** The parsed context of one planner call. @internal */
@@ -119,6 +121,12 @@ export type PlannerReads = {
   ) => Promise<boolean>
   /** Whether the remote side of a lane stopped sending toward this chain (closes, drains, A31). */
   remoteStop: typeof readRemoteOutboundStop
+  /** A migration's legacy pool: its type and version. */
+  migrationLegacyPool: typeof readMigrationLegacyPool
+  /** A migration's legacy side (E11 review M5). */
+  migrationLegacy: typeof readMigrationLegacy
+  /** Where a migration's remote side stands (E11 review M5). */
+  migrationRemote: typeof readMigrationRemote
   /** A remote multi-token pool's lane (the remote-stop read). */
   remoteLane: (
     remote: EVMChain,
@@ -135,6 +143,9 @@ export const PLANNER_READS: PlannerReads = {
   providerData: readProviderPoolData,
   peerProviderSide: readPeerProviderSide,
   remoteStop: readRemoteOutboundStop,
+  migrationRemote: readMigrationRemote,
+  migrationLegacyPool: readMigrationLegacyPool,
+  migrationLegacy: readMigrationLegacy,
   providerAccepts: (chain, provider, token, remoteChainSelector, data, blockTag) =>
     isDataValid(uidProviderContract(chain, provider), token, remoteChainSelector, data, {
       blockTag,
