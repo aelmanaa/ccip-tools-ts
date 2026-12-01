@@ -237,34 +237,34 @@ const stackDeployment: Flow<
  * expansion found them (E12 review m4: one discovery, at the plan's block).
  */
 function stackForms() {
-  const deployedOf = new WeakMap<object, MultiTokenPoolStackAddresses>()
-  const flow: Flow<MultiTokenPoolStackDeploymentStepName, DeployMultiTokenPoolStackParams> = {
-    ...stackDeployment,
-    parse(params) {
-      const parsed = parseStack(stackDeployment.name, params)
-      return async (ctx) => {
-        const e = await expandStack(ctx, parsed)
-        deployedOf.set(params, e.deployed)
-        return e
-      }
-    },
+  /** One call's forms, keeping the last expansion's addresses. */
+  const call = () => {
+    let deployed: MultiTokenPoolStackAddresses = {}
+    const f = forms<MultiTokenPoolStackDeploymentStepName, DeployMultiTokenPoolStackParams>({
+      ...stackDeployment,
+      parse(params) {
+        const parsed = parseStack(stackDeployment.name, params)
+        return async (ctx) => {
+          const e = await expandStack(ctx, parsed)
+          deployed = e.deployed
+          return e
+        }
+      },
+    })
+    return { f, deployed: () => deployed }
   }
-  const f = forms(flow)
-  const withDeployed = <R>(r: R, params: object) => ({
-    ...r,
-    deployed: deployedOf.get(params) ?? {},
-  })
   return {
     async plan(chain: EVMChain, params: DeployMultiTokenPoolStackParams) {
-      return withDeployed(await f.plan(chain, params), params)
+      const c = call()
+      return { ...(await c.f.plan(chain, params)), deployed: c.deployed() }
     },
     async generate(chain: EVMChain, params: DeployMultiTokenPoolStackParams) {
-      return withDeployed(await f.generate(chain, params), params)
+      const c = call()
+      return { ...(await c.f.generate(chain, params)), deployed: c.deployed() }
     },
     async execute(chain: EVMChain, params: EVMExecuteParams<DeployMultiTokenPoolStackParams>) {
-      const { wallet: _w, ...rest } = params
-      const r = await f.execute(chain, params)
-      return withDeployed(r, deployedOf.has(params) ? params : rest)
+      const c = call()
+      return { ...(await c.f.execute(chain, params)), deployed: c.deployed() }
     },
   }
 }
