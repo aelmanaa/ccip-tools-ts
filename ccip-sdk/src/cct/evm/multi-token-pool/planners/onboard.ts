@@ -978,6 +978,9 @@ export async function expandOnboarding(
       ...(ctx.thresholds.maxTransferFeeBps !== undefined && {
         maxTransferFeeBps: ctx.thresholds.maxTransferFeeBps,
       }),
+      ...(ctx.migrationWindowChains?.length && {
+        migrationWindowChains: ctx.migrationWindowChains,
+      }),
     }
     const admin = registry.get(t.tokenAddress)?.administrator
     specs.push(
