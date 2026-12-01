@@ -1736,7 +1736,11 @@ export type PoolGroupMemberLaneInlineUpdate =
       remotePoolAddresses?: string[]
     }
   | {
-      /** The lane's rate limits (`RATE_LIMIT_ROLE`), refused while RATE_LIMIT comes from a policy. */
+      /**
+       * The lane's rate limits (`RATE_LIMIT_ROLE`), refused while RATE_LIMIT comes from a policy.
+       * Setting them refills the bucket to capacity, unlike an EVM MTTP write (live P5-S1): a write
+       * equal to the lane's configs builds nothing.
+       */
       kind: 'rateLimits'
       /** Inbound. */
       inbound: RateLimitConfig
@@ -1746,7 +1750,8 @@ export type PoolGroupMemberLaneInlineUpdate =
   | {
       /**
        * The lane's fast-finality override (`RATE_LIMIT_ROLE`): created when missing (the authority
-       * pays) while RATE_LIMIT is inline; refused when the group governs it.
+       * pays) while RATE_LIMIT is inline; refused when the group governs it. Setting it refills the
+       * bucket (live P5-S1): a write equal to the override's configs builds nothing.
        */
       kind: 'fastFinalityRateLimits'
       /** Inbound. */

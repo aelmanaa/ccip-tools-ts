@@ -11,6 +11,7 @@ import { describe, it } from 'node:test'
 import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 
 import '../../../index.ts'
+import { decodeTokenPoolChainConfig } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER, poolGroupPdas } from './accounts.ts'
 import {
@@ -318,6 +319,28 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
         'TOKEN_MANAGER_ROLE',
       ],
     )
+  })
+
+  it("live P5-S1: rate limits equal to the lane's are skipped (the program would refill the bucket)", async () => {
+    const chain = linkedChain()
+    const { inboundRateLimit, outboundRateLimit } = decodeTokenPoolChainConfig(
+      chainConfigData(LANE_LINKED_MARKER),
+    )
+    const cfg = (b: typeof inboundRateLimit) => ({
+      enabled: b.cfg.enabled,
+      capacity: BigInt(b.cfg.capacity.toString()),
+      rate: BigInt(b.cfg.rate.toString()),
+    })
+    const r = await inline.generate(chain, {
+      ...asAuthority(holder('RATE_LIMIT_ROLE')),
+      ...lanePart,
+      update: {
+        kind: 'rateLimits',
+        inbound: cfg(inboundRateLimit),
+        outbound: cfg(outboundRateLimit),
+      },
+    })
+    assert.deepEqual(r.transactions, [])
   })
 
   it('refuses rate limits from a policy, a remote write on a driven lane and an unlinked lane', async () => {
