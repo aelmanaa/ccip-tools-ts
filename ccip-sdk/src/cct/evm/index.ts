@@ -9285,7 +9285,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * that fails is refused; a scanned candidate that fails is skipped, and two that pass are refused.
    * The TAR and the RMN proxy come from the Router unless given. Steps whose contracts do not exist
    * yet carry `ZeroAddress` placeholders and depend on their deploys (never ready); the result's
-   * `deployed` lists what exists.
+   * `deployed` lists what exists. The plan audits nothing beyond its steps: once deployed, read
+   * {@link getMultiTokenPoolStack} for the stack's findings (e.g. `ZERO_ADMIN_DELAY`).
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is missing,
    *   an anchor is not this stack's (wiring, request, owner or code), or `resume` finds two
    *   candidates of a type
