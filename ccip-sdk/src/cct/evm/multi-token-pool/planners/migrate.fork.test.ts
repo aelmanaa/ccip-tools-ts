@@ -1,0 +1,235 @@
+/**
+ * `migrateTokenPoolToMultiTokenPool` on anvil forks of Sepolia and Fuji (E11c): a fresh token pair
+ * on legacy 2.0 burn-mint pools with a live legacy lane moves to the mttp-core multi-token pools,
+ * Sepolia switching first and Fuji second: phase 1 on both, the switches in order, then phase 3
+ * (Sepolia's legacy send off; Fuji's legacy receive off once the drain is confirmed).
+ *
+ * Run: `with-private-rpcs.sh node --test src/cct/evm/multi-token-pool/planners/migrate.fork.test.ts`.
+ */
+
+import assert from 'node:assert/strict'
+import { after, before, describe, it } from 'node:test'
+
+import { Contract, getAddress } from 'ethers'
+
+import type { ChainGetter } from '../../../../chain.ts'
+import { deployed, mined } from '../../pool-config-manager/operations/fork.test.helpers.ts'
+import {
+  type Fork,
+  FUJI_POOL,
+  SEPOLIA_POOL,
+  fork,
+  settled,
+  side,
+  skip,
+} from './__tests__/fork-harness.ts'
+import type { MigrateTokenPoolToMultiTokenPoolParams } from './types.ts'
+
+const off = { enabled: false, capacity: 0n, rate: 0n }
+
+describe(
+  'migrateTokenPoolToMultiTokenPool (Sepolia and Fuji forks)',
+  { skip, timeout: 7_200_000 },
+  () => {
+    let sepolia: Fork | undefined
+    let fuji: Fork | undefined
+    let getChain: ChainGetter
+
+    before(async () => {
+      ;[sepolia, fuji] = await Promise.all([fork('RPC_SEPOLIA', 11155111), fork('RPC_FUJI', 43113)])
+      getChain = async (selector) =>
+        BigInt(selector) === fuji!.chain.network.chainSelector ? fuji!.chain : sepolia!.chain
+    })
+    after(async () => {
+      for (const f of [sepolia, fuji]) {
+        f?.chain.provider.destroy()
+        await f?.instance.stop()
+      }
+    })
+
+    it('moves a live legacy lane to the multi-token pools in the switch order, phase by phase', async () => {
+      const S = sepolia!
+      const F = fuji!
+      const [s, f] = [await side(S, SEPOLIA_POOL), await side(F, FUJI_POOL)]
+      const [sToken, fToken] = [await s.newToken(21), await f.newToken(21)]
+      const SEP = S.chain.network.chainSelector
+      const FUJI = F.chain.network.chainSelector
+
+      // ── the legacy fixture: a 2.0 BurnMintTokenPool per chain, registered, with a live lane ──
+      const legacyOf = async (x: typeof s, chain: Fork, token: string) => {
+        assert.equal(
+          await mined(
+            chain.provider,
+            x.cct.acceptAdmin({ tokenAddress: token, address: x.router, wallet: x.wallet }),
+          ),
+          1,
+        )
+        const rmnProxy = String(
+          await new Contract(
+            x.router,
+            ['function getArmProxy() view returns (address)'],
+            chain.provider,
+          ).getFunction('getArmProxy')(),
+        )
+        const pool = await deployed(
+          chain.chain,
+          chain.provider,
+          x.cct.deployTokenPool({
+            type: 'BurnMintTokenPool',
+            token,
+            localTokenDecimals: 18,
+            rmnProxy,
+            router: x.router,
+            wallet: x.wallet,
+          }),
+        )
+        for (const write of [
+          x.cct.grantMintAndBurnRoles({
+            tokenAddress: token,
+            burnAndMinter: pool,
+            wallet: x.wallet,
+          }),
+          x.cct.setPool({
+            tokenAddress: token,
+            poolAddress: pool,
+            address: x.router,
+            wallet: x.wallet,
+          }),
+        ])
+          assert.equal(await mined(chain.provider, write), 1)
+        return getAddress(pool)
+      }
+      const sLegacy = await legacyOf(s, S, sToken)
+      const fLegacy = await legacyOf(f, F, fToken)
+      for (const [x, chain, pool, remote, remoteToken, remotePool] of [
+        [s, S, sLegacy, FUJI, fToken, fLegacy],
+        [f, F, fLegacy, SEP, sToken, sLegacy],
+      ] as const)
+        assert.equal(
+          await mined(
+            chain.provider,
+            x.cct.applyChainUpdates({
+              poolAddress: pool,
+              chainsToAdd: [
+                {
+                  remoteChainSelector: remote,
+                  remoteTokenAddress: remoteToken,
+                  remotePoolAddresses: [remotePool],
+                  inboundRateLimiterConfig: off,
+                  outboundRateLimiterConfig: off,
+                },
+              ],
+              remoteChainSelectorsToRemove: [],
+              wallet: x.wallet,
+            }),
+          ),
+          1,
+        )
+
+      // ── the migration of each side ──
+      const records: MigrateTokenPoolToMultiTokenPoolParams['records'] = {
+        rateLimit: 'copy-legacy',
+        fee: {
+          inline: {
+            finalityFeeUSDCents: 0,
+            fastFinalityFeeUSDCents: 0,
+            finalityTransferFeeBps: 0,
+            fastFinalityTransferFeeBps: 0,
+          },
+        },
+        destOverhead: { inline: { destGasOverhead: 300_000, destBytesOverhead: 32 } },
+        security: 'copy-legacy',
+      }
+      const sParams: MigrateTokenPoolToMultiTokenPoolParams = {
+        legacyPoolAddress: sLegacy,
+        poolAddress: SEPOLIA_POOL,
+        tokenAddress: sToken,
+        registryAddress: s.router,
+        remotes: [
+          { remoteChainSelector: FUJI, remoteMultiTokenPool: FUJI_POOL, switchOrder: 'first' },
+        ],
+        records,
+        foldLegacyThresholdCCVs: false,
+        getChain,
+      }
+      const fParams: MigrateTokenPoolToMultiTokenPoolParams = {
+        legacyPoolAddress: fLegacy,
+        poolAddress: FUJI_POOL,
+        tokenAddress: fToken,
+        registryAddress: f.router,
+        remotes: [
+          { remoteChainSelector: SEP, remoteMultiTokenPool: SEPOLIA_POOL, switchOrder: 'second' },
+        ],
+        records,
+        foldLegacyThresholdCCVs: false,
+        getChain,
+      }
+      const migrate = (
+        x: typeof s,
+        chain: Fork,
+        p: MigrateTokenPoolToMultiTokenPoolParams,
+        from = {},
+      ) =>
+        settled(
+          chain.provider,
+          (r) => x.cct.migrateTokenPoolToMultiTokenPool({ ...p, ...r, wallet: x.wallet }),
+          from,
+        )
+      const registryPool = async (x: typeof s, chain: Fork, token: string) =>
+        getAddress((await chain.chain.getRegistryTokenConfig(x.tar, token)).tokenPool!)
+
+      // 1. Sepolia, phase 1: records copied, the legacy pool trusts Fuji's MTTP; the switch waits for Fuji
+      const s1 = await migrate(s, S, sParams)
+      assert.match(s1.blockedBy?.reason ?? '', /does not trust this chain's multi-token pool/)
+      assert.equal(await registryPool(s, S, sToken), sLegacy)
+      // 2. Fuji, phase 1: its switch waits for Sepolia (Sepolia switches first)
+      const f1 = await migrate(f, F, fParams)
+      assert.match(f1.blockedBy?.reason ?? '', /switches its registry first/)
+      // 3. Sepolia switches (legacy send still on: Fuji is still legacy), unpauses, revokes the legacy roles
+      const s2 = await migrate(s, S, sParams, {
+        runId: s1.runId,
+        landedStepIds: s1.steps.map((x) => x.id),
+      })
+      assert.equal(s2.blockedBy, undefined, s2.blockedBy?.reason ?? '')
+      assert.equal(await registryPool(s, S, sToken), SEPOLIA_POOL)
+      // 4. Fuji switches second: long data out (overhead first), then the switch, check and unpause
+      const f2 = await migrate(f, F, fParams, {
+        runId: f1.runId,
+        landedStepIds: f1.steps.map((x) => x.id),
+      })
+      assert.equal(await registryPool(f, F, fToken), FUJI_POOL)
+      assert.match(f2.blockedBy?.reason ?? '', /legacy pool data|evm\.confirmLegacyDrained/)
+      // 5. Sepolia, phase 3: its legacy send goes off
+      const s3 = await migrate(s, S, sParams)
+      assert.equal(s3.blockedBy, undefined, s3.blockedBy?.reason ?? '')
+      const sLane = await s.cct.getMultiTokenPoolLane({
+        poolAddress: SEPOLIA_POOL,
+        tokenAddress: sToken,
+        remoteChainSelector: FUJI,
+      })
+      assert.equal(sLane.poolDataFormat, 'long')
+      // 6. Fuji, phase 3: once the legacy messages drained, Fuji stops accepting legacy data from Sepolia's MTTP
+      const f3 = await migrate(f, F, { ...fParams, evm: { confirmLegacyDrained: [SEP] } })
+      assert.equal(f3.blockedBy, undefined, f3.blockedBy?.reason ?? '')
+      const fLane = await f.cct.getMultiTokenPoolLane({
+        poolAddress: FUJI_POOL,
+        tokenAddress: fToken,
+        remoteChainSelector: SEP,
+      })
+      const pools = new Map(
+        fLane.remotePools.map((p) => [getAddress(p.address), p.allowLegacyPoolData]),
+      )
+      assert.equal(pools.get(SEPOLIA_POOL), false, 'legacy receive from the Sepolia MTTP is off')
+      assert.equal(pools.get(sLegacy), true, "the legacy pool's permission stays")
+      // nothing left on either side
+      const sDone = await s.cct.getMultiTokenPoolMigrationPlan({ ...sParams, sender: s.operator })
+      assert.deepEqual(sDone.steps, [])
+      const fDone = await f.cct.getMultiTokenPoolMigrationPlan({
+        ...fParams,
+        evm: { confirmLegacyDrained: [SEP] },
+        sender: f.operator,
+      })
+      assert.deepEqual(fDone.steps, [])
+    })
+  },
+)
