@@ -1,6 +1,6 @@
 /**
  * Decoders and PDA derivations for the accounts of the Solana pool-groups program (the
- * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-7558722`).
+ * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-61671e4`).
  *
  * The IDL accounts decode with the vendored IDL coder. `GroupMember`, `GroupRegistry` and the
  * `ChainConfigV2` tail are not IDL accounts and are decoded by hand, with offsets after the 8-byte
@@ -12,14 +12,14 @@
 
 import { Buffer } from 'buffer'
 
-import { type IdlAccounts, BorshAccountsCoder } from '@coral-xyz/anchor'
+import { type IdlAccounts, BN, BorshAccountsCoder } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
 import { sizedCoder } from '../../../solana/coder.ts'
 import {
   type BurnmintTokenPoolGroups,
   IDL as POOL_GROUPS_BURN_MINT_IDL,
-} from '../../../solana/idl/pool-groups-7558722/BURN_MINT_TOKEN_POOL.ts'
+} from '../../../solana/idl/pool-groups-61671e4/BURN_MINT_TOKEN_POOL.ts'
 import { toLeArray } from '../../../utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
 import type { PoolDataFormat } from '../../multi-token-pool.ts'
@@ -161,7 +161,7 @@ class Cursor {
 
 const DEFAULT_KEY = PublicKey.default.toBase58()
 
-/** Highest account versions the program writes (`MAX_*_V`, all 1 at 7558722). @internal */
+/** Highest account versions the program writes (`MAX_*_V`; all 1 at 61671e4 but `Group`, 2). @internal */
 export const POOL_GROUP_MAX_ACCOUNT_VERSION = 1
 
 const POLICY_SLOTS = [0, 1, 2, 3] as const
@@ -369,9 +369,25 @@ export function decodePoolGroupRegistry(data: Buffer, account: string): PoolGrou
   }
 }
 
+/** `GROUP_V1`: a 2a-2f `Group`, without the role table and admin rules (stage 2g layout). */
+const GROUP_V1 = 1
+const GROUP_V2_TAIL = new Set(['roles', 'admin'])
+/** A coder of the version-1 `Group`: the version-2 layout without its two trailing fields. */
+const groupV1Coder = new BorshAccountsCoder({
+  ...POOL_GROUPS_BURN_MINT_IDL,
+  accounts: POOL_GROUPS_BURN_MINT_IDL.accounts
+    .filter((a) => a.name === 'group')
+    .map((a) => ({
+      ...a,
+      type: { ...a.type, fields: a.type.fields.filter((f) => !GROUP_V2_TAIL.has(f.name)) },
+    })),
+})
+
 /**
  * Decodes an IDL account of the pool-groups program, mapping coder failures to
- * `CCTDataDecodeError`.
+ * `CCTDataDecodeError`. A version-1 `Group` (2a-2f, before `migrate_group`) decodes with its own
+ * layout and reads an empty role table and unset admin rules, as the program treats it (`has_role`
+ * needs version 2).
  *
  * @param name - The IDL account name.
  * @param data - Raw account data.
@@ -385,7 +401,22 @@ export function decodePoolGroupIdlAccount<N extends keyof IdlAccounts<BurnmintTo
   account: string,
 ): IdlAccounts<BurnmintTokenPoolGroups>[N] {
   try {
-    return poolGroupsCoder.accounts.decode<IdlAccounts<BurnmintTokenPoolGroups>[N]>(name, data)
+    if (name !== 'group' || data[8] !== GROUP_V1)
+      return poolGroupsCoder.accounts.decode<IdlAccounts<BurnmintTokenPoolGroups>[N]>(name, data)
+    const v1 = groupV1Coder.decode<IdlAccounts<BurnmintTokenPoolGroups>[N]>(name, data)
+    const zero = new BN(0)
+    return Object.assign(v1, {
+      roles: {
+        sets: Array.from({ length: 12 }, () => ({ count: 0, holders: [] })),
+      },
+      admin: {
+        delay: zero,
+        pendingDelay: zero,
+        pendingDelayAt: zero,
+        transferAt: zero,
+        feeRecipient: PublicKey.default,
+      },
+    })
   } catch (err) {
     throw new CCTDataDecodeError(account, {
       cause: err instanceof Error ? err : undefined,

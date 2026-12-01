@@ -1,7 +1,8 @@
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { SolanaQuery } from '../../query.ts'
-import { decodeRoles, decodeSections, keyOrNull, toBigInt } from '../decode.ts'
+import { decodeSections, keyOrNull, toBigInt } from '../decode.ts'
 import { getPoolGroupProgramFeatures } from '../program.ts'
+import { decodeAdminRules, decodeLegacyRoles, decodeRoleTable, isMigrated } from '../roles.ts'
 import type { GetPoolGroupParams, GetPoolGroupResult } from '../types.ts'
 import { type ParsedPoolGroupRef, parsePoolGroupRef, readPoolGroup } from './common.ts'
 
@@ -34,7 +35,10 @@ export class GetPoolGroup extends SolanaQuery<
       poolProgramAddress: ref.program.toBase58(),
       owner: group.owner.toBase58(),
       proposedOwner: keyOrNull(group.proposedOwner),
-      roles: decodeRoles(group.roles),
+      version: group.version,
+      roles: decodeRoleTable(group),
+      legacyRoles: isMigrated(group) ? null : decodeLegacyRoles(group.legacyRoles),
+      admin: decodeAdminRules(group.admin, now),
       maxBpsFee: group.maxBpsFee,
       openMembership: group.openMembership,
       paused: group.paused,

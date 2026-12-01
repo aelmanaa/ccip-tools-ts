@@ -1,6 +1,6 @@
 /**
  * Driven lanes (S5): `set_group_chain_lanes`, `materialize_group_lanes`, `close_group_lanes`.
- * Program of record: chainlink-ccip-solana 7558722, `burnmint-token-pool/src/instructions/groups/`
+ * Program of record: chainlink-ccip-solana 61671e4, `burnmint-token-pool/src/instructions/groups/`
  * `members.rs`, and `base-token-pool/src/groups.rs` (`apply_subset_updates`).
  *
  * A chain record's mode, subset and driven-lane pause decide which members' driven lanes transfer:
@@ -36,6 +36,7 @@ import { decodeSections } from '../decode.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import { type PackPoolGroupInput, type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
+import { holdsPauseRole, passesGate, policyRole, requireGate } from '../roles.ts'
 import type { PoolGroupLaneKey, PoolGroupLaneMode } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
 import type {
@@ -85,7 +86,6 @@ import {
   parseGroupWrite,
   parseLaneKeys,
   proposalBase,
-  requireClassWriter,
   sealLanes,
   signerRole,
   unsealLanes,
@@ -389,8 +389,9 @@ export class SetPoolGroupChainLanes extends PoolGroupWriteOperation<
    * as the write leaves them; members it makes materializable on a running chain need
    * `acknowledgeLiveAdmission`, unless `createLanesPaused` creates them paused in the same
    * transaction (S6 review M6).
-   * @throws {@link CCTParamsInvalidError} if `authority` lacks the gate (CONNECTION writer for lane
-   *   changes; pauser or unpauser for the pause), a bound is broken, enabling from `'off'` is not
+   * @throws {@link CCTParamsInvalidError} if `authority` lacks the gate (`CONFIG_ROLE`, `POLICY_ROLE`
+   *   or `CONNECTION_ROLE` for lane changes; the owner or `PAUSER_ROLE` / `UNPAUSER_ROLE` for the
+   *   pause flag, which a lane writer may set only in the enabling write), a bound is broken, enabling from `'off'` is not
    *   paused (`GroupLanesMustStartPaused`), the chain trusts no remote pool, a split bitmap write on
    *   a running chain is not acknowledged, an admission is not acknowledged, or a guard refuses
    */
@@ -430,17 +431,25 @@ export class SetPoolGroupChainLanes extends PoolGroupWriteOperation<
     )
     const lanesChange =
       mode !== before.mode || !!parsed.bitmap || add.length > 0 || remove.length > 0
+    // members.rs set_group_chain_lanes: lanes are `policy_gate(CONNECTION)` (EVM
+    // `applySubsetTokenUpdates`); the pause flag is the pause roles', which a connection writer
+    // sets only in the write that enables the chain (it must start paused)
+    const connectionGate = policyRole('CONNECTION_ROLE')
+    const connectionWriter = passesGate(group, authority, connectionGate)
     if (lanesChange)
-      requireClassWriter(this.name, group, authority, 'connection', 'set_group_chain_lanes')
-    if (paused !== before.paused)
+      requireGate(this.name, group, authority, connectionGate, 'set_group_chain_lanes (lanes)')
+    const enables = before.mode === 'off' && mode !== 'off'
+    if (paused !== before.paused && !(paused && enables && connectionWriter))
       requirePauseGate(
         this.name,
         group,
         authority,
         [before.paused],
         [paused],
-        'set_group_chain_lanes',
+        'set_group_chain_lanes (the driven-lane pause flag)',
       )
+    if (!connectionWriter && !holdsPauseRole(group, authority))
+      requireGate(this.name, group, authority, connectionGate, 'set_group_chain_lanes')
     if (before.mode === 'off' && mode !== 'off' && !paused)
       throw new CCTParamsInvalidError(
         this.name,

@@ -1,7 +1,7 @@
 /**
  * Pool-group SECURITY (S4): `schedule_group_ccvs`, `activate_group_ccvs_now`,
  * `set_allow_dropping_default_ccvs`, `reset_policy_security`, `sync_group_ccvs`, `sync_policy_ccvs`.
- * Program of record: chainlink-ccip-solana 7558722, `burnmint-token-pool/src/instructions/groups/
+ * Program of record: chainlink-ccip-solana 61671e4, `burnmint-token-pool/src/instructions/groups/
  * security.rs`.
  *
  * A SECURITY target is the group default, a chain record, a named policy's default or one of its
@@ -30,10 +30,11 @@ import type { SolanaGenerateParams } from '../../operation.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { parsePublicKey, validateInteger } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
-import { decodeRoles, toBigInt } from '../decode.ts'
+import { toBigInt } from '../decode.ts'
 import { type IdlPolicySections, classBit, isUnread, laneCcvSync } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
+import { policyRole, requireGate } from '../roles.ts'
 import { sectionValue } from '../sections.ts'
 import type { PoolGroupJudgement } from '../write-guard.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
@@ -70,7 +71,6 @@ import {
   minCCVActivationDelayOf,
   parseGroupWrite,
   proposalBase,
-  requireOwner,
   signerRole,
 } from './write-common.ts'
 
@@ -253,20 +253,8 @@ function requireDefaultsKept(
   }
 }
 
-/** The security-admin gate of a schedule: the owner, or the security admin. */
-function requireSecurityAdmin(
-  operation: string,
-  group: ReadTarget['group'],
-  authority: PublicKey,
-): void {
-  const admin = decodeRoles(group.roles).securityAdmin
-  if (group.owner.equals(authority) || admin === authority.toBase58()) return
-  throw new CCTParamsInvalidError(
-    operation,
-    'authority',
-    `${authority.toBase58()} is neither the pool group owner (${group.owner.toBase58()}) nor its security admin (${admin ?? 'unset'}), who sign schedule_group_ccvs`,
-  )
-}
+/** The CCV writes' gate: `policy_gate(SECURITY)` = `CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE` (D4). */
+const SECURITY_GATE = policyRole('SECURITY_ROLE')
 
 /** One single-signer item. */
 const single = (ix: TransactionInstruction, owner: PublicKey, authority: PublicKey) => ({
@@ -363,8 +351,8 @@ export class SchedulePoolGroupCCVs extends PoolGroupWriteOperation<
    * `schedule_group_ccvs` at `activatesAt` (default: now + the minimum notice in force + the
    * approval window). A pending set it replaces is reported in `followUps` with the lanes to
    * re-sync.
-   * @throws {@link CCTParamsInvalidError} if `authority` is neither the owner nor the security
-   *   admin, a list drops the defaults (F2), or `activatesAt` is sooner than the notice allows
+   * @throws {@link CCTParamsInvalidError} if `authority` holds none of `CONFIG_ROLE`, `POLICY_ROLE`
+   *   and `SECURITY_ROLE`, a list drops the defaults (F2), or `activatesAt` is sooner than the notice allows
    */
   protected async plan(
     chain: SolanaChain,
@@ -372,7 +360,7 @@ export class SchedulePoolGroupCCVs extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<SchedulePoolGroupCCVsResult>> {
     const { ref, authority, target } = parsed
     const t = await readTarget(this.name, chain, ref, target)
-    requireSecurityAdmin(this.name, t.group, authority)
+    requireGate(this.name, t.group, authority, SECURITY_GATE, 'schedule_group_ccvs')
     requireDefaultsKept(this.name, t.sections, parsed)
     const earliest = t.now + minCCVActivationDelayOf(t.group, t.now)
     const activatesAt = parsed.activatesAt ?? earliest + BigInt(parsed.approvalWindow)
@@ -446,7 +434,7 @@ type ParsedActivate = ParsedGroupWrite & {
   inbound: PublicKey[]
 }
 
-/** Activates a CCV set at once (emergency, owner only). */
+/** Activates a CCV set at once (emergency; `CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE`, D4). */
 export class ActivatePoolGroupCCVsNow extends PoolGroupWriteOperation<
   ActivatePoolGroupCCVsNowParams,
   ParsedActivate
@@ -468,7 +456,7 @@ export class ActivatePoolGroupCCVsNow extends PoolGroupWriteOperation<
   /**
    * `activate_group_ccvs_now`. Lanes not synced at once fail closed until they are: reported as
    * warnings, with the syncs in `followUps`.
-   * @throws {@link CCTParamsInvalidError} if `authority` is not the owner, or a list drops the
+   * @throws {@link CCTParamsInvalidError} if `authority` holds none of `CONFIG_ROLE`, `POLICY_ROLE` and `SECURITY_ROLE`, or a list drops the
    *   defaults (F2)
    */
   protected async plan(
@@ -477,7 +465,7 @@ export class ActivatePoolGroupCCVsNow extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, target } = parsed
     const t = await readTarget(this.name, chain, ref, target)
-    requireOwner(this.name, t.group.owner, authority, 'activate_group_ccvs_now')
+    requireGate(this.name, t.group, authority, SECURITY_GATE, 'activate_group_ccvs_now')
     requireDefaultsKept(this.name, t.sections, parsed)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.activateGroupCcvsNow({
@@ -536,7 +524,7 @@ export class ActivatePoolGroupCCVsNow extends PoolGroupWriteOperation<
 
 type ParsedAllowDropping = ParsedGroupWrite & { target: Target; allow: boolean }
 
-/** Allows or forbids dropping the lane defaults in later schedules (owner only). */
+/** Allows or forbids dropping the lane defaults in later schedules (`CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE`). */
 export class SetPoolGroupAllowDroppingDefaultCCVs extends PoolGroupWriteOperation<
   SetPoolGroupAllowDroppingDefaultCCVsParams,
   ParsedAllowDropping
@@ -558,7 +546,7 @@ export class SetPoolGroupAllowDroppingDefaultCCVs extends PoolGroupWriteOperatio
 
   /**
    * `set_allow_dropping_default_ccvs`. Nothing is built when the target already holds the flag.
-   * @throws {@link CCTParamsInvalidError} if `authority` is not the owner, or the target is a chain
+   * @throws {@link CCTParamsInvalidError} if `authority` holds none of `CONFIG_ROLE`, `POLICY_ROLE` and `SECURITY_ROLE`, or the target is a chain
    *   record that still inherits SECURITY (SecurityInheritsDefault)
    */
   protected async plan(
@@ -567,7 +555,7 @@ export class SetPoolGroupAllowDroppingDefaultCCVs extends PoolGroupWriteOperatio
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, target } = parsed
     const t = await readTarget(this.name, chain, ref, target)
-    requireOwner(this.name, t.group.owner, authority, 'set_allow_dropping_default_ccvs')
+    requireGate(this.name, t.group, authority, SECURITY_GATE, 'set_allow_dropping_default_ccvs')
     if (t.inherits)
       throw new CCTParamsInvalidError(
         this.name,
@@ -608,7 +596,7 @@ export class SetPoolGroupAllowDroppingDefaultCCVs extends PoolGroupWriteOperatio
 
 type ParsedReset = ParsedGroupWrite & { policyId: number }
 
-/** Resets a named SECURITY policy after an ownership acceptance (owner only). */
+/** Resets a named SECURITY policy left stale by a 2f ownership acceptance (`CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE`). */
 export class ResetPoolGroupPolicySecurity extends PoolGroupWriteOperation<
   ResetPoolGroupPolicySecurityParams,
   ParsedReset
@@ -627,7 +615,7 @@ export class ResetPoolGroupPolicySecurity extends PoolGroupWriteOperation<
    * `reset_policy_security` with the `Policy` and all its records (writable). Lanes that synced a
    * cancelled pending set fail closed from its time: reported, with the re-syncs in `followUps`; a
    * lane the stale generation held closed may go live, so it runs the make-live check.
-   * @throws {@link CCTParamsInvalidError} if `authority` is not the owner, or the policy does not
+   * @throws {@link CCTParamsInvalidError} if `authority` holds none of `CONFIG_ROLE`, `POLICY_ROLE` and `SECURITY_ROLE`, or the policy does not
    *   exist or carry SECURITY
    */
   protected async plan(
@@ -636,7 +624,7 @@ export class ResetPoolGroupPolicySecurity extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId } = parsed
     const t = await readTarget(this.name, chain, ref, { policyId })
-    requireOwner(this.name, t.group.owner, authority, 'reset_policy_security')
+    requireGate(this.name, t.group, authority, SECURITY_GATE, 'reset_policy_security')
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.resetPolicySecurity({ policyId })
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })

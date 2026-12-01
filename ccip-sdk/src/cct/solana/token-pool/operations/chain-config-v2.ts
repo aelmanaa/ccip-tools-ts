@@ -218,7 +218,16 @@ function parseCCVs(operation: string, param: string, value: unknown): PublicKey[
   })
 }
 
-function parseCCVConfig(operation: string, value: unknown): ParsedChainConfigV2Params['ccvConfig'] {
+/**
+ * Parses a {@link TokenPoolCCVConfig} into the program's shape (each list empty and the threshold
+ * `0n` when omitted). Shared with `setPoolGroupMemberLaneInline`.
+ * @throws {@link CCTParamsInvalidError} if it is malformed
+ * @internal
+ */
+export function parseCCVConfig(
+  operation: string,
+  value: unknown,
+): ParsedChainConfigV2Params['ccvConfig'] {
   const config = value === undefined ? {} : parseRecord(operation, 'ccvConfig', value)
   const thresholdAmount = config.thresholdAmount ?? 0n
   validateBigInt(operation, 'ccvConfig.thresholdAmount', thresholdAmount, 0n, U64_MAX)

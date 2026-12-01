@@ -76,17 +76,22 @@ export class SetFastFinalityRateLimit extends SolanaOperation<
     )
     await validatePoolProgramAtLeast2(this.name, chain, poolProgram)
 
+    // the lane's ChainConfigV2 on a pool-groups program (2g require_lane_unlinked_at); loaded on
+    // first use: the pool-group code is never needed on a standard lane
+    const { guardPoolGroupLaneOp, markedLaneState, overrideLaneAccounts } =
+      await import('../../pool-group/lane-gate.ts')
     const instruction = await createTokenPoolV2Program(chain, poolProgram, opts.payer)
       .methods.setChainConfigOverrideRateLimit(toOverrideRateLimitArg(opts))
       .accountsStrict(overrideAccounts(poolProgram, opts))
+      .remainingAccounts(
+        await overrideLaneAccounts(chain, poolProgram, opts.tokenAddress, opts.remoteChainSelector),
+      )
       .instruction()
 
     chain.logger.debug(
       `${this.name}: token = ${opts.tokenAddress.toBase58()}, poolProgram = ${poolProgram.toBase58()}, remoteChainSelector = ${opts.remoteChainSelector}`,
     )
-    // a pool-group lane whose RATE_LIMIT the group governs: its override is the group's (or ignored)
-    // loaded on first use: the pool-group guard is never needed on a standard lane
-    const { guardPoolGroupLaneOp, markedLaneState } = await import('../../pool-group/lane-gate.ts')
+    // a lane linked to a pool group: its override is the group's (setPoolGroupMemberLaneInline)
     const marked = await markedLaneState(
       chain,
       poolProgram,
@@ -94,7 +99,7 @@ export class SetFastFinalityRateLimit extends SolanaOperation<
       opts.remoteChainSelector,
     )
     if (marked)
-      // an override write on a pool-group lane: refused when the group governs RATE_LIMIT
+      // an override write on a lane linked to a pool group is refused (LaneConfiguredByGroup)
       await guardPoolGroupLaneOp({
         operation: this.name,
         chain,

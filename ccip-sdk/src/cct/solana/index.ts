@@ -28,6 +28,7 @@ import {
   type TokenOnboardingPlan,
   OnboardToken,
 } from './onboarding/onboard-token.ts'
+import type { SolanaExecuteParams } from './operation.ts'
 import { POOL_GROUP_CHAIN_OPERATIONS } from './pool-group/operations/chains.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from './pool-group/operations/driven-lanes.ts'
 import { POOL_GROUP_HOOK_OPERATIONS } from './pool-group/operations/hook-writes.ts'
@@ -51,7 +52,11 @@ import {
   HasPoolGroupListEntry,
 } from './pool-group/operations/index.ts'
 import { POOL_GROUP_LANE_OPERATIONS } from './pool-group/operations/lanes.ts'
-import { POOL_GROUP_LIFECYCLE_OPERATIONS } from './pool-group/operations/lifecycle.ts'
+import {
+  POOL_GROUP_LIFECYCLE_OPERATIONS,
+  runPoolGroupMigrationRunbook,
+} from './pool-group/operations/lifecycle.ts'
+import { POOL_GROUP_MEMBER_ADMIN_OPERATIONS } from './pool-group/operations/member-admin.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './pool-group/operations/membership.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from './pool-group/operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './pool-group/operations/policies.ts'
@@ -111,6 +116,10 @@ import type {
   ExecuteApplyPoolGroupListUpdatesResult,
   ExecuteAssignPoolGroupLanePoliciesParams,
   ExecuteAssignPoolGroupLanePoliciesResult,
+  ExecuteCancelPoolGroupOwnershipTransferParams,
+  ExecuteCancelPoolGroupOwnershipTransferResult,
+  ExecuteChangePoolGroupAdminDelayParams,
+  ExecuteChangePoolGroupAdminDelayResult,
   ExecuteClosePoolGroupLanesParams,
   ExecuteClosePoolGroupLanesResult,
   ExecuteClosePoolGroupMembersParams,
@@ -129,6 +138,8 @@ import type {
   ExecuteCreatePoolGroupResult,
   ExecuteEditPoolGroupPolicyChainRecordParams,
   ExecuteEditPoolGroupPolicyChainRecordResult,
+  ExecuteGrantPoolGroupRoleParams,
+  ExecuteGrantPoolGroupRoleResult,
   ExecuteInheritPoolGroupDefaultParams,
   ExecuteInheritPoolGroupDefaultResult,
   ExecuteInitPoolGroupLanesParams,
@@ -141,12 +152,22 @@ import type {
   ExecuteLinkPoolGroupLanesResult,
   ExecuteMaterializePoolGroupLanesParams,
   ExecuteMaterializePoolGroupLanesResult,
+  ExecuteMigratePoolGroupParams,
+  ExecuteMigratePoolGroupResult,
   ExecuteRemovePoolGroupChainParams,
   ExecuteRemovePoolGroupChainResult,
+  ExecuteRenouncePoolGroupOwnershipParams,
+  ExecuteRenouncePoolGroupOwnershipResult,
+  ExecuteRenouncePoolGroupRoleParams,
+  ExecuteRenouncePoolGroupRoleResult,
   ExecuteResetPoolGroupLaneBucketsParams,
   ExecuteResetPoolGroupLaneBucketsResult,
   ExecuteResetPoolGroupPolicySecurityParams,
   ExecuteResetPoolGroupPolicySecurityResult,
+  ExecuteRevokePoolGroupRoleParams,
+  ExecuteRevokePoolGroupRoleResult,
+  ExecuteRollbackPoolGroupAdminDelayParams,
+  ExecuteRollbackPoolGroupAdminDelayResult,
   ExecuteSchedulePoolGroupCCVsParams,
   ExecuteSchedulePoolGroupCCVsResult,
   ExecuteSetPoolGroupAllowDroppingDefaultCCVsParams,
@@ -159,12 +180,16 @@ import type {
   ExecuteSetPoolGroupChainPolicyResult,
   ExecuteSetPoolGroupDefaultParams,
   ExecuteSetPoolGroupDefaultResult,
+  ExecuteSetPoolGroupFeeRecipientParams,
+  ExecuteSetPoolGroupFeeRecipientResult,
   ExecuteSetPoolGroupHookConfigParams,
   ExecuteSetPoolGroupHookConfigResult,
   ExecuteSetPoolGroupLanePauseParams,
   ExecuteSetPoolGroupLanePauseResult,
   ExecuteSetPoolGroupLanePoolDataParams,
   ExecuteSetPoolGroupLanePoolDataResult,
+  ExecuteSetPoolGroupMemberLaneInlineParams,
+  ExecuteSetPoolGroupMemberLaneInlineResult,
   ExecuteSetPoolGroupMemberRemoteTokensParams,
   ExecuteSetPoolGroupMemberRemoteTokensResult,
   ExecuteSetPoolGroupPauseParams,
@@ -173,8 +198,6 @@ import type {
   ExecuteSetPoolGroupPolicyDefaultResult,
   ExecuteSetPoolGroupPolicyEngineParams,
   ExecuteSetPoolGroupPolicyEngineResult,
-  ExecuteSetPoolGroupRolesParams,
-  ExecuteSetPoolGroupRolesResult,
   ExecuteSetPoolGroupSettingsParams,
   ExecuteSetPoolGroupSettingsResult,
   ExecuteSyncPoolGroupCCVsParams,
@@ -187,6 +210,8 @@ import type {
   ExecuteTransferPoolGroupOwnershipResult,
   ExecuteUnlinkPoolGroupLanesParams,
   ExecuteUnlinkPoolGroupLanesResult,
+  ExecuteWithdrawPoolGroupMemberFeeTokensParams,
+  ExecuteWithdrawPoolGroupMemberFeeTokensResult,
   GenerateAcceptPoolGroupListAdminParams,
   GenerateAcceptPoolGroupListAdminResult,
   GenerateAcceptPoolGroupOwnershipParams,
@@ -199,6 +224,10 @@ import type {
   GenerateApplyPoolGroupListUpdatesResult,
   GenerateAssignPoolGroupLanePoliciesParams,
   GenerateAssignPoolGroupLanePoliciesResult,
+  GenerateCancelPoolGroupOwnershipTransferParams,
+  GenerateCancelPoolGroupOwnershipTransferResult,
+  GenerateChangePoolGroupAdminDelayParams,
+  GenerateChangePoolGroupAdminDelayResult,
   GenerateClosePoolGroupLanesParams,
   GenerateClosePoolGroupLanesResult,
   GenerateClosePoolGroupMembersParams,
@@ -217,6 +246,8 @@ import type {
   GenerateCreatePoolGroupResult,
   GenerateEditPoolGroupPolicyChainRecordParams,
   GenerateEditPoolGroupPolicyChainRecordResult,
+  GenerateGrantPoolGroupRoleParams,
+  GenerateGrantPoolGroupRoleResult,
   GenerateInheritPoolGroupDefaultParams,
   GenerateInheritPoolGroupDefaultResult,
   GenerateInitPoolGroupLanesParams,
@@ -229,12 +260,22 @@ import type {
   GenerateLinkPoolGroupLanesResult,
   GenerateMaterializePoolGroupLanesParams,
   GenerateMaterializePoolGroupLanesResult,
+  GenerateMigratePoolGroupParams,
+  GenerateMigratePoolGroupResult,
   GenerateRemovePoolGroupChainParams,
   GenerateRemovePoolGroupChainResult,
+  GenerateRenouncePoolGroupOwnershipParams,
+  GenerateRenouncePoolGroupOwnershipResult,
+  GenerateRenouncePoolGroupRoleParams,
+  GenerateRenouncePoolGroupRoleResult,
   GenerateResetPoolGroupLaneBucketsParams,
   GenerateResetPoolGroupLaneBucketsResult,
   GenerateResetPoolGroupPolicySecurityParams,
   GenerateResetPoolGroupPolicySecurityResult,
+  GenerateRevokePoolGroupRoleParams,
+  GenerateRevokePoolGroupRoleResult,
+  GenerateRollbackPoolGroupAdminDelayParams,
+  GenerateRollbackPoolGroupAdminDelayResult,
   GenerateSchedulePoolGroupCCVsParams,
   GenerateSchedulePoolGroupCCVsResult,
   GenerateSetPoolGroupAllowDroppingDefaultCCVsParams,
@@ -247,12 +288,16 @@ import type {
   GenerateSetPoolGroupChainPolicyResult,
   GenerateSetPoolGroupDefaultParams,
   GenerateSetPoolGroupDefaultResult,
+  GenerateSetPoolGroupFeeRecipientParams,
+  GenerateSetPoolGroupFeeRecipientResult,
   GenerateSetPoolGroupHookConfigParams,
   GenerateSetPoolGroupHookConfigResult,
   GenerateSetPoolGroupLanePauseParams,
   GenerateSetPoolGroupLanePauseResult,
   GenerateSetPoolGroupLanePoolDataParams,
   GenerateSetPoolGroupLanePoolDataResult,
+  GenerateSetPoolGroupMemberLaneInlineParams,
+  GenerateSetPoolGroupMemberLaneInlineResult,
   GenerateSetPoolGroupMemberRemoteTokensParams,
   GenerateSetPoolGroupMemberRemoteTokensResult,
   GenerateSetPoolGroupPauseParams,
@@ -261,8 +306,6 @@ import type {
   GenerateSetPoolGroupPolicyDefaultResult,
   GenerateSetPoolGroupPolicyEngineParams,
   GenerateSetPoolGroupPolicyEngineResult,
-  GenerateSetPoolGroupRolesParams,
-  GenerateSetPoolGroupRolesResult,
   GenerateSetPoolGroupSettingsParams,
   GenerateSetPoolGroupSettingsResult,
   GenerateSyncPoolGroupCCVsParams,
@@ -275,6 +318,10 @@ import type {
   GenerateTransferPoolGroupOwnershipResult,
   GenerateUnlinkPoolGroupLanesParams,
   GenerateUnlinkPoolGroupLanesResult,
+  GenerateWithdrawPoolGroupMemberFeeTokensParams,
+  GenerateWithdrawPoolGroupMemberFeeTokensResult,
+  PoolGroupMigrationRunbookParams,
+  PoolGroupMigrationRunbookResult,
 } from './pool-group/write-types.ts'
 import {
   type SerializeUnsignedTxOptions,
@@ -3720,12 +3767,14 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   // Pool groups (lifecycle and roles)
 
   /**
-   * Builds the unsigned `create_group` transaction, with `set_group_roles` and up to about 8
-   * `add_group_chain` for `initialRoles` and `initialChains` in the same transaction.
+   * Builds the unsigned `create_group` transaction, with `grant_role` for `initialRoles` and
+   * `add_group_chain` for `initialChains` packed after it.
    * @remarks The id defaults to a fresh random key (a known id can be front-run by anyone, since
-   * `create_group` is permissionless). Refused when someone else owns a group at the id; on a group
-   * `authority` owns (an earlier run landed), the op resumes (`resumed: true`) with the missing
-   * chains and the passed settings and roles that differ. Unset roles default to `authority`. Chains
+   * `create_group` is permissionless). A new group has no role holder, not even its owner (EVM
+   * parity): chains need `authority` to get `CONFIG_ROLE` or `POLICY_ROLE` in `initialRoles`.
+   * Refused when someone else owns a group at the id; on a group `authority` owns (an earlier run
+   * landed), the op resumes (`resumed: true`) with the missing grants, chains and the passed
+   * settings that differ. Grants and chains
    * that do not fit the first transaction need the group it creates: the unsigned form returns that
    * transaction and a `createPoolGroup` follow-up (same id, run once it has landed); the signed form
    * runs the resume itself. Signer: anyone (becomes the owner).
@@ -3739,7 +3788,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @example
    * ```ts
    * const { poolGroupAddress, poolGroupId } = await sol.generateUnsignedCreatePoolGroup({
-   *   initialRoles: { feeAdmin: ops, pauser: ops },
+   *   initialRoles: { CONFIG_ROLE: [admin], FEE_ROLE: [ops], PAUSER_ROLE: [ops] },
    *   initialChains: [sepolia],
    *   payer: vault,
    * })
@@ -3751,8 +3800,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     return POOL_GROUP_LIFECYCLE_OPERATIONS.createPoolGroup.generate(this.chain, opts)
   }
   /**
-   * Creates a pool group with `opts.wallet` as owner, with initial roles and chains in one
-   * transaction.
+   * Creates a pool group with `opts.wallet` as owner, with initial role grants and chains.
    * @remarks See `generateUnsignedCreatePoolGroup`.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -3775,10 +3823,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
 
   /**
-   * Builds the unsigned `set_group_roles` transactions: sets roles, merged with the current ones.
-   * @remarks The instruction replaces all seven roles; omitted roles are kept and `null` clears
-   * one. Signer: the pool group owner. Each transaction lists `requiredSigners` and carries its
-   * compute estimate.
+   * Builds the unsigned `grant_role` transactions: grants a pool group role (EVM `grantMultiTokenPoolRole`).
+   * @remarks Signer: the pool group owner (`DEFAULT_ADMIN_ROLE`) of a migrated group. At most 4 holders per role; a grant that changes nothing is refused. Each transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -3789,22 +3835,20 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
    * @example
    * ```ts
-   * const { transactions } = await sol.generateUnsignedSetPoolGroupRoles({
-   *   poolGroupId, roles: { feeAdmin: ops },
+   * const { transactions } = await sol.generateUnsignedGrantPoolGroupRole({
+   *   poolGroupId, role: 'FEE_ROLE', account: ops,
    *   payer: vault,
    * })
    * ```
    */
-  generateUnsignedSetPoolGroupRoles(
-    opts: GenerateSetPoolGroupRolesParams,
-  ): Promise<GenerateSetPoolGroupRolesResult> {
-    return POOL_GROUP_LIFECYCLE_OPERATIONS.setPoolGroupRoles.generate(this.chain, opts)
+  generateUnsignedGrantPoolGroupRole(
+    opts: GenerateGrantPoolGroupRoleParams,
+  ): Promise<GenerateGrantPoolGroupRoleResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.grantPoolGroupRole.generate(this.chain, opts)
   }
   /**
-   * Signs and sends `set_group_roles` with `opts.wallet` as payer and default authority: sets
-   * roles, merged with the current ones.
-   * @remarks The instruction replaces all seven roles; omitted roles are kept and `null` clears
-   * one. Re-reads merged and snapshotted state right before sending.
+   * Signs and sends `grant_role` with `opts.wallet` as payer and default authority: grants a pool group role (EVM `grantMultiTokenPoolRole`).
+   * @remarks Signer: the pool group owner (`DEFAULT_ADMIN_ROLE`) of a migrated group. At most 4 holders per role; a grant that changes nothing is refused. Re-reads the group right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -3819,14 +3863,468 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
    * @example
    * ```ts
-   * const { transactions } = await sol.setPoolGroupRoles({
-   *   poolGroupId, roles: { feeAdmin: ops },
+   * const { transactions } = await sol.grantPoolGroupRole({
+   *   poolGroupId, role: 'FEE_ROLE', account: ops,
    *   wallet,
    * })
    * ```
    */
-  setPoolGroupRoles(opts: ExecuteSetPoolGroupRolesParams): Promise<ExecuteSetPoolGroupRolesResult> {
-    return POOL_GROUP_LIFECYCLE_OPERATIONS.setPoolGroupRoles.execute(this.chain, opts)
+  grantPoolGroupRole(
+    opts: ExecuteGrantPoolGroupRoleParams,
+  ): Promise<ExecuteGrantPoolGroupRoleResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.grantPoolGroupRole.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds the unsigned `revoke_role` transactions: revokes a pool group role (EVM `revokeMultiTokenPoolRole`).
+   * @remarks Signer: the pool group owner. A revoke that changes nothing is refused. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedRevokePoolGroupRole({
+   *   poolGroupId, role: 'FEE_ROLE', account: ops,
+   *   payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedRevokePoolGroupRole(
+    opts: GenerateRevokePoolGroupRoleParams,
+  ): Promise<GenerateRevokePoolGroupRoleResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.revokePoolGroupRole.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `revoke_role` with `opts.wallet` as payer and default authority: revokes a pool group role (EVM `revokeMultiTokenPoolRole`).
+   * @remarks Signer: the pool group owner. A revoke that changes nothing is refused. Re-reads the group right before sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.revokePoolGroupRole({
+   *   poolGroupId, role: 'FEE_ROLE', account: ops,
+   *   wallet,
+   * })
+   * ```
+   */
+  revokePoolGroupRole(
+    opts: ExecuteRevokePoolGroupRoleParams,
+  ): Promise<ExecuteRevokePoolGroupRoleResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.revokePoolGroupRole.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds the unsigned `renounce_role` transactions: gives up a role `authority` holds (EVM `renounceMultiTokenPoolRole`).
+   * @remarks Signer: the holder. Renouncing a role not held is refused. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedRenouncePoolGroupRole({
+   *   poolGroupId, role: 'PAUSER_ROLE',
+   *   payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedRenouncePoolGroupRole(
+    opts: GenerateRenouncePoolGroupRoleParams,
+  ): Promise<GenerateRenouncePoolGroupRoleResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.renouncePoolGroupRole.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `renounce_role` with `opts.wallet` as payer and default authority: gives up a role `authority` holds (EVM `renounceMultiTokenPoolRole`).
+   * @remarks Signer: the holder. Renouncing a role not held is refused. Re-reads the group right before sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.renouncePoolGroupRole({
+   *   poolGroupId, role: 'PAUSER_ROLE',
+   *   wallet,
+   * })
+   * ```
+   */
+  renouncePoolGroupRole(
+    opts: ExecuteRenouncePoolGroupRoleParams,
+  ): Promise<ExecuteRenouncePoolGroupRoleResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.renouncePoolGroupRole.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds the unsigned `migrate_group` transactions: migrates a 2a-2f pool group to the role table in place.
+   * @remarks Permissionless; `payer` pays the table rent. `migratedRoles` is the table written; `followUps` is the runbook (grant `FEE_COLLECTOR_ROLE`, set the fee recipient, optional revokes of the migration-only grants). Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedMigratePoolGroup({
+   *   poolGroupId,
+   *   payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedMigratePoolGroup(
+    opts: GenerateMigratePoolGroupParams,
+  ): Promise<GenerateMigratePoolGroupResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.migratePoolGroup.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `migrate_group` with `opts.wallet` as payer and default authority: migrates a 2a-2f pool group to the role table in place.
+   * @remarks Permissionless; `payer` pays the table rent. `migratedRoles` is the table written; `followUps` is the runbook (grant `FEE_COLLECTOR_ROLE`, set the fee recipient, optional revokes of the migration-only grants). Re-reads the group right before sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.migratePoolGroup({
+   *   poolGroupId,
+   *   wallet,
+   * })
+   * ```
+   */
+  migratePoolGroup(opts: ExecuteMigratePoolGroupParams): Promise<ExecuteMigratePoolGroupResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.migratePoolGroup.execute(this.chain, opts)
+  }
+
+  /**
+   * Runs the post-migration runbook with `opts.wallet`: `migratePoolGroup` (version 1 only),
+   * `grantPoolGroupRole(FEE_COLLECTOR_ROLE)` (the owner signs) and `setPoolGroupFeeRecipient` (the
+   * fee collector signs), each only when needed.
+   * @remarks Joins are refused until a fee recipient is set (N1). A step the wallet cannot sign is
+   * returned in `followUps`, with the optional revokes of the migration-only grants (D1: the 2f
+   * policy admin holds `TOKEN_MANAGER_ROLE` and `PAUSER_ROLE`, the connection admin `PAUSER_ROLE`).
+   * @throws {@link CCTParamsInvalidError} if a param is invalid or a step's gate refuses
+   * @throws {@link CCTOperationUnsupportedError} if the program has no role table
+   * @throws {@link CCTDataDecodeError} if the group cannot be decoded
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { ran, followUps } = await sol.runPoolGroupMigrationRunbook({ poolGroupId, wallet })
+   * ```
+   */
+  runPoolGroupMigrationRunbook(
+    opts: SolanaExecuteParams<PoolGroupMigrationRunbookParams>,
+  ): Promise<PoolGroupMigrationRunbookResult> {
+    return runPoolGroupMigrationRunbook(this.chain, opts)
+  }
+
+  /**
+   * Builds the unsigned `set_group_fee_recipient` transactions: sets the wallet leaving members' in-token fees go to.
+   * @remarks Signer: a `FEE_COLLECTOR_ROLE` holder (N1); joins are refused until it is set. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupFeeRecipient({
+   *   poolGroupId, feeRecipient: treasury,
+   *   payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedSetPoolGroupFeeRecipient(
+    opts: GenerateSetPoolGroupFeeRecipientParams,
+  ): Promise<GenerateSetPoolGroupFeeRecipientResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.setPoolGroupFeeRecipient.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `set_group_fee_recipient` with `opts.wallet` as payer and default authority: sets the wallet leaving members' in-token fees go to.
+   * @remarks Signer: a `FEE_COLLECTOR_ROLE` holder (N1); joins are refused until it is set. Re-reads the group right before sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.setPoolGroupFeeRecipient({
+   *   poolGroupId, feeRecipient: treasury,
+   *   wallet,
+   * })
+   * ```
+   */
+  setPoolGroupFeeRecipient(
+    opts: ExecuteSetPoolGroupFeeRecipientParams,
+  ): Promise<ExecuteSetPoolGroupFeeRecipientResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.setPoolGroupFeeRecipient.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds the unsigned `cancel_group_ownership_transfer` transactions: cancels a pending ownership transfer or renounce (EVM `cancelMultiTokenPoolDefaultAdminTransfer`).
+   * @remarks Signer: the pool group owner. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedCancelPoolGroupOwnershipTransfer({
+   *   poolGroupId,
+   *   payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedCancelPoolGroupOwnershipTransfer(
+    opts: GenerateCancelPoolGroupOwnershipTransferParams,
+  ): Promise<GenerateCancelPoolGroupOwnershipTransferResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.cancelPoolGroupOwnershipTransfer.generate(
+      this.chain,
+      opts,
+    )
+  }
+  /**
+   * Signs and sends `cancel_group_ownership_transfer` with `opts.wallet` as payer and default authority: cancels a pending ownership transfer or renounce (EVM `cancelMultiTokenPoolDefaultAdminTransfer`).
+   * @remarks Signer: the pool group owner. Re-reads the group right before sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.cancelPoolGroupOwnershipTransfer({
+   *   poolGroupId,
+   *   wallet,
+   * })
+   * ```
+   */
+  cancelPoolGroupOwnershipTransfer(
+    opts: ExecuteCancelPoolGroupOwnershipTransferParams,
+  ): Promise<ExecuteCancelPoolGroupOwnershipTransferResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.cancelPoolGroupOwnershipTransfer.execute(
+      this.chain,
+      opts,
+    )
+  }
+
+  /**
+   * Builds the unsigned `change_group_admin_delay` transactions: changes the admin delay (EVM `changeMultiTokenPoolDefaultAdminDelay`).
+   * @remarks Signer: the pool group owner. An increase applies after `min(delay, 5 days)`, a decrease after the difference (`appliesAfter`). Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedChangePoolGroupAdminDelay({
+   *   poolGroupId, delay: 86_400n,
+   *   payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedChangePoolGroupAdminDelay(
+    opts: GenerateChangePoolGroupAdminDelayParams,
+  ): Promise<GenerateChangePoolGroupAdminDelayResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.changePoolGroupAdminDelay.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `change_group_admin_delay` with `opts.wallet` as payer and default authority: changes the admin delay (EVM `changeMultiTokenPoolDefaultAdminDelay`).
+   * @remarks Signer: the pool group owner. An increase applies after `min(delay, 5 days)`, a decrease after the difference (`appliesAfter`). Re-reads the group right before sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.changePoolGroupAdminDelay({
+   *   poolGroupId, delay: 86_400n,
+   *   wallet,
+   * })
+   * ```
+   */
+  changePoolGroupAdminDelay(
+    opts: ExecuteChangePoolGroupAdminDelayParams,
+  ): Promise<ExecuteChangePoolGroupAdminDelayResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.changePoolGroupAdminDelay.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds the unsigned `change_group_admin_delay` transactions: rolls back a pending admin delay change (EVM `rollbackMultiTokenPoolDefaultAdminDelay`).
+   * @remarks Signer: the pool group owner; refused with no pending change. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedRollbackPoolGroupAdminDelay({
+   *   poolGroupId,
+   *   payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedRollbackPoolGroupAdminDelay(
+    opts: GenerateRollbackPoolGroupAdminDelayParams,
+  ): Promise<GenerateRollbackPoolGroupAdminDelayResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.rollbackPoolGroupAdminDelay.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `change_group_admin_delay` with `opts.wallet` as payer and default authority: rolls back a pending admin delay change (EVM `rollbackMultiTokenPoolDefaultAdminDelay`).
+   * @remarks Signer: the pool group owner; refused with no pending change. Re-reads the group right before sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.rollbackPoolGroupAdminDelay({
+   *   poolGroupId,
+   *   wallet,
+   * })
+   * ```
+   */
+  rollbackPoolGroupAdminDelay(
+    opts: ExecuteRollbackPoolGroupAdminDelayParams,
+  ): Promise<ExecuteRollbackPoolGroupAdminDelayResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.rollbackPoolGroupAdminDelay.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds the unsigned `renounce_group_ownership` transactions: completes a scheduled renounce of the pool group ownership, for good (EVM `renounceMultiTokenPoolDefaultAdmin`).
+   * @remarks Signer: the pool group owner, after `transferPoolGroupOwnership({ proposedOwner: null })` and the delay, with a fee recipient set. Nobody grants, revokes or pauses as owner afterwards; holders keep their roles. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedRenouncePoolGroupOwnership({
+   *   poolGroupId,
+   *   payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedRenouncePoolGroupOwnership(
+    opts: GenerateRenouncePoolGroupOwnershipParams,
+  ): Promise<GenerateRenouncePoolGroupOwnershipResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.renouncePoolGroupOwnership.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `renounce_group_ownership` with `opts.wallet` as payer and default authority: completes a scheduled renounce of the pool group ownership, for good (EVM `renounceMultiTokenPoolDefaultAdmin`).
+   * @remarks Signer: the pool group owner, after `transferPoolGroupOwnership({ proposedOwner: null })` and the delay, with a fee recipient set. Nobody grants, revokes or pauses as owner afterwards; holders keep their roles. Re-reads the group right before sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.renouncePoolGroupOwnership({
+   *   poolGroupId,
+   *   wallet,
+   * })
+   * ```
+   */
+  renouncePoolGroupOwnership(
+    opts: ExecuteRenouncePoolGroupOwnershipParams,
+  ): Promise<ExecuteRenouncePoolGroupOwnershipResult> {
+    return POOL_GROUP_LIFECYCLE_OPERATIONS.renouncePoolGroupOwnership.execute(this.chain, opts)
   }
 
   /**
@@ -3891,8 +4389,11 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
 
   /**
-   * Builds the unsigned `transfer_group_ownership` transactions: proposes a new owner.
-   * @remarks Cannot be cancelled, only replaced. Signer: the pool group owner. Each transaction
+   * Builds the unsigned `transfer_group_ownership` transactions: schedules an ownership transfer
+   * after the admin delay (EVM `beginMultiTokenPoolDefaultAdminTransfer`); `proposedOwner: null`
+   * schedules a renounce.
+   * @remarks Replaces a pending one; `cancelPoolGroupOwnershipTransfer` cancels. `acceptAfter` is
+   * when it can complete. Signer: the pool group owner. Each transaction
    * lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -3916,8 +4417,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
   /**
    * Signs and sends `transfer_group_ownership` with `opts.wallet` as payer and default authority:
-   * proposes a new owner.
-   * @remarks Cannot be cancelled, only replaced. Re-reads merged and snapshotted state right before
+   * schedules an ownership transfer after the admin delay; `proposedOwner: null` schedules a renounce.
+   * @remarks Replaces a pending one; `cancelPoolGroupOwnershipTransfer` cancels. Re-reads merged and snapshotted state right before
    * sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -3946,9 +4447,9 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
 
   /**
    * Builds the unsigned `accept_group_ownership` transactions: accepts ownership.
-   * @remarks Passes every chain record; clears every role and resets SECURITY: `followUps` lists
-   * `setPoolGroupRoles`, `resetPoolGroupPolicySecurity` per named SECURITY policy, re-syncs, list
-   * admin hand-overs and the hook table. Signer: the proposed owner. Each transaction lists
+   * @remarks Only once the admin delay has passed (`AdminDelayNotPassed`). Every role is kept and
+   * nothing is reset (2g D3, D6): `followUps` lists the previous team's roles to revoke, list admin
+   * hand-overs and the hook table. Signer: the proposed owner. Each transaction lists
    * `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -3973,9 +4474,9 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Signs and sends `accept_group_ownership` with `opts.wallet` as payer and default authority:
    * accepts ownership.
-   * @remarks Passes every chain record; clears every role and resets SECURITY: `followUps` lists
-   * `setPoolGroupRoles`, `resetPoolGroupPolicySecurity` per named SECURITY policy, re-syncs, list
-   * admin hand-overs and the hook table. Re-reads merged and snapshotted state right before
+   * @remarks Only once the admin delay has passed (`AdminDelayNotPassed`). Every role is kept and
+   * nothing is reset (2g D3, D6): `followUps` lists the previous team's roles to revoke, list admin
+   * hand-overs and the hook table. Re-reads merged and snapshotted state right before
    * sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4007,7 +4508,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Builds the unsigned `add_group_chain` transactions: adds a chain record (a copy of the default,
    * lanes off).
    * @remarks At most 24 chains. A lookup table in `budget.lookupTableAddresses` that holds the pool
-   * group's chain records gets an extend follow-up. Signer: owner or policy admin. Each transaction
+   * group's chain records gets an extend follow-up. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Each transaction
    * lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4034,7 +4535,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Signs and sends `add_group_chain` with `opts.wallet` as payer and default authority: adds a
    * chain record (a copy of the default, lanes off).
    * @remarks At most 24 chains. A lookup table in `budget.lookupTableAddresses` that holds the pool
-   * group's chain records gets an extend follow-up. Signer: owner or policy admin. Re-reads merged
+   * group's chain records gets an extend follow-up. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Re-reads merged
    * and snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4062,7 +4563,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Builds the unsigned `remove_group_chain` transactions: removes a chain record no lane uses.
    * @remarks Needs `memberLaneCount == 0`; rent goes to the owner. Named policies that keep a
-   * record for the chain get a close follow-up. Signer: owner or policy admin. Each transaction
+   * record for the chain get a close follow-up. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Each transaction
    * lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4089,7 +4590,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Signs and sends `remove_group_chain` with `opts.wallet` as payer and default authority: removes
    * a chain record no lane uses.
    * @remarks Needs `memberLaneCount == 0`; rent goes to the owner. Named policies that keep a
-   * record for the chain get a close follow-up. Signer: owner or policy admin. Re-reads merged and
+   * record for the chain get a close follow-up. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Re-reads merged and
    * snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4121,8 +4622,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * merged with its current section.
    * @remarks Detaching a class that follows the default needs `detachFromPoolGroupDefault`.
    * `'long'` needs the fee floor; a BPS fee over the cap is refused. A RATE_LIMIT write judges only
-   * the lanes it loosens. Signer: the class writer (owner, policy admin or class admin; FEE: fee
-   * admin only). Each transaction lists `requiredSigners` and carries its compute estimate.
+   * the lanes it loosens. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes (every type role of the class when detaching; a finality change is `CONFIG_ROLE`'s). Each transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -4151,8 +4651,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * writes one class of a chain record, merged with its current section.
    * @remarks Detaching a class that follows the default needs `detachFromPoolGroupDefault`.
    * `'long'` needs the fee floor; a BPS fee over the cap is refused. A RATE_LIMIT write judges only
-   * the lanes it loosens. Signer: the class writer (owner, policy admin or class admin; FEE: fee
-   * admin only). Re-reads merged and snapshotted state right before sending.
+   * the lanes it loosens. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes (every type role of the class when detaching; a finality change is `CONFIG_ROLE`'s). Re-reads merged and snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -4183,8 +4682,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Builds the unsigned `inherit_group_default` transactions: makes a class of a chain record
    * follow the group default again (copied now).
-   * @remarks Not SECURITY (the record would take the default's CCVs without notice). Signer: the
-   * class writer (owner, policy admin or class admin; FEE: fee admin only). Each transaction lists
+   * @remarks Not SECURITY (the record would take the default's CCVs without notice). Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes (every type role of the class when detaching; a finality change is `CONFIG_ROLE`'s). Each transaction lists
    * `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4210,8 +4708,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Signs and sends `inherit_group_default` with `opts.wallet` as payer and default authority:
    * makes a class of a chain record follow the group default again (copied now).
-   * @remarks Not SECURITY (the record would take the default's CCVs without notice). Signer: the
-   * class writer (owner, policy admin or class admin; FEE: fee admin only). Re-reads merged and
+   * @remarks Not SECURITY (the record would take the default's CCVs without notice). Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes (every type role of the class when detaching; a finality change is `CONFIG_ROLE`'s). Re-reads merged and
    * snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4242,7 +4739,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Builds the unsigned `set_group_default` transactions: writes one class of the group default,
    * merged, into every chain record that follows it.
    * @remarks Passes every chain record; near 24 chains it needs a chain-record lookup table. Remote
-   * pools of the default are `0x` hex (no chain). Signer: the class writer. Each transaction lists
+   * pools of the default are `0x` hex (no chain). Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes. Each transaction lists
    * `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4269,7 +4766,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Signs and sends `set_group_default` with `opts.wallet` as payer and default authority: writes
    * one class of the group default, merged, into every chain record that follows it.
    * @remarks Passes every chain record; near 24 chains it needs a chain-record lookup table. Remote
-   * pools of the default are `0x` hex (no chain). Signer: the class writer. Re-reads merged and
+   * pools of the default are `0x` hex (no chain). Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes. Re-reads merged and
    * snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4299,7 +4796,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Builds the unsigned `create_policy` transactions: creates a named policy at `nextPolicyId`.
    * @remarks The id is read now and sealed: two concurrent creators collide, and the loser fails
-   * with "`nextPolicyId` moved; re-plan". Signer: owner or policy admin. Each transaction lists
+   * with "`nextPolicyId` moved; re-plan". Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Each transaction lists
    * `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4326,7 +4823,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Signs and sends `create_policy` with `opts.wallet` as payer and default authority: creates a
    * named policy at `nextPolicyId`.
    * @remarks The id is read now and sealed: two concurrent creators collide, and the loser fails
-   * with "`nextPolicyId` moved; re-plan". Signer: owner or policy admin. Re-reads merged and
+   * with "`nextPolicyId` moved; re-plan". Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Re-reads merged and
    * snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4355,7 +4852,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
   /**
    * Builds the unsigned `close_policy` transactions: closes a policy with no chain records.
-   * @remarks Rent goes to the owner. Signer: owner or policy admin. Each transaction lists
+   * @remarks Rent goes to the owner. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Each transaction lists
    * `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4381,7 +4878,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Signs and sends `close_policy` with `opts.wallet` as payer and default authority: closes a
    * policy with no chain records.
-   * @remarks Rent goes to the owner. Signer: owner or policy admin. Re-reads merged and snapshotted
+   * @remarks Rent goes to the owner. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Re-reads merged and snapshotted
    * state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4411,8 +4908,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Builds the unsigned `init_policy_chain_record` transactions: creates a policy chain record (a
    * copy of the policy default, following it).
-   * @remarks The pool group must have the chain; a default FEE above the cap is refused. Signer:
-   * owner or policy admin. Each transaction lists `requiredSigners` and carries its compute
+   * @remarks The pool group must have the chain; a default FEE above the cap is refused. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Each transaction lists `requiredSigners` and carries its compute
    * estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4438,8 +4934,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Signs and sends `init_policy_chain_record` with `opts.wallet` as payer and default authority:
    * creates a policy chain record (a copy of the policy default, following it).
-   * @remarks The pool group must have the chain; a default FEE above the cap is refused. Signer:
-   * owner or policy admin. Re-reads merged and snapshotted state right before sending.
+   * @remarks The pool group must have the chain; a default FEE above the cap is refused. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Re-reads merged and snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -4468,7 +4963,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Builds the unsigned `close_policy_chain_record` transactions: closes a policy chain record no
    * lane references.
-   * @remarks Rent goes to the owner. Signer: owner or policy admin. Each transaction lists
+   * @remarks Rent goes to the owner. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Each transaction lists
    * `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4494,7 +4989,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Signs and sends `close_policy_chain_record` with `opts.wallet` as payer and default authority:
    * closes a policy chain record no lane references.
-   * @remarks Rent goes to the owner. Signer: owner or policy admin. Re-reads merged and snapshotted
+   * @remarks Rent goes to the owner. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes the record carries. Re-reads merged and snapshotted
    * state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4525,8 +5020,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Builds the unsigned `edit_policy_chain_record` transactions: writes one class of a policy chain
    * record, merged.
    * @remarks The policy must carry the class; detaching from the policy default is explicit
-   * (`detachFromPolicyDefault`). A RATE_LIMIT write judges only the lanes it loosens. Signer: the
-   * class writer. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * (`detachFromPolicyDefault`). A RATE_LIMIT write judges only the lanes it loosens. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes. Each transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -4554,8 +5048,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Signs and sends `edit_policy_chain_record` with `opts.wallet` as payer and default authority:
    * writes one class of a policy chain record, merged.
    * @remarks The policy must carry the class; detaching from the policy default is explicit
-   * (`detachFromPolicyDefault`). A RATE_LIMIT write judges only the lanes it loosens. Signer: the
-   * class writer. Re-reads merged and snapshotted state right before sending.
+   * (`detachFromPolicyDefault`). A RATE_LIMIT write judges only the lanes it loosens. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes. Re-reads merged and snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -4586,7 +5079,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Builds the unsigned `set_policy_default` transactions: writes one class of a policy default,
    * merged, into every chain record of the policy that follows it.
-   * @remarks Passes every chain record of the policy. Signer: the class writer. Each transaction
+   * @remarks Passes every chain record of the policy. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes. Each transaction
    * lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4612,7 +5105,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Signs and sends `set_policy_default` with `opts.wallet` as payer and default authority: writes
    * one class of a policy default, merged, into every chain record of the policy that follows it.
-   * @remarks Passes every chain record of the policy. Signer: the class writer. Re-reads merged and
+   * @remarks Passes every chain record of the policy. Signer: `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes. Re-reads merged and
    * snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4642,11 +5135,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Builds the unsigned `assign_lane_policies` transactions: assigns lanes' classes to inline, the
    * group default or named policies.
-   * @remarks Refuses a pool group whose owner is not `expectedOwner` (default `authority`); the
-   * result echoes the owner, admins and CONNECTION pools (`poolGroupTrust`). Two different
-   * multisigs cannot co-sign: refused with the fix (open membership, or one vault holding both).
-   * Lanes go as many per instruction as one transaction fits. Signer: every lane's pool owner, plus
-   * the pool group owner unless membership is open. Each transaction lists `requiredSigners` and
+   * @remarks Refuses a pool group whose owner is not `expectedOwner`, when given; the
+   * result echoes the owner, the CONNECTION writers and pools (`poolGroupTrust`). Lanes go as many per instruction as one transaction fits. Signer: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE`, or every type role of each class whose source changes (`CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` when the lane's effective finality changes); no lane owner signs (2g). Each transaction lists `requiredSigners` and
    * carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4674,11 +5164,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Signs and sends `assign_lane_policies` with `opts.wallet` as payer and default authority:
    * assigns lanes' classes to inline, the group default or named policies.
-   * @remarks Refuses a pool group whose owner is not `expectedOwner` (default `authority`); the
-   * result echoes the owner, admins and CONNECTION pools (`poolGroupTrust`). Two different
-   * multisigs cannot co-sign: refused with the fix (open membership, or one vault holding both).
-   * Lanes go as many per instruction as one transaction fits. Signer: every lane's pool owner, plus
-   * the pool group owner unless membership is open. Re-reads merged and snapshotted state right
+   * @remarks Refuses a pool group whose owner is not `expectedOwner`, when given; the
+   * result echoes the owner, the CONNECTION writers and pools (`poolGroupTrust`). Lanes go as many per instruction as one transaction fits. Signer: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE`, or every type role of each class whose source changes (`CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` when the lane's effective finality changes); no lane owner signs (2g). Re-reads merged and snapshotted state right
    * before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4711,8 +5198,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Builds the unsigned `reset_lane_buckets` transactions: refills lanes' buckets to the capacities
    * of the record they take RATE_LIMIT from.
    * @remarks The only refill on such lanes (F7). Each lane must take RATE_LIMIT from the target
-   * (`policyId`, or the group default). Signer: the rate limit writer (owner, policy admin or rate
-   * limit admin). Each transaction lists `requiredSigners` and carries its compute estimate.
+   * (`policyId`, or the group default). Signer: `CONFIG_ROLE`, `POLICY_ROLE` or `RATE_LIMIT_ROLE`. Each transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -4738,8 +5224,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Signs and sends `reset_lane_buckets` with `opts.wallet` as payer and default authority: refills
    * lanes' buckets to the capacities of the record they take RATE_LIMIT from.
    * @remarks The only refill on such lanes (F7). Each lane must take RATE_LIMIT from the target
-   * (`policyId`, or the group default). Signer: the rate limit writer (owner, policy admin or rate
-   * limit admin). Re-reads merged and snapshotted state right before sending.
+   * (`policyId`, or the group default). Signer: `CONFIG_ROLE`, `POLICY_ROLE` or `RATE_LIMIT_ROLE`. Re-reads merged and snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -4773,7 +5258,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * check on every lane it makes live (needs `getChain`, no attestations) and refuses an error
    * finding; `goingLive` and `findings` are returned. A lift that re-opens admission (members
    * admitted on a chain whose driven lanes run again) needs those pairs in
-   * `acknowledgeLiveAdmission`. Signer: owner or pauser to set; owner or unpauser to clear. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * `acknowledgeLiveAdmission`. Signer: the owner or `PAUSER_ROLE` to set, the owner or `UNPAUSER_ROLE` to clear. Each transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -4830,7 +5315,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * (an omitted one is refused), and run `checkPoolGroupSnapshot` before executing, which reports a
    * flag set by someone else meanwhile. Clearing a flag makes lanes live, so the op runs the lane check on every lane
    * it makes live (needs `getChain`, no attestations) and refuses an error finding; `goingLive` and
-   * `findings` are returned. Signer: owner or pauser to set; owner or unpauser to clear. Each
+   * `findings` are returned. Signer: the owner or `PAUSER_ROLE` to set, the owner or `UNPAUSER_ROLE` to clear. Each
    * transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4893,7 +5378,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * chains; omitted directions keep their flag.
    * @remarks Clearing a flag makes lanes live, so the op runs the lane check on every lane it makes
    * live (needs `getChain`, no attestations) and refuses an error finding; `goingLive` and
-   * `findings` are returned. Signer: the lane's pool owner or a pause role. Each transaction lists
+   * `findings` are returned. Signer: the owner or `PAUSER_ROLE` to set, the owner or `UNPAUSER_ROLE` to clear (the lane's pool owner no longer pauses, 2g). Each transaction lists
    * `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -4956,7 +5441,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * `'squads-v4'` executor, `activatesAt` or `approvalWindowSeconds` is required; the time is
    * checked at execution, so a proposal executed after the window fails (`CcvActivationTooSoon`)
    * and must be rebuilt. A replaced
-   * pending set is reported in `followUps` (re-sync). Signer: owner or security admin. Each
+   * pending set is reported in `followUps` (re-sync). Signer: `CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE`. Each
    * transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -5284,8 +5769,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
   /**
    * Builds the unsigned `create_allowlist` transactions: creates an allowlist of this pool group.
-   * @remarks `enabled` is fixed for life; `listId` defaults to a random key. Signer: owner or
-   * security admin. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @remarks `enabled` is fixed for life; `listId` defaults to a random key. Signer: `CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE`. Each transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -5551,8 +6035,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Builds the unsigned `set_hook_config` transactions: sets a SECURITY target's allowlist and
    * blocklist.
-   * @remarks Applies at once; the allowlist must be enabled and of this pool group. Signer: owner
-   * or security admin to add; owner to remove or replace. Each transaction lists `requiredSigners`
+   * @remarks Applies at once; the allowlist must be enabled and of this pool group. Signer: `CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE` for any allowlist change; those or the owner for a blocklist-only change. Each transaction lists `requiredSigners`
    * and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -5703,7 +6186,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @remarks Linking clears the lanes' own pauses, so a lane on a running chain goes live: the
    * op runs the lane check on it (needs `getChain`). `expectedOwner` defaults to `authority`;
    * the result echoes `poolGroupTrust`. A missing fee vault token account is created first.
-   * Signer: the pool owner, plus the group owner unless membership is open. Each transaction
+   * Signer: the pool owner, plus a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder (`groupApprover`) unless membership is open. Each transaction
    * lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -5733,7 +6216,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @remarks Linking clears the lanes' own pauses, so a lane on a running chain goes live: the
    * op runs the lane check on it (needs `getChain`). `expectedOwner` defaults to `authority`;
    * the result echoes `poolGroupTrust`. A missing fee vault token account is created first.
-   * Signer: the pool owner, plus the group owner unless membership is open. Re-reads merged and
+   * Signer: the pool owner, plus a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder (`groupApprover`) unless membership is open. Re-reads merged and
    * snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -5823,8 +6306,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Builds the unsigned `init_group_lanes` transactions: creates linked lanes of one chain
    * directly in the pool group.
    * @remarks A lane created on a running chain is live at once: the op runs the lane check on
-   * it (needs `getChain`). The result echoes `poolGroupTrust`. Signer: the pool owner, plus the
-   * group owner unless membership is open. Each transaction lists `requiredSigners` and carries
+   * it (needs `getChain`). The result echoes `poolGroupTrust`. Signer: the pool owner, plus a
+   * `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder (`groupApprover`) unless membership is open. Each transaction lists `requiredSigners` and carries
    * its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -5853,8 +6336,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Signs and sends `init_group_lanes` with `opts.wallet` as payer and default authority:
    * creates linked lanes of one chain directly in the pool group.
    * @remarks A lane created on a running chain is live at once: the op runs the lane check on
-   * it (needs `getChain`). The result echoes `poolGroupTrust`. Signer: the pool owner, plus the
-   * group owner unless membership is open. Re-reads merged and snapshotted state right before
+   * it (needs `getChain`). The result echoes `poolGroupTrust`. Signer: the pool owner, plus a
+   * `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder (`groupApprover`) unless membership is open. Re-reads merged and snapshotted state right before
    * sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -5887,7 +6370,9 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Builds the unsigned `set_lane_pool_data` transactions: sets a lane's own pool-data format
    * and factory UID.
    * @remarks Used while the lane's CONNECTION is inline; works on a standard lane too. A change
-   * on a live lane runs the lane check (needs `getChain`). Signer: the pool owner. Each
+   * on a live lane runs the lane check (needs `getChain`). Signer: the pool owner of an unlinked
+   * lane; on a linked lane `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` (UID) or `REMOTE_POOL_ROLE`
+   * (format). Each
    * transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -5913,7 +6398,9 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Signs and sends `set_lane_pool_data` with `opts.wallet` as payer and default authority:
    * sets a lane's own pool-data format and factory UID.
    * @remarks Used while the lane's CONNECTION is inline; works on a standard lane too. A change
-   * on a live lane runs the lane check (needs `getChain`). Signer: the pool owner. Re-reads
+   * on a live lane runs the lane check (needs `getChain`). Signer: the pool owner of an unlinked
+   * lane; on a linked lane `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` (UID) or `REMOTE_POOL_ROLE`
+   * (format). Re-reads
    * merged and snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -5940,12 +6427,133 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     return POOL_GROUP_LANE_OPERATIONS.setPoolGroupLanePoolData.execute(this.chain, opts)
   }
   /**
+   * Builds the unsigned `withdraw_member_fee_tokens` transaction: withdraws a pool group member's
+   * fees in one fee token.
+   * @remarks Signer: a `FEE_COLLECTOR_ROLE` holder of the group (EVM `withdrawFeeTokens`); the
+   * member's pool owner cannot while the mint is a member. The recipient's token account is
+   * created first when missing. Each transaction lists `requiredSigners` and carries its compute
+   * estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedWithdrawPoolGroupMemberFeeTokens({
+   *   poolGroupId, tokenAddress: mint, feeTokenAddress: mint, recipient: treasury, payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedWithdrawPoolGroupMemberFeeTokens(
+    opts: GenerateWithdrawPoolGroupMemberFeeTokensParams,
+  ): Promise<GenerateWithdrawPoolGroupMemberFeeTokensResult> {
+    return POOL_GROUP_MEMBER_ADMIN_OPERATIONS.withdrawPoolGroupMemberFeeTokens.generate(
+      this.chain,
+      opts,
+    )
+  }
+  /**
+   * Signs and sends `withdraw_member_fee_tokens` with `opts.wallet` as payer and default
+   * authority: withdraws a pool group member's fees in one fee token.
+   * @remarks Signer: a `FEE_COLLECTOR_ROLE` holder of the group. Re-reads the group right before
+   * sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * await sol.withdrawPoolGroupMemberFeeTokens({
+   *   poolGroupId, tokenAddress: mint, feeTokenAddress: linkMint, recipient: treasury, wallet,
+   * })
+   * ```
+   */
+  withdrawPoolGroupMemberFeeTokens(
+    opts: ExecuteWithdrawPoolGroupMemberFeeTokensParams,
+  ): Promise<ExecuteWithdrawPoolGroupMemberFeeTokensResult> {
+    return POOL_GROUP_MEMBER_ADMIN_OPERATIONS.withdrawPoolGroupMemberFeeTokens.execute(
+      this.chain,
+      opts,
+    )
+  }
+  /**
+   * Builds the unsigned `set_member_lane_inline` transaction: writes one inline record (remote,
+   * rate limits, fast-finality rate limits or `ChainConfigV2`) of a lane linked to the group.
+   * @remarks The only writer of a linked lane's inline records (the per-mint lane ops refuse a
+   * linked lane, `LaneConfiguredByGroup`). Omitted fields keep the lane's values. Signer:
+   * `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE`, or the type roles of the fields changed (remote token
+   * `CONNECTION_ROLE`, pools `REMOTE_POOL_ROLE`, rate limits `RATE_LIMIT_ROLE`, fees `FEE_ROLE` /
+   * `DEST_OVERHEAD_ROLE`, CCVs `SECURITY_ROLE`; finality only the first two). The lane guard
+   * judges the lane (needs `getChain` when it is live). Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupMemberLaneInline({
+   *   poolGroupId, tokenAddress: mint, remoteChainSelector,
+   *   update: { kind: 'rateLimits', inbound, outbound }, getChain, payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedSetPoolGroupMemberLaneInline(
+    opts: GenerateSetPoolGroupMemberLaneInlineParams,
+  ): Promise<GenerateSetPoolGroupMemberLaneInlineResult> {
+    return POOL_GROUP_MEMBER_ADMIN_OPERATIONS.setPoolGroupMemberLaneInline.generate(
+      this.chain,
+      opts,
+    )
+  }
+  /**
+   * Signs and sends `set_member_lane_inline` with `opts.wallet` as payer and default authority:
+   * writes one inline record of a lane linked to the group.
+   * @remarks Signer: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or the type roles of the fields changed.
+   * Re-reads merged and snapshotted state right before sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
+   * fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded or its marker and tail
+   * disagree
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * await sol.setPoolGroupMemberLaneInline({
+   *   poolGroupId, tokenAddress: mint, remoteChainSelector,
+   *   update: { kind: 'remote', remotePoolAddresses: [pool] }, getChain, wallet,
+   * })
+   * ```
+   */
+  setPoolGroupMemberLaneInline(
+    opts: ExecuteSetPoolGroupMemberLaneInlineParams,
+  ): Promise<ExecuteSetPoolGroupMemberLaneInlineResult> {
+    return POOL_GROUP_MEMBER_ADMIN_OPERATIONS.setPoolGroupMemberLaneInline.execute(this.chain, opts)
+  }
+  /**
    * Builds the unsigned `join_group` transactions: tokens join the pool group.
    * @remarks Indices are predicted (`memberIndices`); read `GroupMember` after landing before
    * using one. A join on a running chain that admits the member is refused unless the lane is
    * in `acknowledgeLiveAdmission`; a remote token another member lists on the chain is refused
    * (`REMOTE_TOKEN_SHARED`, needs `getProgramAccounts`). `expectedOwner` defaults to
-   * `authority`. Signer: the pool owner, plus the group owner unless membership is open. Each
+   * `authority`. Signer: the pool owner, plus a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder (`groupApprover`) unless membership is open. Each
    * transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -5975,7 +6583,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * using one. A join on a running chain that admits the member is refused unless the lane is
    * in `acknowledgeLiveAdmission`; a remote token another member lists on the chain is refused
    * (`REMOTE_TOKEN_SHARED`, needs `getProgramAccounts`). `expectedOwner` defaults to
-   * `authority`. Signer: the pool owner, plus the group owner unless membership is open.
+   * `authority`. Signer: the pool owner, plus a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder (`groupApprover`) unless membership is open.
    * Re-reads merged and snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -6005,7 +6613,9 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * member's remote tokens by chain.
    * @remarks A dropped live driven lane needs `confirmDroppedLanes`; `closeDroppedLanes` closes
    * them in the same transaction (each paused outbound and listed in `confirmInFlightDrained`: a pause is not a drain, design §7.6). A
-   * re-pointed lane keeps its token until re-synced (a follow-up). Signer: the pool owner. Each
+   * re-pointed lane keeps its token until re-synced (a follow-up). Signer: a `CONFIG_ROLE`,
+   * `TOKEN_MANAGER_ROLE` or `CONNECTION_ROLE` holder; the pool owner only drops chains and alone
+   * replaces the rent receiver. Each
    * transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -6036,7 +6646,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * authority: adds, replaces or drops a member's remote tokens by chain.
    * @remarks A dropped live driven lane needs `confirmDroppedLanes`; `closeDroppedLanes` closes
    * them in the same transaction (each paused outbound and listed in `confirmInFlightDrained`: a pause is not a drain, design §7.6). A
-   * re-pointed lane keeps its token until re-synced (a follow-up). Signer: the pool owner.
+   * re-pointed lane keeps its token until re-synced (a follow-up). Signer: a `CONFIG_ROLE`,
+   * `TOKEN_MANAGER_ROLE` or `CONNECTION_ROLE` holder; the pool owner only drops chains.
    * Re-reads merged and snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -6066,8 +6677,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Builds the unsigned `close_group_members` transactions: closes memberships with no driven
    * lane left.
-   * @remarks Rent returns to each member's rent receiver. Signer: the pool owner, or the group
-   * owner or policy admin. Each transaction lists `requiredSigners` and carries its compute
+   * @remarks Rent returns to each member's rent receiver. The in-token fee vault balance moves to the group fee recipient in the same
+   * instruction. Signer: the pool owner (leaving), or a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder. Each transaction lists `requiredSigners` and carries its compute
    * estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -6092,8 +6703,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   /**
    * Signs and sends `close_group_members` with `opts.wallet` as payer and default authority:
    * closes memberships with no driven lane left.
-   * @remarks Rent returns to each member's rent receiver. Signer: the pool owner, or the group
-   * owner or policy admin. Re-reads merged and snapshotted state right before sending.
+   * @remarks Rent returns to each member's rent receiver. The in-token fee vault balance moves to the group fee recipient in the same
+   * instruction. Signer: the pool owner (leaving), or a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder. Re-reads merged and snapshotted state right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix

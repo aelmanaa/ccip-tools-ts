@@ -1,0 +1,768 @@
+/**
+ * Member administration by the pool group's roles (2g, S7): `withdraw_member_fee_tokens`
+ * (`FEE_COLLECTOR_ROLE`) and `set_member_lane_inline` (the only writer of a linked lane's inline
+ * records: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or the type roles of the fields it changes), plus the
+ * fee-vault reads a leave needs (the in-token vault is swept on chain; every other fee token is the
+ * SDK's to sweep first, D11) and the token owner's `withdraw_fee_tokens` member check.
+ *
+ * Program of record: chainlink-ccip-solana 61671e4,
+ * `burnmint-token-pool/src/instructions/groups/member_admin.rs` and
+ * `token_pool_management/fee_withdrawal.rs`.
+ *
+ * @packageDocumentation
+ */
+
+import { Buffer } from 'buffer'
+
+import { BN } from '@coral-xyz/anchor'
+import {
+  TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountIdempotentInstruction,
+  getAssociatedTokenAddressSync,
+} from '@solana/spl-token'
+import {
+  type AccountInfo,
+  type AccountMeta,
+  type TransactionInstruction,
+  PublicKey,
+  SystemProgram,
+} from '@solana/web3.js'
+
+import type { SolanaChain } from '../../../../solana/index.ts'
+import {
+  deriveTokenPoolChainConfigOverridePda,
+  deriveTokenPoolChainConfigV2Pda,
+} from '../../../../solana/token-pool.ts'
+import { resolveATA } from '../../../../solana/utils.ts'
+import { encodeAddressToAny, getAddressBytes } from '../../../../utils.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
+import { parseRemoteAddress, parseUniqueRemoteAddresses } from '../../../remote-address.ts'
+import type { SolanaGenerateParams } from '../../operation.ts'
+import { deriveTokenPoolFeeVaultPda } from '../../programs/token-pool.ts'
+import {
+  parseAllowedFinality,
+  parseCCVConfig,
+  parseTokenTransferFeeConfig,
+  readTokenPoolChainConfigV2,
+} from '../../token-pool/operations/chain-config-v2.ts'
+import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate-limit.ts'
+import { U64_MAX, parsePublicKey, validateBigInt, validateInteger } from '../../validate.ts'
+import { decodePoolGroupIdlAccount, decodePoolGroupMember, poolGroupPdas } from '../accounts.ts'
+import { isPoolGroupsProgram } from '../lane-gate.ts'
+import { isUnread } from '../lane.ts'
+import { createPoolGroupProgram } from '../program.ts'
+import {
+  ALL_CLASS_ROLES,
+  FINALITY_WRITE,
+  feeConfigWriteRoles,
+  finalityDiffers,
+  requireGate,
+  roleBit,
+} from '../roles.ts'
+import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import type {
+  PoolGroupGuardOptions,
+  PoolGroupMemberFeeBalance,
+  SetPoolGroupMemberLaneInlineParams,
+  WithdrawPoolGroupMemberFeeTokensParams,
+} from '../write-types.ts'
+import { type ParsedPoolGroupRef, readPoolGroup, validateSelector } from './common.ts'
+import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
+import { readPoolGroupLaneStates } from './lane.ts'
+import { meta } from './lanes.ts'
+import { tokenAccountAmount } from './members-common.ts'
+import {
+  type ParsedGroupWrite,
+  bigField,
+  decodeOne,
+  eventAccounts,
+  field,
+  keyField,
+  parseGroupWrite,
+  proposalBase,
+  signerRole,
+} from './write-common.ts'
+
+// ─── fee vaults ──────────────────────────────────────────────────────────────────────────────
+
+/**
+ * The trailing account a pool-groups program's `withdraw_fee_tokens` takes (the mint's
+ * `GroupMember` PDA, read-only, 2g D2), or none on a standard program, whose instruction stays as
+ * it was. Refuses while the mint is a member: its fees are the group `FEE_COLLECTOR_ROLE`'s.
+ * @throws {@link CCTParamsInvalidError} (param `tokenAddress`) while the mint is a group member
+ * @internal
+ */
+export async function groupMemberWithdrawAccounts(
+  operation: string,
+  chain: SolanaChain,
+  program: PublicKey,
+  mint: PublicKey,
+): Promise<AccountMeta[]> {
+  if (!(await isPoolGroupsProgram(chain, program))) return []
+  const info = await chain.connection.getAccountInfo(poolGroupPdas.groupMember(program, mint))
+  return memberWithdrawAccounts(operation, program, mint, info)
+}
+
+/**
+ * {@link groupMemberWithdrawAccounts} on a pool-groups program, from the `GroupMember` PDA's
+ * account (or `null`).
+ * @throws {@link CCTParamsInvalidError} (param `tokenAddress`) while the mint is a group member
+ * @internal
+ */
+export function memberWithdrawAccounts(
+  operation: string,
+  program: PublicKey,
+  mint: PublicKey,
+  info: AccountInfo<Buffer> | null,
+): AccountMeta[] {
+  const member = poolGroupPdas.groupMember(program, mint)
+  if (info?.owner.equals(program))
+    throw new CCTParamsInvalidError(
+      operation,
+      'tokenAddress',
+      `${mint.toBase58()} is a member of the pool group ${decodePoolGroupMember(info.data, member.toBase58()).poolGroupAddress} (MintIsGroupMember): its fees are withdrawn with withdrawPoolGroupMemberFeeTokens by a FEE_COLLECTOR_ROLE holder; the pool owner withdraws again once the membership is closed`,
+    )
+  return [meta(member, false)]
+}
+
+/**
+ * Every fee-token balance of a mint's fee vault (`[FEE_VAULT, mint]` PDA): its token accounts
+ * under both token programs, with a positive balance. The removal planner sweeps them with
+ * `withdrawPoolGroupMemberFeeTokens` before a leave: the program sweeps only the in-token vault
+ * (`close_group_members`, D11), and cannot enumerate the others.
+ *
+ * @param chain - The Solana chain.
+ * @param program - The pool program.
+ * @param mint - The member's mint.
+ * @returns The non-zero balances (the in-token one included), sorted by `feeTokenAddress`.
+ */
+export async function listPoolGroupMemberFeeBalances(
+  chain: SolanaChain,
+  program: PublicKey,
+  mint: PublicKey,
+): Promise<PoolGroupMemberFeeBalance[]> {
+  const vault = deriveTokenPoolFeeVaultPda(program, mint)
+  const lists = await Promise.all(
+    [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].map((programId) =>
+      chain.connection.getTokenAccountsByOwner(vault, { programId }),
+    ),
+  )
+  const out: PoolGroupMemberFeeBalance[] = []
+  lists.forEach((list, i) => {
+    for (const { pubkey, account } of list.value) {
+      const amount = tokenAccountAmount(account)
+      if (amount === 0n || account.data.length < 32) continue
+      out.push({
+        feeTokenAddress: new PublicKey(account.data.subarray(0, 32)).toBase58(),
+        tokenAccount: pubkey.toBase58(),
+        tokenProgram: (i === 0 ? TOKEN_PROGRAM_ID : TOKEN_2022_PROGRAM_ID).toBase58(),
+        amount,
+      })
+    }
+  })
+  return out.sort((a, b) =>
+    a.feeTokenAddress < b.feeTokenAddress ? -1 : a.feeTokenAddress > b.feeTokenAddress ? 1 : 0,
+  )
+}
+
+// ─── withdraw_member_fee_tokens ──────────────────────────────────────────────────────────────
+
+type ParsedMemberWithdraw = ParsedGroupWrite & {
+  mint: PublicKey
+  feeMint: PublicKey
+  /** The receiving wallet (its ATA); or, from a proposal, the token account itself. */
+  recipient: { owner: PublicKey } | { account: PublicKey }
+  amount?: bigint
+}
+
+/** Withdraws a group member's fees in one fee token: `FEE_COLLECTOR_ROLE` only. */
+export class WithdrawPoolGroupMemberFeeTokens extends PoolGroupWriteOperation<
+  WithdrawPoolGroupMemberFeeTokensParams,
+  ParsedMemberWithdraw
+> {
+  readonly name = 'withdrawPoolGroupMemberFeeTokens'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<WithdrawPoolGroupMemberFeeTokensParams>,
+  ): ParsedMemberWithdraw {
+    if (params.amount !== undefined) validateBigInt(this.name, 'amount', params.amount, 1n, U64_MAX)
+    return {
+      ...parseGroupWrite(this.name, params),
+      mint: parsePublicKey(this.name, 'tokenAddress', params.tokenAddress),
+      feeMint: parsePublicKey(this.name, 'feeTokenAddress', params.feeTokenAddress),
+      recipient: { owner: parsePublicKey(this.name, 'recipient', params.recipient) },
+      ...(params.amount !== undefined && { amount: params.amount }),
+    }
+  }
+
+  /**
+   * `withdraw_member_fee_tokens` after the idempotent creation of the recipient's token account.
+   * Changes no lane, so no lane guard runs.
+   * @throws {@link CCTParamsInvalidError} if `authority` does not hold `FEE_COLLECTOR_ROLE`, the
+   *   mint is not a member of this group, or the vault holds less than `amount` (or nothing)
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: ParsedMemberWithdraw,
+  ): Promise<PoolGroupWritePlan<object>> {
+    const { ref, authority, mint, feeMint } = parsed
+    const memberAddress = poolGroupPdas.groupMember(ref.program, mint)
+    const {
+      group,
+      extras: [memberInfo],
+    } = await readPoolGroup(this.name, chain, ref, [memberAddress])
+    requireGate(
+      this.name,
+      group,
+      authority,
+      { kind: 'role', role: 'FEE_COLLECTOR_ROLE' },
+      'withdraw_member_fee_tokens',
+    )
+    const member =
+      memberInfo?.owner.equals(ref.program) &&
+      decodePoolGroupMember(memberInfo.data, memberAddress.toBase58())
+    if (!member || member.poolGroupAddress !== ref.group.toBase58())
+      throw new CCTParamsInvalidError(
+        this.name,
+        'tokenAddress',
+        `${mint.toBase58()} is not a member of this pool group (InvalidGroupMember)`,
+      )
+    const vault = deriveTokenPoolFeeVaultPda(ref.program, mint)
+    const { ata: vaultAccount, tokenProgram } = await resolveATA(chain.connection, feeMint, vault)
+    const balance = tokenAccountAmount(await chain.connection.getAccountInfo(vaultAccount))
+    if (balance === 0n || (parsed.amount !== undefined && parsed.amount > balance))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'amount',
+        `the member's fee vault holds ${balance} of ${feeMint.toBase58()}${parsed.amount !== undefined ? `, less than ${parsed.amount}` : ''}`,
+      )
+    const prelude: TransactionInstruction[] = []
+    let recipient: PublicKey
+    if ('owner' in parsed.recipient) {
+      recipient = getAssociatedTokenAddressSync(feeMint, parsed.recipient.owner, true, tokenProgram)
+      prelude.push(
+        createAssociatedTokenAccountIdempotentInstruction(
+          parsed.payer,
+          recipient,
+          parsed.recipient.owner,
+          feeMint,
+          tokenProgram,
+        ),
+      )
+    } else recipient = parsed.recipient.account
+    const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
+      .methods.withdrawMemberFeeTokens(
+        parsed.amount === undefined ? null : new BN(parsed.amount.toString()),
+      )
+      .accountsStrict({
+        group: ref.group,
+        groupMember: memberAddress,
+        mint,
+        feeVault: vault,
+        feeVaultTokenAccount: vaultAccount,
+        recipient,
+        feeTokenMint: feeMint,
+        feeTokenProgram: tokenProgram,
+        authority,
+        ...eventAccounts(ref.program),
+      })
+      .instruction()
+    return {
+      group: ref.group,
+      items: [
+        {
+          tokenAddresses: [mint.toBase58()],
+          instructions: [...prelude, ix],
+          signerRoles: { [authority.toBase58()]: signerRole(group.owner, authority) },
+        },
+      ],
+      judge: null,
+      expected: { 'member.group': member.poolGroupAddress },
+      extra: {},
+    }
+  }
+
+  /** The withdrawal a proposal makes (the recipient as its token account). */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedMemberWithdraw {
+    const [one] = decodeOne(this.name, instructions, ['withdrawMemberFeeTokens'])
+    const keys = one!.ix.keys
+    const amount = bigField(field(one!.data, 'amount'))
+    return {
+      ...proposalBase(ref, keys[8]!.pubkey, guardOptions),
+      mint: keys[2]!.pubkey,
+      feeMint: keys[6]!.pubkey,
+      recipient: { account: keys[5]!.pubkey },
+      ...(amount !== undefined && { amount }),
+    }
+  }
+}
+
+// ─── set_member_lane_inline ──────────────────────────────────────────────────────────────────
+
+type IdlRateLimit = { enabled: boolean; capacity: BN; rate: BN }
+type IdlRemote = {
+  poolAddresses: { address: Buffer }[]
+  tokenAddress: { address: Buffer }
+  decimals: number
+}
+type IdlFee = ReturnType<typeof parseTokenTransferFeeConfig>
+type IdlCcv = {
+  thresholdAmount: BN
+  outboundCcvs: PublicKey[]
+  thresholdOutboundCcvs: PublicKey[]
+  inboundCcvs: PublicKey[]
+  thresholdInboundCcvs: PublicKey[]
+}
+/** The `MemberLaneInlineUpdate` instruction argument. */
+type IdlUpdate =
+  | { remote: { 0: IdlRemote } }
+  | { rateLimits: { inbound: IdlRateLimit; outbound: IdlRateLimit } }
+  | { ftfRateLimits: { inbound: IdlRateLimit; outbound: IdlRateLimit } }
+  | {
+      configV2: {
+        allowedFinalityConfig: { flags: number; blockDepth: number }
+        tokenTransferFeeConfig: IdlFee
+        ccvConfig: IdlCcv
+      }
+    }
+
+/** A parsed update: given fields to merge over the lane, or a proposal's exact argument. */
+type InlineRequest =
+  | {
+      kind: 'remote'
+      token?: Buffer
+      decimals?: number
+      pools?: Buffer[]
+    }
+  | { kind: 'rateLimits' | 'fastFinalityRateLimits'; inbound: IdlRateLimit; outbound: IdlRateLimit }
+  | {
+      kind: 'configV2'
+      finality?: { flags: number; blockDepth: number }
+      fee?: IdlFee
+      ccv?: IdlCcv
+    }
+  | { kind: 'exact'; idl: IdlUpdate }
+
+type ParsedLaneInline = ParsedGroupWrite & {
+  mint: PublicKey
+  selector: bigint
+  request: InlineRequest
+}
+
+const toIdlRateLimit = (c: { enabled: boolean; capacity: bigint; rate: bigint }): IdlRateLimit => ({
+  enabled: c.enabled,
+  capacity: new BN(c.capacity.toString()),
+  rate: new BN(c.rate.toString()),
+})
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+
+/** Parses `update` for the lane's chain. */
+function parseInlineUpdate(operation: string, value: unknown, selector: bigint): InlineRequest {
+  if (!isRecord(value)) throw new CCTParamsInvalidError(operation, 'update', 'must be an object')
+  switch (value.kind) {
+    case 'remote': {
+      const out: Extract<InlineRequest, { kind: 'remote' }> = { kind: 'remote' }
+      if (value.remoteTokenAddress !== undefined)
+        out.token = Buffer.from(
+          encodeAddressToAny(
+            parseRemoteAddress(
+              operation,
+              'update.remoteTokenAddress',
+              value.remoteTokenAddress,
+              selector,
+            ),
+          ),
+        )
+      if (value.remoteDecimals !== undefined) {
+        validateInteger(operation, 'update.remoteDecimals', value.remoteDecimals, 0, 255)
+        out.decimals = Number(value.remoteDecimals)
+      }
+      if (value.remotePoolAddresses !== undefined) {
+        if (!Array.isArray(value.remotePoolAddresses))
+          throw new CCTParamsInvalidError(
+            operation,
+            'update.remotePoolAddresses',
+            'must be an array',
+          )
+        out.pools = parseUniqueRemoteAddresses(
+          operation,
+          'update.remotePoolAddresses',
+          value.remotePoolAddresses,
+          selector,
+        ).map((a) => Buffer.from(getAddressBytes(a)))
+      }
+      if (Object.keys(out).length === 1)
+        throw new CCTParamsInvalidError(operation, 'update', 'must set at least one remote field')
+      return out
+    }
+    case 'rateLimits':
+    case 'fastFinalityRateLimits':
+      return {
+        kind: value.kind,
+        inbound: toIdlRateLimit(parseRateLimitConfig(operation, 'update.inbound', value.inbound)),
+        outbound: toIdlRateLimit(
+          parseRateLimitConfig(operation, 'update.outbound', value.outbound),
+        ),
+      }
+    case 'configV2': {
+      const out: Extract<InlineRequest, { kind: 'configV2' }> = { kind: 'configV2' }
+      if (value.allowedFinality !== undefined)
+        out.finality = parseAllowedFinality(operation, value.allowedFinality)
+      if (value.tokenTransferFeeConfig !== undefined)
+        out.fee = parseTokenTransferFeeConfig(operation, value.tokenTransferFeeConfig)
+      if (value.ccvConfig !== undefined) {
+        const c = parseCCVConfig(operation, value.ccvConfig)
+        out.ccv = {
+          thresholdAmount: new BN(c.thresholdAmount.toString()),
+          outboundCcvs: c.outboundCCVs,
+          thresholdOutboundCcvs: c.thresholdOutboundCCVs,
+          inboundCcvs: c.inboundCCVs,
+          thresholdInboundCcvs: c.thresholdInboundCCVs,
+        }
+      }
+      if (Object.keys(out).length === 1)
+        throw new CCTParamsInvalidError(
+          operation,
+          'update',
+          'must set at least one ChainConfigV2 field',
+        )
+      return out
+    }
+    default:
+      throw new CCTParamsInvalidError(
+        operation,
+        'update.kind',
+        "must be 'remote', 'rateLimits', 'fastFinalityRateLimits' or 'configV2'",
+      )
+  }
+}
+
+const bytesEq = (a: readonly Buffer[], b: readonly Buffer[]) =>
+  a.length === b.length && a.every((x, i) => x.equals(b[i]!))
+const keysOf = (keys: readonly PublicKey[]) => keys.map((k) => k.toBase58()).join(',')
+const ccvKey = (c: IdlCcv) =>
+  [
+    c.thresholdAmount.toString(),
+    keysOf(c.outboundCcvs),
+    keysOf(c.thresholdOutboundCcvs),
+    keysOf(c.inboundCcvs),
+    keysOf(c.thresholdInboundCcvs),
+  ].join('|')
+const rateKey = (r: IdlRateLimit) => `${r.enabled}:${r.capacity.toString()}:${r.rate.toString()}`
+
+/** Writes one inline record of a lane linked to the group (`set_member_lane_inline`). */
+export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
+  SetPoolGroupMemberLaneInlineParams,
+  ParsedLaneInline
+> {
+  readonly name = 'setPoolGroupMemberLaneInline'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<SetPoolGroupMemberLaneInlineParams>,
+  ): ParsedLaneInline {
+    const selector = validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector)
+    return {
+      ...parseGroupWrite(this.name, params),
+      mint: parsePublicKey(this.name, 'tokenAddress', params.tokenAddress),
+      selector,
+      request: parseInlineUpdate(this.name, params.update, selector),
+    }
+  }
+
+  /**
+   * `set_member_lane_inline` with the accounts its record needs (the FTF override first; for
+   * ConfigV2 the group chain record and a named CONNECTION record, which the fee-coverage check
+   * reads). Gate: `token_gate` of the fields it changes, as member_admin.rs computes it. The lane
+   * guard judges the lane (every lane of the group on the chain for a remote-token change, so
+   * `REMOTE_TOKEN_SHARED` sees the others).
+   * @throws {@link CCTParamsInvalidError} if the lane is not linked to this group, the record is
+   *   governed by a policy (`RateLimitFromGroup`) or the lane is group-driven for a remote write
+   *   (`LaneGroupDriven`), `authority` fails the gate, or a guard refuses
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: ParsedLaneInline,
+  ): Promise<PoolGroupWritePlan<object>> {
+    const { ref, authority, mint, selector, request } = parsed
+    const overrideAddress = deriveTokenPoolChainConfigOverridePda(ref.program, selector, mint)
+    const {
+      group,
+      extras: [overrideInfo],
+    } = await readPoolGroup(this.name, chain, ref, [overrideAddress])
+    const [s] = await readPoolGroupLaneStates(chain, ref.program, [{ mint, selector }])
+    const where = `the lane of ${mint.toBase58()} toward ${selector}`
+    if (!s || isUnread(s))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'tokenAddress',
+        `${where} cannot be read${s ? ` (${s.reason})` : ': it does not exist'}`,
+      )
+    if (s.ext?.poolGroupAddress !== ref.group.toBase58() || !s.v2)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'tokenAddress',
+        `${where} is not linked to this pool group (LaneNotLinkedToGroup): its pool owner writes it with the per-mint lane ops`,
+      )
+    const ext = s.ext
+    const remote = s.chainConfig.base.remote
+    const kind = request.kind === 'exact' ? Object.keys(request.idl)[0] : request.kind
+    let idl: IdlUpdate
+    let needed = 0
+    const remaining: AccountMeta[] = []
+    const expected: Record<string, unknown> = {}
+    const at = `lane.${mint.toBase58()}.${selector}`
+    if (kind === 'remote') {
+      if (s.kind === 'driven')
+        throw new CCTParamsInvalidError(
+          this.name,
+          'update',
+          `${where} is group-driven (LaneGroupDriven): its remote token comes from its member (setPoolGroupMemberRemoteTokens) and its pools from the group's chain record`,
+        )
+      const now: IdlRemote = {
+        poolAddresses: remote.poolAddresses.map((p) => ({ address: Buffer.from(p.address) })),
+        tokenAddress: { address: Buffer.from(remote.tokenAddress.address) },
+        decimals: remote.decimals,
+      }
+      const next: IdlRemote =
+        request.kind === 'exact' && 'remote' in request.idl
+          ? request.idl.remote[0]
+          : request.kind === 'remote'
+            ? {
+                poolAddresses: request.pools
+                  ? request.pools.map((address) => ({ address }))
+                  : now.poolAddresses,
+                tokenAddress: request.token ? { address: request.token } : now.tokenAddress,
+                decimals: request.decimals ?? now.decimals,
+              }
+            : now
+      if (
+        !next.tokenAddress.address.equals(now.tokenAddress.address) ||
+        next.decimals !== now.decimals
+      )
+        needed |= roleBit('CONNECTION_ROLE')
+      if (
+        !bytesEq(
+          next.poolAddresses.map((p) => Buffer.from(p.address)),
+          now.poolAddresses.map((p) => p.address),
+        )
+      )
+        needed |= roleBit('REMOTE_POOL_ROLE')
+      idl = { remote: { 0: next } }
+      expected[`${at}.remote`] = [
+        now.tokenAddress.address.toString('hex'),
+        now.decimals,
+        now.poolAddresses.map((p) => p.address.toString('hex')),
+      ]
+    } else if (
+      kind === 'rateLimits' ||
+      kind === 'ftfRateLimits' ||
+      kind === 'fastFinalityRateLimits'
+    ) {
+      const ftf = kind !== 'rateLimits'
+      const inline = ext.classSource.rateLimit.kind === 'inline'
+      const pair =
+        request.kind === 'exact'
+          ? 'rateLimits' in request.idl
+            ? request.idl.rateLimits
+            : 'ftfRateLimits' in request.idl
+              ? request.idl.ftfRateLimits
+              : undefined
+          : request.kind === 'rateLimits' || request.kind === 'fastFinalityRateLimits'
+            ? { inbound: request.inbound, outbound: request.outbound }
+            : undefined
+      if (!pair) throw new CCTParamsInvalidError(this.name, 'transactions', 'malformed update')
+      needed |= roleBit('RATE_LIMIT_ROLE')
+      if (!ftf) {
+        if (!inline)
+          throw new CCTParamsInvalidError(
+            this.name,
+            'update',
+            `${where} takes RATE_LIMIT from a policy (RateLimitFromGroup): write it on the record (setPoolGroupChainPolicy, editPoolGroupPolicyChainRecord)`,
+          )
+        idl = { rateLimits: pair }
+        const base = s.chainConfig.base
+        expected[`${at}.rateLimits`] = [
+          rateKey(toIdlRateLimit(bucketCfg(base.inboundRateLimit))),
+          rateKey(toIdlRateLimit(bucketCfg(base.outboundRateLimit))),
+        ]
+      } else {
+        const override =
+          overrideInfo?.owner.equals(ref.program) &&
+          decodePoolGroupIdlAccount(
+            'chainConfigOverride',
+            overrideInfo.data,
+            overrideAddress.toBase58(),
+          )
+        if (!override && !inline)
+          throw new CCTParamsInvalidError(
+            this.name,
+            'update',
+            `${where} has no fast-finality override and takes RATE_LIMIT from a policy (RateLimitFromGroup): transfers ignore an override created after the link; write the record's fast-finality buckets instead`,
+          )
+        if (override && override.version === OVERRIDE_GROUP_RATE_LIMITED)
+          throw new CCTParamsInvalidError(
+            this.name,
+            'update',
+            `${where}'s fast-finality override is governed by the group (RateLimitFromGroup): write the record's fast-finality buckets instead`,
+          )
+        remaining.push(meta(overrideAddress, true))
+        idl = { ftfRateLimits: pair }
+        expected[`${at}.ftfOverride`] = override ? override.version : null
+      }
+    } else {
+      const current = await readTokenPoolChainConfigV2(chain, ref.program, mint, selector)
+      if (!current)
+        throw new CCTParamsInvalidError(this.name, 'tokenAddress', `${where} has no ChainConfigV2`)
+      const now = {
+        allowedFinalityConfig: current.allowedFinalityConfig,
+        tokenTransferFeeConfig: current.tokenTransferFeeConfig,
+        ccvConfig: {
+          thresholdAmount: new BN(current.ccvConfig.thresholdAmount.toString()),
+          outboundCcvs: current.ccvConfig.outboundCCVs,
+          thresholdOutboundCcvs: current.ccvConfig.thresholdOutboundCCVs,
+          inboundCcvs: current.ccvConfig.inboundCCVs,
+          thresholdInboundCcvs: current.ccvConfig.thresholdInboundCCVs,
+        },
+      }
+      const next =
+        request.kind === 'exact' && 'configV2' in request.idl
+          ? request.idl.configV2
+          : request.kind === 'configV2'
+            ? {
+                allowedFinalityConfig: request.finality ?? now.allowedFinalityConfig,
+                tokenTransferFeeConfig: request.fee ?? now.tokenTransferFeeConfig,
+                ccvConfig: request.ccv ?? now.ccvConfig,
+              }
+            : now
+      needed |= feeConfigWriteRoles(now.tokenTransferFeeConfig, next.tokenTransferFeeConfig)
+      if (finalityDiffers(now.allowedFinalityConfig, next.allowedFinalityConfig))
+        needed |= FINALITY_WRITE
+      if (
+        ext.classSource.security.kind === 'inline' &&
+        ccvKey(now.ccvConfig) !== ccvKey(next.ccvConfig)
+      )
+        needed |= roleBit('SECURITY_ROLE')
+      idl = { configV2: next }
+      // the fee-coverage check of an inline-FEE lane reads the chain record and a named CONNECTION record
+      remaining.push(meta(poolGroupPdas.groupChain(ref.program, ref.group, selector), false))
+      const src = ext.classSource.connection
+      const named = src.kind === 'policy' ? s.named.get(src.slot) : undefined
+      if (named) remaining.push(meta(named.address, false))
+      expected[`${at}.configV2`] = [
+        now.allowedFinalityConfig.flags,
+        now.allowedFinalityConfig.blockDepth,
+        Object.values(now.tokenTransferFeeConfig).join(','),
+        ccvKey(now.ccvConfig),
+      ]
+    }
+    requireGate(
+      this.name,
+      group,
+      authority,
+      { kind: 'token', needed: needed === 0 ? { any: ALL_CLASS_ROLES } : { all: needed } },
+      `set_member_lane_inline (${kind})`,
+    )
+    const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
+      .methods.setMemberLaneInline({
+        mint,
+        remoteChainSelector: new BN(selector.toString()),
+        update: idl,
+      })
+      .accountsStrict({
+        group: ref.group,
+        chainConfig: s.chainConfig.address,
+        chainConfigV2: deriveTokenPoolChainConfigV2Pda(ref.program, selector, mint),
+        authority,
+        systemProgram: SystemProgram.programId,
+        ...eventAccounts(ref.program),
+      })
+      .remainingAccounts(remaining)
+      .instruction()
+    const lanes =
+      kind === 'remote'
+        ? await listPoolGroupLaneRequests(
+            this.name,
+            chain,
+            { program: ref.program, group: ref.group, selector },
+            {
+              fix: "judging the lane's remote token against the group's other lanes needs it; use an RPC that serves getProgramAccounts",
+            },
+          )
+        : []
+    if (!lanes.some((l) => l.mint.equals(mint) && l.selector === selector))
+      lanes.push({ mint, selector })
+    return {
+      group: ref.group,
+      items: [
+        {
+          tokenAddresses: [mint.toBase58()],
+          instructions: [ix],
+          signerRoles: { [authority.toBase58()]: signerRole(group.owner, authority) },
+        },
+      ],
+      judge: {
+        failsClosedSeverity: 'error',
+        lanes,
+        ...(kind !== 'remote' && kind !== 'configV2' && { scope: 'loosened' as const }),
+      },
+      expected,
+      extra: {},
+    }
+  }
+
+  /** The exact update a proposal writes. */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedLaneInline {
+    const [one] = decodeOne(this.name, instructions, ['setMemberLaneInline'])
+    const update = field(one!.data, 'params', 'update')
+    if (!isIdlUpdate(update))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'transactions',
+        'the instruction carries no update',
+      )
+    return {
+      ...proposalBase(ref, one!.ix.keys[3]!.pubkey, guardOptions),
+      mint: keyField(this.name, one!.data, 'params', 'mint'),
+      selector: bigField(field(one!.data, 'params', 'remoteChainSelector')) ?? 0n,
+      request: { kind: 'exact', idl: update },
+    }
+  }
+}
+
+/** `OVERRIDE_GROUP_RATE_LIMITED` (state.rs:42): an override the group governs. */
+const OVERRIDE_GROUP_RATE_LIMITED = 2
+
+/** A decoded bucket's config, for comparison. */
+const bucketCfg = (b: { cfg: { enabled: boolean; capacity: BN; rate: BN } }) => ({
+  enabled: b.cfg.enabled,
+  capacity: BigInt(b.cfg.capacity.toString()),
+  rate: BigInt(b.cfg.rate.toString()),
+})
+
+/** Whether a decoded instruction argument is a `MemberLaneInlineUpdate` (one known variant). */
+function isIdlUpdate(v: unknown): v is IdlUpdate {
+  if (!isRecord(v)) return false
+  const keys = Object.keys(v)
+  return (
+    keys.length === 1 && ['remote', 'rateLimits', 'ftfRateLimits', 'configV2'].includes(keys[0]!)
+  )
+}
+
+/** The member-administration ops, by name: the snapshot check runs their re-checks. @internal */
+export const POOL_GROUP_MEMBER_ADMIN_OPERATIONS = {
+  withdrawPoolGroupMemberFeeTokens: new WithdrawPoolGroupMemberFeeTokens(),
+  setPoolGroupMemberLaneInline: new SetPoolGroupMemberLaneInline(),
+} as const

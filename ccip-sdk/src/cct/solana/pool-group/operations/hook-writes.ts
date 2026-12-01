@@ -1,7 +1,7 @@
 /**
  * Pool-group hooks (S4): `create_allowlist`, `create_blocklist`, `apply_list_updates`,
  * `transfer_list_admin`, `accept_list_admin`, `set_hook_config`, `set_policy_engine`. Program of
- * record: chainlink-ccip-solana 7558722, `burnmint-token-pool/src/instructions/groups/hooks.rs`.
+ * record: chainlink-ccip-solana 61671e4, `burnmint-token-pool/src/instructions/groups/hooks.rs`.
  *
  * Lists are program accounts, not lane accounts: list writes are simulated and change no lane, so
  * they list none. `set_hook_config` and `set_policy_engine` write a SECURITY section, so the write
@@ -29,8 +29,9 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { parseOptionalPublicKey, parsePublicKey } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
-import { decodeHookConfig, decodeRoles } from '../decode.ts'
+import { decodeHookConfig } from '../decode.ts'
 import { createPoolGroupProgram } from '../program.ts'
+import { isGroupOwner, policyRole, requireGate } from '../roles.ts'
 import type { PoolGroupPolicyEngine } from '../types.ts'
 import {
   type ParsedPoolGroupWrite,
@@ -75,7 +76,6 @@ import {
   keyField,
   parseGroupWrite,
   proposalBase,
-  requireOwner,
   signerRole,
 } from './write-common.ts'
 
@@ -182,8 +182,8 @@ export class CreatePoolGroupAllowlist extends PoolGroupWriteOperation<
 
   /**
    * `create_allowlist` at `[ALLOWLIST_SEED, group, listId]`; the authority pays.
-   * @throws {@link CCTParamsInvalidError} if `authority` is neither the owner nor the security
-   *   admin, or the list exists
+   * @throws {@link CCTParamsInvalidError} if `authority` holds none of `CONFIG_ROLE`, `POLICY_ROLE`
+   *   and `SECURITY_ROLE`, or the list exists
    */
   protected async plan(
     chain: SolanaChain,
@@ -192,13 +192,7 @@ export class CreatePoolGroupAllowlist extends PoolGroupWriteOperation<
     const { ref, authority, listId } = parsed
     const allowlist = poolGroupPdas.allowlist(ref.program, ref.group, listId)
     const { group, extras } = await readPoolGroup(this.name, chain, ref, [allowlist])
-    const admin = decodeRoles(group.roles).securityAdmin
-    if (!group.owner.equals(authority) && admin !== authority.toBase58())
-      throw new CCTParamsInvalidError(
-        this.name,
-        'authority',
-        `${authority.toBase58()} is neither the pool group owner nor its security admin, who sign create_allowlist`,
-      )
+    requireGate(this.name, group, authority, policyRole('SECURITY_ROLE'), 'create_allowlist')
     const extra = { listAddress: allowlist.toBase58(), listId: listId.toBase58() }
     if (extras[0]) {
       // a create that landed unconfirmed: the same list (id, admin, enabled) is done (S4 review m4)
@@ -714,8 +708,9 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
   /**
    * `set_hook_config`, merged over the target's current lists. Nothing is built when they already
    * hold.
-   * @throws {@link CCTParamsInvalidError} if `authority` may not make the change (adding: owner or
-   *   security admin; removing or replacing: owner), the target still inherits SECURITY, the
+   * @throws {@link CCTParamsInvalidError} if `authority` may not make the change (an allowlist
+   *   change: `CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE`; a blocklist-only change: those or
+   *   the owner), the target still inherits SECURITY, the
    *   allowlist is not an enabled allowlist of this pool group, or the blocklist is not one
    */
   protected async plan(
@@ -737,22 +732,17 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
       blocklist:
         parsed.blocklist === undefined ? current.blocklist : (parsed.blocklist?.toBase58() ?? null),
     }
-    const weakens = (['allowlist', 'blocklist'] as const).some(
-      (k) => current[k] !== null && current[k] !== next[k],
-    )
-    const securityAdmin = decodeRoles(t.group.roles).securityAdmin
-    if (weakens)
-      requireOwner(
+    // hooks.rs set_hook_config: `policy_gate(SECURITY)`, or the owner (EVM hooks owner
+    // `setBlocklist`) when the allowlist pointer stays (D8)
+    if (!(isGroupOwner(t.group, authority) && current.allowlist === next.allowlist))
+      requireGate(
         this.name,
-        t.group.owner,
+        t.group,
         authority,
-        'set_hook_config (remove or replace a list)',
-      )
-    else if (!t.group.owner.equals(authority) && securityAdmin !== authority.toBase58())
-      throw new CCTParamsInvalidError(
-        this.name,
-        'authority',
-        `${authority.toBase58()} is neither the pool group owner nor its security admin, who add a hook list`,
+        policyRole('SECURITY_ROLE'),
+        current.allowlist === next.allowlist
+          ? 'set_hook_config (the owner may also change the blocklist)'
+          : 'set_hook_config (an allowlist change)',
       )
     if (next.allowlist) {
       const list = await readHookList(
@@ -934,7 +924,7 @@ function engineMetas(
   ]
 }
 
-/** Attaches, replaces or removes a SECURITY target's policy engine (owner only). */
+/** Attaches, replaces or removes a SECURITY target's policy engine (the owner, or `CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE`). */
 export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
   SetPoolGroupPolicyEngineParams,
   ParsedEngine
@@ -960,7 +950,7 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
    * `set_policy_engine`: the target's records, then the accounts of the new engine's `attach` and,
    * unless `skipDetach` or unchanged, the old engine's `detach` (both CPIs signed by the hook
    * authority).
-   * @throws {@link CCTParamsInvalidError} if `authority` is not the owner, the target still inherits
+   * @throws {@link CCTParamsInvalidError} if `authority` is neither the owner nor a `CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE` holder, the target still inherits
    *   SECURITY, or the engine program is not an executable program
    */
   protected async plan(
@@ -969,7 +959,15 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, target, engine } = parsed
     const t = await readTarget(this.name, chain, ref, target)
-    requireOwner(this.name, t.group.owner, authority, 'set_policy_engine')
+    // `policy_gate(SECURITY)` or the owner (EVM hooks owner `setPolicyEngine`, D8)
+    if (!isGroupOwner(t.group, authority))
+      requireGate(
+        this.name,
+        t.group,
+        authority,
+        policyRole('SECURITY_ROLE'),
+        'set_policy_engine (or the pool group owner)',
+      )
     if (t.inherits)
       throw new CCTParamsInvalidError(
         this.name,

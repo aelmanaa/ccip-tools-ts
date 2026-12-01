@@ -51,6 +51,7 @@ import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
+import { type SectionRoles, requireGate, roleBit } from '../roles.ts'
 import { POOL_GROUP_POLICY_CLASSES } from '../types.ts'
 import {
   type ParsedPoolGroupWrite,
@@ -84,7 +85,7 @@ import {
   field,
   fittedItems,
   keyField,
-  membershipCoSigner,
+  membershipApprover,
   mintsOfPoolStates,
   optionalSigner,
   parseGroupWrite,
@@ -92,6 +93,7 @@ import {
   proposalBase,
   readPoolStates,
   requireExpectedGroupOwner,
+  signerRole,
 } from './write-common.ts'
 
 /** `CLASS_SOURCE_INLINE` and `CLASS_SOURCE_GROUP_DEFAULT` (groups.rs). */
@@ -219,7 +221,7 @@ const mintsOf = (operation: string, chain: SolanaChain, program: PublicKey, lane
 type ParsedJoinedLanes = ParsedGroupWrite & {
   selector: bigint
   classSource: number[]
-  poolGroupOwner?: PublicKey
+  groupApprover?: PublicKey
 }
 
 /** Shared parse of a link or creation: the selector, class sources and co-signer. */
@@ -233,8 +235,8 @@ function parseJoinedLaneBase(
     ...parseGroupWrite(operation, params),
     selector: validateSelector(operation, 'remoteChainSelector', params.remoteChainSelector),
     classSource: parseLinkClassSource(operation, params.classSource),
-    ...(params.poolGroupOwner !== undefined && {
-      poolGroupOwner: parsePublicKey(operation, 'poolGroupOwner', params.poolGroupOwner),
+    ...(params.groupApprover !== undefined && {
+      groupApprover: parsePublicKey(operation, 'groupApprover', params.groupApprover),
     }),
   }
 }
@@ -250,7 +252,7 @@ function joinedFromInstruction(
     ...proposalBase(ref, first.ix.keys[3]!.pubkey, guardOptions),
     selector: bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n,
     classSource: byteArrayField(field(first.data, 'params', 'classSource')),
-    ...(owner && { poolGroupOwner: owner }),
+    ...(owner && { groupApprover: owner }),
   }
 }
 
@@ -281,20 +283,14 @@ async function readJoinTarget(
     )
   const gcp = decodeOwned('groupChainPolicy', gcpInfo, gcpAddress, ref.program)
   const pools = await readPoolStates(operation, chain, ref.program, mints, authority)
-  const owner = membershipCoSigner(
-    operation,
-    group,
-    parsed.poolGroupOwner,
-    authority,
-    parsed.budget,
-  )
+  const owner = membershipApprover(operation, group, parsed.groupApprover, authority, parsed.budget)
   return { group, gcp, gcpAddress, pools, owner }
 }
 
 /** The signers of a link or creation: the pool owner, and the group owner while membership is closed. */
 const joinSigners = (authority: PublicKey, owner: PublicKey | null) => ({
   [authority.toBase58()]: 'pool-owner' as const,
-  ...(owner && !owner.equals(authority) && { [owner.toBase58()]: 'pool-group-owner' as const }),
+  ...(owner && !owner.equals(authority) && { [owner.toBase58()]: 'pool-group-role' as const }),
 })
 
 type ParsedLink = ParsedJoinedLanes & { lanes: LaneMints }
@@ -393,7 +389,7 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
           .accountsStrict({
             group: ref.group,
             groupChainPolicy: gcpAddress,
-            groupOwner: owner,
+            groupApprover: owner,
             authority,
             systemProgram: SystemProgram.programId,
             ...eventAccounts(ref.program),
@@ -727,7 +723,7 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
           .accountsStrict({
             group: ref.group,
             groupChainPolicy: gcpAddress,
-            groupOwner: owner,
+            groupApprover: owner,
             authority,
             systemProgram: SystemProgram.programId,
             ...eventAccounts(ref.program),
@@ -819,7 +815,7 @@ function parseUid(operation: string, value: unknown): Buffer | null {
   return Buffer.from(value.slice(2), 'hex')
 }
 
-/** Sets a lane's own pool-data format and factory UID (the lane owner). */
+/** Sets a lane's own pool-data format and factory UID (unlinked: the pool owner; linked: the group's token roles). */
 export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
   SetPoolGroupLanePoolDataParams,
   ParsedPoolData
@@ -855,14 +851,15 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
    * FEE records the lane reaches (writable: they count its pool-data demand). The guard judges
    * this lane only: the records' demand counters are read by later record writes, not by transfers.
    * @throws {@link CCTParamsInvalidError} if the lane has no `ChainConfigV2`, `authority` does not
-   *   own the pool, or a guard refuses (the format change on a live lane runs the lane check)
+   *   own the pool of an unlinked lane or fails the token gate of a linked one, or a guard refuses
+   *   (the format change on a live lane runs the lane check)
    */
   protected async plan(
     chain: SolanaChain,
     parsed: ParsedPoolData,
   ): Promise<PoolGroupWritePlan<object>> {
     const { program, authority, mint, selector } = parsed
-    const [pool] = await readPoolStates(this.name, chain, program, [mint], authority)
+    const [pool] = await readPoolStates(this.name, chain, program, [mint])
     const [s] = await readPoolGroupLaneStates(chain, program, [{ mint, selector }])
     const where = `the lane of ${mint.toBase58()} toward ${selector}`
     if (!s || isUnread(s))
@@ -889,6 +886,31 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
     ]
     const current = { format: s.ext?.poolDataFormat ?? 'legacy', uid: s.ext?.uid ?? null }
     const uidHex = parsed.uid ? `0x${parsed.uid.toString('hex')}` : null
+    // 2g lane_pool_data.rs: a linked lane's pool data is the group's token side (a UID change is
+    // CONFIG_ROLE / TOKEN_MANAGER_ROLE's, a format change REMOTE_POOL_ROLE's); unlinked, the pool owner
+    let signer: 'pool-owner' | 'pool-group-owner' | 'pool-group-role' = 'pool-owner'
+    if (group) {
+      const { group: g } = await readPoolGroup(this.name, chain, { program, group })
+      const needed: SectionRoles =
+        current.uid !== uidHex
+          ? { any: 0 }
+          : current.format !== parsed.format
+            ? { all: roleBit('REMOTE_POOL_ROLE') }
+            : { any: roleBit('REMOTE_POOL_ROLE') }
+      requireGate(
+        this.name,
+        g,
+        authority,
+        { kind: 'token', needed },
+        'set_lane_pool_data on a linked lane',
+      )
+      signer = signerRole(g.owner, authority)
+    } else if (!pool!.state.owner.equals(authority))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'authority',
+        `${authority.toBase58()} does not own the pool of ${mint.toBase58()} (owner ${pool!.state.owner.toBase58()}), who sets an unlinked lane's pool data`,
+      )
     const expected = { [`lane.${mint.toBase58()}.${selector}.poolData`]: current }
     // the program owns the binding: a lane without a group binds its ChainConfigV2
     const bound = group ?? s.v2.address
@@ -905,6 +927,7 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
         state: pool!.address,
         chainConfigV2: s.v2.address,
         chainConfig: s.chainConfig.address,
+        group,
         authority,
         systemProgram: SystemProgram.programId,
         ...eventAccounts(program),
@@ -917,7 +940,7 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
         {
           tokenAddresses: [mint.toBase58()],
           instructions: [ix],
-          signerRoles: { [authority.toBase58()]: 'pool-owner' },
+          signerRoles: { [authority.toBase58()]: signer },
         },
       ],
       judge: { failsClosedSeverity: 'error', lanes: [{ mint, selector }] },
@@ -943,7 +966,8 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
     guardOptions: PoolGroupGuardOptions,
   ): ParsedPoolData {
     const [one] = decodeOne(this.name, instructions, ['setLanePoolData'])
-    const authority = one!.ix.keys[3]!.pubkey
+    // state, chain_config_v2, chain_config, group (2g, optional), authority
+    const authority = one!.ix.keys[4]!.pubkey
     const uid = field(one!.data, 'params', 'uid')
     const format = field(one!.data, 'params', 'poolDataFormat')
     return {

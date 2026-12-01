@@ -8,6 +8,7 @@
 import type { AddressLookupTableAccount, TransactionInstruction } from '@solana/web3.js'
 
 import type { ChainGetter, TokenTransferFeeConfig } from '../../../chain.ts'
+import type { FinalityAllowed } from '../../../extra-args.ts'
 import type { UnsignedSolanaTx } from '../../../solana/types.ts'
 import type {
   MultiTokenPoolExpectedSnapshot,
@@ -17,8 +18,10 @@ import type {
   MultiTokenPoolSnapshot,
   PoolDataFormat,
 } from '../../multi-token-pool.ts'
+import type { RateLimitConfig } from '../../rate-limit.ts'
 import type { SolanaExecuteParams, SolanaGenerateParams } from '../operation.ts'
 import type { SolanaDurableNonce } from '../serialize.ts'
+import type { TokenPoolCCVConfig } from '../token-pool/operations/chain-config-v2.ts'
 import type {
   PoolGroupConnectionSection,
   PoolGroupLaneKey,
@@ -29,6 +32,7 @@ import type {
   PoolGroupProgramRef,
   PoolGroupRateLimitSection,
   PoolGroupRef,
+  PoolGroupRole,
   PoolGroupRoles,
 } from './types.ts'
 
@@ -163,16 +167,17 @@ export type PoolGroupUnsignedResult = {
   /** Durable nonces used, in order. */
   noncesUsed?: number
   /**
-   * Membership ops: who can change what a joined lane trusts (the owner, and `policyAdmin` and
-   * `connectionAdmin`, who can rewrite CONNECTION) and the CONNECTION remote pools.
+   * Membership ops: who can change what a joined lane trusts (the owner, who grants every role, and
+   * the holders of the roles that rewrite CONNECTION) and the CONNECTION remote pools.
    */
   poolGroupTrust?: {
     /** The pool group owner. */
     owner: string
-    /** Its policy admin. */
-    policyAdmin: string | null
-    /** Its connection admin. */
-    connectionAdmin: string | null
+    /**
+     * Holders of the roles that can rewrite what the lanes trust (`CONFIG_ROLE`, `POLICY_ROLE`,
+     * `TOKEN_MANAGER_ROLE`, `CONNECTION_ROLE`, `REMOTE_POOL_ROLE`).
+     */
+    connectionWriters: Partial<Record<PoolGroupRole, string[]>>
     /** The CONNECTION remote pools by chain. */
     remotePools: {
       /** The chain. */
@@ -330,13 +335,14 @@ export type PoolGroupWriteParams = PoolGroupRef &
   }
 
 /**
- * `create_group` (+ `set_group_roles` and `add_group_chain` for `initialChains`, packed after it).
- * Refused when the PDA exists and someone else owns it: a group at that id may be a squatter's. When
- * it exists and `authority` owns it (an earlier run landed its first transaction), the op resumes:
- * it builds the missing `initialChains`, and `set_group_roles` / `set_group_settings` for the
- * explicitly passed roles and settings that differ (roles all unset, as a bare `create_group`
- * leaves them, take the defaults). A higher `maxBpsFee` than the group's is refused (it can only go
- * down).
+ * `create_group` (+ `grant_role` for `initialRoles` and `add_group_chain` for `initialChains`,
+ * packed after it). A new group has no role holder, not even its owner (A26, EVM parity): grant
+ * the roles the team needs with `initialRoles`; `initialChains` need `authority` to hold
+ * `CONFIG_ROLE` or `POLICY_ROLE` after those grants. Refused when the PDA exists and someone else
+ * owns it: a group at that id may be a squatter's. When it exists and `authority` owns it (an
+ * earlier run landed its first transaction), the op resumes: it builds the missing
+ * `initialChains`, the `initialRoles` grants not held yet, and `set_group_settings` for the
+ * explicitly passed settings that differ. A higher `maxBpsFee` than the group's is refused.
  */
 export type CreatePoolGroupParams = PoolGroupProgramRef &
   PoolGroupBatchOptions & {
@@ -344,12 +350,12 @@ export type CreatePoolGroupParams = PoolGroupProgramRef &
     poolGroupId?: string
     /** Cap on every BPS fee of the group, at most 10,000; defaults to 1,000. It can only be lowered later. */
     maxBpsFee?: number
-    /** Defaults to `false` (closed: lane owners join with the group owner's signature). */
+    /** Defaults to `false` (closed: lane owners join with a `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder's signature). */
     openMembership?: boolean
     /** Minimum notice of a scheduled CCV change, in seconds, at most 30 days; defaults to 86,400. */
     minCCVActivationDelay?: number | bigint
-    /** Unset roles default to `authority`; `null` leaves one unset (then nobody holds it; FEE then has no writer). */
-    initialRoles?: Partial<PoolGroupRoles>
+    /** Roles to grant, each to at most 4 holders (`MAX_ROLE_HOLDERS`); none by default. */
+    initialRoles?: Partial<Record<PoolGroupRole, string[]>>
     /** Chains to add (chain records, a copy of the default, lanes off); at most 24. */
     initialChains?: bigint[]
     /** The creator, who becomes the owner and pays the rent; defaults to `payer`. */
@@ -364,23 +370,74 @@ export type CreatePoolGroupResult = {
   poolGroupId: string
   /**
    * `true` when the group already existed and `authority` owns it (an earlier run landed its first
-   * transaction): the build then holds only what differs from the request (missing chains, roles
-   * and settings passed explicitly, roles a bare `create_group` left unset).
+   * transaction): the build then holds only what differs from the request (missing chains, grants
+   * and the settings passed explicitly).
    */
   resumed: boolean
 }
 
-/** `set_group_roles`. Owner. Merged: omitted roles keep their holder; `null` clears one. */
-export type SetPoolGroupRolesParams = PoolGroupWriteParams & {
-  /** The roles to set. */
-  roles: Partial<PoolGroupRoles>
+/** `grant_role` / `revoke_role`. The owner (`DEFAULT_ADMIN_ROLE`). A write that changes nothing is refused. */
+export type GrantPoolGroupRoleParams = PoolGroupWriteParams & {
+  /** The role; `DEFAULT_ADMIN_ROLE` moves only by the ownership transfer. */
+  role: PoolGroupRole
+  /** The account. */
+  account: string
+}
+/** `revoke_role`. The owner. */
+export type RevokePoolGroupRoleParams = GrantPoolGroupRoleParams
+/** `renounce_role`. The holder (`authority`) gives up one of its roles. */
+export type RenouncePoolGroupRoleParams = PoolGroupWriteParams & {
+  /** The role `authority` gives up. */
+  role: PoolGroupRole
+}
+/**
+ * `migrate_group`: maps a 2a-2f group's seven keys onto the role table in place
+ * (`GroupRoleTable::migrated`; nobody loses a power). Permissionless; `payer` pays the table's
+ * rent. The result's `migratedRoles` is the table it writes, and `followUps` the runbook:
+ * grant `FEE_COLLECTOR_ROLE`, set the fee recipient, and optionally revoke the migration-only
+ * grants (D1).
+ */
+export type MigratePoolGroupParams = PoolGroupWriteParams
+/** Result fields of `migratePoolGroup`. */
+export type MigratePoolGroupResult = {
+  /** The role table the migration writes. */
+  migratedRoles: PoolGroupRoles
+}
+/**
+ * The post-migration runbook (12 §4, N1): `migratePoolGroup` when the group is at version 1, then
+ * `grantPoolGroupRole(FEE_COLLECTOR_ROLE, feeCollector)` when it does not hold it yet (the owner
+ * signs), then `setPoolGroupFeeRecipient(feeRecipient)` when it differs (the fee collector signs).
+ * A step the wallet cannot sign is left in `followUps`, so the owner and the collector can each run
+ * it in turn.
+ */
+export type PoolGroupMigrationRunbookParams = PoolGroupRef &
+  PoolGroupBatchOptions & {
+    /** Who holds `FEE_COLLECTOR_ROLE`; defaults to the group owner. */
+    feeCollector?: string
+    /** The fee recipient; defaults to `feeCollector`. */
+    feeRecipient?: string
+  }
+/** Result of `runPoolGroupMigrationRunbook`. */
+export type PoolGroupMigrationRunbookResult = {
+  /** The landed transactions, in order. */
+  transactions: PoolGroupExecuteResult['transactions']
+  /** The runbook steps it ran. */
+  ran: ('migratePoolGroup' | 'grantPoolGroupRole' | 'setPoolGroupFeeRecipient')[]
+  /** What is left: steps another signer runs, and the optional revokes of migration-only grants (D1). */
+  followUps: PoolGroupFollowUp[]
+}
+
+/** `set_group_fee_recipient`. A `FEE_COLLECTOR_ROLE` holder only (N1); never the default key, never cleared. */
+export type SetPoolGroupFeeRecipientParams = PoolGroupWriteParams & {
+  /** The wallet that receives leaving members' in-token fee vault balances (its token accounts). */
+  feeRecipient: string
 }
 
 /** `set_group_settings`. Owner. Always writes `maxBpsFee` and `openMembership`: merged, snapshotted. */
 export type SetPoolGroupSettingsParams = PoolGroupWriteParams & {
   /** The new fee cap; it can only go down, and not below a fee any chain record or the default charges. */
   maxBpsFee?: number
-  /** Whether lane owners join without the owner's signature. */
+  /** Whether lane owners join without an approver's signature. */
   openMembership?: boolean
   /** Minimum notice of a scheduled CCV change, in seconds; a decrease applies after the current notice. */
   minCCVActivationDelay?: number | bigint
@@ -388,14 +445,47 @@ export type SetPoolGroupSettingsParams = PoolGroupWriteParams & {
   hookLookupTable?: string | null
 }
 
-/** `transfer_group_ownership`. Owner. */
+/**
+ * `transfer_group_ownership` (OZ `beginDefaultAdminTransfer`). Owner. Schedules the transfer after
+ * the admin delay in force; replaces a pending one. `proposedOwner: null` schedules a renounce,
+ * completed by `renouncePoolGroupOwnership`.
+ */
 export type TransferPoolGroupOwnershipParams = PoolGroupWriteParams & {
-  /** The proposed owner; it accepts with `acceptPoolGroupOwnership`. */
-  proposedOwner: string
+  /** The proposed owner; it accepts with `acceptPoolGroupOwnership` once the delay passed. `null` = renounce. */
+  proposedOwner: string | null
+}
+/** Result fields of `transferPoolGroupOwnership`. */
+export type TransferPoolGroupOwnershipResult = {
+  /** Unix time the transfer (or renounce) completes after, at the delay read now (`notBefore` - 1). */
+  acceptAfter: bigint
 }
 
-/** `accept_group_ownership`. The proposed owner. Clears all roles, resets SECURITY; the result lists the follow-ups. */
+/** `accept_group_ownership`. The proposed owner, once the admin delay passed. Roles are kept (D3); nothing is reset (D6). */
 export type AcceptPoolGroupOwnershipParams = PoolGroupWriteParams
+/** `cancel_group_ownership_transfer` (OZ `cancelDefaultAdminTransfer`). Owner; refused when none is pending. */
+export type CancelPoolGroupOwnershipTransferParams = PoolGroupWriteParams
+/**
+ * `change_group_admin_delay(Some(delay))` (OZ `changeDefaultAdminDelay`). Owner. An increase
+ * applies after `min(delay, 5 days)`, a decrease after the difference.
+ */
+export type ChangePoolGroupAdminDelayParams = PoolGroupWriteParams & {
+  /** The new admin delay, in seconds. */
+  delay: bigint
+}
+/** Result fields of `changePoolGroupAdminDelay`. */
+export type ChangePoolGroupAdminDelayResult = {
+  /** Unix time the new delay applies after, as read now. */
+  appliesAfter: bigint
+}
+/** `change_group_admin_delay(None)` (OZ `rollbackDefaultAdminDelay`). Owner; refused with no pending change. */
+export type RollbackPoolGroupAdminDelayParams = PoolGroupWriteParams
+/**
+ * `renounce_group_ownership` (OZ `renounceRole(DEFAULT_ADMIN_ROLE)`). Owner, after a renounce
+ * scheduled with `transferPoolGroupOwnership({ proposedOwner: null })` and the delay, and only with
+ * a fee recipient set. Irreversible: nobody grants, revokes or pauses as owner again; the holders
+ * keep their roles.
+ */
+export type RenouncePoolGroupOwnershipParams = PoolGroupWriteParams
 
 /** Unsigned params of `createPoolGroup` (no `expectedSnapshot`: the group is new). */
 export type GenerateCreatePoolGroupParams = SolanaGenerateParams<
@@ -407,17 +497,6 @@ export type GenerateCreatePoolGroupResult = PoolGroupUnsignedResult & CreatePool
 export type ExecuteCreatePoolGroupParams = SolanaExecuteParams<CreatePoolGroupParams>
 /** Signed result of `createPoolGroup`. */
 export type ExecuteCreatePoolGroupResult = PoolGroupExecuteResult & CreatePoolGroupResult
-
-/** Unsigned params of `setPoolGroupRoles` (`set_group_roles`). */
-export type GenerateSetPoolGroupRolesParams = SolanaGenerateParams<
-  SetPoolGroupRolesParams & PoolGroupGenerateBatchOptions
->
-/** Unsigned result of `setPoolGroupRoles`. */
-export type GenerateSetPoolGroupRolesResult = PoolGroupUnsignedResult
-/** Signed params of `setPoolGroupRoles`; durable nonces are refused here. */
-export type ExecuteSetPoolGroupRolesParams = SolanaExecuteParams<SetPoolGroupRolesParams>
-/** Signed result of `setPoolGroupRoles`. */
-export type ExecuteSetPoolGroupRolesResult = PoolGroupExecuteResult
 
 /** Unsigned params of `setPoolGroupSettings` (`set_group_settings`). */
 export type GenerateSetPoolGroupSettingsParams = SolanaGenerateParams<
@@ -435,12 +514,14 @@ export type GenerateTransferPoolGroupOwnershipParams = SolanaGenerateParams<
   TransferPoolGroupOwnershipParams & PoolGroupGenerateBatchOptions
 >
 /** Unsigned result of `transferPoolGroupOwnership`. */
-export type GenerateTransferPoolGroupOwnershipResult = PoolGroupUnsignedResult
+export type GenerateTransferPoolGroupOwnershipResult = PoolGroupUnsignedResult &
+  TransferPoolGroupOwnershipResult
 /** Signed params of `transferPoolGroupOwnership`; durable nonces are refused here. */
 export type ExecuteTransferPoolGroupOwnershipParams =
   SolanaExecuteParams<TransferPoolGroupOwnershipParams>
 /** Signed result of `transferPoolGroupOwnership`. */
-export type ExecuteTransferPoolGroupOwnershipResult = PoolGroupExecuteResult
+export type ExecuteTransferPoolGroupOwnershipResult = PoolGroupExecuteResult &
+  TransferPoolGroupOwnershipResult
 
 /** Unsigned params of `acceptPoolGroupOwnership` (`accept_group_ownership`). */
 export type GenerateAcceptPoolGroupOwnershipParams = SolanaGenerateParams<
@@ -453,6 +534,112 @@ export type ExecuteAcceptPoolGroupOwnershipParams =
   SolanaExecuteParams<AcceptPoolGroupOwnershipParams>
 /** Signed result of `acceptPoolGroupOwnership`. */
 export type ExecuteAcceptPoolGroupOwnershipResult = PoolGroupExecuteResult
+
+/** Unsigned params of `grantPoolGroupRole`. */
+export type GenerateGrantPoolGroupRoleParams = SolanaGenerateParams<
+  GrantPoolGroupRoleParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `grantPoolGroupRole`. */
+export type GenerateGrantPoolGroupRoleResult = PoolGroupUnsignedResult
+/** Signed params of `grantPoolGroupRole`; durable nonces are refused here. */
+export type ExecuteGrantPoolGroupRoleParams = SolanaExecuteParams<GrantPoolGroupRoleParams>
+/** Signed result of `grantPoolGroupRole`. */
+export type ExecuteGrantPoolGroupRoleResult = PoolGroupExecuteResult
+
+/** Unsigned params of `revokePoolGroupRole`. */
+export type GenerateRevokePoolGroupRoleParams = SolanaGenerateParams<
+  RevokePoolGroupRoleParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `revokePoolGroupRole`. */
+export type GenerateRevokePoolGroupRoleResult = PoolGroupUnsignedResult
+/** Signed params of `revokePoolGroupRole`; durable nonces are refused here. */
+export type ExecuteRevokePoolGroupRoleParams = SolanaExecuteParams<RevokePoolGroupRoleParams>
+/** Signed result of `revokePoolGroupRole`. */
+export type ExecuteRevokePoolGroupRoleResult = PoolGroupExecuteResult
+
+/** Unsigned params of `renouncePoolGroupRole`. */
+export type GenerateRenouncePoolGroupRoleParams = SolanaGenerateParams<
+  RenouncePoolGroupRoleParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `renouncePoolGroupRole`. */
+export type GenerateRenouncePoolGroupRoleResult = PoolGroupUnsignedResult
+/** Signed params of `renouncePoolGroupRole`; durable nonces are refused here. */
+export type ExecuteRenouncePoolGroupRoleParams = SolanaExecuteParams<RenouncePoolGroupRoleParams>
+/** Signed result of `renouncePoolGroupRole`. */
+export type ExecuteRenouncePoolGroupRoleResult = PoolGroupExecuteResult
+
+/** Unsigned params of `migratePoolGroup`. */
+export type GenerateMigratePoolGroupParams = SolanaGenerateParams<
+  MigratePoolGroupParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `migratePoolGroup`. */
+export type GenerateMigratePoolGroupResult = PoolGroupUnsignedResult & MigratePoolGroupResult
+/** Signed params of `migratePoolGroup`; durable nonces are refused here. */
+export type ExecuteMigratePoolGroupParams = SolanaExecuteParams<MigratePoolGroupParams>
+/** Signed result of `migratePoolGroup`. */
+export type ExecuteMigratePoolGroupResult = PoolGroupExecuteResult & MigratePoolGroupResult
+
+/** Unsigned params of `setPoolGroupFeeRecipient`. */
+export type GenerateSetPoolGroupFeeRecipientParams = SolanaGenerateParams<
+  SetPoolGroupFeeRecipientParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `setPoolGroupFeeRecipient`. */
+export type GenerateSetPoolGroupFeeRecipientResult = PoolGroupUnsignedResult
+/** Signed params of `setPoolGroupFeeRecipient`; durable nonces are refused here. */
+export type ExecuteSetPoolGroupFeeRecipientParams =
+  SolanaExecuteParams<SetPoolGroupFeeRecipientParams>
+/** Signed result of `setPoolGroupFeeRecipient`. */
+export type ExecuteSetPoolGroupFeeRecipientResult = PoolGroupExecuteResult
+
+/** Unsigned params of `cancelPoolGroupOwnershipTransfer`. */
+export type GenerateCancelPoolGroupOwnershipTransferParams = SolanaGenerateParams<
+  CancelPoolGroupOwnershipTransferParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `cancelPoolGroupOwnershipTransfer`. */
+export type GenerateCancelPoolGroupOwnershipTransferResult = PoolGroupUnsignedResult
+/** Signed params of `cancelPoolGroupOwnershipTransfer`; durable nonces are refused here. */
+export type ExecuteCancelPoolGroupOwnershipTransferParams =
+  SolanaExecuteParams<CancelPoolGroupOwnershipTransferParams>
+/** Signed result of `cancelPoolGroupOwnershipTransfer`. */
+export type ExecuteCancelPoolGroupOwnershipTransferResult = PoolGroupExecuteResult
+
+/** Unsigned params of `changePoolGroupAdminDelay`. */
+export type GenerateChangePoolGroupAdminDelayParams = SolanaGenerateParams<
+  ChangePoolGroupAdminDelayParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `changePoolGroupAdminDelay`. */
+export type GenerateChangePoolGroupAdminDelayResult = PoolGroupUnsignedResult &
+  ChangePoolGroupAdminDelayResult
+/** Signed params of `changePoolGroupAdminDelay`; durable nonces are refused here. */
+export type ExecuteChangePoolGroupAdminDelayParams =
+  SolanaExecuteParams<ChangePoolGroupAdminDelayParams>
+/** Signed result of `changePoolGroupAdminDelay`. */
+export type ExecuteChangePoolGroupAdminDelayResult = PoolGroupExecuteResult &
+  ChangePoolGroupAdminDelayResult
+
+/** Unsigned params of `rollbackPoolGroupAdminDelay`. */
+export type GenerateRollbackPoolGroupAdminDelayParams = SolanaGenerateParams<
+  RollbackPoolGroupAdminDelayParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `rollbackPoolGroupAdminDelay`. */
+export type GenerateRollbackPoolGroupAdminDelayResult = PoolGroupUnsignedResult
+/** Signed params of `rollbackPoolGroupAdminDelay`; durable nonces are refused here. */
+export type ExecuteRollbackPoolGroupAdminDelayParams =
+  SolanaExecuteParams<RollbackPoolGroupAdminDelayParams>
+/** Signed result of `rollbackPoolGroupAdminDelay`. */
+export type ExecuteRollbackPoolGroupAdminDelayResult = PoolGroupExecuteResult
+
+/** Unsigned params of `renouncePoolGroupOwnership`. */
+export type GenerateRenouncePoolGroupOwnershipParams = SolanaGenerateParams<
+  RenouncePoolGroupOwnershipParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `renouncePoolGroupOwnership`. */
+export type GenerateRenouncePoolGroupOwnershipResult = PoolGroupUnsignedResult
+/** Signed params of `renouncePoolGroupOwnership`; durable nonces are refused here. */
+export type ExecuteRenouncePoolGroupOwnershipParams =
+  SolanaExecuteParams<RenouncePoolGroupOwnershipParams>
+/** Signed result of `renouncePoolGroupOwnership`. */
+export type ExecuteRenouncePoolGroupOwnershipResult = PoolGroupExecuteResult
 
 // ─── S3b: chain records, the default, named policies ─────────────────────────────────────────
 
@@ -481,17 +668,17 @@ export type PoolGroupSectionUpdate =
       rateLimit: Partial<PoolGroupRateLimitSection>
     }
 
-/** `add_group_chain`. Owner or policy admin. A copy of the default, lanes off. */
+/** `add_group_chain`. `CONFIG_ROLE`, `POLICY_ROLE`, or all six type roles (a record carries every class). A copy of the default, lanes off. */
 export type AddPoolGroupChainParams = PoolGroupWriteParams & {
   /** The remote chain. */
   remoteChainSelector: bigint
 }
-/** `remove_group_chain`. Owner or policy admin. Needs `memberLaneCount == 0`; rent goes to the owner. */
+/** `remove_group_chain`. `CONFIG_ROLE`, `POLICY_ROLE`, or all six type roles. Needs `memberLaneCount == 0`; rent goes to the owner (the signer after a renounce). */
 export type RemovePoolGroupChainParams = PoolGroupWriteParams & {
   /** The remote chain. */
   remoteChainSelector: bigint
 }
-/** `set_group_chain_policy`. The class writer. Merged with the record's current section. */
+/** `set_group_chain_policy`. `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes (every type role of the class when detaching; a finality change is `CONFIG_ROLE`'s). Merged with the record's current section. */
 export type SetPoolGroupChainPolicyParams = PoolGroupWriteParams & {
   /** The chain record's chain. */
   remoteChainSelector: bigint
@@ -500,19 +687,19 @@ export type SetPoolGroupChainPolicyParams = PoolGroupWriteParams & {
   /** Required when the class still inherits the group default: the write detaches it, so later default writes no longer reach this chain. */
   detachFromPoolGroupDefault?: boolean
 }
-/** `inherit_group_default`. The class writer. Not SECURITY. */
+/** `inherit_group_default`. `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the class (`CONFIG_ROLE` alone when it changes the record's finality). Not SECURITY. */
 export type InheritPoolGroupDefaultParams = PoolGroupWriteParams & {
   /** The chain record's chain. */
   remoteChainSelector: bigint
   /** The class to follow the default again (copied now). */
   policyClass: PoolGroupPolicyClass
 }
-/** `set_group_default`. The class writer. Merged with the current default; passes every chain record. */
+/** `set_group_default`. `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes (a finality change is `CONFIG_ROLE`'s). Merged with the current default; passes every chain record. */
 export type SetPoolGroupDefaultParams = PoolGroupWriteParams & {
   /** The section to write. */
   section: PoolGroupSectionUpdate
 }
-/** `create_policy`. Owner or policy admin. The id is `nextPolicyId` read now. */
+/** `create_policy`. `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes it carries. The id is `nextPolicyId` read now. */
 export type CreatePoolGroupPolicyParams = PoolGroupWriteParams & {
   /** The classes the policy carries; at least one. */
   classes: PoolGroupPolicyClass[]
@@ -529,21 +716,21 @@ export type PoolGroupPolicyRef = PoolGroupWriteParams & {
   /** The policy id. */
   policyId: number
 }
-/** `close_policy`. Owner or policy admin. Needs no chain records; rent goes to the owner. */
+/** `close_policy`. `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of its classes. Needs no chain records; rent goes to the owner. */
 export type ClosePoolGroupPolicyParams = PoolGroupPolicyRef
-/** `init_policy_chain_record` / `close_policy_chain_record`. Owner or policy admin. */
+/** `init_policy_chain_record` / `close_policy_chain_record`. `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the policy's classes. */
 export type PoolGroupPolicyChainParams = PoolGroupPolicyRef & {
   /** The record's chain. */
   remoteChainSelector: bigint
 }
-/** `edit_policy_chain_record`. The class writer. Merged; detaching from the policy default is explicit. */
+/** `edit_policy_chain_record`. `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes. Merged; detaching from the policy default is explicit. */
 export type EditPoolGroupPolicyChainRecordParams = PoolGroupPolicyChainParams & {
   /** The section to write; the policy must carry its class. */
   section: PoolGroupSectionUpdate
   /** Required when the class still follows the policy default. */
   detachFromPolicyDefault?: boolean
 }
-/** `set_policy_default`. The class writer. Merged; passes every chain record of the policy. */
+/** `set_policy_default`. `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes. Merged; passes every chain record of the policy. */
 export type SetPoolGroupPolicyDefaultParams = PoolGroupPolicyRef & {
   /** The section to write; the policy must carry its class. */
   section: PoolGroupSectionUpdate
@@ -566,7 +753,7 @@ export type PoolGroupClassSourceInputEntry =
     }
 /** Where a lane should take each class from. */
 export type PoolGroupClassSourceInput = Record<PoolGroupPolicyClass, PoolGroupClassSourceInputEntry>
-/** `assign_lane_policies`. Every lane's pool owner signs, plus the group owner unless membership is open. */
+/** `assign_lane_policies`. A `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder, or the type roles of every class whose source changes (`token_gate`); no lane owner signs (2g). */
 export type AssignPoolGroupLanePoliciesParams = PoolGroupWriteParams & {
   /** The lanes' chain. */
   remoteChainSelector: bigint
@@ -574,10 +761,8 @@ export type AssignPoolGroupLanePoliciesParams = PoolGroupWriteParams & {
   tokenAddresses: string[]
   /** The sources, applied to every lane. */
   classSource: PoolGroupClassSourceInput
-  /** Group owner co-signer when membership is closed; defaults to the decoded owner. */
-  poolGroupOwner?: string
 }
-/** `reset_lane_buckets`. The rate limit writer. Refills lanes to their RATE_LIMIT record's capacities. */
+/** `reset_lane_buckets`. `CONFIG_ROLE`, `POLICY_ROLE` or `RATE_LIMIT_ROLE`. Refills lanes to their RATE_LIMIT record's capacities. */
 export type ResetPoolGroupLaneBucketsParams = PoolGroupWriteParams & {
   /** The lanes' chain. */
   remoteChainSelector: bigint
@@ -1151,8 +1336,11 @@ export type LinkPoolGroupLanesParams = PoolGroupWriteParams & {
   tokenAddresses: string[]
   /** Per class: inline or the group default (named policies come with `assignPoolGroupLanePolicies`). */
   classSource: PoolGroupLinkClassSource
-  /** The co-signer while membership is closed; defaults to the group's owner. */
-  poolGroupOwner?: string
+  /**
+   * The `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder who co-signs while membership is closed
+   * (`group_approver`); defaults to `authority` when it holds one of them.
+   */
+  groupApprover?: string
 }
 
 /**
@@ -1186,13 +1374,16 @@ export type InitPoolGroupLanesParams = PoolGroupWriteParams & {
   lanes: PoolGroupLaneEntry[]
   /** Per class: inline or the group default. */
   classSource: PoolGroupLinkClassSource
-  /** The co-signer while membership is closed; defaults to the group's owner. */
-  poolGroupOwner?: string
+  /**
+   * The `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder who co-signs while membership is closed
+   * (`group_approver`); defaults to `authority` when it holds one of them.
+   */
+  groupApprover?: string
 }
 
 /**
  * `set_lane_pool_data`: a lane's own pool-data format and factory UID (used while its CONNECTION
- * is inline). The lane owner signs.
+ * is inline). The lane owner signs for an unlinked lane; the group's token roles for a linked one.
  */
 export type SetPoolGroupLanePoolDataParams = PoolGroupProgramRef &
   PoolGroupBatchOptions &
@@ -1207,7 +1398,10 @@ export type SetPoolGroupLanePoolDataParams = PoolGroupProgramRef &
     poolDataFormat: PoolDataFormat
     /** The factory UID (32-byte hex), or `null` for none. */
     uid: string | null
-    /** The pool owner; defaults to `payer`. */
+    /**
+     * Unlinked lane: the pool owner. Linked lane (2g): a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE`
+     * holder, or `REMOTE_POOL_ROLE` for a format change. Defaults to `payer`.
+     */
     authority?: string
   }
 
@@ -1229,8 +1423,11 @@ export type JoinPoolGroupParams = PoolGroupWriteParams & {
   rentReceiver?: string
   /** The members. */
   poolGroupMembers: PoolGroupMemberEntry[]
-  /** The co-signer while membership is closed; defaults to the group's owner. */
-  poolGroupOwner?: string
+  /**
+   * The `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder who co-signs while membership is closed
+   * (`group_approver`); defaults to `authority` when it holds one of them.
+   */
+  groupApprover?: string
   /** Lanes this join makes materializable on an unpaused chain that admits them; refused unless listed here. */
   acknowledgeLiveAdmission?: PoolGroupLaneKey[]
 }
@@ -1482,3 +1679,115 @@ export type GenerateClosePoolGroupLanesResult = PoolGroupUnsignedResult
 export type ExecuteClosePoolGroupLanesParams = SolanaExecuteParams<ClosePoolGroupLanesParams>
 /** Signed result of `closePoolGroupLanes`. */
 export type ExecuteClosePoolGroupLanesResult = PoolGroupExecuteResult
+
+// ─── member administration (2g, S7) ──────────────────────────────────────────────────────────
+
+/**
+ * `withdraw_member_fee_tokens`: withdraws a member's fees in one fee token. `FEE_COLLECTOR_ROLE`
+ * only (EVM `withdrawFeeTokens`); the member's pool owner cannot (`MintIsGroupMember` on its
+ * `withdrawFeeTokens` while the mint is a member).
+ */
+export type WithdrawPoolGroupMemberFeeTokensParams = PoolGroupWriteParams & {
+  /** The member's mint. */
+  tokenAddress: string
+  /** The fee token: the mint itself (in-token BPS fees), LINK, wrapped SOL, ... */
+  feeTokenAddress: string
+  /** Owner of the receiving token account (its ATA for the fee token, created first when missing). */
+  recipient: string
+  /** Amount in the fee token's base units (`u64`); defaults to the whole balance. */
+  amount?: bigint
+}
+/** Unsigned params of `withdrawPoolGroupMemberFeeTokens`. */
+export type GenerateWithdrawPoolGroupMemberFeeTokensParams = SolanaGenerateParams<
+  WithdrawPoolGroupMemberFeeTokensParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `withdrawPoolGroupMemberFeeTokens`. */
+export type GenerateWithdrawPoolGroupMemberFeeTokensResult = PoolGroupUnsignedResult
+/** Signed params of `withdrawPoolGroupMemberFeeTokens`; durable nonces are refused here. */
+export type ExecuteWithdrawPoolGroupMemberFeeTokensParams =
+  SolanaExecuteParams<WithdrawPoolGroupMemberFeeTokensParams>
+/** Signed result of `withdrawPoolGroupMemberFeeTokens`. */
+export type ExecuteWithdrawPoolGroupMemberFeeTokensResult = PoolGroupExecuteResult
+
+/** One fee-token balance a member's fee vault holds. */
+export type PoolGroupMemberFeeBalance = {
+  /** The fee token mint. */
+  feeTokenAddress: string
+  /** The fee vault's token account for it. */
+  tokenAccount: string
+  /** Its token program. */
+  tokenProgram: string
+  /** The balance, in base units. */
+  amount: bigint
+}
+
+/** One inline record of a linked lane, as `setPoolGroupMemberLaneInline` writes it. */
+export type PoolGroupMemberLaneInlineUpdate =
+  | {
+      /** The lane's remote: token and decimals (`CONNECTION_ROLE`), pools (`REMOTE_POOL_ROLE`). */
+      kind: 'remote'
+      /** The remote token; keeps the lane's when omitted. */
+      remoteTokenAddress?: string
+      /** Its decimals; kept when omitted. */
+      remoteDecimals?: number
+      /** The trusted remote pools, replaced in full; kept when omitted. */
+      remotePoolAddresses?: string[]
+    }
+  | {
+      /** The lane's rate limits (`RATE_LIMIT_ROLE`), refused while RATE_LIMIT comes from a policy. */
+      kind: 'rateLimits'
+      /** Inbound. */
+      inbound: RateLimitConfig
+      /** Outbound. */
+      outbound: RateLimitConfig
+    }
+  | {
+      /**
+       * The lane's fast-finality override (`RATE_LIMIT_ROLE`): created when missing (the authority
+       * pays) while RATE_LIMIT is inline; refused when the group governs it.
+       */
+      kind: 'fastFinalityRateLimits'
+      /** Inbound. */
+      inbound: RateLimitConfig
+      /** Outbound. */
+      outbound: RateLimitConfig
+    }
+  | {
+      /**
+       * The lane's `ChainConfigV2` (as `editChainConfigV2`, omitted fields kept): finality
+       * (`CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` only), fees (`FEE_ROLE` / `DEST_OVERHEAD_ROLE`),
+       * CCVs (`SECURITY_ROLE`; ignored while SECURITY comes from a policy).
+       */
+      kind: 'configV2'
+      /** Allowed finality. */
+      allowedFinality?: FinalityAllowed
+      /** Token transfer fees, replaced in full. */
+      tokenTransferFeeConfig?: TokenTransferFeeConfig
+      /** CCVs, replaced in full. */
+      ccvConfig?: TokenPoolCCVConfig
+    }
+
+/**
+ * `set_member_lane_inline`: writes one inline record of a lane linked to the group (2g, the only
+ * writer of a linked lane's inline records). Gate: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or the type
+ * roles of the fields it changes (`token_gate`).
+ */
+export type SetPoolGroupMemberLaneInlineParams = PoolGroupWriteParams & {
+  /** The lane's mint. */
+  tokenAddress: string
+  /** The lane's chain. */
+  remoteChainSelector: bigint
+  /** The record to write. */
+  update: PoolGroupMemberLaneInlineUpdate
+}
+/** Unsigned params of `setPoolGroupMemberLaneInline`. */
+export type GenerateSetPoolGroupMemberLaneInlineParams = SolanaGenerateParams<
+  SetPoolGroupMemberLaneInlineParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `setPoolGroupMemberLaneInline`. */
+export type GenerateSetPoolGroupMemberLaneInlineResult = PoolGroupUnsignedResult
+/** Signed params of `setPoolGroupMemberLaneInline`; durable nonces are refused here. */
+export type ExecuteSetPoolGroupMemberLaneInlineParams =
+  SolanaExecuteParams<SetPoolGroupMemberLaneInlineParams>
+/** Signed result of `setPoolGroupMemberLaneInline`. */
+export type ExecuteSetPoolGroupMemberLaneInlineResult = PoolGroupExecuteResult

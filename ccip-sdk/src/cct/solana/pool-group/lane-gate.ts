@@ -1,15 +1,17 @@
 /**
- * The existing Solana lane ops, pool-group aware (S5, DESIGN §6.6 "extended existing ops"). On a
- * standard lane nothing changes. On a lane whose `ChainConfig` carries a pool-group marker:
- * - a group-governed field is refused with the pool-group op that writes it;
- * - the accounts the program needs are passed (`set_chain_rate_limit` finds the lane's
- *   `ChainConfigV2`; `edit_chain_config_v2` with inline FEE the group chain record and a named
- *   CONNECTION record);
- * - the write runs the shared write guard on that one lane (A21 drops, the make-live check, A23),
- *   as every pool-group write does.
+ * The existing Solana lane ops, pool-group aware (S5, DESIGN §6.6 "extended existing ops"; 2g in
+ * S7). On a standard lane nothing changes. On a lane whose `ChainConfig` carries a pool-group marker:
+ * - a lane LINKED to a group (group-driven included) refuses every per-mint write
+ *   (`LaneConfiguredByGroup`, 2g D2): its inline records are the group roles', written with
+ *   `setPoolGroupMemberLaneInline`, and apply to the token owner again once unlinked;
+ * - an unlinked lane with its own pool-data settings passes the accounts the program needs
+ *   (`set_chain_rate_limit`, `edit_chain_remote_config` and `append_remote_pool_addresses` find
+ *   the lane's `ChainConfigV2` among the remaining accounts);
+ * - the chain-config override writes of a pool-groups program always pass the lane's
+ *   `ChainConfigV2` PDA (`require_lane_unlinked_at`, fail closed), standard lanes included.
  *
- * Program of record: chainlink-ccip-solana 7558722, `burnmint-token-pool/src/instructions/`
- * `token_pool_chain_config/*.rs` (`LaneGroupDriven`, `LaneLinked`, `RateLimitFromGroup`).
+ * Program of record: chainlink-ccip-solana 61671e4, `burnmint-token-pool/src/instructions/`
+ * `token_pool_chain_config/*.rs` (`LaneConfiguredByGroup`, `LaneConfigV2Missing`).
  *
  * @packageDocumentation
  */
@@ -17,19 +19,14 @@
 import { type AccountMeta, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../solana/index.ts'
+import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { deriveTokenPoolChainConfigPda } from '../programs/token-pool.ts'
-import { decodePoolGroupLaneMarker, poolGroupPdas } from './accounts.ts'
+import { decodePoolGroupLaneMarker } from './accounts.ts'
 import type { ParsedLaneOpOptions, PoolGroupLaneOpReport } from './lane-op-options.ts'
 import { type PoolGroupLaneState, decodeLaneChainConfig, isUnread } from './lane.ts'
-import { listPoolGroupLaneRequests } from './operations/get-pool-group-lane.ts'
 import { readPoolGroupLaneStates } from './operations/lane.ts'
-import { poolGroupTransactionsHash } from './snapshot.ts'
-import {
-  judgePoolGroupWrite,
-  poolGroupGuardOptionsOf,
-  sealPoolGroupSnapshot,
-} from './write-guard.ts'
+import { getPoolGroupProgramFeatures } from './program.ts'
 
 /** What an extended lane op writes, for its rules. @internal */
 export type LaneOpKind =
@@ -76,21 +73,14 @@ export async function markedLaneState(
   return state
 }
 
-const governedBy = {
-  rateLimit:
-    'setPoolGroupDefault or setPoolGroupChainPolicy (RATE_LIMIT), or editPoolGroupPolicyChainRecord for a named policy',
-} as const
-
 /**
  * Applies the pool-group rules of an extended lane op to `instruction` on the lane `state`
- * (already known marked): refuses a governed field, adds the accounts the program needs, and runs
- * the shared write guard on the lanes it affects (every lane of the group on the chain for a
- * remote-token edit, so `REMOTE_TOKEN_SHARED` sees the others). The guard's warnings, the lanes it
- * makes live and, unsigned, the snapshot come back in `poolGroup` (S5 review M5).
- * @returns The instruction to send (with the added remaining accounts) and the guard's report.
- * @throws {@link CCTParamsInvalidError} if the pool group governs the field (the reason names the
- *   pool-group op), CCV lists are given for a lane that takes SECURITY from its group, or the guard
- *   refuses the write
+ * (already known marked): refuses a lane linked to a group (driven included) and adds the
+ * accounts the program needs on an unlinked lane with its own settings. Such a lane belongs to no
+ * group, so no pool-group guard runs.
+ * @returns The instruction to send (with the added remaining accounts).
+ * @throws {@link CCTParamsInvalidError} if the lane is linked to a pool group (the reason names
+ *   `setPoolGroupMemberLaneInline`, or the op that closes or unlinks it)
  * @internal
  */
 export async function guardPoolGroupLaneOp(input: {
@@ -101,19 +91,13 @@ export async function guardPoolGroupLaneOp(input: {
   payer: PublicKey
   instruction: TransactionInstruction
   options: ParsedLaneOpOptions
-  /** `editChainConfigV2`: whether the write passes CCV lists (the program ignores them on a group-SECURITY lane). */
+  /** `editChainConfigV2`: whether the write passes CCV lists. */
   setsCcvs?: boolean
 }): Promise<{ instruction: TransactionInstruction; poolGroup?: PoolGroupLaneOpReport }> {
-  const { operation, chain, state, kind, options } = input
+  const { operation, state, kind } = input
   const ext = state.ext
   const where = `the lane of ${state.mint.toBase58()} toward ${state.selector}`
   const group = ext?.poolGroupAddress ?? null
-  if (state.kind === 'driven' && (kind === 'editRemoteConfig' || kind === 'appendRemotePools'))
-    throw new CCTParamsInvalidError(
-      operation,
-      'tokenAddress',
-      `${where} is group-driven (LaneGroupDriven): its remote token comes from its member (setPoolGroupMemberRemoteTokens, then materializePoolGroupLanes with resync) and its pools from the group (setPoolGroupChainPolicy)`,
-    )
   if (kind === 'deleteChainConfig')
     throw new CCTParamsInvalidError(
       operation,
@@ -126,96 +110,66 @@ export async function guardPoolGroupLaneOp(input: {
             : "clear its pool-data settings first with setPoolGroupLanePoolData (poolDataFormat 'legacy', uid null)"
       }`,
     )
-  const rateLimitSource = group ? ext!.classSource.rateLimit.kind : 'inline'
-  if ((kind === 'setRateLimit' || kind === 'fastFinalityRateLimit') && rateLimitSource !== 'inline')
+  if (group)
     throw new CCTParamsInvalidError(
       operation,
       'tokenAddress',
-      `${where} takes RATE_LIMIT from its pool group (RateLimitFromGroup)${kind === 'fastFinalityRateLimit' ? ': a lane-level fast-finality override is ignored or governed while it does' : ''}: write it with ${governedBy.rateLimit}`,
+      `${where} is ${state.kind === 'driven' ? 'group-driven' : 'linked'} to the pool group ${group} (LaneConfiguredByGroup): its inline records are the group's roles', written with setPoolGroupMemberLaneInline (CONFIG_ROLE, TOKEN_MANAGER_ROLE or the type role of the fields changed)${state.kind === 'driven' ? '' : '; the pool owner writes them again once unlinkPoolGroupLanes unlinks it'}`,
     )
-  const extra: AccountMeta[] = []
-  if (kind === 'setRateLimit' && state.v2)
-    extra.push({ pubkey: state.v2.address, isSigner: false, isWritable: false })
-  if (kind === 'editChainConfigV2' && group) {
-    // the program keeps the group's CCV copy (ccv_config.rs:116-129): a list here would do nothing
-    if (ext!.classSource.security.kind !== 'inline' && input.setsCcvs)
-      throw new CCTParamsInvalidError(
-        operation,
-        'ccvConfig',
-        `${where} takes SECURITY from its pool group, so the program ignores the lane's CCV lists: change them on the record with schedulePoolGroupCCVs (then syncPoolGroupCCVs), or omit ccvConfig`,
-      )
-    if (ext!.classSource.fee.kind === 'inline') {
-      extra.push({
-        pubkey: poolGroupPdas.groupChain(state.program, new PublicKey(group), state.selector),
-        isSigner: false,
-        isWritable: false,
-      })
-      const src = ext!.classSource.connection
-      const named = src.kind === 'policy' ? state.named.get(src.slot) : undefined
-      if (named) extra.push({ pubkey: named.address, isSigner: false, isWritable: false })
-    }
-  }
-  const instruction = extra.length
-    ? new TransactionInstruction({
-        programId: input.instruction.programId,
-        keys: [...input.instruction.keys, ...extra],
-        data: input.instruction.data,
-      })
-    : input.instruction
-  // an override is no lane account: a fast-finality write on an inline lane is not judged
-  if (!group || kind === 'fastFinalityRateLimit') return { instruction }
-  const groupKey = new PublicKey(group)
-  // a remote-token edit is judged against every lane of the group on the chain (REMOTE_TOKEN_SHARED,
-  // S5 review M4); the other kinds change only this lane's own fields
-  const lanes =
-    kind === 'editRemoteConfig'
-      ? await listPoolGroupLaneRequests(
-          operation,
-          chain,
-          { program: state.program, group: groupKey, selector: state.selector },
-          {
-            fix: "judging the lane's remote token against the group's other lanes needs it; use an RPC that serves getProgramAccounts",
-          },
-        )
-      : [{ mint: state.mint, selector: state.selector }]
-  if (!lanes.some((l) => l.mint.equals(state.mint) && l.selector === state.selector))
-    lanes.push({ mint: state.mint, selector: state.selector })
-  const guardOptions = poolGroupGuardOptionsOf(operation, {
-    ...(options.confirmDropped && { confirmDropped: options.confirmDropped }),
-  })
-  const judgement = await judgePoolGroupWrite({
-    operation,
-    chain,
-    program: state.program,
-    group: groupKey,
-    payer: input.payer,
-    instructions: [instruction],
-    lanes,
-    ...(kind === 'setRateLimit' && { scope: 'loosened' as const }),
-    ...guardOptions,
-    liveCheck: {
-      ...(options.getChain && { getChain: options.getChain }),
-      ...(options.concurrency !== undefined && { concurrency: options.concurrency }),
-    },
-  })
-  // sealed on both paths (hashing only); the signed path does not return it
-  const snapshot = await sealPoolGroupSnapshot({
-    operation,
-    slot: judgement.slot,
-    expected: {
-      'group.address': group,
-      [`lanes.${state.selector}.${state.mint.toBase58()}.kind`]: state.kind,
-    },
-    guardOptions,
-    guardInputsHash: judgement.guardInputsHash,
-    calldataHash: poolGroupTransactionsHash([{ instructions: [instruction] }]),
-  })
+  // an unlinked lane with its own pool-data settings: the program finds its ChainConfigV2 among
+  // the remaining accounts (set_chain_rate_limit, edit_chain_remote_config, append_remote_pool_addresses)
+  const extra: AccountMeta[] =
+    state.v2 &&
+    (kind === 'setRateLimit' || kind === 'editRemoteConfig' || kind === 'appendRemotePools')
+      ? [{ pubkey: state.v2.address, isSigner: false, isWritable: false }]
+      : []
   return {
-    instruction,
-    poolGroup: {
-      findings: judgement.findings.filter((f) => f.severity === 'warning'),
-      goingLive: judgement.goingLive,
-      snapshot,
-    },
+    instruction: extra.length
+      ? new TransactionInstruction({
+          programId: input.instruction.programId,
+          keys: [...input.instruction.keys, ...extra],
+          data: input.instruction.data,
+        })
+      : input.instruction,
   }
+}
+
+/**
+ * Whether `program` is a pool-groups program at stage 2g (its `roles` feature). Any probe failure
+ * reads as "no": the remaining account it decides is then omitted, which a pool-groups program
+ * refuses on chain (`LaneConfigV2Missing`), so the answer can only fail closed.
+ * @internal
+ */
+export async function isPoolGroupsProgram(
+  chain: SolanaChain,
+  program: PublicKey,
+): Promise<boolean> {
+  try {
+    return (await getPoolGroupProgramFeatures(chain, program)).includes('roles')
+  } catch {
+    return false
+  }
+}
+
+/**
+ * The remaining accounts of a chain-config override write (`init_chain_config_override`,
+ * `set_chain_config_override_rate_limit`, `delete_chain_config_override`): on a pool-groups program
+ * the lane's `ChainConfigV2` PDA, always (`require_lane_unlinked_at`; it may not exist); none on a
+ * standard program, whose instruction stays as it was.
+ * @internal
+ */
+export async function overrideLaneAccounts(
+  chain: SolanaChain,
+  program: PublicKey,
+  mint: PublicKey,
+  selector: bigint,
+): Promise<AccountMeta[]> {
+  if (!(await isPoolGroupsProgram(chain, program))) return []
+  return [
+    {
+      pubkey: deriveTokenPoolChainConfigV2Pda(program, selector, mint),
+      isSigner: false,
+      isWritable: false,
+    },
+  ]
 }
