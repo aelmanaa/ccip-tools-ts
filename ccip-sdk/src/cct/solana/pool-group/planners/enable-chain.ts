@@ -39,7 +39,13 @@ import { parseMemberChains } from '../operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from '../operations/policies.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from '../operations/security.ts'
-import type { PoolGroupLaneKey, PoolGroupPolicyClass, PoolGroupSections } from '../types.ts'
+import { policyClasses } from '../roles.ts'
+import {
+  type PoolGroupLaneKey,
+  type PoolGroupPolicyClass,
+  type PoolGroupSections,
+  POOL_GROUP_POLICY_CLASSES,
+} from '../types.ts'
 import type { PoolGroupSectionUpdate } from '../write-types.ts'
 import {
   type Expansion,
@@ -65,12 +71,13 @@ import {
   lanePausedAsCreated,
   laneUnpauseStep,
   materializeSteps,
+  memberRemoteTokensGate,
   opBase,
   opStep,
-  poolOwnerSigner,
   readPlanState,
   recordAdmits,
   recordRuns,
+  sectionGate,
   sectionHolds,
   securityCopiedFindings,
 } from './flow-common.ts'
@@ -359,7 +366,7 @@ export function expandEnablementFrom(
           summary: `add the chain record of ${C}`,
           writeSet: [keys.group(g), keys.chain(g, C)],
           guardReads: [],
-          signer: groupSigner(ctx, ['policyAdmin']),
+          signer: groupSigner(ctx, policyClasses(POOL_GROUP_POLICY_CLASSES)),
         },
         POOL_GROUP_CHAIN_OPERATIONS.addPoolGroupChain,
         { ...opBase(ctx), remoteChainSelector: C },
@@ -410,7 +417,7 @@ export function expandEnablementFrom(
             summary: `add the chain record of ${C} to policy ${parsed.policy}`,
             writeSet: [keys.policyChain(g, parsed.policy, C), keys.policy(g, parsed.policy)],
             guardReads: [keys.chain(g, C)],
-            signer: groupSigner(ctx, ['policyAdmin']),
+            signer: groupSigner(ctx, policyClasses(carried)),
           },
           POOL_GROUP_POLICY_OPERATIONS.initPoolGroupPolicyChainRecord,
           { ...opBase(ctx), policyId: parsed.policy, remoteChainSelector: C },
@@ -445,7 +452,7 @@ export function expandEnablementFrom(
             summary: `write ${section.policyClass} of policy ${parsed.policy}'s chain record of ${C}`,
             writeSet: [keys.policyChain(g, parsed.policy, C)],
             guardReads: [],
-            signer: groupSigner(ctx, ['policyAdmin']),
+            signer: groupSigner(ctx, sectionGate(section, inherits)),
           },
           POOL_GROUP_POLICY_OPERATIONS.editPoolGroupPolicyChainRecord,
           {
@@ -568,10 +575,8 @@ export function expandEnablementFrom(
     }),
   ]
   const pausedHere = (m: string) => running && recordAdmits(record, m) && !laneOf(state, m, C)
-  const byOwner = new Map<string, typeof upsertCandidates>()
-  for (const r of upsertCandidates)
-    byOwner.set(ownerOf(r.mint), [...(byOwner.get(ownerOf(r.mint)) ?? []), r])
-  for (const [owner, list] of byOwner) {
+  // a role holder signs every upsert (2g token_gate(CONNECTION)): one list, not one per pool owner
+  for (const list of [upsertCandidates]) {
     const { chunks, chunkKeyOf } = stableChunks(
       list,
       MEMBERS_PER_STEP,
@@ -602,7 +607,7 @@ export function expandEnablementFrom(
               ...paused.map((l) => keys.lane(l.tokenAddress, C)),
             ],
             guardReads: [keys.chain(g, C)],
-            signer: poolOwnerSigner(ctx, owner),
+            signer: groupSigner(ctx, memberRemoteTokensGate(paused.length > 0)),
             progress: chunk.length,
           },
           POOL_GROUP_MEMBERSHIP_OPERATIONS.setPoolGroupMemberRemoteTokens,

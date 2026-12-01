@@ -39,6 +39,10 @@ import { GetPoolGroupChain } from '../operations/get-pool-group-chain.ts'
 import { GetPoolGroup } from '../operations/get-pool-group.ts'
 import { readPoolGroupLaneStates } from '../operations/lane.ts'
 import { POOL_GROUP_LANE_OPERATIONS } from '../operations/lanes.ts'
+import {
+  POOL_GROUP_MEMBER_ADMIN_OPERATIONS,
+  listPoolGroupMemberFeeBalances,
+} from '../operations/member-admin.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from '../operations/pauses.ts'
 import { readPoolStates } from '../operations/write-common.ts'
@@ -53,7 +57,7 @@ import {
   stepId,
   toPlannerTx,
 } from './context.ts'
-import { membersAmong, opBase, opStep, poolOwnerSigner } from './flow-common.ts'
+import { groupSigner, membersAmong, opBase, opStep, poolOwnerSigner } from './flow-common.ts'
 import { MEMBERS_PER_STEP } from './onboard.ts'
 import type { GenerateRemoveMultiTokenPoolTokenParams, PoolGroupLeaveStepName } from './types.ts'
 
@@ -189,6 +193,8 @@ export type LeavingToken = {
   /** Present when it is a member of the pool group: the chains it lists (in scope). */
   member?: { chains: bigint[] }
   lanes: LeavingLane[]
+  /** Fee tokens its fee vault holds besides the token itself (swept before the close). */
+  feeBalances?: { feeTokenAddress: string; amount: bigint }[]
 }
 
 /** What the removal expansion reads (a plain value: the goldens fake it). @internal */
@@ -196,6 +202,8 @@ export type RemovalInputs = {
   slot: bigint
   poolGroupId: string
   tokens: LeavingToken[]
+  /** The group's fee recipient (`null`: unset; sweeps then wait for it). */
+  feeRecipient?: string | null
 }
 
 /**
@@ -414,14 +422,22 @@ export async function readRemovalInputs(
       }
       lanes.push(lane)
     }
+    // every fee token the vault holds besides the token (the close sweeps that one, D11)
+    const feeBalances =
+      member && !parsed.selectors
+        ? (await listPoolGroupMemberFeeBalances(ctx.chain, ctx.ref.program, mint))
+            .filter((b) => b.feeTokenAddress !== m)
+            .map(({ feeTokenAddress, amount }) => ({ feeTokenAddress, amount }))
+        : []
     tokens.push({
       mint: m,
       owner: pools[i]!.state.owner.toBase58(),
       ...(member && { member: { chains: memberChains.filter(inScope) } }),
       lanes,
+      ...(feeBalances.length && { feeBalances }),
     })
   }
-  return { slot, poolGroupId: group.poolGroupId, tokens }
+  return { slot, poolGroupId: group.poolGroupId, tokens, feeRecipient: group.admin.feeRecipient }
 }
 
 /**
@@ -476,7 +492,8 @@ export function expandRemovalFrom(
             summary: `pause outbound on ${list.length} lane(s) of ${t.mint}`,
             writeSet: list.map((l) => keys.lane(t.mint, l.key.remoteChainSelector)),
             guardReads: [],
-            signer: poolOwnerSigner(ctx, t.owner, t.mint),
+            // 2g: the group owner or PAUSER_ROLE pauses (the token owner no longer does)
+            signer: groupSigner(ctx, { kind: 'pause', current: [false], requested: [true] }),
             progress: list.length,
           },
           POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupLanePause,
@@ -572,13 +589,63 @@ export function expandRemovalFrom(
   const leaves = (mint: string, id: string) =>
     leaveIdsOf.set(mint, [...new Set([...(leaveIdsOf.get(mint) ?? []), id])])
   const linked = inputs.tokens.flatMap((t) => t.lanes.filter((l) => !l.driven))
-  const feeIdOf = new Map<string, string>()
+  const unlinkIdOf = new Map<string, string>()
+  for (const c of [...new Set(linked.map((l) => l.key.remoteChainSelector))]) {
+    const onChain = new Map(
+      linked.filter((l) => l.key.remoteChainSelector === c).map((l) => [l.key.tokenAddress, l]),
+    )
+    const linkedByOwner = new Map<string, string[]>()
+    for (const m of parsed.mints)
+      if (onChain.has(m))
+        linkedByOwner.set(ownerOf.get(m)!, [...(linkedByOwner.get(ownerOf.get(m)!) ?? []), m])
+    for (const [owner, list] of linkedByOwner)
+      for (const { key, items: chunk } of stableChunks(
+        list,
+        MEMBERS_PER_STEP,
+        () => true,
+        (m) => m,
+      ).chunks) {
+        const id = stepId(ctx, 'unlinkPoolGroupLanes', c, key)
+        const lanes = chunk.map((m) => onChain.get(m)!)
+        for (const m of chunk) leaves(m, id)
+        for (const l of lanes) unlinkIdOf.set(laneKeyOf(l.key), id)
+        // unlinked, the lane trusts only its own pools: the group's others are dropped (A21)
+        const dropped = lanes.flatMap((l) => {
+          const pools = l.groupPools.filter((a) => !l.ownPools.includes(a))
+          return pools.length ? [{ lane: l.key, remotePools: pools }] : []
+        })
+        specs.push(
+          opStep(
+            ctx,
+            {
+              id,
+              name: 'unlinkPoolGroupLanes',
+              operation: 'unlinkPoolGroupLanes',
+              dependsOn: lanes.map((l) => drainIdOf.get(laneKeyOf(l.key))!),
+              summary: `unlink ${chunk.length} lane(s) toward ${c} from the pool group (they keep their own fields)`,
+              writeSet: [...chunk.map((m) => keys.lane(m, c)), keys.chain(g, c)],
+              guardReads: [],
+              signer: poolOwnerSigner(ctx, owner),
+              progress: chunk.length,
+            },
+            POOL_GROUP_LANE_OPERATIONS.unlinkPoolGroupLanes,
+            {
+              ...opBase(ctx),
+              remoteChainSelector: c,
+              tokenAddresses: chunk,
+              ...(dropped.length && { confirmDropped: dropped }),
+            },
+          ),
+        )
+      }
+  }
+
+  // ── unlinked lanes that send long data: their own fee, by the token owner (2g D2) ──
   for (const l of linked) {
     if (!l.raiseFee) continue
     const m = l.key.tokenAddress
     const c = l.key.remoteChainSelector
     const id = stepId(ctx, 'editChainConfigV2', c, m)
-    feeIdOf.set(laneKeyOf(l.key), id)
     const params = {
       poolProgramAddress: ctx.ref.program.toBase58(),
       tokenAddress: m,
@@ -595,8 +662,8 @@ export function expandRemovalFrom(
           id,
           name: 'raiseOwnFee',
           operation: 'editChainConfigV2',
-          dependsOn: [drainIdOf.get(laneKeyOf(l.key))!],
-          summary: `raise the own fee of ${m} → ${c} to cover long pool data before it leaves the group`,
+          dependsOn: [unlinkIdOf.get(laneKeyOf(l.key))!],
+          summary: `raise the own fee of ${m} → ${c} to cover the long pool data it keeps sending once unlinked (its sends fail closed until then)`,
           inputs: { ...params, getChain: undefined },
           writeSet: [keys.lane(m, c)],
           guardReads: [],
@@ -632,58 +699,6 @@ export function expandRemovalFrom(
       ),
     )
   }
-  for (const c of [...new Set(linked.map((l) => l.key.remoteChainSelector))]) {
-    const onChain = new Map(
-      linked.filter((l) => l.key.remoteChainSelector === c).map((l) => [l.key.tokenAddress, l]),
-    )
-    const linkedByOwner = new Map<string, string[]>()
-    for (const m of parsed.mints)
-      if (onChain.has(m))
-        linkedByOwner.set(ownerOf.get(m)!, [...(linkedByOwner.get(ownerOf.get(m)!) ?? []), m])
-    for (const [owner, list] of linkedByOwner)
-      for (const { key, items: chunk } of stableChunks(
-        list,
-        MEMBERS_PER_STEP,
-        () => true,
-        (m) => m,
-      ).chunks) {
-        const id = stepId(ctx, 'unlinkPoolGroupLanes', c, key)
-        const lanes = chunk.map((m) => onChain.get(m)!)
-        for (const m of chunk) leaves(m, id)
-        // unlinked, the lane trusts only its own pools: the group's others are dropped (A21)
-        const dropped = lanes.flatMap((l) => {
-          const pools = l.groupPools.filter((a) => !l.ownPools.includes(a))
-          return pools.length ? [{ lane: l.key, remotePools: pools }] : []
-        })
-        specs.push(
-          opStep(
-            ctx,
-            {
-              id,
-              name: 'unlinkPoolGroupLanes',
-              operation: 'unlinkPoolGroupLanes',
-              dependsOn: lanes.flatMap((l) => {
-                const k = laneKeyOf(l.key)
-                return [drainIdOf.get(k)!, ...(feeIdOf.has(k) ? [feeIdOf.get(k)!] : [])]
-              }),
-              summary: `unlink ${chunk.length} lane(s) toward ${c} from the pool group (they keep their own fields)`,
-              writeSet: [...chunk.map((m) => keys.lane(m, c)), keys.chain(g, c)],
-              guardReads: [],
-              signer: poolOwnerSigner(ctx, owner),
-              progress: chunk.length,
-            },
-            POOL_GROUP_LANE_OPERATIONS.unlinkPoolGroupLanes,
-            {
-              ...opBase(ctx),
-              remoteChainSelector: c,
-              tokenAddresses: chunk,
-              ...(dropped.length && { confirmDropped: dropped }),
-            },
-          ),
-        )
-      }
-  }
-
   // ── driven lanes: drop the chains and close the lanes in one transaction (tokens batched) ──
   const dropsOf = (t: LeavingToken) => {
     const driven = t.lanes.filter((l) => l.driven)
@@ -742,6 +757,48 @@ export function expandRemovalFrom(
       )
     }
 
+  // ── fee tokens besides the token itself: swept before the close (D11; the close sweeps that one) ──
+  const sweepIdsOf = new Map<string, string[]>()
+  const sweepIds: string[] = []
+  if (!parsed.selectors)
+    for (const t of inputs.tokens)
+      for (const b of t.feeBalances ?? []) {
+        const id = stepId(ctx, 'withdrawPoolGroupMemberFeeTokens', t.mint, b.feeTokenAddress)
+        sweepIdsOf.set(t.mint, [...(sweepIdsOf.get(t.mint) ?? []), id])
+        sweepIds.push(id)
+        specs.push(
+          opStep(
+            ctx,
+            {
+              id,
+              name: 'withdrawMemberFeeTokens',
+              operation: 'withdrawPoolGroupMemberFeeTokens',
+              dependsOn: leaveIdsOf.get(t.mint) ?? [],
+              summary: `withdraw ${b.amount} of fee token ${b.feeTokenAddress} from the fee vault of ${t.mint} to the group's fee recipient before it leaves`,
+              writeSet: [keys.member(t.mint)],
+              guardReads: [keys.group(g)],
+              signer: groupSigner(ctx, { kind: 'role', role: 'FEE_COLLECTOR_ROLE' }),
+            },
+            POOL_GROUP_MEMBER_ADMIN_OPERATIONS.withdrawPoolGroupMemberFeeTokens,
+            {
+              ...opBase(ctx),
+              tokenAddress: t.mint,
+              feeTokenAddress: b.feeTokenAddress,
+              recipient: inputs.feeRecipient ?? PublicKey.default.toBase58(),
+            },
+          ),
+        )
+      }
+  const blockedBy: MultiTokenPoolPlanBlock | undefined =
+    sweepIds.length && !inputs.feeRecipient
+      ? {
+          reason:
+            "the pool group has no fee recipient, so the members' other fee tokens have nowhere to go: a FEE_COLLECTOR_ROLE holder sets one with setPoolGroupFeeRecipient (only FEE_COLLECTOR_ROLE collects fees, N1)",
+          actor: groupSigner(ctx, { kind: 'role', role: 'FEE_COLLECTOR_ROLE' }),
+          steps: sweepIds,
+        }
+      : undefined
+
   // ── the memberships close last (no chain filter) ──
   if (!parsed.selectors)
     for (const [owner, list] of byOwner)
@@ -758,8 +815,11 @@ export function expandRemovalFrom(
               id: stepId(ctx, 'closePoolGroupMembers', key),
               name: 'closePoolGroupMembers',
               operation: 'closePoolGroupMembers',
-              dependsOn: chunk.flatMap((t) => leaveIdsOf.get(t.mint) ?? []),
-              summary: `close ${chunk.length} membership(s) (rent to their receivers)`,
+              dependsOn: chunk.flatMap((t) => [
+                ...(leaveIdsOf.get(t.mint) ?? []),
+                ...(sweepIdsOf.get(t.mint) ?? []),
+              ]),
+              summary: `close ${chunk.length} membership(s) (rent to their receivers; the in-token fees to the group's fee recipient)`,
               writeSet: [...chunk.map((t) => keys.member(t.mint)), keys.registry(g)],
               guardReads: [],
               signer: poolOwnerSigner(ctx, owner),
@@ -772,6 +832,7 @@ export function expandRemovalFrom(
   return {
     specs,
     findings: [],
+    ...(blockedBy && { blockedBy }),
     observedAt: inputs.slot,
     poolGroupId: inputs.poolGroupId,
     poolGroupAddress: g.toBase58(),
