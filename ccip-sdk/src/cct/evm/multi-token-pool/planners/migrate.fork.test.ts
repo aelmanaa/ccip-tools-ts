@@ -19,6 +19,7 @@ import {
   FUJI_POOL,
   SEPOLIA_POOL,
   fork,
+  opsOf,
   settled,
   side,
   skip,
@@ -47,11 +48,12 @@ describe(
       }
     })
 
-    it('moves a live legacy lane to the multi-token pools in the switch order, phase by phase', async () => {
+    /** A fresh token pair on legacy 2.0 burn-mint pools with a live legacy lane, both forks. */
+    const legacyPair = async (n: number) => {
       const S = sepolia!
       const F = fuji!
       const [s, f] = [await side(S, SEPOLIA_POOL), await side(F, FUJI_POOL)]
-      const [sToken, fToken] = [await s.newToken(21), await f.newToken(21)]
+      const [sToken, fToken] = [await s.newToken(n), await f.newToken(n)]
       const SEP = S.chain.network.chainSelector
       const FUJI = F.chain.network.chainSelector
 
@@ -125,6 +127,12 @@ describe(
           ),
           1,
         )
+
+      return { S, F, s, f, sToken, fToken, sLegacy, fLegacy, SEP, FUJI }
+    }
+
+    it('moves a live legacy lane to the multi-token pools in the switch order, phase by phase', async () => {
+      const { S, F, s, f, sToken, fToken, sLegacy, fLegacy, SEP, FUJI } = await legacyPair(21)
 
       // ── the migration of each side ──
       const records: MigrateTokenPoolToMultiTokenPoolParams['records'] = {
@@ -256,6 +264,110 @@ describe(
         remoteChainSelector: FUJI,
       })
       assert.equal(stillLong.poolDataFormat, 'long')
+    })
+
+    it('B3 (E11 review): folds the threshold outbound first, holds the inbound fold until the drain is confirmed', async () => {
+      const { S, s, sToken, sLegacy, FUJI } = await legacyPair(31)
+      const X = '0x' + '7c'.repeat(20)
+      const Y = '0x' + '7d'.repeat(20)
+      const BASE_OUT = '0x' + '7e'.repeat(20)
+      const BASE_IN = '0x' + '7f'.repeat(20)
+      // the legacy pool's hooks: threshold CCVs outbound X and inbound Y above 1,000 tokens
+      const hooks = await deployed(
+        S.chain,
+        S.provider,
+        s.cct.deployAdvancedPoolHooks({
+          authorizedCallers: [sLegacy],
+          thresholdAmount: 1000n * 10n ** 18n,
+          wallet: s.wallet,
+        }),
+      )
+      for (const write of [
+        s.cct.applyCCVConfigUpdates({
+          advancedPoolHooks: hooks,
+          ccvConfigArgs: [
+            {
+              remoteChainSelector: FUJI,
+              outboundCCVs: [BASE_OUT],
+              thresholdOutboundCCVs: [X],
+              inboundCCVs: [BASE_IN],
+              thresholdInboundCCVs: [Y],
+            },
+          ],
+          wallet: s.wallet,
+        }),
+        s.cct.updateAdvancedPoolHooks({
+          poolAddress: sLegacy,
+          advancedPoolHooks: hooks,
+          wallet: s.wallet,
+        }),
+      ])
+        assert.equal(await mined(S.provider, write), 1)
+      const ccvs = async () =>
+        (await s.cct.getAllCCVConfigs({ advancedPoolHooks: hooks })).find(
+          (c) => c.remoteChainSelector === FUJI,
+        )!
+      const params: MigrateTokenPoolToMultiTokenPoolParams = {
+        legacyPoolAddress: sLegacy,
+        poolAddress: SEPOLIA_POOL,
+        tokenAddress: sToken,
+        registryAddress: s.router,
+        remotes: [
+          { remoteChainSelector: FUJI, remoteMultiTokenPool: FUJI_POOL, switchOrder: 'first' },
+        ],
+        records: {
+          rateLimit: 'copy-legacy',
+          fee: {
+            inline: {
+              finalityFeeUSDCents: 0,
+              fastFinalityFeeUSDCents: 0,
+              finalityTransferFeeBps: 0,
+              fastFinalityTransferFeeBps: 0,
+            },
+          },
+          destOverhead: { inline: { destGasOverhead: 300_000, destBytesOverhead: 32 } },
+          security: 'copy-legacy',
+        },
+        foldLegacyThresholdCCVs: true,
+        getChain,
+      }
+      // 1. the outbound fold lands; the inbound lists and the threshold stay: in-flight messages from
+      //    Fuji, which requested only its base CCVs, still release here
+      const r1 = await settled(S.provider, (r) =>
+        s.cct.migrateTokenPoolToMultiTokenPool({ ...params, ...r, wallet: s.wallet }),
+      )
+      assert.ok(opsOf(r1.steps).includes('applyCCVConfigUpdates'), opsOf(r1.steps).join())
+      assert.match(r1.blockedBy?.reason ?? '', /evm\.confirmThresholdFoldDrained/)
+      const mid = await ccvs()
+      assert.deepEqual(
+        mid.outboundCCVs.map((a) => getAddress(a)),
+        [getAddress(BASE_OUT), getAddress(X)],
+      )
+      assert.deepEqual(
+        mid.inboundCCVs.map((a) => getAddress(a)),
+        [getAddress(BASE_IN)],
+      )
+      assert.deepEqual(
+        mid.thresholdInboundCCVs.map((a) => getAddress(a)),
+        [getAddress(Y)],
+      )
+      assert.equal(await s.cct.getThresholdAmount({ advancedPoolHooks: hooks }), 1000n * 10n ** 18n)
+      // 2. the drain confirmed: the inbound fold, then the threshold cleared
+      await settled(S.provider, (r) =>
+        s.cct.migrateTokenPoolToMultiTokenPool({
+          ...params,
+          evm: { confirmThresholdFoldDrained: [FUJI] },
+          ...r,
+          wallet: s.wallet,
+        }),
+      )
+      const done = await ccvs()
+      assert.deepEqual(
+        done.inboundCCVs.map((a) => getAddress(a)),
+        [getAddress(BASE_IN), getAddress(Y)],
+      )
+      assert.deepEqual(done.thresholdInboundCCVs, [])
+      assert.equal(await s.cct.getThresholdAmount({ advancedPoolHooks: hooks }), 0n)
     })
   },
 )

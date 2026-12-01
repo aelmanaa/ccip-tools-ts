@@ -132,6 +132,7 @@ export type ParsedMigration = {
   hooks?: string
   confirmRemoteReady: Set<bigint>
   confirmLegacyDrained: Set<bigint>
+  confirmThresholdFoldDrained: Set<bigint>
   base: Pick<OnboardMultiTokenPoolTokensParams, 'minDestGasOverhead' | 'maxTransferFeeBps' | 'evm'>
 }
 
@@ -239,7 +240,22 @@ export function parseMigration(
       }),
     )
   }
-  const { confirmRemoteReady, confirmLegacyDrained, ...evm } = params.evm ?? {}
+  const { confirmRemoteReady, confirmLegacyDrained, confirmThresholdFoldDrained, ...evm } =
+    params.evm ?? {}
+  if (confirmThresholdFoldDrained !== undefined && !Array.isArray(confirmThresholdFoldDrained))
+    throw new CCTParamsInvalidError(
+      operation,
+      'evm.confirmThresholdFoldDrained',
+      'must be an array',
+    )
+  ;(confirmThresholdFoldDrained ?? []).forEach((c, i) => {
+    if (typeof c !== 'bigint' || c <= 0n)
+      throw new CCTParamsInvalidError(
+        operation,
+        `evm.confirmThresholdFoldDrained[${i}]`,
+        'must be a positive bigint chain selector',
+      )
+  })
   if (evm.confirmClosing !== undefined) parseConfirmClosing(operation, evm.confirmClosing)
   return {
     legacy: getAddress(params.legacyPoolAddress),
@@ -258,6 +274,7 @@ export function parseMigration(
     ...(params.hooks !== undefined && { hooks: getAddress(params.hooks) }),
     confirmRemoteReady: chains(confirmRemoteReady, 'evm.confirmRemoteReady'),
     confirmLegacyDrained: chains(confirmLegacyDrained, 'evm.confirmLegacyDrained'),
+    confirmThresholdFoldDrained: new Set(confirmThresholdFoldDrained ?? []),
     base: {
       ...(params.minDestGasOverhead !== undefined && {
         minDestGasOverhead: params.minDestGasOverhead,
@@ -516,8 +533,22 @@ export async function expandMigration(
         }
       : null
   if (hasHooks && threshold > 0n && !switched && parsed.fold) {
-    const folded = [...ccvByChain.values()]
-      .filter((c) => c.thresholdOutboundCCVs.length || c.thresholdInboundCCVs.length)
+    // the fold, per the spec's prerequisites ("Hook owner"): outbound lists first, so new messages
+    // request every CCV the destination will require; then, once the remote side folded its own
+    // outbound and the messages sent before drained, the inbound lists; the threshold last
+    // (E11 review B3: one write of both lists fails the messages in flight on the destination)
+    const configs = [...ccvByChain.values()]
+    const outbound = configs
+      .filter((c) => c.thresholdOutboundCCVs.length)
+      .map((c) => ({
+        remoteChainSelector: c.remoteChainSelector,
+        outboundCCVs: union(c.outboundCCVs, c.thresholdOutboundCCVs),
+        thresholdOutboundCCVs: [],
+        inboundCCVs: c.inboundCCVs,
+        thresholdInboundCCVs: c.thresholdInboundCCVs,
+      }))
+    const inbound = configs
+      .filter((c) => c.thresholdInboundCCVs.length)
       .map((c) => ({
         remoteChainSelector: c.remoteChainSelector,
         outboundCCVs: union(c.outboundCCVs, c.thresholdOutboundCCVs),
@@ -525,24 +556,77 @@ export async function expandMigration(
         inboundCCVs: union(c.inboundCCVs, c.thresholdInboundCCVs),
         thresholdInboundCCVs: [],
       }))
-    const foldId = stepId(ctx, 'applyCCVConfigUpdates', 'fold', legacyHooks)
-    if (folded.length) {
-      const inputs = { advancedPoolHooks: legacyHooks, ccvConfigArgs: folded }
+    const hooksOwner = { kind: 'contract-owner' as const, on: legacyHooks }
+    const outboundId = stepId(ctx, 'applyCCVConfigUpdates', 'foldOutbound', legacyHooks)
+    if (outbound.length) {
+      const inputs = { advancedPoolHooks: legacyHooks, ccvConfigArgs: outbound }
       specs.push(
         spec(
           ctx,
-          foldId,
-          'p1FoldLegacyThresholdCCVs',
+          outboundId,
+          'p1FoldOutboundThresholdCCVs',
           'applyCCVConfigUpdates',
           [],
-          `fold the threshold CCVs of ${folded.length} chain(s) into the base lists of ${legacyHooks} (live legacy pool)`,
+          `fold the outbound threshold CCVs of ${outbound.length} chain(s) into the base lists of ${legacyHooks} (live legacy pool)`,
           inputs,
           [`hooks:${legacyHooks}:ccvs`],
-          { kind: 'contract-owner', on: legacyHooks },
+          hooksOwner,
           bindOp(chain, OPS.applyCcvs, inputs as never),
         ),
       )
-      extraIds.push(foldId)
+      extraIds.push(outboundId)
+    }
+    const drainIds: string[] = []
+    for (const c of inbound) {
+      const id = stepId(ctx, 'await', 'thresholdFoldDrain', c.remoteChainSelector, T)
+      drainIds.push(id)
+      const chainSel = c.remoteChainSelector
+      specs.push(
+        specOf(
+          ctx,
+          {
+            id,
+            name: 'p1AwaitThresholdFoldDrain',
+            operation: 'await',
+            ...(outbound.length && { dependsOn: [outboundId] }),
+            summary: `before the inbound fold on the lane from ${chainSel}: that side folded its outbound threshold CCVs, and its messages sent before drained`,
+            inputs: { tokenAddress: T, remoteChainSelector: chainSel },
+            writeSet: [],
+            guardReads: [],
+            signer: { kind: 'anyone' },
+          },
+          {
+            evaluate: () =>
+              Promise.resolve(
+                parsed.confirmThresholdFoldDrained.has(chainSel)
+                  ? null
+                  : {
+                      reason: `the inbound fold would require threshold CCVs of messages from ${chainSel} sent before its outbound fold, which never requested them: once ${chainSel} folded its outbound threshold CCVs and its earlier messages executed here, list ${chainSel} in evm.confirmThresholdFoldDrained`,
+                      remoteChainSelector: chainSel,
+                    },
+              ),
+          },
+        ),
+      )
+    }
+    const inboundId = stepId(ctx, 'applyCCVConfigUpdates', 'foldInbound', legacyHooks)
+    if (inbound.length) {
+      const inputs = { advancedPoolHooks: legacyHooks, ccvConfigArgs: inbound }
+      specs.push(
+        spec(
+          ctx,
+          inboundId,
+          'p1FoldInboundThresholdCCVs',
+          'applyCCVConfigUpdates',
+          [...(outbound.length ? [outboundId] : []), ...drainIds],
+          `fold the inbound threshold CCVs of ${inbound.length} chain(s) into the base lists of ${legacyHooks}`,
+          inputs,
+          [`hooks:${legacyHooks}:ccvs`],
+          hooksOwner,
+          bindOp(chain, OPS.applyCcvs, inputs as never),
+        ),
+      )
+      extraIds.push(inboundId)
     }
     const clearId = stepId(ctx, 'setThresholdAmount', legacyHooks)
     const inputs = { advancedPoolHooks: legacyHooks, thresholdAmount: 0n }
@@ -552,11 +636,11 @@ export async function expandMigration(
         clearId,
         'p1ClearLegacyThreshold',
         'setThresholdAmount',
-        folded.length ? [foldId] : [],
-        `clear the threshold of ${legacyHooks}`,
+        [...(outbound.length ? [outboundId] : []), ...(inbound.length ? [inboundId] : [])],
+        `clear the threshold of ${legacyHooks}, every lane folded`,
         inputs,
         [`hooks:${legacyHooks}:threshold`],
-        { kind: 'contract-owner', on: legacyHooks },
+        hooksOwner,
         bindOp(chain, OPS.setThreshold, inputs as never),
       ),
     )

@@ -229,4 +229,52 @@ describe('migration expansion goldens (E11 review)', () => {
     const block = await ready.evaluate!()
     assert.match(block?.reason ?? '', /foldLegacyThresholdCCVs/)
   })
+
+  it('B3: the fold goes outbound, then waits for the remote fold and drain, then inbound, then clears', async () => {
+    const X = getAddress('0x' + '7c'.repeat(20))
+    const Y = getAddress('0x' + '7d'.repeat(20))
+    const legacy = legacyOf({
+      hooks: HOOKS,
+      hooksCallers: [POOL],
+      threshold: 1000n * 10n ** 18n,
+      ccvs: [
+        {
+          remoteChainSelector: FUJI,
+          outboundCCVs: [],
+          thresholdOutboundCCVs: [X],
+          inboundCCVs: [],
+          thresholdInboundCCVs: [Y],
+        },
+      ],
+    })
+    const plan = (drained: boolean) =>
+      migrate(
+        migrationCtx({ legacy }),
+        migrationParams({
+          foldLegacyThresholdCCVs: true,
+          ...(drained && { evm: { confirmThresholdFoldDrained: [FUJI] } }),
+        }),
+      )
+    const r = await plan(false)
+    const [out] = byName(r.specs, 'p1FoldOutboundThresholdCCVs')
+    const [wait] = byName(r.specs, 'p1AwaitThresholdFoldDrain')
+    const [inb] = byName(r.specs, 'p1FoldInboundThresholdCCVs')
+    const [clear] = byName(r.specs, 'p1ClearLegacyThreshold')
+    assert.ok(out && wait && inb && clear, names(r.specs).join())
+    // the outbound write keeps the inbound lists as they are
+    const outArgs = out.step.inputs.ccvConfigArgs as {
+      outboundCCVs: string[]
+      inboundCCVs: string[]
+      thresholdInboundCCVs: string[]
+    }[]
+    assert.deepEqual(outArgs[0]!.outboundCCVs, [X])
+    assert.deepEqual(outArgs[0]!.inboundCCVs, [])
+    assert.deepEqual(outArgs[0]!.thresholdInboundCCVs, [Y])
+    assert.ok(wait.step.dependsOn.includes(out.step.id))
+    assert.ok(inb.step.dependsOn.includes(wait.step.id))
+    assert.ok(clear.step.dependsOn.includes(inb.step.id))
+    assert.match((await wait.evaluate!())?.reason ?? '', /evm\.confirmThresholdFoldDrained/)
+    const [wait2] = byName((await plan(true)).specs, 'p1AwaitThresholdFoldDrain')
+    assert.equal(await wait2!.evaluate!(), null)
+  })
 })
