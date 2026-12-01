@@ -180,6 +180,43 @@ describe('onboarding expansion goldens', () => {
     await assert.rejects(onboard(stateOf([])), refusedAt(/^tokens\[0\]/))
   })
 
+  it('m6: refuses a lane the token already has outside the list (inline, or subset membership)', async () => {
+    const inlineC2: MultiTokenPoolRecordChange = {
+      kind: 'setInline',
+      type: 'connection',
+      record: { tokenAddress: T1, remoteChainSelector: C2, remoteToken: REMOTE_A },
+    }
+    await assert.rejects(
+      onboard(stateOf([openC1, inlineC2])),
+      refusedAt(/^tokens\[0\]\.remoteTokens$/),
+    )
+    const subsetC2: MultiTokenPoolRecordChange[] = [
+      {
+        kind: 'setPolicyRecord',
+        type: 'connection',
+        record: { policyName: 'p', remoteChainSelector: C2, onlySubsetTokens: true },
+      },
+      { kind: 'updateSubsetTokens', policyName: 'p', remoteChainSelector: C2, add: [T1] },
+    ]
+    await assert.rejects(
+      onboard(stateOf([openC1, ...subsetC2])),
+      refusedAt(/^tokens\[0\]\.remoteTokens$/),
+    )
+  })
+
+  it('O7: refuses counterpart decimals the remote token does not have', async () => {
+    const remote: PlannerContext['getChain'] = async () => {
+      const { EVMChain: Ctor } = await import('../../../../evm/index.ts')
+      return Object.assign(Object.create(Ctor.prototype) as EVMChain, {
+        getTokenInfo: async () => ({ decimals: 6 }),
+      })
+    }
+    await assert.rejects(
+      onboard(stateOf([openC1]), [token()], { getChain: remote }),
+      refusedAt(/^tokens\[0\]\.remoteTokens\[0\]\.remoteTokenDecimals$/),
+    )
+  })
+
   it('O5: the unpause lifts only a pause this run planned or landed, never a pause found', async () => {
     // planned in this run: the unpause depends on it
     const planned = await onboard(stateOf([openC1]))
