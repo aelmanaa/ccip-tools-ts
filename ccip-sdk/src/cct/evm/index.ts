@@ -8799,7 +8799,9 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Cost: every PoolConfigManager write is one call per chunk of tokens (`evm.chunkSize`, default
    * 50), so it does not grow with N. Each token still costs three writes that take one token and
    * its own administrator: its mint and burn roles, the TokenAdminRegistry accept and `setPool`
-   * (an EOA run is 10 + 3N transactions). When one Safe or multisig is every token's
+   * (an EOA run is 10 + 3N transactions when the TokenAdminRegistry owner already proposed each
+   * token's administrator; 10 + 4N with `evm.registryModule`, whose `registerAdmin` the token owner
+   * sends; a lock-flavor token has no role grant). When one Safe or multisig is every token's
    * administrator, those land in its MultiSend batches with the rest
    * ({@link generateUnsignedOnboardMultiTokenPoolTokens}).
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a token's lane
