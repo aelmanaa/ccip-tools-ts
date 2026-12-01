@@ -884,6 +884,18 @@ function readinessBlock(
   ccvByChain: Map<bigint, { outboundCCVs: string[]; inboundCCVs: string[] }>,
   copied: boolean,
 ): MultiTokenPoolPlanBlock | null {
+  // where this chain switches second, the first switcher goes first: this side sends long data from
+  // its switch, which a legacy pool there cannot read
+  for (const r of parsed.remotes)
+    if (
+      r.order === 'second' &&
+      !remoteState.get(r.chain)!.switched &&
+      !parsed.confirmRemoteReady.has(r.chain)
+    )
+      return {
+        reason: `this chain switches second on the lane to ${r.chain}: ${r.chain} switches its registry first (its long data would reach a legacy pool here otherwise)`,
+        remoteChainSelector: r.chain,
+      }
   for (const r of parsed.remotes)
     if (!remoteState.get(r.chain)!.ready)
       return {

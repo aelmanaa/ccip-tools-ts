@@ -519,7 +519,8 @@ export type MultiTokenPoolMigrationRemote = {
 export type EVMMultiTokenPoolMigrationOptions = EVMMultiTokenPoolPlannerExecutionOptions & {
   /**
    * Remote chains whose side the caller confirms ready for this chain's switch (its legacy pool
-   * trusts this multi-token pool, or it switched): only where the SDK cannot read it.
+   * trusts this multi-token pool and, where this chain switches second, it switched): only where the
+   * SDK cannot read it.
    */
   confirmRemoteReady?: bigint[]
   /**
