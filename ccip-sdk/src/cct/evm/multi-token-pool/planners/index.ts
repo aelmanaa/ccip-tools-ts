@@ -17,7 +17,7 @@ import { validateAddress } from '../../validate.ts'
 import { MultiTokenPoolVersion } from '../contracts.ts'
 import { expandLaneClosure, parseLaneClosure } from './close-lane.ts'
 import type { Expansion, PlannerContext } from './context.ts'
-import { discoverStack, expandStack, parseStack } from './deploy-stack.ts'
+import { expandStack, parseStack } from './deploy-stack.ts'
 import { expandEnablement, parseEnablement } from './enable-chain.ts'
 import { expandMigration, parseMigration } from './migrate.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
@@ -37,6 +37,7 @@ import type {
   MultiTokenPoolDataProviderStepName,
   MultiTokenPoolLaneClosureStepName,
   MultiTokenPoolMigrationStepName,
+  MultiTokenPoolStackAddresses,
   MultiTokenPoolStackDeploymentStepName,
   MultiTokenPoolTokenOnboardingStepName,
   MultiTokenPoolTokenRemovalStepName,
@@ -231,35 +232,39 @@ const stackDeployment: Flow<
   },
 }
 
-/** The stack deployment's three forms, each result carrying the stack's addresses. */
+/**
+ * The stack deployment's three forms, each result carrying the stack's addresses as the last
+ * expansion found them (E12 review m4: one discovery, at the plan's block).
+ */
 function stackForms() {
-  const f = forms(stackDeployment)
-  const deployedOf = async (
-    chain: EVMChain,
-    params: DeployMultiTokenPoolStackParams,
-    actor: string,
-  ) => {
-    const parsed = parseStack(stackDeployment.name, params)
-    return discoverStack(chain, parsed.deployer ?? actor, parsed)
+  const deployedOf = new WeakMap<object, MultiTokenPoolStackAddresses>()
+  const flow: Flow<MultiTokenPoolStackDeploymentStepName, DeployMultiTokenPoolStackParams> = {
+    ...stackDeployment,
+    parse(params) {
+      const parsed = parseStack(stackDeployment.name, params)
+      return async (ctx) => {
+        const e = await expandStack(ctx, parsed)
+        deployedOf.set(params, e.deployed)
+        return e
+      }
+    },
   }
-  const actorOf = (params: { sender?: string }) =>
-    params.sender === undefined ? '' : getAddress(params.sender)
+  const f = forms(flow)
+  const withDeployed = <R>(r: R, params: object) => ({
+    ...r,
+    deployed: deployedOf.get(params) ?? {},
+  })
   return {
     async plan(chain: EVMChain, params: DeployMultiTokenPoolStackParams) {
-      const r = await f.plan(chain, params)
-      return { ...r, deployed: await deployedOf(chain, params, actorOf(params)) }
+      return withDeployed(await f.plan(chain, params), params)
     },
     async generate(chain: EVMChain, params: DeployMultiTokenPoolStackParams) {
-      const r = await f.generate(chain, params)
-      return { ...r, deployed: await deployedOf(chain, params, actorOf(params)) }
+      return withDeployed(await f.generate(chain, params), params)
     },
     async execute(chain: EVMChain, params: EVMExecuteParams<DeployMultiTokenPoolStackParams>) {
-      const r = await f.execute(chain, params)
       const { wallet: _w, ...rest } = params
-      return {
-        ...r,
-        deployed: await deployedOf(chain, rest, await walletAddressOf(params.wallet)),
-      }
+      const r = await f.execute(chain, params)
+      return withDeployed(r, deployedOf.has(params) ? params : rest)
     },
   }
 }

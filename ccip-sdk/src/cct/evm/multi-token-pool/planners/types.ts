@@ -712,10 +712,9 @@ export type MultiTokenPoolStackProvider =
     }
 
 /**
- * Parameters of `deployMultiTokenPoolStack` (design §8.2). It resumes without saved addresses: it
- * looks at the deployer's (`sender`'s) last `nonceWindow` CREATE addresses for contracts of each type
- * whose wiring matches (the pool names the PCM, the PCM names the stores); `deployed` anchors are
- * type- and wiring-checked.
+ * Parameters of `deployMultiTokenPoolStack` (design §8.2). A run builds on what it deploys; a later
+ * call resumes from `deployed` (each anchor checked against its type, its wiring and this request),
+ * or, with `resume`, from the deployer's recent CREATE addresses held to the same checks.
  */
 export type DeployMultiTokenPoolStackParams = MultiTokenPoolPlanOptions & {
   /** The Router the pool and the PCM are wired to. */
@@ -741,7 +740,14 @@ export type DeployMultiTokenPoolStackParams = MultiTokenPoolPlanOptions & {
   newOwner?: string
   /** Addresses already deployed, checked against their type and wiring. */
   deployed?: MultiTokenPoolStackAddresses
-  /** CREATE nonces back from the current one to search on resume; defaults to 64 (1-1024). */
+  /**
+   * Resume from the deployer's recent CREATE addresses (`nonceWindow`), for a call that has neither
+   * `deployed` nor the run's own deploys: only contracts that match this request (its Router, RMN
+   * proxy, TokenAdminRegistry, provider factory) and still belong to the deployer or `newOwner` are
+   * adopted, and two of a type are refused (pass `deployed`). Default `false`: a new stack.
+   */
+  resume?: boolean
+  /** CREATE nonces back from the current one to search with `resume`; defaults to 64 (1-1024). */
   nonceWindow?: number
   /**
    * The deployer, whose CREATE addresses are searched and whose PCM roles are renounced; defaults to

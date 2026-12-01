@@ -12,6 +12,7 @@ import { after, before, describe, it } from 'node:test'
 import { Wallet, getAddress } from 'ethers'
 
 import { withForkRetry } from '../../../../evm/fork-retry.test.helpers.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
 import { EVMTokenManager } from '../../index.ts'
 import { GetMultiTokenPoolState } from '../operations/index.ts'
 import {
@@ -109,8 +110,12 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     })
     assert.equal(getAddress(pcmState.tokenAdminRegistry), tar)
 
-    // 2. a rerun by the deployer resumes from chain state: nothing new it can land
-    const again = await cct.getMultiTokenPoolStackDeploymentPlan({ ...params, sender: deployer })
+    // 2. a rerun by the deployer resumes from chain state (resume): nothing new it can land
+    const again = await cct.getMultiTokenPoolStackDeploymentPlan({
+      ...params,
+      resume: true,
+      sender: deployer,
+    })
     assert.deepEqual(again.deployed, d)
     assert.ok(
       again.steps.every((s) => s.signer.address === newOwner || s.name === 'renounceDeployerRoles'),
@@ -119,6 +124,7 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     // 3. newOwner lands its accepts (the admin one after the delay)
     const admin = await cct.getMultiTokenPoolStackDeploymentPlan({
       ...params,
+      deployed: d,
       deployer,
       sender: newOwner,
     })
@@ -149,10 +155,14 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
 
     // 4. the deployer renounces what it still holds; then nothing is left
     const r3 = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({ ...params, ...r, wallet: dWallet }),
+      cct.deployMultiTokenPoolStack({ ...params, deployed: d, ...r, wallet: dWallet }),
     )
     assert.equal(r3.blockedBy, undefined, r3.blockedBy?.reason ?? '')
-    const done = await cct.getMultiTokenPoolStackDeploymentPlan({ ...params, sender: deployer })
+    const done = await cct.getMultiTokenPoolStackDeploymentPlan({
+      ...params,
+      deployed: d,
+      sender: deployer,
+    })
     assert.deepEqual(done.steps, [])
     const owners = await Promise.all(
       [d.pool!, d.connectionPolicyStore!, d.feePolicyStore!, d.securityPolicyStore!].map(
@@ -169,5 +179,82 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       'the pool and the stores are newOwner’s',
     )
     // (the empty plan also proves the CONFIG_ROLE grant held: the planner reads it, or plans it)
+  })
+
+  it('B1 (E12 review): a second stack never adopts the first; resume and anchors are held to the request', async () => {
+    const F = f!
+    const cct = EVMTokenManager.fromChain(F.chain)
+    const live = await withForkRetry(() =>
+      new GetMultiTokenPoolState().query(F.chain, { poolAddress: SEPOLIA_POOL }),
+    )
+    const deployer = Wallet.createRandom().address
+    const dWallet = await impersonate(F.provider, deployer)
+    const FACTORY_A = '0x93D440cdb530c840F9722C95cF0092cDb873Ac0E'
+    const FACTORY_B = '0x0b80d132603D11DF2Ff5c63C18C0c22E7be7D1A8'
+    const base = { router: live.router }
+    // stack A, no hand-over
+    const a = await settled(F.provider, (r) =>
+      cct.deployMultiTokenPoolStack({
+        ...base,
+        providers: [{ type: 'FactoryTokenWithUIDPoolDataProvider', tokenFactory: FACTORY_A }],
+        ...r,
+        wallet: dWallet,
+      }),
+    )
+    assert.equal(a.blockedBy, undefined, a.blockedBy?.reason ?? '')
+    // stack B, another factory, handed to a new owner: a new stack, A untouched
+    const newOwner = Wallet.createRandom().address
+    const bParams = {
+      ...base,
+      providers: [
+        { type: 'FactoryTokenWithUIDPoolDataProvider' as const, tokenFactory: FACTORY_B },
+      ],
+      newOwner,
+    }
+    const b = await settled(F.provider, (r) =>
+      cct.deployMultiTokenPoolStack({ ...bParams, ...r, wallet: dWallet }),
+    )
+    assert.notEqual(b.deployed.pool, a.deployed.pool)
+    assert.notEqual(b.deployed.providers?.[0]?.address, a.deployed.providers?.[0]?.address)
+    const aPool = await new GetMultiTokenPoolState().query(F.chain, {
+      poolAddress: a.deployed.pool!,
+    })
+    assert.equal(getAddress(aPool.owner), getAddress(deployer), 'stack A stays the deployer’s')
+    // resume: A and B both match a plain request of this deployer: refused, naming both
+    await assert.rejects(
+      cct.getMultiTokenPoolStackDeploymentPlan({
+        ...base,
+        newOwner,
+        resume: true,
+        sender: deployer,
+      }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && /match the request.*name the one/s.test(e.message),
+    )
+    // anchors are held to the request: another RMN proxy, a provider of another kind
+    await assert.rejects(
+      cct.getMultiTokenPoolStackDeploymentPlan({
+        ...base,
+        rmnProxy: getAddress('0x' + '11'.repeat(20)),
+        deployed: { pool: a.deployed.pool! },
+        sender: deployer,
+      }),
+      (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'deployed.pool',
+    )
+    await assert.rejects(
+      cct.getMultiTokenPoolStackDeploymentPlan({
+        ...bParams,
+        deployed: {
+          providers: [
+            {
+              type: 'FactoryTokenWithUIDPoolDataProvider',
+              address: a.deployed.providers![0]!.address,
+            },
+          ],
+        },
+        sender: deployer,
+      }),
+      (e: unknown) => e instanceof CCTParamsInvalidError && /token factory is/.test(e.message),
+    )
   })
 })
