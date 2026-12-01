@@ -208,6 +208,11 @@ export type MultiTokenPoolGuardFacts = {
   localAcceptsInbound?: ReadonlyMap<string, boolean>
   /** Whether the token's provider accepts the empty data of legacy receive, per lane key. */
   localAcceptsLegacy?: ReadonlyMap<string, boolean>
+  /**
+   * The tokens each bucket holds now, per lane key, for lanes whose bucket config the write changes
+   * (C7: the refill report).
+   */
+  bucketTokens?: ReadonlyMap<string, Partial<Record<keyof MultiTokenPoolRateLimits, bigint>>>
 }
 
 /** The facts to read for a set of projected lanes. @internal */
@@ -244,6 +249,14 @@ export function shortBytesOverhead(
 /** How the spec sizes destGasOverhead (chainlink-ccip spec, "Setting transfer budgets"; C5). */
 const DEST_GAS_RECIPE =
   'Measure the release as the spec\'s "Setting transfer budgets" says: in OffRamp.executeSingleMessage, the full releaseOrMint with both TokenAdminRegistry lookups, the ERC-165 checks, getRequiredCCVs and the two balanceOf reads, for each pool data format the lane uses, from a first-transfer state with representative provider data, and take the highest'
+
+/** The four buckets of a lane. @internal */
+export const RATE_LIMIT_BUCKETS = [
+  'outbound',
+  'inbound',
+  'fastFinalityOutbound',
+  'fastFinalityInbound',
+] as const satisfies readonly (keyof MultiTokenPoolRateLimits)[]
 
 /** The lane key the facts maps use. @internal */
 export const guardLaneKey = ({ tokenAddress, remoteChainSelector }: MultiTokenPoolLaneKey) =>
@@ -424,6 +437,23 @@ export function evaluateMultiTokenPoolGuards({
       recordType?: LaneRecordType,
     ) => findings.push({ check, severity, ...key, ...(recordType && { recordType }), reason })
     const c = lane.connection
+
+    // a changed bucket config starts full (chainlink-ccip spec, rate limits: "a changed config
+    // refills"; A25 amended by C7): reported when the refill exceeds what the bucket holds now
+    for (const bucket of RATE_LIMIT_BUCKETS) {
+      const was = before.rateLimits?.[bucket]
+      const now = lane.rateLimits?.[bucket]
+      if (!now?.enabled || !was?.enabled) continue
+      if (was.capacity === now.capacity && was.rate === now.rate) continue
+      const held = facts.bucketTokens?.get(guardLaneKey(key))?.[bucket]
+      if (held === undefined || now.capacity <= held) continue
+      add(
+        'RATE_LIMIT_REFILL',
+        'warning',
+        `the ${bucket} bucket holds ${held} now and ${now.capacity} after this write (capacity ${was.capacity} → ${now.capacity}, rate ${was.rate} → ${now.rate}): a changed config starts full, so more can move at once than before`,
+        'rateLimit',
+      )
+    }
 
     // a lane the write closes strands in-flight inbound messages
     if (before.connection.hasConnection && !c.hasConnection) {
