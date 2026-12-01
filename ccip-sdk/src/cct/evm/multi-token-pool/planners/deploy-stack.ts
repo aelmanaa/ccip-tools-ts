@@ -317,7 +317,8 @@ export async function expandStack(
           signer: {
             kind: 'contract-owner',
             on: store ?? ZeroAddress,
-            ...(deployer && { address: deployer }),
+            // the store's owner now (after a hand-over, not the deployer; E12 review m2)
+            address: (store && state.ownership[store]?.owner) ?? deployer,
           },
         },
         { run: bindOp(chain, OPS.authorize, inputs) },
@@ -345,7 +346,8 @@ export async function expandStack(
             kind: 'pcm-role',
             on: pcmRef,
             anyOf: ['DEFAULT_ADMIN_ROLE'],
-            ...(deployer && { address: deployer }),
+            // the PCM's default admin now (E12 review m2)
+            address: state.admin?.defaultAdmin ?? deployer,
           },
         },
         { run: bindOp(chain, OPS.grant, inputs as never) },
