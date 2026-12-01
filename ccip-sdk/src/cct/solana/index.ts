@@ -7209,8 +7209,14 @@ export {
   POOL_GROUP_ONBOARDING_STEPS,
 } from './pool-group/planners/types.ts'
 export type * from './pool-group/write-types.ts'
+export { withPoolGroupDurableNonce } from './pool-group/packer.ts'
 export { toPoolGroupSquadsBatch, toPoolGroupSquadsTransaction } from './pool-group/squads.ts'
-export { POOL_GROUP_FEATURES, POOL_GROUP_POLICY_CLASSES } from './pool-group/types.ts'
+export {
+  POOL_GROUP_FEATURES,
+  POOL_GROUP_OWNER_ROLE,
+  POOL_GROUP_POLICY_CLASSES,
+  POOL_GROUP_ROLES,
+} from './pool-group/types.ts'
 // Shared cross-family multi-token pool shapes, as on `cct/evm`.
 export type * from '../multi-token-pool.ts'
 export {

@@ -65,6 +65,14 @@ export type SolanaTxBudget = {
   maxAccountLocks?: number
   /** Reserve 52 B for a wallet that prepends its own compute budget. Defaults to `false` (the SDK emits limit and price). */
   walletMayAddComputeBudget?: boolean
+  /**
+   * `'wallet'` only: pack every transaction with room for an `AdvanceNonceAccount` instruction
+   * (its bytes and accounts counted, as instruction 0), so a durable nonce can be put on it after
+   * the build with `withPoolGroupDurableNonce` (live P6-S1: a planner wave has no nonce per
+   * transaction ahead of time, and a dApp-added nonce overflowed a full transaction). Defaults to
+   * `false`; implied when `durableNonces` are given.
+   */
+  reserveDurableNonce?: boolean
   /** Lookup tables to compile with (bytes only, never locks). Entries extended in the current slot are not used. */
   lookupTableAddresses?: string[]
   /**

@@ -43,6 +43,7 @@ import type { WithLogger } from '../../../types.ts'
 import { CCTParamsInvalidError, CCTTxFailedError, CCTTxNotConfirmedError } from '../../errors.ts'
 import type { SolanaDurableNonce } from '../serialize.ts'
 import { createCCTSubmitError } from '../submit.ts'
+import { parsePublicKey } from '../validate.ts'
 import type {
   PoolGroupExecuteResult,
   PoolGroupRequiredSigner,
@@ -201,6 +202,18 @@ async function resolveLimits(input: PackPoolGroupInput): Promise<Limits> {
       operation,
       'durableNonces',
       'a Squads vault message cannot carry a nonce: AdvanceNonceAccount would not run as an inner instruction',
+    )
+  if (squads && budget.reserveDurableNonce)
+    throw new CCTParamsInvalidError(
+      operation,
+      'budget.reserveDurableNonce',
+      'a Squads vault message cannot carry a nonce: AdvanceNonceAccount would not run as an inner instruction',
+    )
+  if (budget.walletMayAddComputeBudget && budget.reserveDurableNonce)
+    throw new CCTParamsInvalidError(
+      operation,
+      'budget.walletMayAddComputeBudget',
+      'cannot go with reserveDurableNonce: a wallet that prepends its own compute budget moves AdvanceNonceAccount off instruction 0',
     )
   if (budget.walletMayAddComputeBudget && input.durableNonces?.length)
     throw new CCTParamsInvalidError(
@@ -361,7 +374,7 @@ function misfit(
     limits,
     MAX_COMPUTE_UNIT_LIMIT,
     1,
-    input.durableNonces?.length ? WORST_NONCE : undefined,
+    input.durableNonces?.length || input.budget?.reserveDurableNonce ? WORST_NONCE : undefined,
   )
   const size = sizeMisfit(input.payer, limits, [...head, ...items.flatMap((i) => i.instructions)])
   if (size) return size
@@ -895,4 +908,67 @@ export async function executePoolGroupTransactions<R extends PoolGroupUnsignedRe
     `transactions kept expiring without landing (${lastReason}) after ${maxRebuilds} rebuilds`,
     { isTransient: true, context: { committedHashes: hashes() } },
   )
+}
+
+/**
+ * Puts a durable nonce on a pool-group transaction built with `budget.reserveDurableNonce` (or
+ * without a nonce): `AdvanceNonceAccount` as instruction 0, as Solana requires, and `durableNonce`
+ * set, for `serializeUnsignedTx` with the nonce value. The packer counted this instruction, so the
+ * transaction still fits (live P6-S1).
+ * @param tx - A transaction a pool-group op or planner built, with no nonce yet.
+ * @param durableNonce - The nonce account and its authority (who must sign).
+ * @returns The transaction with the nonce.
+ * @throws {@link CCTParamsInvalidError} if it already carries a nonce, was built for Squads, or no
+ *   longer fits a packet with the nonce (built without the reserve)
+ */
+export function withPoolGroupDurableNonce(
+  tx: PoolGroupUnsignedTx,
+  durableNonce: SolanaDurableNonce,
+): PoolGroupUnsignedTx {
+  const operation = 'withPoolGroupDurableNonce'
+  if (tx.durableNonce)
+    throw new CCTParamsInvalidError(operation, 'tx', 'already carries a durable nonce')
+  if (tx.outerInstructions)
+    throw new CCTParamsInvalidError(
+      operation,
+      'tx',
+      'was built for a Squads vault, whose message cannot carry a nonce',
+    )
+  const advance = SystemProgram.nonceAdvance({
+    noncePubkey: parsePublicKey(operation, 'durableNonce.nonceAccount', durableNonce.nonceAccount),
+    authorizedPubkey: parsePublicKey(
+      operation,
+      'durableNonce.nonceAuthority',
+      durableNonce.nonceAuthority,
+    ),
+  })
+  const instructions = [advance, ...tx.instructions]
+  const payer = (tx.requiredSigners.find((s) => s.role === 'payer') ?? tx.requiredSigners[0])
+    ?.address
+  if (payer) {
+    // web3.js throws past a packet rather than returning its size
+    let bytes: number
+    try {
+      bytes = measureTransaction(new PublicKey(payer), instructions, tx.lookupTables ?? []).bytes
+    } catch {
+      bytes = Number.POSITIVE_INFINITY
+    }
+    if (bytes > PACKET_DATA_SIZE)
+      throw new CCTParamsInvalidError(
+        operation,
+        'tx',
+        `does not fit a packet (${PACKET_DATA_SIZE} B) with the nonce: build it with budget.reserveDurableNonce`,
+      )
+  }
+  return {
+    ...tx,
+    instructions,
+    durableNonce,
+    requiredSigners: [
+      ...tx.requiredSigners,
+      ...(tx.requiredSigners.some((s) => s.address === durableNonce.nonceAuthority)
+        ? []
+        : [{ address: durableNonce.nonceAuthority, role: 'nonce-authority' as const }]),
+    ],
+  }
 }
