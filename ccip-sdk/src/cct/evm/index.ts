@@ -9127,28 +9127,42 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Plans moving one burn-and-mint token on this chain from its legacy single-token pool (1.5.1 or
    * later) to a multi-token pool, from where the migration stands; builds nothing.
    * @remarks The spec's three phases (chainlink-ccip `multi-token-pool-spec.md`, "Token pool
-   * migration"), each step an existing op with its guards. Phase 1, while the registry still names the
-   * legacy pool: the legacy threshold CCVs fold into base lists (`foldLegacyThresholdCCVs`), the
-   * profile and every record are copied from the legacy pool or taken from `records` (nothing is
-   * copied silently), the hooks authorize the multi-token pool, and the legacy pool trusts each remote
-   * multi-token pool. The lanes send legacy pool data and accept it from every legacy pool, and from
-   * the remote multi-token pool only where this chain switches second. Phase 2, once every remote side
-   * trusts this multi-token pool (read through `getChain`, else `evm.confirmRemoteReady`) and the CCVs
-   * match: pause, `setPool`, the lane check, unpause, then the legacy pool's mint and burn roles go
-   * and its fees are withdrawn. Phase 3, per lane once both sides switched: long pool data goes out
-   * (overhead first); the second switcher stops accepting legacy data from the first's multi-token
-   * pool once those messages drained (`evm.confirmLegacyDrained`), keeping every legacy pool's
-   * permission. A 1.5.0 pool must be upgraded first.
+   * migration", `fafa17ca`), each step an existing op with its guards.
+   * - Phase 1, while the registry still names the legacy pool: with `foldLegacyThresholdCCVs`, the
+   *   threshold CCVs move into the base lists outbound first, then per lane, once the remote side
+   *   folded its outbound and its earlier messages drained (`evm.confirmThresholdFoldDrained`; the
+   *   messages in flight requested only the base CCVs), inbound, then the threshold clears. The
+   *   profile and every record are copied from the legacy pool or taken from `records` (nothing is
+   *   copied silently; `destOverhead` is measured, never copied). A pre-2.0 allowlist moves to
+   *   `hooks`, which must enforce the same list. The legacy pool trusts each remote multi-token pool,
+   *   and each lane's connection waits for every remote side, a lane that stays legacy included, to
+   *   trust this one. The lanes send legacy pool data and accept it from every legacy pool, and from
+   *   the remote multi-token pool only where this chain switches second.
+   * - Phase 2, once every remote side trusts this multi-token pool (read through `getChain`; an
+   *   unreadable side through `evm.confirmRemoteReady`), the switch order holds (an unreadable side's
+   *   switch through `evm.confirmRemoteSwitched`), and the pool's on-chain CCVs and hook match the
+   *   legacy pool's: pause, `setPool`, the lane check, unpause, then the legacy pool's mint and burn
+   *   roles go and its fees are withdrawn.
+   * - Phase 3, per lane once both sides switched: long pool data goes out (overhead first) and never
+   *   goes back; the second switcher stops accepting legacy data from the first's multi-token pool
+   *   once those messages drained (`evm.confirmLegacyDrained`), keeping every legacy pool's
+   *   permission.
+   *
+   * A 1.5.0 pool must be upgraded first. A side that cannot be read and is not attested holds every
+   * step: it is never taken as not switched.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the legacy pool is
-   *   not a burn-and-mint pool of 1.5.1 or later, the registry names neither pool, or a record source
-   *   cannot be copied
+   *   not a burn-and-mint pool of 1.5.1 or later, the registry names neither pool, a record source
+   *   cannot be copied, `hooks` does not enforce the legacy allowlist, or an attestation names a side
+   *   the SDK reads
+   * @throws {@link CCIPError} (transient) if a read fails, local or remote through `getChain`: the
+   *   core error is rethrown, never taken as a missing fact
    * @example
    * ```typescript
    * const plan = await cct.getMultiTokenPoolMigrationPlan({
    *   legacyPoolAddress: '0xLegacyPool...', poolAddress: '0xMultiTokenPool...', tokenAddress: '0xToken...',
    *   registryAddress: '0xRouter...',
    *   remotes: [{ remoteChainSelector: 14767482510784806043n, remoteMultiTokenPool: '0xRemoteMttp...', switchOrder: 'first' }],
-   *   records: { rateLimit: 'copy-legacy', fee: 'copy-legacy', destOverhead: { inline: { destGasOverhead: 300_000, destBytesOverhead: 32 } }, security: 'copy-legacy' },
+   *   records: { rateLimit: 'copy-legacy', fee: 'copy-legacy', destOverhead: { inline: { destGasOverhead: 300_000, destBytesOverhead: 32 } }, security: 'copy-legacy' }, // the gas measured on the destination
    *   foldLegacyThresholdCCVs: false, getChain, sender: '0xSafe...',
    * })
    * ```
