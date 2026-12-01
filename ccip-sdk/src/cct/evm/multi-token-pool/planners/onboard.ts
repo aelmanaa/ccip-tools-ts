@@ -141,6 +141,11 @@ export type ParsedOnboarding = {
   unpause: boolean
   chunkSize: number
   allowDroppingDefaultCCVs?: boolean
+  /**
+   * Set by the migration planner only (never an input): the legacy pool the registry may still name
+   * for the token, which the switch replaces.
+   */
+  migratingFrom?: string
 }
 
 /** Tokens per chunked PCM call by default. */
@@ -333,7 +338,12 @@ export async function expandOnboarding(
   // a token the registry routes through another pool is live there: moving it is a migration (M1)
   parsed.tokens.forEach((t, i) => {
     const pool = registry.get(t.tokenAddress)?.tokenPool
-    if (pool && pool !== ZeroAddress && getAddress(pool) !== parsed.pool)
+    if (
+      pool &&
+      pool !== ZeroAddress &&
+      getAddress(pool) !== parsed.pool &&
+      getAddress(pool) !== parsed.migratingFrom
+    )
       throw new CCTParamsInvalidError(
         ctx.operation,
         `tokens[${i}].tokenAddress`,

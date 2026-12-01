@@ -1,0 +1,971 @@
+/**
+ * `migrateTokenPoolToMultiTokenPool` on EVM (design §8.2; chainlink-ccip `multi-token-pool-spec.md`
+ * "Token pool migration", c950d9bc): one burn-and-mint token on this chain moves from its legacy
+ * single-token pool (1.5.1 or later) to a multi-token pool, without stranding a message. Each step is
+ * an existing op with its guards; the plan is derived from chain state, so a call at any point
+ * continues where the migration stands.
+ *
+ * - Phase 1 (the registry still names the legacy pool; no traffic change): the legacy threshold CCVs
+ *   fold into base lists when `foldLegacyThresholdCCVs` (MTTP has no threshold), the token's profile
+ *   and its records are copied from the legacy pool (every record source explicit), the hooks
+ *   authorize the multi-token pool, and the legacy pool trusts each remote multi-token pool. The
+ *   lanes send legacy pool data, accept it from every legacy pool, and from the remote multi-token
+ *   pool only where this chain switches second (`migrationWindowChains`).
+ * - Phase 2 (the switch, after phase 1 on every chain): the CCVs compared and the remote sides ready,
+ *   then pause, `setPool`, the lane check, unpause; the legacy pool's mint and burn roles revoked
+ *   and its fees withdrawn. On a lane where this chain switches second, the long-data send
+ *   (overhead first) is in place at the switch.
+ * - Phase 3 (per lane, both sides switched): the first switcher raises the overhead and turns its
+ *   legacy send off; the second switcher, once the first's legacy messages drained
+ *   (`evm.confirmLegacyDrained`), stops accepting legacy data from the first's multi-token pool,
+ *   keeping every legacy pool's permission (their messages never expire).
+ *
+ * @packageDocumentation
+ */
+
+import { ZeroAddress, getAddress } from 'ethers'
+
+import { EVMChain } from '../../../../evm/index.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
+import {
+  type MultiTokenPoolLaneFinding,
+  type MultiTokenPoolPlanBlock,
+  type MultiTokenPoolRateLimits,
+  LEGACY_POOL_DATA_BYTES,
+  longPoolDataBytes,
+} from '../../../multi-token-pool.ts'
+import { decodeRemoteAddress } from '../../../remote-address.ts'
+import { readAllAuthorizedCallers } from '../../advanced-pool-hooks/contracts.ts'
+import {
+  ApplyCCVConfigUpdates,
+  GetAllCCVConfigs,
+  GetThresholdAmount,
+  SetThresholdAmount,
+  UpdateAdvancedPoolHooksAuthorizedCallers,
+} from '../../advanced-pool-hooks/operations/index.ts'
+import {
+  readPoolConfigManagerStaticConfig,
+  resolvePoolConfigManagerTarget,
+} from '../../pool-config-manager/contracts.ts'
+import { GetMultiTokenPoolLane } from '../../pool-config-manager/operations/index.ts'
+import type {
+  MultiTokenPoolFeeConfig,
+  MultiTokenPoolSecurityConfig,
+} from '../../pool-config-manager/records.ts'
+import { readRegistryPool } from '../../pool-config-manager/serving-pools.ts'
+import { TokenPoolVersion, resolveTokenPool } from '../../token-pool/contracts.ts'
+import {
+  AddRemotePool,
+  GetAdvancedPoolHooks,
+  GetAllTokenTransferFeeConfigs,
+  GetAllowedFinalityConfig,
+  GetBurnAddress,
+  WithdrawFeeTokens,
+} from '../../token-pool/operations/index.ts'
+import { IsBurner, IsMinter, RevokeBurnRole, RevokeMintRole } from '../../token/operations/index.ts'
+import { validateAddress, validateNonZeroAddress } from '../../validate.ts'
+import {
+  type Expansion,
+  type PlannerContext,
+  type StepSpec,
+  bindOp,
+  readsOf,
+  specOf,
+  stepId,
+} from './context.ts'
+import { parseConfirmClosing } from './flow-common.ts'
+import { expandOnboarding, parseOnboarding } from './onboard.ts'
+import type {
+  MigrateTokenPoolToMultiTokenPoolParams,
+  MultiTokenPoolMigrationRecordSource,
+  MultiTokenPoolMigrationStepName,
+  MultiTokenPoolTokenChainOverrides,
+  MultiTokenPoolTokenOnboardingStepName,
+  OnboardMultiTokenPoolTokensParams,
+} from './types.ts'
+
+type Name = MultiTokenPoolMigrationStepName
+
+const OPS = {
+  addRemote: new AddRemotePool(),
+  withdraw: new WithdrawFeeTokens(),
+  revokeMint: new RevokeMintRole(),
+  revokeBurn: new RevokeBurnRole(),
+  isMinter: new IsMinter(),
+  isBurner: new IsBurner(),
+  hooksOf: new GetAdvancedPoolHooks(),
+  ccvs: new GetAllCCVConfigs(),
+  threshold: new GetThresholdAmount(),
+  setThreshold: new SetThresholdAmount(),
+  applyCcvs: new ApplyCCVConfigUpdates(),
+  authorizeHooks: new UpdateAdvancedPoolHooksAuthorizedCallers(),
+  fees: new GetAllTokenTransferFeeConfigs(),
+  finality: new GetAllowedFinalityConfig(),
+  burnAddress: new GetBurnAddress(),
+  lane: new GetMultiTokenPoolLane(),
+} as const
+
+/** The legacy pool type → the multi-token pool's lock-or-burn flavor (burn-and-mint pools only). */
+const FLAVOR = {
+  BurnMintTokenPool: 'burn',
+  BurnFromMintTokenPool: 'burn-from',
+  BurnWithFromMintTokenPool: 'burn-with-from',
+  BurnToAddressTokenPool: 'burn-to-address',
+} as const
+
+/** Pools older than this measure inbound rate limits in source units. */
+const DECIMAL_AWARE = new Set<string>([TokenPoolVersion.V1_6_1, TokenPoolVersion.V2_0_0])
+
+/** Onboarding's step names → the migration's, for the phase the step lands in. */
+const NAME_OF: Partial<Record<MultiTokenPoolTokenOnboardingStepName, Name>> = {
+  pauseNewTokens: 'p2PauseOutbound',
+  grantMintAndBurnRoles: 'p1GrantMintAndBurn',
+  registerProfiles: 'p1RegisterProfile',
+  assignRemotePoolPolicy: 'p1AssignPolicies',
+  assignRateLimitPolicy: 'p1AssignPolicies',
+  assignFeePolicy: 'p1AssignPolicies',
+  assignDestOverheadPolicy: 'p1AssignPolicies',
+  assignSecurityPolicy: 'p1AssignPolicies',
+  assignConnectionPolicy: 'p1AssignPolicies',
+  addSubsetTokens: 'p1AssignPolicies',
+  setInlineRemotePools: 'p1SetInlineRemotePool',
+  setInlineRateLimits: 'p1SetInlineRateLimits',
+  setInlineFees: 'p1SetInlineFee',
+  setInlineDestOverheads: 'p1SetInlineDestOverhead',
+  setInlineSecurity: 'p1SetInlineSecurity',
+  setInlineConnections: 'p1SetInlineConnection',
+  setPool: 'p2SetPool',
+  checkLanes: 'p2CheckLanes',
+  unpauseTokens: 'p2UnpauseOutbound',
+}
+
+/** One remote multi-token pool of the migration. */
+type ParsedRemote = { chain: bigint; pool: string; order: 'first' | 'second' }
+
+/** Parsed `migrateTokenPoolToMultiTokenPool` params. @internal */
+export type ParsedMigration = {
+  legacy: string
+  pool: string
+  token: string
+  registry: string
+  remotes: ParsedRemote[]
+  records: MigrateTokenPoolToMultiTokenPoolParams['records']
+  fold: boolean
+  legacyFees?: { feeTokens: string[]; recipient: string }
+  hooks?: string
+  confirmRemoteReady: Set<bigint>
+  confirmLegacyDrained: Set<bigint>
+  base: Pick<OnboardMultiTokenPoolTokensParams, 'minDestGasOverhead' | 'maxTransferFeeBps' | 'evm'>
+}
+
+const SOURCE_KEYS = ['rateLimit', 'fee', 'destOverhead', 'security'] as const
+
+/**
+ * Validates the input before any RPC.
+ * @throws {@link CCTParamsInvalidError} naming the param
+ * @internal
+ */
+export function parseMigration(
+  operation: string,
+  params: MigrateTokenPoolToMultiTokenPoolParams,
+): ParsedMigration {
+  validateNonZeroAddress(operation, 'legacyPoolAddress', params.legacyPoolAddress)
+  validateNonZeroAddress(operation, 'poolAddress', params.poolAddress)
+  validateNonZeroAddress(operation, 'tokenAddress', params.tokenAddress)
+  validateAddress(operation, 'registryAddress', params.registryAddress)
+  if (getAddress(params.legacyPoolAddress) === getAddress(params.poolAddress))
+    throw new CCTParamsInvalidError(operation, 'poolAddress', 'is the legacy pool')
+  if (!Array.isArray(params.remotes) || !params.remotes.length)
+    throw new CCTParamsInvalidError(
+      operation,
+      'remotes',
+      'must list at least one remote multi-token pool',
+    )
+  const seen = new Set<bigint>()
+  const remotes = params.remotes.map((r, i) => {
+    if (
+      typeof r.remoteChainSelector !== 'bigint' ||
+      r.remoteChainSelector <= 0n ||
+      seen.has(r.remoteChainSelector)
+    )
+      throw new CCTParamsInvalidError(
+        operation,
+        `remotes[${i}].remoteChainSelector`,
+        'must be a positive bigint, once',
+      )
+    seen.add(r.remoteChainSelector)
+    validateNonZeroAddress(operation, `remotes[${i}].remoteMultiTokenPool`, r.remoteMultiTokenPool)
+    if ((r.switchOrder as string) !== 'first' && (r.switchOrder as string) !== 'second')
+      throw new CCTParamsInvalidError(
+        operation,
+        `remotes[${i}].switchOrder`,
+        "must be 'first' or 'second'",
+      )
+    return {
+      chain: r.remoteChainSelector,
+      pool: getAddress(r.remoteMultiTokenPool),
+      order: r.switchOrder,
+    }
+  })
+  const records: unknown = params.records
+  if (typeof records !== 'object' || records === null)
+    throw new CCTParamsInvalidError(
+      operation,
+      'records',
+      'must name a source for every record type',
+    )
+  for (const k of SOURCE_KEYS) {
+    const src: unknown = (records as Record<string, unknown>)[k]
+    // nothing is copied silently: every source is explicit
+    const ok =
+      src === 'copy-legacy' ||
+      (typeof src === 'object' &&
+        src !== null &&
+        (('policy' in src && typeof (src as { policy: unknown }).policy === 'string') ||
+          ('inline' in src && typeof (src as { inline: unknown }).inline === 'object')))
+    if (!ok)
+      throw new CCTParamsInvalidError(
+        operation,
+        `records.${k}`,
+        "must be 'copy-legacy', { policy } or { inline }",
+      )
+  }
+  if (typeof params.foldLegacyThresholdCCVs !== 'boolean')
+    throw new CCTParamsInvalidError(
+      operation,
+      'foldLegacyThresholdCCVs',
+      'is required: folding changes the live legacy pool’s security, so it is never implied',
+    )
+  if (params.legacyFees) {
+    validateNonZeroAddress(operation, 'legacyFees.recipient', params.legacyFees.recipient)
+    if (!Array.isArray(params.legacyFees.feeTokens))
+      throw new CCTParamsInvalidError(operation, 'legacyFees.feeTokens', 'must be an array')
+    params.legacyFees.feeTokens.forEach((t, i) =>
+      validateNonZeroAddress(operation, `legacyFees.feeTokens[${i}]`, t),
+    )
+  }
+  if (params.hooks !== undefined) validateNonZeroAddress(operation, 'hooks', params.hooks)
+  if ((params as { solana?: unknown }).solana !== undefined)
+    throw new CCTParamsInvalidError(operation, 'solana', 'is a Solana option: use evm on EVM')
+  const chains = (list: unknown, param: string) => {
+    if (list === undefined) return new Set<bigint>()
+    if (!Array.isArray(list)) throw new CCTParamsInvalidError(operation, param, 'must be an array')
+    return new Set(
+      list.map((c: unknown, i) => {
+        if (typeof c !== 'bigint' || !seen.has(c))
+          throw new CCTParamsInvalidError(
+            operation,
+            `${param}[${i}]`,
+            'must be a chain listed in remotes',
+          )
+        return c
+      }),
+    )
+  }
+  const { confirmRemoteReady, confirmLegacyDrained, ...evm } = params.evm ?? {}
+  if (evm.confirmClosing !== undefined) parseConfirmClosing(operation, evm.confirmClosing)
+  return {
+    legacy: getAddress(params.legacyPoolAddress),
+    pool: getAddress(params.poolAddress),
+    token: getAddress(params.tokenAddress),
+    registry: getAddress(params.registryAddress),
+    remotes,
+    records: params.records,
+    fold: params.foldLegacyThresholdCCVs,
+    ...(params.legacyFees && {
+      legacyFees: {
+        feeTokens: params.legacyFees.feeTokens.map((t) => getAddress(t)),
+        recipient: getAddress(params.legacyFees.recipient),
+      },
+    }),
+    ...(params.hooks !== undefined && { hooks: getAddress(params.hooks) }),
+    confirmRemoteReady: chains(confirmRemoteReady, 'evm.confirmRemoteReady'),
+    confirmLegacyDrained: chains(confirmLegacyDrained, 'evm.confirmLegacyDrained'),
+    base: {
+      ...(params.minDestGasOverhead !== undefined && {
+        minDestGasOverhead: params.minDestGasOverhead,
+      }),
+      ...(params.maxTransferFeeBps !== undefined && {
+        maxTransferFeeBps: params.maxTransferFeeBps,
+      }),
+      ...(Object.keys(evm).length && { evm }),
+    },
+  }
+}
+
+/** Where one remote side of the migration stands, read through `getChain` (EVM) or confirmed. */
+type RemoteState = {
+  /** The remote registry names the remote multi-token pool for the counterpart. */
+  switched: boolean
+  /** The remote multi-token pool's lane back still sends legacy pool data (`undefined`: unread). */
+  sendsLegacy?: boolean
+  /** Before this chain's switch: the remote side trusts this chain's multi-token pool. */
+  ready: boolean
+}
+
+/**
+ * The migration expansion from one state read.
+ * @internal
+ */
+export async function expandMigration(
+  ctx: PlannerContext,
+  parsed: ParsedMigration,
+): Promise<Expansion<Name>> {
+  const { chain } = ctx
+  const { legacy, pool, token: T } = parsed
+  const op = ctx.operation
+  const blockTag = await readsOf(ctx).latestBlock(chain)
+  const specs: StepSpec<Name>[] = []
+  const blocks: MultiTokenPoolPlanBlock[] = []
+  const findings: MultiTokenPoolLaneFinding[] = []
+
+  // ── the legacy pool, the registry entry ──
+  const { type: legacyType, version } = await resolveTokenPool(chain, legacy)
+  const flavor = (FLAVOR as Record<string, (typeof FLAVOR)[keyof typeof FLAVOR] | undefined>)[
+    legacyType
+  ]
+  if (!flavor)
+    throw new CCTParamsInvalidError(
+      op,
+      'legacyPoolAddress',
+      `${legacyType} is not a burn-and-mint pool: only those move to a BurnMintMultiTokenPool`,
+    )
+  if (version === TokenPoolVersion.V1_5_0)
+    throw new CCTParamsInvalidError(
+      op,
+      'legacyPoolAddress',
+      'a 1.5.0 pool trusts one remote pool per chain, so it cannot trust the old pool and the multi-token pool together: upgrade it to 1.5.1 or later first (spec "Upgrade pools older than 1.5.1")',
+    )
+  const tar = getAddress(await chain.getTokenAdminRegistryFor(parsed.registry))
+  const registryPool = await readRegistryPool(chain, tar, T)
+  const switched = registryPool === pool
+  if (!switched && registryPool !== legacy)
+    throw new CCTParamsInvalidError(
+      op,
+      'legacyPoolAddress',
+      `the registry names ${registryPool ?? 'no pool'} for ${T}, neither the legacy pool nor the multi-token pool`,
+    )
+  const admin = await chain.getRegistryTokenConfig(tar, T).then((c) => c.administrator)
+  if (!admin || admin === ZeroAddress)
+    throw new CCTParamsInvalidError(
+      op,
+      'tokenAddress',
+      `${T} has no registry administrator: the issuer must be its token admin before a migration`,
+    )
+
+  // ── the legacy configuration ──
+  const legacyRemotes = await chain.getTokenPoolRemotes(legacy)
+  for (const r of parsed.remotes)
+    if (!(String(r.chain) in legacyRemotes))
+      throw new CCTParamsInvalidError(
+        op,
+        'remotes',
+        `the legacy pool has no lane to ${r.chain}: a multi-token pool migration keeps the legacy lane set`,
+      )
+  const isV2 = version === TokenPoolVersion.V2_0_0
+  const feeByChain = new Map(
+    (isV2 ? await OPS.fees.query(chain, { poolAddress: legacy }) : []).map((f) => [
+      f.remoteChainSelector,
+      f,
+    ]),
+  )
+  const legacyHooks = isV2 ? await OPS.hooksOf.query(chain, { poolAddress: legacy }) : ZeroAddress
+  const hasHooks = legacyHooks !== ZeroAddress
+  const ccvByChain = new Map(
+    (hasHooks ? await OPS.ccvs.query(chain, { advancedPoolHooks: legacyHooks }) : []).map((c) => [
+      c.remoteChainSelector,
+      c,
+    ]),
+  )
+  const threshold = hasHooks
+    ? await OPS.threshold.query(chain, { advancedPoolHooks: legacyHooks })
+    : 0n
+  const hook = hasHooks ? getAddress(legacyHooks) : (parsed.hooks ?? null)
+
+  // ── where each remote side stands ──
+  const SELF = chain.network.chainSelector
+  const remoteState = new Map<bigint, RemoteState>()
+  for (const r of parsed.remotes) {
+    const legacyRemote = legacyRemotes[String(r.chain)]!
+    remoteState.set(r.chain, await readRemote(ctx, r, legacyRemote.remoteToken, pool, SELF, parsed))
+  }
+
+  // ── the desired records, per legacy lane, for where the migration stands ──
+  const sourceOf = <T>(s: MultiTokenPoolMigrationRecordSource<T>) => s
+  const chains: MultiTokenPoolTokenChainOverrides[] = []
+  const policies: Partial<Record<'rateLimit' | 'fee' | 'destOverhead' | 'security', string>> = {}
+  const window: bigint[] = []
+  for (const [key, remote] of Object.entries(legacyRemotes)) {
+    const c = BigInt(key)
+    const mttp = parsed.remotes.find((r) => r.chain === c)
+    const state = mttp && remoteState.get(c)
+    // long data once the remote side reads it (it switched); legacy data toward a legacy pool
+    const long = !!state?.switched
+    // the remote multi-token pool may send legacy data here only where this chain switches second,
+    // until that chain's legacy send is off and drained
+    const acceptLegacyFromRemote =
+      !!mttp &&
+      mttp.order === 'second' &&
+      !(state?.sendsLegacy === false && parsed.confirmLegacyDrained.has(c))
+    if (acceptLegacyFromRemote) window.push(c)
+    const remotePools = [
+      ...remote.remotePools.map((address) => ({ address, allowLegacyPoolData: true })),
+      ...(mttp && !remote.remotePools.some((p) => sameAddress(p, mttp.pool))
+        ? [{ address: mttp.pool, allowLegacyPoolData: acceptLegacyFromRemote }]
+        : []),
+    ].map((p) =>
+      mttp && sameAddress(p.address, mttp.pool)
+        ? { ...p, allowLegacyPoolData: acceptLegacyFromRemote }
+        : p,
+    )
+    const overrides: MultiTokenPoolTokenChainOverrides = {
+      remoteChainSelector: c,
+      remotePool: {
+        trustPolicyRemotePools: false,
+        poolDataFormat: long ? 'long' : 'legacy',
+        remotePools,
+      },
+    }
+    // rate limits
+    const rl = sourceOf(parsed.records.rateLimit)
+    if (rl === 'copy-legacy') {
+      if (!DECIMAL_AWARE.has(version))
+        throw new CCTParamsInvalidError(
+          op,
+          'records.rateLimit',
+          `a ${version} pool measures inbound limits in source units: give the converted limits ({ inline }) or a policy`,
+        )
+      overrides.rateLimits = rateLimitsOf(remote)
+    } else if ('inline' in rl) overrides.rateLimits = rl.inline
+    else policies.rateLimit = rl.policy
+    // fees
+    const fee = sourceOf(parsed.records.fee)
+    const legacyFee = feeByChain.get(c)
+    if (fee === 'copy-legacy') {
+      if (!legacyFee?.isEnabled)
+        throw new CCTParamsInvalidError(
+          op,
+          'records.fee',
+          `the legacy pool has no enabled fee for ${c}: choose fees ({ inline } or a policy; zero is allowed)`,
+        )
+      overrides.feeConfig = feeOf(legacyFee)
+    } else if ('inline' in fee) overrides.feeConfig = fee.inline
+    else policies.fee = fee.policy
+    // destination overheads: the bytes follow the data the lane sends
+    const over = sourceOf(parsed.records.destOverhead)
+    const bytes = long ? longPoolDataBytes(0) : LEGACY_POOL_DATA_BYTES
+    if (over === 'copy-legacy') {
+      if (!legacyFee?.isEnabled)
+        throw new CCTParamsInvalidError(
+          op,
+          'records.destOverhead',
+          `the legacy pool has no enabled fee config for ${c} to take destGasOverhead from: measure the multi-token pool receive gas and pass it ({ inline } or a policy)`,
+        )
+      overrides.destOverheadConfig = {
+        destGasOverhead: legacyFee.destGasOverhead,
+        destBytesOverhead: bytes,
+      }
+    } else if ('inline' in over)
+      overrides.destOverheadConfig = {
+        ...over.inline,
+        destBytesOverhead: Math.max(over.inline.destBytesOverhead, bytes),
+      }
+    else {
+      policies.destOverhead = over.policy
+      // a policy's bytes stay at legacy size while a destination is legacy; a long-data lane needs
+      // its own record (spec step 8.1 / 10)
+      if (long)
+        findings.push({
+          check: 'DEST_BYTES_OVERHEAD_TOO_LOW',
+          severity: 'warning',
+          tokenAddress: T,
+          remoteChainSelector: c,
+          recordType: 'destOverhead',
+          reason: `this lane sends long pool data now: give it an inline destination overhead of at least ${bytes} bytes (records.destOverhead { inline })`,
+        })
+    }
+    // security
+    const sec = sourceOf(parsed.records.security)
+    if (sec === 'copy-legacy') overrides.securityConfig = securityOf(ccvByChain.get(c), hook)
+    else if ('inline' in sec) overrides.securityConfig = sec.inline
+    else policies.security = sec.policy
+    chains.push(overrides)
+  }
+  ctx.migrationWindowChains = window
+
+  // ── phase 1 extras: thresholds, hooks, the legacy pool's trust in each remote multi-token pool ──
+  const extraIds: string[] = []
+  if (hasHooks && threshold > 0n && !switched) {
+    if (!parsed.fold)
+      blocks.push({
+        reason: `the legacy hooks ${legacyHooks} apply threshold CCVs above ${threshold}; the multi-token pool has no threshold: pass foldLegacyThresholdCCVs: true to move them into the base lists (every amount then needs them), or clear them yourself`,
+      })
+    else {
+      const folded = [...ccvByChain.values()]
+        .filter((c) => c.thresholdOutboundCCVs.length || c.thresholdInboundCCVs.length)
+        .map((c) => ({
+          remoteChainSelector: c.remoteChainSelector,
+          outboundCCVs: union(c.outboundCCVs, c.thresholdOutboundCCVs),
+          thresholdOutboundCCVs: [],
+          inboundCCVs: union(c.inboundCCVs, c.thresholdInboundCCVs),
+          thresholdInboundCCVs: [],
+        }))
+      const foldId = stepId(ctx, 'applyCCVConfigUpdates', 'fold', legacyHooks)
+      if (folded.length) {
+        const inputs = { advancedPoolHooks: legacyHooks, ccvConfigArgs: folded }
+        specs.push(
+          spec(
+            ctx,
+            foldId,
+            'p1FoldLegacyThresholdCCVs',
+            'applyCCVConfigUpdates',
+            [],
+            `fold the threshold CCVs of ${folded.length} chain(s) into the base lists of ${legacyHooks} (live legacy pool)`,
+            inputs,
+            [`hooks:${legacyHooks}:ccvs`],
+            { kind: 'contract-owner', on: legacyHooks },
+            bindOp(chain, OPS.applyCcvs, inputs as never),
+          ),
+        )
+        extraIds.push(foldId)
+      }
+      const clearId = stepId(ctx, 'setThresholdAmount', legacyHooks)
+      const inputs = { advancedPoolHooks: legacyHooks, thresholdAmount: 0n }
+      specs.push(
+        spec(
+          ctx,
+          clearId,
+          'p1ClearLegacyThreshold',
+          'setThresholdAmount',
+          folded.length ? [foldId] : [],
+          `clear the threshold of ${legacyHooks}`,
+          inputs,
+          [`hooks:${legacyHooks}:threshold`],
+          { kind: 'contract-owner', on: legacyHooks },
+          bindOp(chain, OPS.setThreshold, inputs as never),
+        ),
+      )
+      extraIds.push(clearId)
+    }
+  }
+  // the hooks the security records name authorize the multi-token pool (an AdvancedPoolHooks only:
+  // a MultiTokenPoolHooks is authorized by its deploy)
+  if (
+    hasHooks &&
+    !(await readAllAuthorizedCallers(chain, legacyHooks, { blockTag }))
+      .map((a) => getAddress(a))
+      .includes(pool)
+  ) {
+    const id = stepId(ctx, 'updateAdvancedPoolHooksAuthorizedCallers', legacyHooks)
+    const inputs = { advancedPoolHooks: legacyHooks, addedCallers: [pool] }
+    specs.push(
+      spec(
+        ctx,
+        id,
+        'p1AuthorizeHooks',
+        'updateAdvancedPoolHooksAuthorizedCallers',
+        [],
+        `authorize ${pool} on the hooks ${legacyHooks}`,
+        inputs,
+        [`hooks:${legacyHooks}:callers`],
+        { kind: 'contract-owner', on: legacyHooks },
+        bindOp(chain, OPS.authorizeHooks, inputs as never),
+      ),
+    )
+    extraIds.push(id)
+  }
+  for (const r of parsed.remotes) {
+    const trusted = legacyRemotes[String(r.chain)]!.remotePools.some((p) => sameAddress(p, r.pool))
+    if (trusted) continue
+    const id = stepId(ctx, 'addRemotePool', r.chain, r.pool)
+    const inputs = { poolAddress: legacy, remoteChainSelector: r.chain, remotePoolAddress: r.pool }
+    specs.push(
+      spec(
+        ctx,
+        id,
+        'p1AddRemoteMultiTokenPoolToLegacy',
+        'addRemotePool',
+        [],
+        `the legacy pool trusts ${r.pool} on ${r.chain} (kept beside its old remote pools)`,
+        inputs,
+        [`pool:${legacy}:remote:${r.chain}`],
+        { kind: 'pool-owner', on: legacy },
+        bindOp(chain, OPS.addRemote, inputs),
+      ),
+    )
+    extraIds.push(id)
+  }
+
+  // ── phases 1-3 records, the switch, the check and the unpause: the onboarding of the token ──
+  const { decimals: localDecimals } = await chain.getTokenInfo(T)
+  const [finality, burnAddress] = await Promise.all([
+    isV2
+      ? OPS.finality.query(chain, { poolAddress: legacy })
+      : Promise.resolve({ finalityDepth: 0 }),
+    flavor === 'burn-to-address'
+      ? OPS.burnAddress.query(chain, { poolAddress: legacy })
+      : Promise.resolve(null),
+  ])
+  const onboardingParams: OnboardMultiTokenPoolTokensParams = {
+    poolAddress: pool,
+    registryAddress: parsed.registry,
+    tokens: [
+      {
+        tokenAddress: T,
+        remoteTokens: await Promise.all(
+          Object.entries(legacyRemotes).map(async ([key, r]) => ({
+            remoteChainSelector: BigInt(key),
+            remoteTokenAddress: r.remoteToken,
+            remoteTokenDecimals: await remoteDecimals(
+              ctx,
+              BigInt(key),
+              r.remoteToken,
+              localDecimals,
+            ),
+          })),
+        ),
+        evm: {
+          lockOrBurnFlavor: flavor,
+          allowedFinality: finality as never,
+          lockOrBurnAddress: burnAddress,
+          additionalPoolDataProvider: null,
+          ...(Object.keys(policies).length && { policies }),
+          chains,
+        },
+      },
+    ],
+    unpause: true,
+    ...parsed.base,
+  }
+  // the onboarding of the token, allowed to replace exactly this legacy pool at the switch
+  const parsedOnboarding = { ...parseOnboarding(op, onboardingParams), migratingFrom: legacy }
+  const onboarding = await expandOnboarding(ctx, parsedOnboarding)
+  const setPoolSpec = onboarding.specs.find((s) => s.step.name === 'setPool')
+  for (const s of onboarding.specs) {
+    const from = s.step.name as MultiTokenPoolTokenOnboardingStepName
+    let name = NAME_OF[from]
+    if (!name) continue
+    // the phase a record write lands in names it
+    if (switched && from === 'setInlineRemotePools')
+      name = firstChain(parsed) ? 'p3FirstDisableLegacySend' : 'p3SecondDisableLegacyReceive'
+    else if (switched && from === 'setInlineDestOverheads') name = 'p3FirstRaiseOverhead'
+    else if (
+      !switched &&
+      from === 'setInlineDestOverheads' &&
+      parsed.remotes.some((r) => r.order === 'second' && remoteState.get(r.chain)?.switched)
+    )
+      name = 'p2SecondSwitchRaiseOverhead'
+    else if (
+      !switched &&
+      from === 'setInlineRemotePools' &&
+      parsed.remotes.some((r) => r.order === 'second' && remoteState.get(r.chain)?.switched)
+    )
+      name = 'p2SecondSwitchLongSend'
+    const dependsOn =
+      s === setPoolSpec
+        ? [...s.step.dependsOn, ...extraIds, stepId(ctx, 'await', 'migrationReady', T)]
+        : s.step.dependsOn
+    specs.push({ ...s, step: { ...s.step, name, dependsOn } } as StepSpec<Name>)
+  }
+  if (onboarding.blockedBy) blocks.push(onboarding.blockedBy)
+  findings.push(...onboarding.findings)
+
+  // ── phase 2: before the switch, the CCVs compared and every remote side ready ──
+  if (!switched) {
+    specs.push(
+      specOf(
+        ctx,
+        {
+          id: stepId(ctx, 'await', 'migrationReady', T),
+          name: 'p2CompareCCVs',
+          operation: 'await',
+          dependsOn: extraIds,
+          summary: `before ${T} switches: the copied CCVs match the legacy pool's, and every remote side trusts ${pool}`,
+          inputs: { tokenAddress: T, legacyPoolAddress: legacy },
+          writeSet: [],
+          guardReads: parsed.remotes.map((r) => `remote:${r.chain}:${r.pool}`),
+          signer: { kind: 'anyone' },
+        },
+        {
+          evaluate: () =>
+            Promise.resolve(
+              readinessBlock(
+                parsed,
+                remoteState,
+                chains,
+                ccvByChain,
+                parsed.records.security === 'copy-legacy',
+              ),
+            ),
+        },
+      ),
+    )
+  }
+  // ── phase 2: after the switch, the legacy pool's roles and fees ──
+  const afterSwitch = setPoolSpec ? [setPoolSpec.step.id] : []
+  if (switched || setPoolSpec) {
+    const [mints, burns] = await Promise.all([
+      OPS.isMinter.query(chain, { tokenAddress: T, account: legacy }),
+      OPS.isBurner.query(chain, { tokenAddress: T, account: legacy }),
+    ])
+    if (mints) {
+      const inputs = { tokenAddress: T, minter: legacy }
+      specs.push(
+        spec(
+          ctx,
+          stepId(ctx, 'revokeMintRole', T, legacy),
+          'p2RevokeLegacyMint',
+          'revokeMintRole',
+          afterSwitch,
+          `revoke the legacy pool's mint role on ${T}`,
+          inputs,
+          [`token:${T}:roles`],
+          { kind: 'token-role-admin', tokenAddress: T },
+          bindOp(chain, OPS.revokeMint, inputs),
+        ),
+      )
+    }
+    if (burns) {
+      const inputs = { tokenAddress: T, burner: legacy }
+      specs.push(
+        spec(
+          ctx,
+          stepId(ctx, 'revokeBurnRole', T, legacy),
+          'p2RevokeLegacyBurn',
+          'revokeBurnRole',
+          afterSwitch,
+          `revoke the legacy pool's burn role on ${T}`,
+          inputs,
+          [`token:${T}:roles`],
+          { kind: 'token-role-admin', tokenAddress: T },
+          bindOp(chain, OPS.revokeBurn, inputs as never),
+        ),
+      )
+    }
+    if (parsed.legacyFees && isV2 && parsed.legacyFees.feeTokens.length) {
+      const inputs = { poolAddress: legacy, ...parsed.legacyFees }
+      specs.push(
+        spec(
+          ctx,
+          stepId(ctx, 'withdrawFeeTokens', legacy),
+          'p2WithdrawLegacyFees',
+          'withdrawFeeTokens',
+          afterSwitch,
+          `withdraw the legacy pool's fees to ${parsed.legacyFees.recipient}`,
+          inputs,
+          [`pool:${legacy}:fees`],
+          { kind: 'pool-owner', on: legacy },
+          bindOp(chain, OPS.withdraw, inputs),
+        ),
+      )
+    }
+  }
+  // ── phase 3, second switcher: wait for the first's legacy messages to drain ──
+  if (switched)
+    for (const r of parsed.remotes) {
+      if (r.order !== 'second' || !window.includes(r.chain)) continue
+      const state = remoteState.get(r.chain)!
+      specs.push(
+        specOf(
+          ctx,
+          {
+            id: stepId(ctx, 'await', 'legacyDrain', r.chain, T),
+            name: 'p3AwaitLegacyDrain',
+            operation: 'await',
+            summary: `wait until ${r.chain}'s multi-token pool sends long data for ${T} and its legacy-format messages drained`,
+            inputs: { tokenAddress: T, remoteChainSelector: r.chain },
+            writeSet: [],
+            guardReads: [`remote:${r.chain}:${r.pool}`],
+            signer: { kind: 'anyone' },
+          },
+          {
+            evaluate: () =>
+              Promise.resolve({
+                reason:
+                  state.sendsLegacy !== false
+                    ? `${r.chain} still sends legacy pool data for ${T} (it turns that off in its phase 3): wait for it`
+                    : `${r.chain} sends long data now: once its legacy-format messages for ${T} executed here (CCIP Explorer or API), list ${r.chain} in evm.confirmLegacyDrained`,
+                remoteChainSelector: r.chain,
+              }),
+          },
+        ),
+      )
+    }
+
+  return {
+    specs,
+    ...(blocks.length && { blockedBy: { reason: blocks.map((b) => b.reason).join('; ') } }),
+    findings,
+    observedAt: BigInt(blockTag),
+  }
+}
+
+/** A step of an existing op, as the other planners build them. */
+function spec(
+  ctx: PlannerContext,
+  id: string,
+  name: Name,
+  operation: string,
+  dependsOn: string[],
+  summary: string,
+  inputs: Record<string, unknown>,
+  writeSet: string[],
+  signer: {
+    kind: 'contract-owner' | 'pool-owner' | 'token-role-admin'
+    on?: string
+    tokenAddress?: string
+  },
+  run: StepSpec<Name>['run'],
+): StepSpec<Name> {
+  return specOf(
+    ctx,
+    {
+      id,
+      name,
+      operation,
+      ...(dependsOn.length && { dependsOn }),
+      summary,
+      inputs,
+      writeSet,
+      guardReads: [],
+      signer,
+    },
+    { ...(run && { run }) },
+  )
+}
+
+/** Where a remote side stands: read through `getChain` for an EVM remote, else confirmed. */
+async function readRemote(
+  ctx: PlannerContext,
+  r: ParsedRemote,
+  remoteToken: string,
+  pool: string,
+  self: bigint,
+  parsed: ParsedMigration,
+): Promise<RemoteState> {
+  const remote = ctx.getChain && (await ctx.getChain(r.chain).catch(() => undefined))
+  if (!(remote instanceof EVMChain))
+    return { switched: false, ready: parsed.confirmRemoteReady.has(r.chain) }
+  const token = decodeRemoteAddress(remoteToken, r.chain)
+  // the remote multi-token pool's lane back toward this chain: the format it sends
+  const lane = await OPS.lane
+    .query(remote, { poolAddress: r.pool, tokenAddress: token, remoteChainSelector: self })
+    .catch(() => undefined)
+  // the remote registry, through the remote multi-token pool's PCM
+  const config = await remote
+    .getRegistryTokenConfig(await registryOfMultiTokenPool(remote, r.pool), token)
+    .catch(() => undefined)
+  const registryPool = config?.tokenPool ? getAddress(config.tokenPool) : undefined
+  const switched = registryPool === r.pool
+  let ready = parsed.confirmRemoteReady.has(r.chain)
+  if (!ready && registryPool) {
+    // ready: the remote side's serving pool trusts this chain's multi-token pool
+    const serving = await remote.getTokenPoolRemotes(registryPool).catch(() => undefined)
+    ready = !!serving?.[String(self)]?.remotePools.some((p) => sameAddress(p, pool))
+  }
+  return {
+    switched,
+    ...(lane && { sendsLegacy: lane.poolDataFormat === 'legacy' }),
+    ready,
+  }
+}
+
+/** The registry a multi-token pool's PoolConfigManager names. */
+async function registryOfMultiTokenPool(remote: EVMChain, pool: string): Promise<string> {
+  const { address, version } = await resolvePoolConfigManagerTarget(remote, { poolAddress: pool })
+  return (await readPoolConfigManagerStaticConfig(remote, address, version)).tokenAdminRegistry
+}
+
+/** The block before the switch: CCVs that differ from the legacy pool's, a remote side not ready. */
+function readinessBlock(
+  parsed: ParsedMigration,
+  remoteState: Map<bigint, RemoteState>,
+  chains: MultiTokenPoolTokenChainOverrides[],
+  ccvByChain: Map<bigint, { outboundCCVs: string[]; inboundCCVs: string[] }>,
+  copied: boolean,
+): MultiTokenPoolPlanBlock | null {
+  for (const r of parsed.remotes)
+    if (!remoteState.get(r.chain)!.ready)
+      return {
+        reason: `${r.chain} does not trust this chain's multi-token pool yet (its phase 1, step 7: addRemotePool on its legacy pool), so a message from here would fail there: finish phase 1 there first, or list ${r.chain} in evm.confirmRemoteReady`,
+        remoteChainSelector: r.chain,
+      }
+  if (!copied) return null
+  for (const c of chains) {
+    const legacyCcvs = ccvByChain.get(c.remoteChainSelector)
+    const s = c.securityConfig
+    if (!legacyCcvs || !s) continue
+    const same = (a: string[], b: string[]) =>
+      a.length === b.length && a.every((x) => b.some((y) => sameAddress(x, y)))
+    if (
+      !same(legacyCcvs.outboundCCVs, s.outboundCCVs) ||
+      !same(legacyCcvs.inboundCCVs, s.inboundCCVs)
+    )
+      return {
+        reason: `the security record for ${c.remoteChainSelector} does not carry the legacy pool's CCVs: the copy is out of date (re-plan)`,
+        remoteChainSelector: c.remoteChainSelector,
+      }
+  }
+  return null
+}
+
+/** Whether every lane of the migration has this chain switching first. */
+const firstChain = (parsed: ParsedMigration) => parsed.remotes.every((r) => r.order === 'first')
+
+/** The legacy buckets as multi-token pool buckets (a missing bucket is disabled; MTTP buckets start full). */
+function rateLimitsOf(remote: {
+  outboundRateLimiterState: { capacity: bigint; rate: bigint } | null
+  inboundRateLimiterState: { capacity: bigint; rate: bigint } | null
+  fastOutboundRateLimiterState?: { capacity: bigint; rate: bigint } | null
+  fastInboundRateLimiterState?: { capacity: bigint; rate: bigint } | null
+}): MultiTokenPoolRateLimits {
+  const bucket = (s: { capacity: bigint; rate: bigint } | null | undefined) =>
+    s
+      ? { enabled: true, capacity: s.capacity, rate: s.rate }
+      : { enabled: false, capacity: 0n, rate: 0n }
+  return {
+    outbound: bucket(remote.outboundRateLimiterState),
+    inbound: bucket(remote.inboundRateLimiterState),
+    fastFinalityOutbound: bucket(remote.fastOutboundRateLimiterState),
+    fastFinalityInbound: bucket(remote.fastInboundRateLimiterState),
+  }
+}
+
+/** The fee half of a legacy fee config. */
+const feeOf = (f: MultiTokenPoolFeeConfig): MultiTokenPoolFeeConfig => ({
+  finalityFeeUSDCents: f.finalityFeeUSDCents,
+  fastFinalityFeeUSDCents: f.fastFinalityFeeUSDCents,
+  finalityTransferFeeBps: f.finalityTransferFeeBps,
+  fastFinalityTransferFeeBps: f.fastFinalityTransferFeeBps,
+})
+
+/** The legacy hooks' CCVs and hook as a security record. */
+const securityOf = (
+  ccvs: { outboundCCVs: string[]; inboundCCVs: string[] } | undefined,
+  hook: string | null,
+): MultiTokenPoolSecurityConfig => ({
+  outboundCCVs: ccvs?.outboundCCVs ?? [],
+  inboundCCVs: ccvs?.inboundCCVs ?? [],
+  hook,
+})
+
+const union = (a: string[], b: string[]) => [
+  ...a,
+  ...b.filter((x) => !a.some((y) => sameAddress(x, y))),
+]
+const sameAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase()
+
+/**
+ * A counterpart's decimals: read from the remote token where `getChain` serves an EVM remote; else
+ * the local decimals (onboarding then reports the counterpart's decimals as unchecked).
+ */
+async function remoteDecimals(
+  ctx: PlannerContext,
+  remoteChainSelector: bigint,
+  remoteToken: string,
+  local: number,
+): Promise<number> {
+  const remote = ctx.getChain && (await ctx.getChain(remoteChainSelector).catch(() => undefined))
+  if (!(remote instanceof EVMChain)) return local
+  return (await remote.getTokenInfo(decodeRemoteAddress(remoteToken, remoteChainSelector))).decimals
+}

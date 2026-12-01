@@ -125,8 +125,10 @@ import {
   type EnableMultiTokenPoolChainParams,
   type ExecuteMultiTokenPoolPlanResult,
   type GenerateMultiTokenPoolPlanResult,
+  type MigrateTokenPoolToMultiTokenPoolParams,
   type MultiTokenPoolChainEnablementStepName,
   type MultiTokenPoolLaneClosureStepName,
+  type MultiTokenPoolMigrationStepName,
   type MultiTokenPoolTokenOnboardingStepName,
   type MultiTokenPoolTokenRemovalStepName,
   type OnboardMultiTokenPoolTokensParams,
@@ -9116,6 +9118,78 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.pcmReplacement.execute(this.chain, opts)
   }
 
+  /**
+   * Plans moving one burn-and-mint token on this chain from its legacy single-token pool (1.5.1 or
+   * later) to a multi-token pool, from where the migration stands; builds nothing.
+   * @remarks The spec's three phases (chainlink-ccip `multi-token-pool-spec.md`, "Token pool
+   * migration"), each step an existing op with its guards. Phase 1, while the registry still names the
+   * legacy pool: the legacy threshold CCVs fold into base lists (`foldLegacyThresholdCCVs`), the
+   * profile and every record are copied from the legacy pool or taken from `records` (nothing is
+   * copied silently), the hooks authorize the multi-token pool, and the legacy pool trusts each remote
+   * multi-token pool. The lanes send legacy pool data and accept it from every legacy pool, and from
+   * the remote multi-token pool only where this chain switches second. Phase 2, once every remote side
+   * trusts this multi-token pool (read through `getChain`, else `evm.confirmRemoteReady`) and the CCVs
+   * match: pause, `setPool`, the lane check, unpause, then the legacy pool's mint and burn roles go
+   * and its fees are withdrawn. Phase 3, per lane once both sides switched: long pool data goes out
+   * (overhead first); the second switcher stops accepting legacy data from the first's multi-token
+   * pool once those messages drained (`evm.confirmLegacyDrained`), keeping every legacy pool's
+   * permission. A 1.5.0 pool must be upgraded first.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the legacy pool is
+   *   not a burn-and-mint pool of 1.5.1 or later, the registry names neither pool, or a record source
+   *   cannot be copied
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolMigrationPlan({
+   *   legacyPoolAddress: '0xLegacyPool...', poolAddress: '0xMultiTokenPool...', tokenAddress: '0xToken...',
+   *   registryAddress: '0xRouter...',
+   *   remotes: [{ remoteChainSelector: 14767482510784806043n, remoteMultiTokenPool: '0xRemoteMttp...', switchOrder: 'first' }],
+   *   records: { rateLimit: 'copy-legacy', fee: 'copy-legacy', destOverhead: { inline: { destGasOverhead: 300_000, destBytesOverhead: 32 } }, security: 'copy-legacy' },
+   *   foldLegacyThresholdCCVs: false, getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getMultiTokenPoolMigrationPlan(
+    opts: MigrateTokenPoolToMultiTokenPoolParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolMigrationStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.migration.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of a migration (up to `maxReadySteps`, default 20), each with its own op on
+   * current state, as the step's actor (the PCM roles, the token's role admin, the legacy pool and
+   * hooks owners, the token admin).
+   * @remarks Same plan as {@link getMultiTokenPoolMigrationPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready } = await cct.generateUnsignedMigrateTokenPoolToMultiTokenPool({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedMigrateTokenPoolToMultiTokenPool(
+    opts: MigrateTokenPoolToMultiTokenPoolParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolMigrationStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.migration.generate(this.chain, opts)
+  }
+
+  /**
+   * Migrates a token with `opts.wallet`: lands each ready step the wallet is the actor of,
+   * re-planning after each one, until done or blocked (a remote side not ready, legacy messages still
+   * draining, a step for another actor).
+   * @remarks Same plan as {@link getMultiTokenPoolMigrationPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.migrateTokenPoolToMultiTokenPool({ ...params, wallet })
+   * ```
+   */
+  migrateTokenPoolToMultiTokenPool(
+    opts: EVMExecuteParams<MigrateTokenPoolToMultiTokenPoolParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolMigrationStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.migration.execute(this.chain, opts)
+  }
+
   // ── Deploys ──
   /**
    * Builds an unsigned deployment of a multi-token pool policy store. `type` selects it (`ConnectionPolicyStore`, `FeePolicyStore` or `SecurityPolicyStore`); `authorizedCallers` (its PoolConfigManager) are a constructor argument. The deployed address is only known once mined; use
@@ -10738,6 +10812,7 @@ export type * from './multi-token-pool/planners/index.ts'
 export {
   MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS,
   MULTI_TOKEN_POOL_LANE_CLOSURE_STEPS,
+  MULTI_TOKEN_POOL_MIGRATION_STEPS,
   MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS,
   MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS,
   POOL_CONFIG_MANAGER_REPLACEMENT_STEPS,
