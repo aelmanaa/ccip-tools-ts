@@ -901,6 +901,8 @@ export type MultiTokenPoolExecutedStep = MultiTokenPoolPlanStep<string> & {
   contractAddress?: string
   /** Accounts the step created, by name (e.g. `poolGroupAddress`, `poolGroupId`, `lookupTableAddress`). */
   created?: Record<string, string>
+  /** EVM deploy steps: the explorer verification input (`ExplorerVerificationInput`). */
+  verification?: object
 }
 
 /** Default `maxTransferFeeBps` of the post-state guards (the token fee cap, both tiers). @internal */

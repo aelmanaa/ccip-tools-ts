@@ -27,7 +27,7 @@ import type {
 } from '../../../multi-token-pool.ts'
 import { latestBlock } from '../../mined-block.ts'
 import { GetMultiTokenPoolHooksState } from '../../multi-token-pool-hooks/operations/get-multi-token-pool-hooks-state.ts'
-import type { EVMExecuteParams } from '../../operation.ts'
+import type { DeployResult, EVMExecuteParams, ExplorerVerificationInput } from '../../operation.ts'
 import { isDataValid, readPeerProviderSide } from '../../pool-config-manager/guard-facts.ts'
 import {
   GetMultiTokenPoolLane,
@@ -84,6 +84,8 @@ export type PlannerContext = {
   runId: string
   /** The expansions' reads, each overridable (the expansion goldens inject a record state). */
   reads?: Partial<PlannerReads>
+  /** What this run's landed deploys created, by key (E12 review M3): the next expansion's addresses. */
+  created?: Record<string, string>
 }
 
 /**
@@ -226,6 +228,9 @@ export type LandedStep = {
   findings: MultiTokenPoolLaneFinding[]
   followUps?: MultiTokenPoolFollowUp[]
   created?: Record<string, string>
+  /** A deploy's address, and its explorer verification input (E12 review M3). */
+  contractAddress?: string
+  verification?: ExplorerVerificationInput
 }
 
 /** How a step is built (unsigned, as `sender`) and landed (signed, with `wallet`). @internal */
@@ -334,6 +339,37 @@ type ImpactOf = {
  * sealed re-check of the op runs on current state; nothing is encoded against projected state.
  * @internal
  */
+/**
+ * A deploy step's run: as {@link bindOp}, keeping what the deploy returns (E12 review M3): the
+ * address, recorded as `created[key]` so the run's next expansion builds on it, and E9's
+ * `verification` input.
+ * @internal
+ */
+export function bindDeploy<P extends { sender?: string }>(
+  chain: EVMChain,
+  op: EVMOpLike<P>,
+  params: Omit<P, 'sender'>,
+  key: string,
+): StepRun {
+  const run = bindOp(chain, op, params)
+  return {
+    generate: (sender) => run.generate(sender),
+    execute: async (wallet) => {
+      const r = (await op.execute(chain, {
+        ...params,
+        wallet,
+      } as EVMExecuteParams<P>)) as unknown as DeployResult
+      return {
+        hashes: [r.hash],
+        findings: [],
+        contractAddress: r.contractAddress,
+        verification: r.verification,
+        created: { [key]: r.contractAddress },
+      }
+    },
+  }
+}
+
 export function bindOp<P extends { sender?: string }>(
   chain: EVMChain,
   op: EVMOpLike<P>,

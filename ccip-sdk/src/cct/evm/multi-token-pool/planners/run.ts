@@ -153,6 +153,8 @@ export async function executeFlow<Name extends string>(
         if (!findings.some((g) => g.check === f.check && g.reason === f.reason)) findings.push(f)
     },
     onLanded: (_spec, landed) => {
+      // what a deploy created: the run's next expansion builds on it (E12 review M3)
+      if (landed.created) ctx.created = { ...ctx.created, ...landed.created }
       findings.push(...landed.findings)
       followUps.push(...landed.followUps)
     },

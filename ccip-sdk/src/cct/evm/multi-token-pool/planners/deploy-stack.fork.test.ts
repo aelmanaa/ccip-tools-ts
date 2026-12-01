@@ -90,6 +90,13 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     ] as const)
       assert.ok(d[k], k)
     assert.equal(d.providers?.length, 1)
+    // M3 (E12 review): each landed deploy carries its address and its verification input
+    const deploys = r1.steps.filter((st) => st.operation.startsWith('deploy'))
+    assert.ok(deploys.length >= 6, deploys.map((st) => st.operation).join())
+    for (const st of deploys) {
+      assert.ok(st.contractAddress && st.verification, `${st.id} carries its deploy`)
+      assert.deepEqual(Object.values(st.created ?? {}), [st.contractAddress])
+    }
     const ops1 = opsOf(r1.steps)
     assert.ok(ops1.includes('beginMultiTokenPoolDefaultAdminTransfer'))
     // the wiring is the chain's: the pool names the PCM, the PCM its stores, the TAR, the Router

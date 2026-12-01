@@ -65,6 +65,7 @@ import {
   type Expansion,
   type PlannerContext,
   type StepSpec,
+  bindDeploy,
   bindOp,
   readsOf,
   specOf,
@@ -307,7 +308,7 @@ export async function expandStack(
           guardReads: [],
           signer: deployerSigner,
         },
-        { run: bindOp(chain, OPS.store, inputs) },
+        { run: bindDeploy(chain, OPS.store, inputs, type) },
       ),
     )
   }
@@ -334,7 +335,7 @@ export async function expandStack(
           guardReads: POLICY_STORE_TYPES.map((t) => `stack:${t}`),
           signer: deployerSigner,
         },
-        { run: bindOp(chain, OPS.pcm, inputs) },
+        { run: bindDeploy(chain, OPS.pcm, inputs, POOL_CONFIG_MANAGER_TYPE) },
       ),
     )
   }
@@ -360,7 +361,7 @@ export async function expandStack(
           guardReads: ['stack:PoolConfigManager'],
           signer: deployerSigner,
         },
-        { run: bindOp(chain, OPS.pool, inputs as never) },
+        { run: bindDeploy(chain, OPS.pool, inputs as never, MULTI_TOKEN_POOL_TYPES[0]) },
       ),
     )
   }
@@ -382,7 +383,7 @@ export async function expandStack(
           guardReads: [],
           signer: deployerSigner,
         },
-        { run: bindOp(chain, OPS.provider, inputs as never) },
+        { run: bindDeploy(chain, OPS.provider, inputs as never, type) },
       ),
     )
   }
