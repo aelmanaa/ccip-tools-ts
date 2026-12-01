@@ -665,7 +665,12 @@ export type MultiTokenPoolStackAddresses = {
   /** The multi-token pool. */
   pool?: string
   /** The providers, by type. */
-  providers?: { type: string; address: string }[]
+  providers?: {
+    /** The provider's contract type. */
+    type: string
+    /** Its address. */
+    address: string
+  }[]
 }
 
 /** A provider the stack deploys. */
@@ -694,7 +699,12 @@ export type DeployMultiTokenPoolStackParams = MultiTokenPoolPlanOptions & {
   /** Providers to deploy beside the stack. */
   providers?: MultiTokenPoolStackProvider[]
   /** PCM roles to grant (not `DEFAULT_ADMIN_ROLE`, which moves with `newOwner`). */
-  roleGrants?: { role: PoolConfigManagerGrantableRole; account: string }[]
+  roleGrants?: {
+    /** The role. */
+    role: PoolConfigManagerGrantableRole
+    /** The account it goes to. */
+    account: string
+  }[]
   /**
    * Final owner of the pool and the stores, and the PCM default admin. The accept steps are that
    * actor's (`blockedBy` when it is not the wallet); the admin accept carries `notBefore` and the run

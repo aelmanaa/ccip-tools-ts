@@ -9214,6 +9214,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    */
   getMultiTokenPoolStackDeploymentPlan(opts: DeployMultiTokenPoolStackParams): Promise<
     EVMMultiTokenPoolPlan<MultiTokenPoolStackDeploymentStepName> & {
+      /** The stack's addresses as deployed so far. */
       deployed: MultiTokenPoolStackAddresses
     }
   > {
@@ -9232,6 +9233,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    */
   generateUnsignedDeployMultiTokenPoolStack(opts: DeployMultiTokenPoolStackParams): Promise<
     GenerateMultiTokenPoolPlanResult<MultiTokenPoolStackDeploymentStepName> & {
+      /** The stack's addresses as deployed so far. */
       deployed: MultiTokenPoolStackAddresses
     }
   > {
@@ -9253,6 +9255,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    */
   deployMultiTokenPoolStack(opts: EVMExecuteParams<DeployMultiTokenPoolStackParams>): Promise<
     ExecuteMultiTokenPoolPlanResult<MultiTokenPoolStackDeploymentStepName> & {
+      /** The stack's addresses as deployed so far. */
       deployed: MultiTokenPoolStackAddresses
     }
   > {
