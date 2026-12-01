@@ -20,6 +20,7 @@ import { EVMTokenManager } from '../../../index.ts'
 import {
   deployed,
   mined,
+  mttpForkOptions,
   patientReceipt,
 } from '../../../pool-config-manager/operations/fork.test.helpers.ts'
 import { POLICY_STORE_TYPES } from '../../contracts.ts'
@@ -65,9 +66,7 @@ export async function fork(rpc: RpcEnvName, chainId: number): Promise<Fork> {
       forkUrl: rpcEndpoint(rpc),
       chainId,
       port: await freePort(),
-      retries: 8,
-      timeout: 15_000,
-      forkRetryBackoff: 1_000,
+      ...mttpForkOptions(rpc),
     },
     {},
   )
