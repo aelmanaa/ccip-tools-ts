@@ -14,6 +14,7 @@ import { readAllAuthorizedCallers } from '../../advanced-pool-hooks/contracts.ts
 import { GetAllCCVConfigs, GetThresholdAmount } from '../../advanced-pool-hooks/operations/index.ts'
 import { readRegistryPool } from '../../pool-config-manager/serving-pools.ts'
 import { TokenPoolVersion, resolveTokenPool } from '../../token-pool/contracts.ts'
+import type { GetAllowedFinalityConfigResult } from '../../token-pool/operations/get-allowed-finality-config.ts'
 import {
   GetAdvancedPoolHooks,
   GetAllTokenTransferFeeConfigs,
@@ -75,7 +76,7 @@ export type MigrationLegacy = {
   /** The token's decimals. */
   decimals: number
   /** The legacy pool's allowed finality. */
-  finality: { finalityDepth: number } | Record<string, unknown>
+  finality: GetAllowedFinalityConfigResult
   /** The burn address of a burn-to-address pool. */
   burnAddress: string | null
   /** Whether the legacy pool holds the mint and burn roles. */
