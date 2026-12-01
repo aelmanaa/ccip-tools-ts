@@ -751,7 +751,11 @@ export type DeployMultiTokenPoolStackParams = MultiTokenPoolPlanOptions & {
    * adopted, and two of a type are refused (pass `deployed`). Default `false`: a new stack.
    */
   resume?: boolean
-  /** CREATE nonces back from the current one to search with `resume`; defaults to 64 (1-1024). */
+  /**
+   * CREATE nonces back from the current one to search with `resume`; defaults to 64 (1-1024). A
+   * contract deployed further back is not seen, so a stack begun more than `nonceWindow` transactions
+   * ago is deployed anew: pass its addresses in `deployed`, or a larger window.
+   */
   nonceWindow?: number
   /**
    * The deployer, whose CREATE addresses are searched and whose PCM roles are renounced; defaults to
