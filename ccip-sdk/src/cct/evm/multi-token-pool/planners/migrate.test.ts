@@ -67,6 +67,17 @@ describe('migrateTokenPoolToMultiTokenPool: the input, refused before any RPC', 
       refusedAt('remotes[1].remoteChainSelector'),
     )
     assert.throws(() => parseMigration('op', params({ remotes: [] })), refusedAt('remotes'))
+    // C6: the multi-token pool's receive gas is measured, never copied from the legacy pool
+    assert.throws(
+      () =>
+        parseMigration(
+          'op',
+          params({
+            records: { ...params().records, destOverhead: 'copy-legacy' as never },
+          }),
+        ),
+      refusedAt('records.destOverhead'),
+    )
   })
 
   it('refuses the legacy pool as the target, an attestation for an unlisted chain, a Solana block', () => {

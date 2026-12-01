@@ -596,7 +596,14 @@ export type MigrateTokenPoolToMultiTokenPoolParams = MultiTokenPoolPlanOptions &
     /** Fees. */
     fee: MultiTokenPoolMigrationRecordSource<MultiTokenPoolFeeConfig>
     /** Destination overheads (the bytes follow the data each lane sends). */
-    destOverhead: MultiTokenPoolMigrationRecordSource<MultiTokenPoolDestOverheadConfig>
+    /**
+     * Measured on the destination: the legacy pool's gas does not cover the multi-token pool's release,
+     * so `'copy-legacy'` is refused.
+     */
+    destOverhead: Exclude<
+      MultiTokenPoolMigrationRecordSource<MultiTokenPoolDestOverheadConfig>,
+      'copy-legacy'
+    >
     /** CCVs and hook. */
     security: MultiTokenPoolMigrationRecordSource<MultiTokenPoolSecurityConfig>
   }

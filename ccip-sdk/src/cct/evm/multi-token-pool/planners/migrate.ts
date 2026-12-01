@@ -209,6 +209,14 @@ export function parseMigration(
         "must be 'copy-legacy', { policy } or { inline }",
       )
   }
+  // the multi-token pool's receive gas is measured, never the legacy pool's (spec prerequisites,
+  // "Measure MTTP receive gas"; C6, E11 review minor 2)
+  if ((params.records.destOverhead as unknown) === 'copy-legacy')
+    throw new CCTParamsInvalidError(
+      operation,
+      'records.destOverhead',
+      "cannot be 'copy-legacy': the legacy pool's destGasOverhead does not cover the multi-token pool's release; measure its receive gas on the destination and pass it ({ inline } or a policy)",
+    )
   if (typeof params.foldLegacyThresholdCCVs !== 'boolean')
     throw new CCTParamsInvalidError(
       operation,
@@ -545,20 +553,9 @@ export async function expandMigration(
     } else if ('inline' in fee) overrides.feeConfig = fee.inline
     else policies.fee = fee.policy
     // destination overheads: the bytes follow the data the lane sends
-    const over = sourceOf(parsed.records.destOverhead)
+    const over = parsed.records.destOverhead
     const bytes = long ? longPoolDataBytes(0) : LEGACY_POOL_DATA_BYTES
-    if (over === 'copy-legacy') {
-      if (!legacyFee?.isEnabled)
-        throw new CCTParamsInvalidError(
-          op,
-          'records.destOverhead',
-          `the legacy pool has no enabled fee config for ${c} to take destGasOverhead from: measure the multi-token pool receive gas and pass it ({ inline } or a policy)`,
-        )
-      overrides.destOverheadConfig = {
-        destGasOverhead: legacyFee.destGasOverhead,
-        destBytesOverhead: bytes,
-      }
-    } else if ('inline' in over)
+    if ('inline' in over)
       overrides.destOverheadConfig = {
         ...over.inline,
         destBytesOverhead: Math.max(over.inline.destBytesOverhead, bytes),
