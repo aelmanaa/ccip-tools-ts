@@ -519,6 +519,9 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
     let needed = 0
     const remaining: AccountMeta[] = []
     const expected: Record<string, unknown> = {}
+    // a rate-limit write that sets the configs already there: the program would still refill the
+    // bucket to capacity (set_token_bucket_config starts full; live P5-S1), so it is skipped
+    let unchanged = false
     const at = `lane.${mint.toBase58()}.${selector}`
     if (kind === 'remote') {
       if (s.kind === 'driven')
@@ -590,10 +593,12 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
           )
         idl = { rateLimits: pair }
         const base = s.chainConfig.base
-        expected[`${at}.rateLimits`] = [
+        const stored = [
           rateKey(toIdlRateLimit(bucketCfg(base.inboundRateLimit))),
           rateKey(toIdlRateLimit(bucketCfg(base.outboundRateLimit))),
         ]
+        expected[`${at}.rateLimits`] = stored
+        unchanged = rateKey(pair.inbound) === stored[0] && rateKey(pair.outbound) === stored[1]
       } else {
         const override =
           overrideInfo?.owner.equals(ref.program) &&
@@ -617,6 +622,12 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
         remaining.push(meta(overrideAddress, true))
         idl = { ftfRateLimits: pair }
         expected[`${at}.ftfOverride`] = override ? override.version : null
+        unchanged =
+          !!override &&
+          rateKey(pair.inbound) ===
+            rateKey(toIdlRateLimit(bucketCfg(override.base.inboundRateLimit))) &&
+          rateKey(pair.outbound) ===
+            rateKey(toIdlRateLimit(bucketCfg(override.base.outboundRateLimit)))
       }
     } else {
       const current = await readTokenPoolChainConfigV2(chain, ref.program, mint, selector)
@@ -671,6 +682,8 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       { kind: 'token', needed: needed === 0 ? { any: ALL_CLASS_ROLES } : { all: needed } },
       `set_member_lane_inline (${kind})`,
     )
+    if (unchanged && request.kind !== 'exact')
+      return { group: ref.group, items: [], judge: null, expected, extra: {} }
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setMemberLaneInline({
         mint,
