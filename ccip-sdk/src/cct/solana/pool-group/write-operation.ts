@@ -13,7 +13,7 @@ import { CCIPWalletInvalidError } from '../../../errors/index.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { isWallet } from '../../../solana/types.ts'
 import { canonicalHash } from '../../canonical.ts'
-import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
+import { type CCTStateChange, CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolSnapshot,
@@ -124,6 +124,11 @@ export type PoolGroupWritePlan<X extends object> = {
   partition?: { operation: string; inputs: (lanes: PoolGroupLaneKey[]) => Record<string, unknown> }
   /** Findings the plan itself makes (lanes it cannot read and leaves out). */
   findings?: MultiTokenPoolLaneFinding[]
+  /**
+   * Lanes the write changes that the guard does not judge (a pure pause): reported in
+   * `affectedLanes` with the judged ones (live P2 O-S2).
+   */
+  affectedLanes?: PoolGroupLaneKey[]
 }
 
 /** Lanes, each once, in order. */
@@ -486,7 +491,10 @@ export abstract class PoolGroupWriteOperation<
       result: {
         ...packed,
         snapshot,
-        affectedLanes: judgement?.affectedLanes ?? [],
+        affectedLanes: uniqueLanes([
+          ...(judgement?.affectedLanes ?? []),
+          ...(plan.affectedLanes ?? []),
+        ]),
         goingLive: uniqueLanes([...(judgement?.goingLive ?? []), ...(plan.goingLive ?? [])]),
         findings: [
           ...(judgement?.findings ?? []).filter((f) => f.severity === 'warning'),
@@ -581,33 +589,36 @@ export abstract class PoolGroupWriteOperation<
     })
     const parsed = this.fromInstructions(ref, instructions, guardOptions, snapshot.expected)
     let plan: PoolGroupWritePlan<X>
+    let judgement: PoolGroupJudgement | null
     try {
       plan = await this.plan(chain, parsed)
+      judgement = plan.judge
+        ? await judgeGroups(
+            {
+              operation: this.name,
+              chain,
+              program: ref.program,
+              group: plan.group,
+              payer: parsed.payer,
+              ...plan.judge,
+              ...guardOptions,
+              ...(liveCheck && { liveCheck }),
+              reportFindings: true,
+            },
+            judgedGroups(
+              plan,
+              instructions.map((ix) => [ix]),
+            ),
+          )
+        : null
     } catch (err) {
-      // a re-plan that finds moved state reports it as moved (S3b m4)
+      // a re-plan (or its guard) that refuses on moved state reports it as moved, never throws
+      // (S3b m4; live P2 O-S1): the moved sealed paths, then the refusal itself
       const changed: unknown = err instanceof CCTStateChangedError ? err.context.changed : undefined
-      if (!Array.isArray(changed)) throw err
-      return { ok: false, changed, findings: [] }
+      if (Array.isArray(changed)) return { ok: false, changed, findings: [] }
+      if (!(err instanceof CCTParamsInvalidError)) throw err
+      return { ok: false, changed: await refusalChanges(chain, ref, snapshot, err), findings: [] }
     }
-    const judgement = plan.judge
-      ? await judgeGroups(
-          {
-            operation: this.name,
-            chain,
-            program: ref.program,
-            group: plan.group,
-            payer: parsed.payer,
-            ...plan.judge,
-            ...guardOptions,
-            ...(liveCheck && { liveCheck }),
-            reportFindings: true,
-          },
-          judgedGroups(
-            plan,
-            instructions.map((ix) => [ix]),
-          ),
-        )
-      : null
     const { snapshotChanges } = await import('../../evm/pool-config-manager/guard-run.ts')
     const changed = snapshotChanges(snapshot, {
       guardInputsHash: judgement?.guardInputsHash ?? 'none',
@@ -619,5 +630,72 @@ export abstract class PoolGroupWriteOperation<
       changed,
       findings,
     }
+  }
+}
+
+/**
+ * What moved when a re-check's re-plan refuses (live P2 O-S1): the sealed `group.*` paths whose
+ * current value differs, read from the group as the ops seal them, then the refusal as the path
+ * `refused.<param>` (its reason as the actual value), so a stale proposal is reported, not thrown.
+ */
+async function refusalChanges(
+  chain: SolanaChain,
+  ref: ParsedPoolGroupRef,
+  snapshot: MultiTokenPoolSnapshot,
+  err: CCTParamsInvalidError,
+): Promise<CCTStateChange[]> {
+  const changes: CCTStateChange[] = []
+  const current = await sealedGroupState(chain, ref).catch(() => undefined)
+  if (current)
+    for (const [path, actual] of Object.entries(current)) {
+      if (!(path in snapshot.expected)) continue
+      const expected = snapshot.expected[path]
+      const norm = (v: unknown) =>
+        path === 'group.chainSelectors' && Array.isArray(v)
+          ? v.map((x: unknown) => String(x)).sort()
+          : v
+      if (canonicalHash([norm(expected)]) !== canonicalHash([norm(actual)]))
+        changes.push({ path, expected, actual })
+    }
+  const { param: rawParam, reason } = err.context
+  const param = typeof rawParam === 'string' ? rawParam : 'proposal'
+  changes.push({
+    path: `refused.${param}`,
+    expected: 'the proposal applies',
+    actual: typeof reason === 'string' ? reason : err.message,
+  })
+  return changes
+}
+
+/** The group fields as the ops seal them under `group.*` (read now). */
+async function sealedGroupState(
+  chain: SolanaChain,
+  ref: ParsedPoolGroupRef,
+): Promise<Record<string, unknown>> {
+  const [{ readPoolGroup }, { decodeAdminRules, decodeLegacyRoles, decodeRoleTable, isMigrated }] =
+    await Promise.all([import('./operations/common.ts'), import('./roles.ts')])
+  const { keyOrNull, toBigInt } = await import('./decode.ts')
+  const { minCCVActivationDelayOf } = await import('./operations/write-common.ts')
+  const { group, now } = await readPoolGroup('checkPoolGroupSnapshot', chain, ref)
+  const admin = decodeAdminRules(group.admin, now)
+  const roles = decodeRoleTable(group)
+  return {
+    'group.version': group.version,
+    'group.owner': group.owner.toBase58(),
+    'group.proposedOwner': keyOrNull(group.proposedOwner),
+    'group.admin': admin,
+    'group.admin.feeRecipient': admin.feeRecipient,
+    'group.feeRecipient': group.admin.feeRecipient.toBase58(),
+    ...(!isMigrated(group) && { 'group.legacyRoles': decodeLegacyRoles(group.legacyRoles) }),
+    'group.roles': roles,
+    ...Object.fromEntries(Object.entries(roles).map(([r, h]) => [`group.roles.${r}`, h])),
+    'group.maxBpsFee': group.maxBpsFee,
+    'group.openMembership': group.openMembership,
+    'group.minCCVActivationDelay': minCCVActivationDelayOf(group, now),
+    'group.hookLookupTable': keyOrNull(group.hookLookupTable),
+    'group.chainSelectors': group.chainSelectors.map(toBigInt),
+    'group.nextPolicyId': group.nextPolicyId,
+    'group.paused': group.paused,
+    'group.securityGeneration': group.securityGeneration,
   }
 }

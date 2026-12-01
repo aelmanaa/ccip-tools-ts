@@ -548,6 +548,33 @@ describe(
       assert.equal(after.admin.feeRecipient, treasury)
     })
 
+    it('live P2 O-S1: a proposal made stale by moved state is reported by the snapshot check, not thrown', async () => {
+      const wallet = new AnchorWallet(owner)
+      const created = await cct.createPoolGroup({
+        ...ref,
+        initialRoles: { FEE_COLLECTOR_ROLE: [owner.publicKey.toBase58()] },
+        wallet,
+      })
+      const at = { ...ref, poolGroupAddress: created.poolGroupAddress }
+      const recipient = Keypair.generate().publicKey.toBase58()
+      const unsigned = await cct.generateUnsignedSetPoolGroupFeeRecipient({
+        ...at,
+        feeRecipient: recipient,
+        payer: owner.publicKey.toBase58(),
+      })
+      // the same write lands meanwhile: the proposal now changes nothing
+      await cct.setPoolGroupFeeRecipient({ ...at, feeRecipient: recipient, wallet })
+      const check = await cct.checkPoolGroupSnapshot({
+        ...at,
+        snapshot: unsigned.snapshot!,
+        transaction: unsigned.transactions[0]!,
+      })
+      assert.equal(check.ok, false)
+      const paths = check.changed.map((c) => c.path)
+      assert.ok(paths.includes('group.admin.feeRecipient'), JSON.stringify(paths))
+      assert.ok(paths.includes('refused.feeRecipient'), JSON.stringify(paths))
+    })
+
     it('a group with linked lanes: a lower cap judges their lanes; an accept changes none', async () => {
       const connection = fork.connection!
       const address = new PublicKey(LINKED_GROUP)
