@@ -131,6 +131,7 @@ export type ParsedMigration = {
   legacyFees?: { feeTokens: string[]; recipient: string }
   hooks?: string
   confirmRemoteReady: Set<bigint>
+  confirmRemoteSwitched: Set<bigint>
   confirmLegacyDrained: Set<bigint>
   confirmThresholdFoldDrained: Set<bigint>
   base: Pick<OnboardMultiTokenPoolTokensParams, 'minDestGasOverhead' | 'maxTransferFeeBps' | 'evm'>
@@ -240,8 +241,13 @@ export function parseMigration(
       }),
     )
   }
-  const { confirmRemoteReady, confirmLegacyDrained, confirmThresholdFoldDrained, ...evm } =
-    params.evm ?? {}
+  const {
+    confirmRemoteReady,
+    confirmRemoteSwitched,
+    confirmLegacyDrained,
+    confirmThresholdFoldDrained,
+    ...evm
+  } = params.evm ?? {}
   if (confirmThresholdFoldDrained !== undefined && !Array.isArray(confirmThresholdFoldDrained))
     throw new CCTParamsInvalidError(
       operation,
@@ -273,6 +279,7 @@ export function parseMigration(
     }),
     ...(params.hooks !== undefined && { hooks: getAddress(params.hooks) }),
     confirmRemoteReady: chains(confirmRemoteReady, 'evm.confirmRemoteReady'),
+    confirmRemoteSwitched: chains(confirmRemoteSwitched, 'evm.confirmRemoteSwitched'),
     confirmLegacyDrained: chains(confirmLegacyDrained, 'evm.confirmLegacyDrained'),
     confirmThresholdFoldDrained: new Set(confirmThresholdFoldDrained ?? []),
     base: {
@@ -429,15 +436,39 @@ export async function expandMigration(
       remoteLane: readsOf(ctx).remoteLane,
     })
     if (!('unread' in read)) {
+      // a side the SDK reads is never attested (A30; E11 review M3)
+      for (const [list, param] of [
+        [parsed.confirmRemoteReady, 'evm.confirmRemoteReady'],
+        [parsed.confirmRemoteSwitched, 'evm.confirmRemoteSwitched'],
+      ] as const)
+        if (list.has(r.chain))
+          throw new CCTParamsInvalidError(
+            op,
+            param,
+            `${r.chain}'s side is read through getChain, so it is never attested: remove ${r.chain}`,
+          )
       remoteState.set(r.chain, read)
       continue
     }
-    const attested = read.attestable && parsed.confirmRemoteReady.has(r.chain)
-    remoteState.set(r.chain, { switched: false, ready: attested })
-    if (!attested)
+    // an unreadable side: its trust and its switch are attested apart (E11 review M3, M4); its
+    // legacy send is off once its legacy messages are confirmed drained
+    const ready = read.attestable && parsed.confirmRemoteReady.has(r.chain)
+    const remoteSwitched = read.attestable && parsed.confirmRemoteSwitched.has(r.chain)
+    remoteState.set(r.chain, {
+      switched: remoteSwitched,
+      ready,
+      ...(remoteSwitched && parsed.confirmLegacyDrained.has(r.chain) && { sendsLegacy: false }),
+    })
+    if (!ready)
       unreadBlocks.push(
         `${r.chain}'s side cannot be read (${read.unread})${read.attestable ? `: list ${r.chain} in evm.confirmRemoteReady once it trusts this chain's multi-token pool` : ''}`,
       )
+    // once this chain switched, an unread side's switch is attested, never assumed: no silent end
+    else if (switched && !remoteSwitched)
+      blocks.push({
+        reason: `${r.chain}'s side cannot be read (${read.unread}): once its registry names its multi-token pool, list ${r.chain} in evm.confirmRemoteSwitched so the lane sends long data (phase 3)`,
+        remoteChainSelector: r.chain,
+      })
   }
 
   // the lanes the multi-token pool sends long data on now: a lane never goes back to legacy (a remote
@@ -1003,11 +1034,7 @@ function orderBlock(
 ): MultiTokenPoolPlanBlock | null {
   // this side sends long data from its switch, which a legacy pool there cannot read
   for (const r of parsed.remotes)
-    if (
-      r.order === 'second' &&
-      !remoteState.get(r.chain)!.switched &&
-      !parsed.confirmRemoteReady.has(r.chain)
-    )
+    if (r.order === 'second' && !remoteState.get(r.chain)!.switched)
       return {
         reason: `this chain switches second on the lane to ${r.chain}: ${r.chain} switches its registry first (its long data would reach a legacy pool here otherwise)`,
         remoteChainSelector: r.chain,

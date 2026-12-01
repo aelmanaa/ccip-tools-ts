@@ -550,11 +550,17 @@ export type MultiTokenPoolMigrationRemote = {
 /** The EVM options of a migration: execution, and what the caller attests where the SDK cannot read. */
 export type EVMMultiTokenPoolMigrationOptions = EVMMultiTokenPoolPlannerExecutionOptions & {
   /**
-   * Remote chains whose side the caller confirms ready for this chain's switch (its legacy pool
-   * trusts this multi-token pool and, where this chain switches second, it switched): only where the
-   * SDK cannot read it.
+   * Remote chains whose side the caller confirms trusts this chain's multi-token pool (its phase 1):
+   * only where the SDK cannot read it (a family it does not read, a `getChain` that failed); a side
+   * it reads is refused here.
    */
   confirmRemoteReady?: bigint[]
+  /**
+   * Remote chains whose registry the caller confirms names their multi-token pool (they switched):
+   * only where the SDK cannot read it. It lets this chain switch second, and the lanes go long
+   * (phase 3); until then a switched chain's plan says so instead of ending empty.
+   */
+  confirmRemoteSwitched?: bigint[]
   /**
    * Remote chains whose legacy-format messages for this token, sent by their multi-token pool, the
    * caller confirms executed here (phase 3, the second switcher's legacy receive goes off).
