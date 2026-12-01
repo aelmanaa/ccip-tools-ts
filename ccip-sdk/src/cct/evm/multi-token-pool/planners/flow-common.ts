@@ -8,12 +8,21 @@
 
 import { getAddress } from 'ethers'
 
+import { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type {
   MultiTokenPoolLaneFinding,
+  MultiTokenPoolLaneKey,
   MultiTokenPoolPlanBlock,
 } from '../../../multi-token-pool.ts'
-import { CheckMultiTokenPoolLane } from '../../pool-config-manager/operations/index.ts'
+import {
+  CheckMultiTokenPoolLane,
+  GetMultiTokenPoolLane,
+} from '../../pool-config-manager/operations/index.ts'
+import { laneKey } from '../../pool-config-manager/projection.ts'
+import { readContractTypeOrNull } from '../../query.ts'
+import { validateNonZeroAddress } from '../../validate.ts'
+import { reportsMultiTokenPool } from '../contracts.ts'
 import type { PlannerContext, StepRun } from './context.ts'
 
 /** The guard options every step's op takes, from the run's context. @internal */
@@ -117,5 +126,80 @@ export function mergeAll(blocks: MultiTokenPoolPlanBlock[]): MultiTokenPoolPlanB
     : {
         reason: blocks.map((b) => b.reason).join(' | '),
         steps: blocks.flatMap((b) => b.steps ?? []),
+      }
+}
+
+/**
+ * `evm.confirmClosing`, parsed: each lane's token address and bigint chain selector.
+ * @throws {@link CCTParamsInvalidError} naming the entry
+ * @internal
+ */
+export function parseConfirmClosing(
+  operation: string,
+  list: readonly MultiTokenPoolLaneKey[] | undefined,
+): MultiTokenPoolLaneKey[] {
+  if (list !== undefined && !Array.isArray(list))
+    throw new CCTParamsInvalidError(operation, 'evm.confirmClosing', 'must be an array')
+  return (list ?? []).map((l, i) => {
+    validateNonZeroAddress(operation, `evm.confirmClosing[${i}].tokenAddress`, l.tokenAddress)
+    if (typeof l.remoteChainSelector !== 'bigint')
+      throw new CCTParamsInvalidError(
+        operation,
+        `evm.confirmClosing[${i}].remoteChainSelector`,
+        'must be a bigint',
+      )
+    return { tokenAddress: getAddress(l.tokenAddress), remoteChainSelector: l.remoteChainSelector }
+  })
+}
+
+/** The lane keys of confirmed lanes. @internal */
+export const confirmedLanes = (lanes: readonly MultiTokenPoolLaneKey[]) =>
+  new Set(lanes.map((l) => laneKey(l.tokenAddress, l.remoteChainSelector)))
+
+/**
+ * The remote stop of one lane: an EVM multi-token pool remote is read (its lane back paused or
+ * stopped outbound); any other remote, or one `getChain` does not serve, needs the lane in
+ * `evm.confirmClosing` (the caller attests the stop). A remote lane back that is not `ok` (paused,
+ * or missing a record such as its connection) cannot send.
+ * @internal
+ */
+export async function remoteStopBlock(
+  ctx: PlannerContext,
+  {
+    lane,
+    remoteToken,
+    remotePools,
+    confirmed,
+  }: {
+    lane: MultiTokenPoolLaneKey
+    remoteToken: string | null
+    remotePools: string[]
+    confirmed: boolean
+  },
+): Promise<MultiTokenPoolPlanBlock | null> {
+  const c = lane.remoteChainSelector
+  const remote = ctx.getChain && (await ctx.getChain(c).catch(() => undefined))
+  if (remote instanceof EVMChain && remoteToken) {
+    for (const pool of remotePools) {
+      const type = await readContractTypeOrNull(remote, pool)
+      if (type === null || !reportsMultiTokenPool(type)) continue
+      const back = await new GetMultiTokenPoolLane().query(remote, {
+        poolAddress: pool,
+        tokenAddress: remoteToken,
+        remoteChainSelector: ctx.chain.network.chainSelector,
+      })
+      if (back.outboundStatus.status === 'ok' && !back.stopped.outbound)
+        return {
+          reason: `the remote side of ${lane.tokenAddress} → ${c} still sends toward this chain (pool ${pool}): stop it there first (pause or stop its outbound lane), so no new message strands here`,
+          remoteChainSelector: c,
+        }
+    }
+    return null
+  }
+  return confirmed
+    ? null
+    : {
+        reason: `the remote side of ${lane.tokenAddress} → ${c} is not read (pass getChain for an EVM multi-token pool remote; any other remote: stop it there, then list the lane in evm.confirmClosing)`,
+        remoteChainSelector: c,
       }
 }
