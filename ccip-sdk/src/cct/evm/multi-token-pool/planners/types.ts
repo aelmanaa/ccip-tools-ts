@@ -123,14 +123,18 @@ export type PoolConfigManagerReplacementStepName =
 
 /**
  * Migration steps, phase-indexed (chainlink-ccip `multi-token-pool-spec.md` "Token pool migration",
- * c950d9bc). `p1AwaitRemoteTrust` (design A30) holds the lanes' connection until every remote side's
+ * c950d9bc). The threshold fold (`foldLegacyThresholdCCVs`) runs outbound first, waits per lane for
+ * the remote side's outbound fold and drain (`p1AwaitThresholdFoldDrain`), then inbound, then clears
+ * the threshold (spec prerequisites, "Hook owner"). `p1AwaitRemoteTrust` (design A30) holds the lanes' connection until every remote side's
  * serving pool trusts this multi-token pool (its phase 1 `addRemotePool`): the connection write runs
  * the lane check, which reads that trust. Phase 3 applies per lane by `switchOrder`: `p3First*` on the
  * chain that switched first; `p3SecondDisableLegacyReceive` on the chain that switched second, once
  * the first chain's legacy send is off and drained, keeping every legacy pool's permission.
  */
 export const MULTI_TOKEN_POOL_MIGRATION_STEPS = [
-  'p1FoldLegacyThresholdCCVs',
+  'p1FoldOutboundThresholdCCVs',
+  'p1AwaitThresholdFoldDrain',
+  'p1FoldInboundThresholdCCVs',
   'p1ClearLegacyThreshold',
   'p1RegisterProfile',
   'p1AssignPolicies',
@@ -556,6 +560,11 @@ export type EVMMultiTokenPoolMigrationOptions = EVMMultiTokenPoolPlannerExecutio
    * caller confirms executed here (phase 3, the second switcher's legacy receive goes off).
    */
   confirmLegacyDrained?: bigint[]
+  /**
+   * Chains (any legacy lane) whose side folded its outbound threshold CCVs and whose messages sent
+   * before that the caller confirms executed here: the inbound fold of that lane waits for it.
+   */
+  confirmThresholdFoldDrained?: bigint[]
 }
 
 /**
