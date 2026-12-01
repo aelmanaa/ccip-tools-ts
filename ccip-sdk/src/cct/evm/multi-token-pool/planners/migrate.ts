@@ -628,7 +628,11 @@ export async function expandMigration(
         inboundCCVs: union(c.inboundCCVs, c.thresholdInboundCCVs),
         thresholdInboundCCVs: [],
       }))
-    const hooksOwner = { kind: 'contract-owner' as const, on: legacyHooks }
+    const hooksOwner = {
+      kind: 'contract-owner' as const,
+      on: legacyHooks,
+      ...(L.hooksOwner && { address: L.hooksOwner }),
+    }
     const outboundId = stepId(ctx, 'applyCCVConfigUpdates', 'foldOutbound', legacyHooks)
     if (outbound.length) {
       const inputs = { advancedPoolHooks: legacyHooks, ccvConfigArgs: outbound }
@@ -733,7 +737,7 @@ export async function expandMigration(
         `authorize ${pool} on the hooks ${legacyHooks}`,
         inputs,
         [`hooks:${legacyHooks}:callers`],
-        { kind: 'contract-owner', on: legacyHooks },
+        { kind: 'contract-owner', on: legacyHooks, ...(L.hooksOwner && { address: L.hooksOwner }) },
         bindOp(chain, OPS.authorizeHooks, inputs as never),
       ),
     )
@@ -754,7 +758,7 @@ export async function expandMigration(
         `the legacy pool trusts ${r.pool} on ${r.chain} (kept beside its old remote pools)`,
         inputs,
         [`pool:${legacy}:remote:${r.chain}`],
-        { kind: 'pool-owner', on: legacy },
+        { kind: 'pool-owner', on: legacy, address: L.owner },
         bindOp(chain, OPS.addRemote, inputs),
       ),
     )
@@ -945,7 +949,7 @@ export async function expandMigration(
           `withdraw the legacy pool's fees to ${parsed.legacyFees.recipient}`,
           inputs,
           [`pool:${legacy}:fees`],
-          { kind: 'pool-owner', on: legacy },
+          { kind: 'pool-owner', on: legacy, address: L.owner },
           bindOp(chain, OPS.withdraw, inputs),
         ),
       )
@@ -1007,6 +1011,8 @@ function spec(
     kind: 'contract-owner' | 'pool-owner' | 'token-role-admin'
     on?: string
     tokenAddress?: string
+    /** The actor, when the planner resolved it (an owner): another actor's step is `blockedBy`. */
+    address?: string
   },
   run: StepSpec<Name>['run'],
 ): StepSpec<Name> {
