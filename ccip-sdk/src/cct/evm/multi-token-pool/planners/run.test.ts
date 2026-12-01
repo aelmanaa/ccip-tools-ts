@@ -187,4 +187,12 @@ describe('toSafeTransactions', () => {
       [1, 1, 1],
     )
   })
+
+  it('signs a batch with 1.2x its estimate, never the estimate; the Safe overhead is a parameter', async () => {
+    const ready = await built([writeStep(ctx, 'a', 'k1')])
+    const [b] = toSafeTransactions({ ready, safe: SAFE }).batches
+    assert.equal(b!.gasLimit, (b!.gas * 120n) / 100n)
+    const [many] = toSafeTransactions({ ready, safe: SAFE, batchOverheadGas: 400_000n }).batches
+    assert.equal(many!.gas - b!.gas, 300_000n)
+  })
 })
