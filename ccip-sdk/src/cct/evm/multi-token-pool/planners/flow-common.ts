@@ -37,6 +37,7 @@ export function guardsOf(ctx: PlannerContext, allowDroppingDefaultCCVs?: boolean
       maxTransferFeeBps: ctx.thresholds.maxTransferFeeBps,
     }),
     ...(allowDroppingDefaultCCVs && { allowDroppingDefaultCCVs: true }),
+    ...(ctx.migrationWindowChains?.length && { migrationWindowChains: ctx.migrationWindowChains }),
   }
 }
 
@@ -81,6 +82,9 @@ export async function checkLanesBlock(
       }),
       ...(ctx.thresholds.maxTransferFeeBps !== undefined && {
         maxTransferFeeBps: ctx.thresholds.maxTransferFeeBps,
+      }),
+      ...(ctx.migrationWindowChains?.length && {
+        migrationWindowChains: ctx.migrationWindowChains,
       }),
     })
     failed.push(...r.findings.filter((f) => f.severity === 'error'))

@@ -24,6 +24,8 @@ describe('CheckMultiTokenPoolLane (cct/evm pool-config-manager)', () => {
       [{ ...lane, expectOpen: ['sideways'] }, 'expectOpen[0]'],
       [{ ...lane, maxTransferFeeBps: -1 }, 'maxTransferFeeBps'],
       [{ ...lane, minDestGasOverhead: 1.5 }, 'minDestGasOverhead'],
+      [{ ...lane, migrationWindowChains: [-1n] }, 'migrationWindowChains[0]'],
+      [{ ...lane, migrationWindowChains: 5n }, 'migrationWindowChains'],
       [{ tokenAddress: lane.tokenAddress, remoteChainSelector: 1n }, 'poolAddress'],
     ] as const)
       await assert.rejects(
