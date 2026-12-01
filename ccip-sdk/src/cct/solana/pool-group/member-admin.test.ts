@@ -11,9 +11,17 @@ import { describe, it } from 'node:test'
 import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 
 import '../../../index.ts'
-import { decodeTokenPoolChainConfig } from '../../../solana/token-pool.ts'
+import {
+  decodeTokenPoolChainConfig,
+  deriveTokenPoolChainConfigOverridePda,
+} from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
-import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER, poolGroupPdas } from './accounts.ts'
+import {
+  LANE_DRIVEN_MARKER,
+  LANE_LINKED_MARKER,
+  poolGroupPdas,
+  poolGroupsCoder,
+} from './accounts.ts'
 import {
   type Accounts,
   EVM_POOL,
@@ -80,6 +88,8 @@ function linkedChain(
     finalityFlags?: number
     /** Extra holders of the group's roles. */
     extraHolders?: RoleHolders
+    /** The lane's FTF override account data. */
+    override?: Buffer
   } = {},
 ) {
   const v2 = chainConfigV2Data({
@@ -101,7 +111,32 @@ function linkedChain(
     owner: PROGRAM,
   })
   accounts.set(SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER })
+  if (opts.override)
+    accounts.set(deriveTokenPoolChainConfigOverridePda(PROGRAM, SEPOLIA, MINT).toBase58(), {
+      data: opts.override,
+      owner: PROGRAM,
+    })
   return chainWith(accounts, { getProgramAccounts: async () => [] })
+}
+
+/** An FTF override (not group-governed) whose two buckets carry these configs. */
+const overrideData = (cfgs: typeof limits) => {
+  const bucket = (c: (typeof limits)['inbound']) => ({
+    tokens: bn(c.capacity),
+    lastUpdated: bn(0n),
+    cfg: { enabled: c.enabled, capacity: bn(c.capacity), rate: bn(c.rate) },
+  })
+  return poolGroupsCoder.accounts.encode('chainConfigOverride', {
+    bump: 255,
+    version: 1,
+    base: {
+      remoteChainSelector: bn(SEPOLIA),
+      mint: MINT,
+      inboundRateLimit: bucket(cfgs.inbound),
+      outboundRateLimit: bucket(cfgs.outbound),
+      overrideType: { ftf: {} },
+    },
+  })
 }
 
 const ref = { poolProgramAddress: PROGRAM.toBase58(), poolGroupAddress: GROUP.toBase58() }
@@ -341,6 +376,56 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
       },
     })
     assert.deepEqual(r.transactions, [])
+  })
+
+  it('review X3, X4: only a write equal in both directions is skipped, and it warns', async () => {
+    const { inboundRateLimit, outboundRateLimit } = decodeTokenPoolChainConfig(
+      chainConfigData(LANE_LINKED_MARKER),
+    )
+    const cfg = (b: typeof inboundRateLimit) => ({
+      enabled: b.cfg.enabled,
+      capacity: BigInt(b.cfg.capacity.toString()),
+      rate: BigInt(b.cfg.rate.toString()),
+    })
+    const other = { enabled: true, capacity: 12_345n, rate: 7n }
+    type Update = Parameters<typeof inline.generate>[1]['update']
+    const run = async (chain: ReturnType<typeof linkedChain>, update: Update) => {
+      const warnings: string[] = []
+      Object.assign(chain, {
+        logger: { ...chain.logger, warn: (m: unknown) => void warnings.push(String(m)) },
+      })
+      // a write goes on to the write guard's simulation, which this mock chain has none of
+      const count = await inline
+        .generate(chain, { ...asAuthority(holder('RATE_LIMIT_ROLE')), ...lanePart, update })
+        .then(
+          (r) => r.transactions.length,
+          (e: unknown) => {
+            if (e instanceof TypeError && /simulateTransaction/.test(e.message)) return 1
+            throw e
+          },
+        )
+      return { count, warnings }
+    }
+    // default buckets: one direction differs (either one) -> written
+    for (const update of [
+      { kind: 'rateLimits', inbound: other, outbound: cfg(outboundRateLimit) },
+      { kind: 'rateLimits', inbound: cfg(inboundRateLimit), outbound: other },
+    ] satisfies Update[])
+      assert.equal((await run(linkedChain(), update)).count, 1)
+    const equal = await run(linkedChain(), {
+      kind: 'rateLimits',
+      inbound: cfg(inboundRateLimit),
+      outbound: cfg(outboundRateLimit),
+    })
+    assert.equal(equal.count, 0)
+    assert.match(equal.warnings.join('\n'), /no transaction built/)
+    // the FTF pair: equal in both directions skipped; one direction differing (either) written
+    const override = await overrideData(limits)
+    const ftf = (inbound: (typeof limits)['inbound'], outbound: (typeof limits)['inbound']) =>
+      run(linkedChain({ override }), { kind: 'fastFinalityRateLimits', inbound, outbound })
+    assert.equal((await ftf(limits.inbound, limits.outbound)).count, 0)
+    assert.equal((await ftf(other, limits.outbound)).count, 1)
+    assert.equal((await ftf(limits.inbound, other)).count, 1)
   })
 
   it('refuses rate limits from a policy, a remote write on a driven lane and an unlinked lane', async () => {

@@ -6495,9 +6495,10 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * `CONNECTION_ROLE`, pools `REMOTE_POOL_ROLE`, rate limits `RATE_LIMIT_ROLE`, fees `FEE_ROLE` /
    * `DEST_OVERHEAD_ROLE`, CCVs `SECURITY_ROLE`; finality only the first two). The lane guard
    * judges the lane (needs `getChain` when it is live). Each transaction lists `requiredSigners`.
-   * A rate-limit write refills the lane's bucket to capacity even when it sets the same configs
-   * (the program's `set_token_bucket_config` starts full; an EVM MTTP record write keeps the
-   * level), so a rate-limit write equal to the lane's configs builds nothing.
+   * A rate-limit write refills both of the lane's buckets to capacity, even when it sets the same
+   * configs or changes one direction only (the program sets both directions, and
+   * `set_token_bucket_config` starts full; an EVM MTTP record write keeps the level), so a
+   * rate-limit write equal to the lane's configs in both directions builds nothing, with a warning.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
