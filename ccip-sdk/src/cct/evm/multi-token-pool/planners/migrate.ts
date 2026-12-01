@@ -373,6 +373,47 @@ export async function expandMigration(
   const ccvByChain = new Map(L.ccvs.map((c) => [c.remoteChainSelector, c]))
   const threshold = L.threshold
   const hook = hasHooks ? getAddress(legacyHooks) : (parsed.hooks ?? null)
+  // a 2.0 pool's hooks are the security hook: another `hooks` would be ignored, so it is refused
+  if (hasHooks && parsed.hooks && parsed.hooks !== getAddress(legacyHooks))
+    throw new CCTParamsInvalidError(
+      op,
+      'hooks',
+      `the legacy pool already has hooks ${legacyHooks}, which the multi-token pool's security records name: omit hooks`,
+    )
+  // a pre-2.0 pool's own allowlist moves to the security hook: the same flag and members, and a
+  // stranger refused (spec S10/S16, E11 review M2)
+  if (L.allowlist) {
+    const named = (list: string[]) => new Set(list.filter((a) => a !== ZeroAddress))
+    if (L.allowlist.enabled) {
+      const want = named(L.allowlist.members)
+      if (!parsed.hooks)
+        throw new CCTParamsInvalidError(
+          op,
+          'hooks',
+          `the legacy pool enforces an allowlist of ${want.size} sender(s): pass hooks, a MultiTokenPoolHooks with the same list (deployMultiTokenPoolHooks; [ZeroAddress] for an enabled, empty list)`,
+        )
+      const h = await reads.hooksAllowlist(chain, parsed.hooks)
+      const have = named(h.members)
+      const missing = [...want].filter((a) => !have.has(a))
+      const extra = [...have].filter((a) => !want.has(a))
+      if (!h.enabled || missing.length || extra.length || !h.refusesStranger)
+        throw new CCTParamsInvalidError(
+          op,
+          'hooks',
+          `${parsed.hooks} does not enforce the legacy pool's allowlist: ${[
+            ...(h.enabled ? [] : ['its allowlist is disabled']),
+            ...(missing.length ? [`missing ${missing.join(', ')}`] : []),
+            ...(extra.length ? [`extra ${extra.join(', ')}`] : []),
+            ...(h.enabled && !h.refusesStranger ? ['it accepts a sender in neither list'] : []),
+          ].join('; ')}`,
+        )
+    } else if (parsed.hooks && (await reads.hooksAllowlist(chain, parsed.hooks)).enabled)
+      throw new CCTParamsInvalidError(
+        op,
+        'hooks',
+        `${parsed.hooks} enforces an allowlist the legacy pool does not: senders the legacy pool takes would be refused`,
+      )
+  }
 
   // ── where each remote side stands ──
   const remoteState = new Map<bigint, RemoteState>()
@@ -800,17 +841,25 @@ export async function expandMigration(
           signer: { kind: 'anyone' },
         },
         {
-          evaluate: () =>
-            Promise.resolve(
-              unfolded ??
-                readinessBlock(
-                  parsed,
-                  remoteState,
-                  chains,
-                  ccvByChain,
-                  parsed.records.security === 'copy-legacy',
-                ),
-            ),
+          evaluate: async () =>
+            unfolded ??
+            orderBlock(parsed, remoteState) ??
+            (await verificationBlock(
+              ctx,
+              pool,
+              T,
+              Object.keys(legacyRemotes).map((k) => BigInt(k)),
+              (c) => {
+                const l = ccvByChain.get(c)
+                return {
+                  outbound: l
+                    ? union(l.outboundCCVs, parsed.fold ? l.thresholdOutboundCCVs : [])
+                    : [],
+                  inbound: l ? union(l.inboundCCVs, parsed.fold ? l.thresholdInboundCCVs : []) : [],
+                }
+              },
+              hook,
+            )),
         },
       ),
     )
@@ -947,16 +996,12 @@ function spec(
   )
 }
 
-/** The block before the switch: CCVs that differ from the legacy pool's, a remote side not ready. */
-function readinessBlock(
+/** The switch-order wait: where this chain switches second, the first switcher goes first. */
+function orderBlock(
   parsed: ParsedMigration,
   remoteState: Map<bigint, RemoteState>,
-  chains: MultiTokenPoolTokenChainOverrides[],
-  ccvByChain: Map<bigint, { outboundCCVs: string[]; inboundCCVs: string[] }>,
-  copied: boolean,
 ): MultiTokenPoolPlanBlock | null {
-  // where this chain switches second, the first switcher goes first: this side sends long data from
-  // its switch, which a legacy pool there cannot read
+  // this side sends long data from its switch, which a legacy pool there cannot read
   for (const r of parsed.remotes)
     if (
       r.order === 'second' &&
@@ -967,20 +1012,48 @@ function readinessBlock(
         reason: `this chain switches second on the lane to ${r.chain}: ${r.chain} switches its registry first (its long data would reach a legacy pool here otherwise)`,
         remoteChainSelector: r.chain,
       }
-  if (!copied) return null
-  for (const c of chains) {
-    const legacyCcvs = ccvByChain.get(c.remoteChainSelector)
-    const s = c.securityConfig
-    if (!legacyCcvs || !s) continue
-    const same = (a: string[], b: string[]) =>
-      a.length === b.length && a.every((x) => b.some((y) => sameRemote(x, y)))
-    if (
-      !same(legacyCcvs.outboundCCVs, s.outboundCCVs) ||
-      !same(legacyCcvs.inboundCCVs, s.inboundCCVs)
-    )
+  return null
+}
+
+/**
+ * The verification wait (spec "Checks before step 8", E11 review M1): the multi-token pool's
+ * resolved CCVs per direction and hook, read on chain for every lane whatever the record source,
+ * against the legacy pool's (its hooks' base lists, folded where `foldLegacyThresholdCCVs`; none:
+ * the default CCVs) and the expected hook (the legacy hooks, the allowlist hook, or none).
+ */
+async function verificationBlock(
+  ctx: PlannerContext,
+  pool: string,
+  token: string,
+  chains: bigint[],
+  expected: (c: bigint) => { outbound: string[]; inbound: string[] },
+  hook: string | null,
+): Promise<MultiTokenPoolPlanBlock | null> {
+  const lanes = chains.map((c) => ({ tokenAddress: token, remoteChainSelector: c }))
+  const read = await readsOf(ctx).laneVerifications(ctx.chain, pool, lanes)
+  // an empty list is the default CCVs (`address(0)`)
+  const norm = (l: string[]) =>
+    [...new Set((l.length ? l : [ZeroAddress]).map((a) => getAddress(a)))].sort().join(',')
+  for (const [i, c] of chains.entries()) {
+    const got = read[i]!
+    const want = expected(c)
+    const diffs = [
+      ...(norm(got.outboundCCVs) !== norm(want.outbound)
+        ? [
+            `outbound CCVs ${norm(got.outboundCCVs)} (the legacy pool requires ${norm(want.outbound)})`,
+          ]
+        : []),
+      ...(norm(got.inboundCCVs) !== norm(want.inbound)
+        ? [`inbound CCVs ${norm(got.inboundCCVs)} (the legacy pool requires ${norm(want.inbound)})`]
+        : []),
+      ...((got.hook ?? null) !== (hook && getAddress(hook))
+        ? [`hook ${got.hook ?? 'none'} (expected ${hook ?? 'none'})`]
+        : []),
+    ]
+    if (diffs.length)
       return {
-        reason: `the security record for ${c.remoteChainSelector} does not carry the legacy pool's CCVs: the copy is out of date (re-plan)`,
-        remoteChainSelector: c.remoteChainSelector,
+        reason: `the multi-token pool's lane to ${c} resolves ${diffs.join('; ')}: messages in flight that requested the legacy CCVs would revert after the switch; correct the security record`,
+        remoteChainSelector: c,
       }
   }
   return null

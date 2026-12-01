@@ -18,6 +18,8 @@ import {
   GetAdvancedPoolHooks,
   GetAllTokenTransferFeeConfigs,
   GetAllowedFinalityConfig,
+  GetAllowlist,
+  GetAllowlistEnabled,
   GetBurnAddress,
 } from '../../token-pool/operations/index.ts'
 import { IsBurner, IsMinter } from '../../token/operations/index.ts'
@@ -31,6 +33,8 @@ const OPS = {
   burnAddress: new GetBurnAddress(),
   isMinter: new IsMinter(),
   isBurner: new IsBurner(),
+  allowlistEnabled: new GetAllowlistEnabled(),
+  allowlist: new GetAllowlist(),
 } as const
 
 /** A legacy pool's lane, as core reads it. @internal */
@@ -77,6 +81,11 @@ export type MigrationLegacy = {
   /** Whether the legacy pool holds the mint and burn roles. */
   mints: boolean
   burns: boolean
+  /**
+   * A pre-2.0 pool's own sender allowlist (a 2.0 pool delegates it to its hooks, copied as the
+   * security hook): the flag and its members (E11 review M2, spec S10).
+   */
+  allowlist?: { enabled: boolean; members: string[] }
 }
 
 /**
@@ -125,6 +134,14 @@ export async function readMigrationLegacy(
     OPS.isMinter.query(chain, { tokenAddress: token, account: legacy }),
     OPS.isBurner.query(chain, { tokenAddress: token, account: legacy }),
   ])
+  const allowlist = isV2
+    ? undefined
+    : await OPS.allowlistEnabled.query(chain, { poolAddress: legacy }).then(async (enabled) => ({
+        enabled,
+        members: enabled
+          ? (await OPS.allowlist.query(chain, { poolAddress: legacy })).map((a) => getAddress(a))
+          : [],
+      }))
   const hasHooks = hooks !== ZeroAddress
   const [ccvs, threshold, hooksCallers] = hasHooks
     ? await Promise.all([
@@ -153,5 +170,6 @@ export async function readMigrationLegacy(
     burnAddress,
     mints,
     burns,
+    ...(allowlist && { allowlist }),
   }
 }
