@@ -115,6 +115,10 @@ export function migrationCtx(
       migrationLegacyPool: async () => ({ type: 'BurnMintTokenPool', version: '2.0.0' }),
       migrationLegacy: async () => legacy,
       migrationRemote: async () => o.remote ?? { switched: false, ready: true },
+      // the multi-token pool resolves the default CCVs and no hook, as a no-hooks legacy pool needs
+      laneVerifications: async (_c, _p, lanes) =>
+        lanes.map(() => ({ hook: null, outboundCCVs: [], inboundCCVs: [] })),
+      hooksAllowlist: async () => ({ enabled: false, members: [], refusesStranger: false }),
       ...o.reads,
     },
   }
@@ -276,5 +280,132 @@ describe('migration expansion goldens (E11 review)', () => {
     assert.match((await wait.evaluate!())?.reason ?? '', /evm\.confirmThresholdFoldDrained/)
     const [wait2] = byName((await plan(true)).specs, 'p1AwaitThresholdFoldDrain')
     assert.equal(await wait2!.evaluate!(), null)
+  })
+
+  const X = getAddress('0x' + '7c'.repeat(20))
+  const SENDER = getAddress('0x' + '5e'.repeat(20))
+  const readyOf = async (r: Awaited<ReturnType<typeof migrate>>) => {
+    const [ready] = byName(r.specs, 'p2CompareCCVs')
+    assert.ok(ready, names(r.specs).join())
+    return ready.evaluate!()
+  }
+
+  it('M1: the switch compares the on-chain resolved CCVs and hook with the legacy pool, whatever the record source', async () => {
+    const withHooks = legacyOf({
+      hooks: HOOKS,
+      hooksCallers: [POOL],
+      ccvs: [
+        {
+          remoteChainSelector: FUJI,
+          outboundCCVs: [],
+          thresholdOutboundCCVs: [],
+          inboundCCVs: [X],
+          thresholdInboundCCVs: [],
+        },
+      ],
+    })
+    const resolved = (v: { hook: string | null; inbound: string[] }) =>
+      migrationCtx({
+        legacy: withHooks,
+        reads: {
+          laneVerifications: async (_c, _p, lanes) =>
+            lanes.map(() => ({ hook: v.hook, outboundCCVs: [], inboundCCVs: v.inbound })),
+        },
+      })
+    // the copy says [X], but the pool resolves no inbound CCV (a stale or inline record): refused
+    assert.match(
+      (await readyOf(await migrate(resolved({ hook: HOOKS, inbound: [] }))))?.reason ?? '',
+      /inbound CCVs/,
+    )
+    // an inline security record with another hook: refused
+    const inline = migrationParams({
+      records: {
+        ...migrationParams().records,
+        security: { inline: { outboundCCVs: [], inboundCCVs: [X], hook: null } },
+      },
+    })
+    assert.match(
+      (await readyOf(await migrate(resolved({ hook: null, inbound: [X] }), inline)))?.reason ?? '',
+      /hook none \(expected/,
+    )
+    // the same CCVs and hook: no block
+    assert.equal(await readyOf(await migrate(resolved({ hook: HOOKS, inbound: [X] }))), null)
+  })
+
+  it('M2: a pre-2.0 allowlist needs a hook enforcing the same list, and refusing a stranger', async () => {
+    const pre20 = (allowlist: { enabled: boolean; members: string[] }) => ({
+      migrationLegacyPool: async () => ({ type: 'BurnMintTokenPool', version: '1.6.1' }),
+      migrationLegacy: async () => legacyOf({ fees: [], allowlist }),
+    })
+    const params = (hooks?: string) =>
+      migrationParams({
+        ...(hooks && { hooks }),
+        records: {
+          ...migrationParams().records,
+          fee: {
+            inline: {
+              finalityFeeUSDCents: 0,
+              fastFinalityFeeUSDCents: 0,
+              finalityTransferFeeBps: 0,
+              fastFinalityTransferFeeBps: 0,
+            },
+          },
+        },
+      })
+    const hookReads = (h: { enabled: boolean; members: string[]; refusesStranger: boolean }) => ({
+      hooksAllowlist: async () => h,
+      laneVerifications: async (_c: unknown, _p: unknown, lanes: unknown[]) =>
+        lanes.map(() => ({ hook: HOOKS, outboundCCVs: [], inboundCCVs: [] })),
+    })
+    const enabled = { enabled: true, members: [SENDER] }
+    // enabled, no hooks: refused
+    await assert.rejects(
+      migrate(migrationCtx({ reads: pre20(enabled) }), params()),
+      /hooks.*enforces an allowlist of 1 sender/s,
+    )
+    // a hook with another list, or one that takes a stranger: refused
+    for (const h of [
+      { enabled: true, members: [], refusesStranger: true },
+      { enabled: true, members: [SENDER], refusesStranger: false },
+      { enabled: false, members: [], refusesStranger: false },
+    ])
+      await assert.rejects(
+        migrate(migrationCtx({ reads: { ...pre20(enabled), ...hookReads(h) } }), params(HOOKS)),
+        /does not enforce the legacy pool's allowlist/,
+      )
+    // the same list, a stranger refused: planned
+    const ok = await migrate(
+      migrationCtx({
+        reads: {
+          ...pre20(enabled),
+          ...hookReads({ enabled: true, members: [SENDER], refusesStranger: true }),
+        },
+      }),
+      params(HOOKS),
+    )
+    assert.equal(await readyOf(ok), null)
+    // disabled, but the hooks enforce a list: refused
+    await assert.rejects(
+      migrate(
+        migrationCtx({
+          reads: {
+            ...pre20({ enabled: false, members: [] }),
+            ...hookReads({ enabled: true, members: [SENDER], refusesStranger: true }),
+          },
+        }),
+        params(HOOKS),
+      ),
+      /enforces an allowlist the legacy pool does not/,
+    )
+  })
+
+  it('minor 4: a 2.0 pool with hooks refuses another hooks input', async () => {
+    await assert.rejects(
+      migrate(
+        migrationCtx({ legacy: legacyOf({ hooks: HOOKS, hooksCallers: [POOL] }) }),
+        migrationParams({ hooks: getAddress('0x' + 'ac'.repeat(20)) }),
+      ),
+      /already has hooks/,
+    )
   })
 })

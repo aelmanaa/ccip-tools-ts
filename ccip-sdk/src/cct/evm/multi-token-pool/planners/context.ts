@@ -6,7 +6,7 @@
  * @packageDocumentation
  */
 
-import { ZeroAddress, getAddress } from 'ethers'
+import { Wallet, ZeroAddress, getAddress, isError } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
@@ -26,9 +26,13 @@ import type {
   MultiTokenPoolStepSigner,
 } from '../../../multi-token-pool.ts'
 import { latestBlock } from '../../mined-block.ts'
+import { GetMultiTokenPoolHooksState } from '../../multi-token-pool-hooks/operations/get-multi-token-pool-hooks-state.ts'
 import type { EVMExecuteParams } from '../../operation.ts'
 import { isDataValid, readPeerProviderSide } from '../../pool-config-manager/guard-facts.ts'
-import { GetMultiTokenPoolLane } from '../../pool-config-manager/operations/index.ts'
+import {
+  GetMultiTokenPoolLane,
+  GetMultiTokenPoolLaneVerifications,
+} from '../../pool-config-manager/operations/index.ts'
 import {
   fillProviderAnswers,
   readMultiTokenPoolRecordState,
@@ -39,6 +43,7 @@ import { readTokenAdminRegistryConfig } from '../../token-admin-registry/contrac
 import { IsBurner, IsMinter } from '../../token/operations/index.ts'
 import {
   type MultiTokenPoolVersion,
+  multiTokenPoolHooksContract,
   readProviderPoolData,
   uidProviderContract,
 } from '../contracts.ts'
@@ -125,6 +130,20 @@ export type PlannerReads = {
   migrationLegacyPool: typeof readMigrationLegacyPool
   /** A migration's legacy side (E11 review M5). */
   migrationLegacy: typeof readMigrationLegacy
+  /**
+   * A hooks contract's sender allowlist: the flag, its members, and whether it refuses a fresh
+   * random sender (`checkAllowList` reverts), as the migration's allowlist check reads it (M2).
+   */
+  hooksAllowlist: (
+    chain: EVMChain,
+    hooks: string,
+  ) => Promise<{ enabled: boolean; members: string[]; refusesStranger: boolean }>
+  /** The resolved verification (hook, CCVs) of lanes of a multi-token pool, as the PCM reads it (M1). */
+  laneVerifications: (
+    chain: EVMChain,
+    poolAddress: string,
+    lanes: { tokenAddress: string; remoteChainSelector: bigint }[],
+  ) => Promise<{ hook: string | null; outboundCCVs: string[]; inboundCCVs: string[] }[]>
   /** Where a migration's remote side stands (E11 review M5). */
   migrationRemote: typeof readMigrationRemote
   /** A remote multi-token pool's lane (the remote-stop read). */
@@ -144,6 +163,25 @@ export const PLANNER_READS: PlannerReads = {
   peerProviderSide: readPeerProviderSide,
   remoteStop: readRemoteOutboundStop,
   migrationRemote: readMigrationRemote,
+  hooksAllowlist: async (chain, hooks) => {
+    const state = await new GetMultiTokenPoolHooksState().query(chain, { hooks })
+    const refusesStranger = await multiTokenPoolHooksContract(chain, hooks)
+      .checkAllowList(Wallet.createRandom().address)
+      .then(
+        () => false,
+        (err: unknown) => {
+          if (isError(err, 'CALL_EXCEPTION')) return true
+          throw err
+        },
+      )
+    return {
+      enabled: state.allowlistEnabled,
+      members: state.allowlist.map((a) => getAddress(a)),
+      refusesStranger,
+    }
+  },
+  laneVerifications: (chain, poolAddress, lanes) =>
+    new GetMultiTokenPoolLaneVerifications().query(chain, { poolAddress, lanes }),
   migrationLegacyPool: readMigrationLegacyPool,
   migrationLegacy: readMigrationLegacy,
   providerAccepts: (chain, provider, token, remoteChainSelector, data, blockTag) =>
