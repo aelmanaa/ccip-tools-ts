@@ -47,7 +47,7 @@ import {
 import { parsePublicKey } from '../../validate.ts'
 import { decodePoolGroupChainConfigV2, poolGroupPdas } from '../accounts.ts'
 import { decodeSections } from '../decode.ts'
-import { type PoolGroupLaneState, isUnread } from '../lane.ts'
+import { type PoolGroupLaneState, isUnread, laneFormat } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
@@ -886,6 +886,20 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
     ]
     const current = { format: s.ext?.poolDataFormat ?? 'legacy', uid: s.ext?.uid ?? null }
     const uidHex = parsed.uid ? `0x${parsed.uid.toString('hex')}` : null
+    // the lane's own format applies only while CONNECTION is inline: under a record, a format the
+    // record does not send would be stored and never used (live P5-S3), so say where it lives
+    const connection = s.ext?.poolGroupAddress ? s.ext.classSource.connection : undefined
+    if (connection && connection.kind !== 'inline') {
+      const effective = laneFormat(s)
+      if (isUnread(effective))
+        throw new CCTParamsInvalidError(this.name, 'tokenAddress', `${where}: ${effective.reason}`)
+      if (parsed.format !== effective)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'poolDataFormat',
+          `${where} takes CONNECTION from ${connection.kind === 'default' ? 'its group chain record' : 'a named policy record'}, which sends '${effective}': the lane's own format applies only while CONNECTION is inline. Change the format on the record (setPoolGroupChainPolicy or editPoolGroupPolicyChainRecord), or assign CONNECTION inline first (assignPoolGroupLanePolicies)`,
+        )
+    }
     // 2g lane_pool_data.rs: a linked lane's pool data is the group's token side (a UID change is
     // CONFIG_ROLE / TOKEN_MANAGER_ROLE's, a format change REMOTE_POOL_ROLE's); unlinked, the pool owner
     let signer: 'pool-owner' | 'pool-group-owner' | 'pool-group-role' = 'pool-owner'
