@@ -16,7 +16,10 @@ import type {
   MultiTokenPoolExecutedStep,
   MultiTokenPoolLaneFinding,
 } from '../../../multi-token-pool.ts'
-import type { MultiTokenPoolFollowUp } from '../write-operation.ts'
+import {
+  type MultiTokenPoolFollowUp,
+  MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT,
+} from '../write-operation.ts'
 import type { Expansion, LandedStep, PlannerContext, StepSpec } from './context.ts'
 import type {
   EVMMultiTokenPoolPlan,
@@ -90,17 +93,34 @@ export async function generateFlow<Name extends string>(
   const findings = [...plan.findings]
   for (const spec of ready) {
     const b = await spec.run!.generate(spec.step.signer.address)
-    const gas = await estimateGas(ctx, spec.step.signer.address, b.transaction.transactions)
+    const txs = b.transaction.transactions
+    const each = await estimateEach(ctx, spec.step.signer.address, txs)
+    const gas = each?.reduce((a, g) => a + g, 0n)
+    // each call carries a limit, as the signed path and toSafeTransactions do (P6-E1: a wallet's own
+    // estimate ran out of gas): the larger of the step's and a fresh estimate, plus the MTTP margin;
+    // a limit the builder set is kept; a failed estimate leaves it unset, so the revert surfaces
+    const prior = txs.length === 1 ? spec.step.estimate?.gas : undefined
+    const transactions = txs.map((tx, i) =>
+      tx.gasLimit != null || !each
+        ? tx
+        : {
+            ...tx,
+            gasLimit:
+              ((prior !== undefined && prior > each[i]! ? prior : each[i]!) *
+                MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT) /
+              100n,
+          },
+    )
     built.push({
       step: {
         ...spec.step,
         estimate: {
           ...spec.step.estimate,
-          transactions: b.transaction.transactions.length,
+          transactions: txs.length,
           ...(gas !== undefined && { gas }),
         },
       },
-      transaction: b.transaction,
+      transaction: { ...b.transaction, transactions },
     })
     findings.push(...b.findings)
   }
@@ -174,25 +194,25 @@ export async function executeFlow<Name extends string>(
 }
 
 /**
- * The gas a built step's calls take from its actor, on current state (ready steps commute, so each
- * is estimated alone; E10 review M2): `undefined` without an actor or when a call reverts in the
- * estimate (its op's guard already judged it). Transport errors propagate.
+ * The gas each of a built step's calls takes from its actor, on current state (ready steps commute,
+ * so each is estimated alone; E10 review M2): `undefined` without an actor or when a call reverts in
+ * the estimate (its op's guard already judged it). Transport errors propagate.
  */
-async function estimateGas(
+async function estimateEach(
   ctx: PlannerContext,
   from: string | undefined,
   txs: UnsignedEVMTx['transactions'],
-): Promise<bigint | undefined> {
+): Promise<bigint[] | undefined> {
   if (!from) return undefined
-  let total = 0n
+  const each: bigint[] = []
   for (const tx of txs) {
     if (!tx.to) return undefined
     try {
-      total += await ctx.chain.provider.estimateGas({ ...tx, from })
+      each.push(await ctx.chain.provider.estimateGas({ ...tx, from }))
     } catch (err) {
       if (isError(err, 'CALL_EXCEPTION')) return undefined
       throw err
     }
   }
-  return total
+  return each
 }
