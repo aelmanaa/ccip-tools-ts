@@ -50,7 +50,7 @@ import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate
 import { U64_MAX, parsePublicKey, validateBigInt, validateInteger } from '../../validate.ts'
 import { decodePoolGroupIdlAccount, decodePoolGroupMember, poolGroupPdas } from '../accounts.ts'
 import { isPoolGroupsProgram } from '../lane-gate.ts'
-import { isUnread } from '../lane.ts'
+import { OVERRIDE_GROUP_RATE_LIMITED, isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import {
   ALL_CLASS_ROLES,
@@ -755,8 +755,6 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
   }
 }
 
-/** `OVERRIDE_GROUP_RATE_LIMITED` (state.rs:42): an override the group governs. */
-const OVERRIDE_GROUP_RATE_LIMITED = 2
 
 /** A decoded bucket's config, for comparison. */
 const bucketCfg = (b: { cfg: { enabled: boolean; capacity: BN; rate: BN } }) => ({

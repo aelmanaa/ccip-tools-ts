@@ -158,7 +158,6 @@ import {
   getTokenAdminRegistryConfig,
 } from './token-admin-registry.ts'
 import {
-  type TokenPoolChainConfigOverride,
   decodeCctpVerifierFastFinalityBps,
   decodeTokenPoolChainConfig,
   decodeTokenPoolChainConfigOverride,
@@ -2436,7 +2435,7 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
       ]
     })
     const pdaAccounts = await this._getMultipleAccountsInfo(pdas)
-    const overrides = new Map<string, TokenPoolChainConfigOverride | null>()
+    const overrides = new Map<string, Buffer | null>()
     for (const [i, name] of names.entries()) {
       const [override, chainConfigV2] = pdaAccounts.slice(2 * i, 2 * i + 2)
       laneAccounts[name]!.chainConfigV2 = chainConfigV2 ?? null
@@ -2459,7 +2458,7 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
         fastInboundRateLimiterState: fast ? convertRateLimiter(fast.inboundRateLimit) : null,
         ...decodeTokenPoolFinality(finality),
       }
-      overrides.set(name, fast || null)
+      overrides.set(name, override?.data ?? null)
     }
 
     // a pool-group lane whose RATE_LIMIT comes from a policy record consumes its buckets under the

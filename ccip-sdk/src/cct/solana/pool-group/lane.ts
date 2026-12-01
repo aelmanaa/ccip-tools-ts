@@ -419,15 +419,21 @@ export function laneOutboundRateLimiter(state: PoolGroupLaneState): RateLimiterS
 /**
  * Every bucket a transfer of the lane consumes when RATE_LIMIT comes from a policy record
  * (`consume_rate_limit_in_group`): the stored default buckets under the record's default configs,
- * and the lane's fast-finality override buckets (`override`, when it exists) under the record's FTF
- * configs. A record whose FTF config is disabled, or a lane with no override, falls back to the
- * default bucket (`null` fast buckets). `null` when RATE_LIMIT is inline (the lane's own buckets
- * apply, as core reads them).
+ * and the lane's fast-finality override buckets under the record's FTF configs. The override counts
+ * only when the group governs it (`is_group_governed`, marked at link time: `burn_v2` and
+ * `mint_v2` drop any other while the group governs RATE_LIMIT, since one created later starts
+ * full). A record whose FTF config is disabled, or a lane with no governed override, falls back to
+ * the default bucket (`null` fast buckets). `null` when RATE_LIMIT is inline (the lane's own
+ * buckets apply, as core reads them).
  * @internal
  */
 export function laneRateLimiters(
   state: PoolGroupLaneState,
-  override: Pick<TokenPoolChainConfig, 'outboundRateLimit' | 'inboundRateLimit'> | null,
+  override:
+    | (Pick<TokenPoolChainConfig, 'outboundRateLimit' | 'inboundRateLimit'> & {
+        groupGoverned: boolean
+      })
+    | null,
 ):
   | {
       outbound: RateLimiterState
@@ -442,17 +448,14 @@ export function laneRateLimiters(
   if (!rateLimit) return null
   const { base } = state.chainConfig
   const r = rateLimit.rateLimit
+  const ftf = override?.groupGoverned ? override : null
   return {
     outbound: bucketUnder(base.outboundRateLimit, r.outbound),
     inbound: bucketUnder(base.inboundRateLimit, r.inbound),
-    fastOutbound:
-      override && r.ftfOutbound.enabled
-        ? bucketUnder(override.outboundRateLimit, r.ftfOutbound)
-        : null,
-    fastInbound:
-      override && r.ftfInbound.enabled
-        ? bucketUnder(override.inboundRateLimit, r.ftfInbound)
-        : null,
+    // a disabled record FTF config gives null (convertRateLimiter), so core falls back to the
+    // default bucket, as consume_rate_limit_in_group does
+    fastOutbound: ftf ? bucketUnder(ftf.outboundRateLimit, r.ftfOutbound) : null,
+    fastInbound: ftf ? bucketUnder(ftf.inboundRateLimit, r.ftfInbound) : null,
   }
 }
 
@@ -471,21 +474,46 @@ export async function poolGroupRemoteBuckets(
     selector: bigint
     /** The lane's `ChainConfig` data, as core read it (a standard lane costs no read). */
     chainConfig: Buffer
-    override: Pick<TokenPoolChainConfig, 'outboundRateLimit' | 'inboundRateLimit'> | null
+    /** The lane's raw `ChainConfigOverride` data, as core read it, or `null` when it has none. */
+    override: Buffer | null
   }[],
 ): Promise<Map<bigint, NonNullable<Exclude<ReturnType<typeof laneRateLimiters>, Unread>>>> {
   const out = new Map<bigint, NonNullable<Exclude<ReturnType<typeof laneRateLimiters>, Unread>>>()
-  for (const { selector, chainConfig, override } of lanes) {
-    const address = deriveTokenPoolChainConfigPda(program, selector, mint)
-    const base = decodeLaneChainConfig(chainConfig, address)
-    if (isUnread(base) || decodePoolGroupLaneMarker(chainConfig, base) === 'standard') continue
-    const state = await readPoolGroupLaneState(connection, program, mint, selector)
+  // the group lanes, read in parallel (standard lanes cost no read)
+  const group = lanes.filter(({ selector, chainConfig }) => {
+    const base = decodeLaneChainConfig(
+      chainConfig,
+      deriveTokenPoolChainConfigPda(program, selector, mint),
+    )
+    return !isUnread(base) && decodePoolGroupLaneMarker(chainConfig, base) !== 'standard'
+  })
+  const states = await Promise.all(
+    group.map(({ selector }) => readPoolGroupLaneState(connection, program, mint, selector)),
+  )
+  for (const [i, { selector, override }] of group.entries()) {
+    const state = states[i]
     if (!state || isUnread(state) || !state.ext?.poolGroupAddress) continue
-    const resolved = laneRateLimiters(state, override)
+    let decoded = null
+    if (override) {
+      try {
+        const o = decodePoolGroupIdlAccount('chainConfigOverride', override, selector.toString())
+        decoded = {
+          outboundRateLimit: o.base.outboundRateLimit,
+          inboundRateLimit: o.base.inboundRateLimit,
+          groupGoverned: o.version === OVERRIDE_GROUP_RATE_LIMITED,
+        }
+      } catch {
+        continue // an unreadable override: left to the simulation
+      }
+    }
+    const resolved = laneRateLimiters(state, decoded)
     if (resolved && !isUnread(resolved)) out.set(selector, resolved)
   }
   return out
 }
+
+/** `OVERRIDE_GROUP_RATE_LIMITED` (burnmint-token-pool `state.rs`): an override the group governs. */
+export const OVERRIDE_GROUP_RATE_LIMITED = 2
 
 const sameList = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((v, i) => v === b[i])
