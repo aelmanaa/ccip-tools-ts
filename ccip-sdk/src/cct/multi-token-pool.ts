@@ -908,6 +908,14 @@ export const DEFAULT_MAX_TRANSFER_FEE_BPS = 1_000
 export const DEFAULT_MIN_DEST_GAS_OVERHEAD = 200_000
 /** Gas a resolved hook adds to the default minimum destination gas. @internal */
 export const HOOK_DEST_GAS_OVERHEAD = 100_000
+/**
+ * Gas a token's additional pool data provider adds to the default minimum destination gas (C5): the
+ * receiving store validates the data in the release (`isAdditionalPoolDataValid`). Measured at about
+ * 12,900 for the `FactoryTokenWithUIDPoolDataProvider` on Sepolia (a cold call and the factory
+ * lookup), doubled for a margin. A backstop like the rest of the floor, not a measurement of a lane.
+ * @internal
+ */
+export const PROVIDER_DEST_GAS_OVERHEAD = 30_000
 /** Long pool data without additional data: decimals, source token and two offsets/lengths. @internal */
 export const LONG_POOL_DATA_BYTES = 192
 /** Legacy pool data: the decimals word. @internal */
