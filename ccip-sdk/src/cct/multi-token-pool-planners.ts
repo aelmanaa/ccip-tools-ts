@@ -17,6 +17,7 @@ import type {
   MultiTokenPoolRemoteToken,
   PoolDataFormat,
 } from './multi-token-pool.ts'
+import type { SolanaMultiTokenPoolPlannerBindings } from './solana/pool-group/planners/types.ts'
 
 /** The family extension keys. @internal */
 export type MultiTokenPoolExtensionKey = 'evm' | 'solana'
@@ -165,12 +166,12 @@ export type RemoveMultiTokenPoolTokenInput<B extends MultiTokenPoolPlannerBindin
 
 /**
  * Each family's planner bindings, keyed by `ChainFamily` (as core's family-keyed `UnsignedTx` map).
- * The EVM entry ships with the EVM planners; the Solana entry joins when the two tracks merge, and
- * the cross-family test (addendum §5.1, X1) runs then.
+ * The cross-family test (addendum §5.1, X1) pins both entries against their managers.
  * @internal
  */
 export type MultiTokenPoolPlannerBindingsByFamily = {
   [ChainFamily.EVM]: EVMMultiTokenPoolPlannerBindings
+  [ChainFamily.Solana]: SolanaMultiTokenPoolPlannerBindings
 }
 
 /** The families with shared planners. @internal */
