@@ -41,6 +41,7 @@ export function guardsOf(ctx: PlannerContext, allowDroppingDefaultCCVs?: boolean
     }),
     ...(allowDroppingDefaultCCVs && { allowDroppingDefaultCCVs: true }),
     ...(ctx.migrationWindowChains?.length && { migrationWindowChains: ctx.migrationWindowChains }),
+    ...(ctx.confirmDropped?.length && { confirmDropped: ctx.confirmDropped }),
   }
 }
 
