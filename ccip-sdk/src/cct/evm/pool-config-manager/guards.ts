@@ -153,6 +153,11 @@ export type MultiTokenPoolRemoteLaneFacts = MultiTokenPoolRemoteFact<{
   remoteProviderRefused?: string
   /** Whether the remote side sends legacy pool data (no source token) toward this chain. */
   remoteSendsLegacy?: boolean
+  /**
+   * A remote multi-token pool's lane back: the pools it accepts legacy pool data from
+   * (`allowLegacyPoolData`), for the legacy-send rule (E11 review B1).
+   */
+  remoteAcceptsLegacyFrom?: string[]
   /** Set when what the remote side sends and accepts cannot be read: the rules never pass on it. */
   remoteSideUnread?: string
   /** Whether the remote token has code on the remote chain (read when the registry names no pool). */
@@ -195,6 +200,11 @@ export type MultiTokenPoolGuardFacts = {
   hookCallers: ReadonlyMap<string, readonly string[]>
   /** The pools that call this PCM (the target pool and every pool sharing it). */
   servingPools: readonly string[]
+  /**
+   * Tokens the pools of this PCM do not send yet (the registry names another pool, or none): a
+   * rule about what this chain's multi-token pool sends does not apply to them.
+   */
+  unservedTokens?: ReadonlySet<string>
   /** Bytes of additional pool data the token's provider adds, per lane key, for lanes with one. */
   additionalPoolDataBytes: ReadonlyMap<string, number>
   /** The additional pool data itself (`0x` hex), per lane key, for lanes with a provider. */
@@ -771,6 +781,21 @@ export function evaluateMultiTokenPoolGuards({
           remote.remoteSideUnread ??
           "the additional pool data the remote side sends cannot be read, so this token's provider cannot be checked against it",
       })
+    // a legacy send toward a remote multi-token pool that refuses legacy data from every pool serving
+    // this PCM: each release there reverts (LegacyPoolDataNotAllowed; E11 review B1)
+    if (
+      c.poolDataFormat === 'legacy' &&
+      remote.readsLongData &&
+      !facts.unservedTokens?.has(getAddress(lane.tokenAddress)) &&
+      remote.remoteAcceptsLegacyFrom !== undefined &&
+      !remote.remoteAcceptsLegacyFrom.some((p) => serving.includes(getAddress(p)))
+    )
+      add(
+        'POOL_DATA_FORMAT_MISMATCH',
+        'error',
+        `the lane sends legacy pool data, which remote multi-token pool ${remote.registryPool} refuses from this chain's pools (LegacyPoolDataNotAllowed): every release there reverts and the burned tokens are stuck; send long data`,
+        'remotePool',
+      )
     // legacy data names no source token: the lane must trust the sending pool with allowLegacyPoolData
     // (chainlink-ccip c950d9bc ConnectionPolicyStore._checkPoolData, LegacyPoolDataNotAllowed)
     const sender = c.remotePools.find((p) => p.address === remote.registryPool)

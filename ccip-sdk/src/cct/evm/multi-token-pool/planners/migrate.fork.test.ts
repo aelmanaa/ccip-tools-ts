@@ -230,6 +230,32 @@ describe(
         sender: f.operator,
       })
       assert.deepEqual(fDone.steps, [])
+
+      // B1 (E11 review): a re-plan after phase 3 whose remote read fails holds; it never plans the
+      // lane back to legacy data, which the remote multi-token pool now refuses
+      const failing: ChainGetter = async (selector) => {
+        if (BigInt(selector) === FUJI) throw new Error('upstream RPC timeout')
+        return getChain(selector)
+      }
+      const sAfter = await s.cct.getMultiTokenPoolMigrationPlan({
+        ...sParams,
+        getChain: failing,
+        sender: s.operator,
+      })
+      assert.match(sAfter.blockedBy?.reason ?? '', /cannot be read/)
+      for (const st of sAfter.steps)
+        assert.ok(
+          !JSON.stringify(st.inputs, (_k, v: unknown) =>
+            typeof v === 'bigint' ? v.toString() : v,
+          ).includes('"poolDataFormat":"legacy"'),
+          `${st.id} plans legacy data`,
+        )
+      const stillLong = await s.cct.getMultiTokenPoolLane({
+        poolAddress: SEPOLIA_POOL,
+        tokenAddress: sToken,
+        remoteChainSelector: FUJI,
+      })
+      assert.equal(stillLong.poolDataFormat, 'long')
     })
   },
 )

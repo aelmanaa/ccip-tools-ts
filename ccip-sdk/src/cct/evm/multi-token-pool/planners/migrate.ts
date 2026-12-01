@@ -41,6 +41,7 @@ import {
   UpdateAdvancedPoolHooksAuthorizedCallers,
 } from '../../advanced-pool-hooks/operations/index.ts'
 import { remoteChainOf } from '../../pool-config-manager/guard-facts.ts'
+import { tokenRecordsOf } from '../../pool-config-manager/projection.ts'
 import type {
   MultiTokenPoolFeeConfig,
   MultiTokenPoolSecurityConfig,
@@ -381,6 +382,18 @@ export async function expandMigration(
       )
   }
 
+  // the lanes the multi-token pool sends long data on now: a lane never goes back to legacy (a remote
+  // multi-token pool that dropped its legacy receive refuses it; E11 review B1)
+  const { state: records } = await reads.recordState(chain, ctx.pcm.address, ctx.pcm.version, {
+    blockTag,
+    tokenAddresses: [T],
+  })
+  const longNow = new Set(
+    (tokenRecordsOf(records, T)?.inline.remotePool ?? [])
+      .filter((r) => r.poolDataFormat === 'long')
+      .map((r) => r.remoteChainSelector),
+  )
+
   // ── the desired records, per legacy lane, for where the migration stands ──
   const sourceOf = <T>(s: MultiTokenPoolMigrationRecordSource<T>) => s
   const chains: MultiTokenPoolTokenChainOverrides[] = []
@@ -391,7 +404,7 @@ export async function expandMigration(
     const mttp = parsed.remotes.find((r) => r.chain === c)
     const state = mttp && remoteState.get(c)
     // long data once the remote side reads it (it switched); legacy data toward a legacy pool
-    const long = !!state?.switched
+    const long = !!state?.switched || longNow.has(c)
     // the remote multi-token pool may send legacy data here only where this chain switches second,
     // until that chain's legacy send is off and drained
     const acceptLegacyFromRemote =

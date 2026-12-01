@@ -10,7 +10,10 @@ import { ZeroAddress, getAddress } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
 import { empty } from '../../pool-config-manager/projection.test.helpers.ts'
-import type { MultiTokenPoolRecordState } from '../../pool-config-manager/projection.ts'
+import {
+  type MultiTokenPoolRecordState,
+  applyMultiTokenPoolRecordChanges,
+} from '../../pool-config-manager/projection.ts'
 import type { PlannerContext, PlannerReads, StepSpec } from './context.ts'
 import type { MigrationLegacy } from './legacy-reads.ts'
 import { expandMigration, parseMigration } from './migrate.ts'
@@ -173,5 +176,30 @@ describe('migration expansion goldens (E11 review)', () => {
       r.specs.map((s) => s.step.id).sort(),
       'every step is held',
     )
+  })
+
+  it('B1: a lane that sends long data never goes back to legacy, whatever the remote read says', async () => {
+    const longLane = applyMultiTokenPoolRecordChanges(empty(), [
+      {
+        kind: 'setInline',
+        type: 'remotePool',
+        record: {
+          tokenAddress: T,
+          remoteChainSelector: FUJI,
+          trustPolicyRemotePools: false,
+          poolDataFormat: 'long',
+          remotePools: [{ address: REMOTE_MTTP, allowLegacyPoolData: false }],
+        },
+      },
+    ])
+    const r = await migrate(
+      migrationCtx({ state: longLane, remote: { switched: false, ready: true } }),
+    )
+    const formats = r.specs.flatMap((x) =>
+      ((x.step.inputs.set as { poolDataFormat?: string }[] | undefined) ?? []).flatMap((rec) =>
+        rec.poolDataFormat ? [rec.poolDataFormat] : [],
+      ),
+    )
+    assert.ok(!formats.includes('legacy'), `planned ${formats.join()}`)
   })
 })

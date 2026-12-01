@@ -107,7 +107,7 @@ export async function readMultiTokenPoolGuardFacts(
   input: ReadMultiTokenPoolGuardFactsInput,
 ): Promise<MultiTokenPoolGuardFacts> {
   const { chain, requests, blockTag } = input
-  const [hookCallers, servingPools, provided] = await Promise.all([
+  const [hookCallers, { servingPools, unservedTokens }, provided] = await Promise.all([
     readHookCallers(chain, requests.hooks, blockTag),
     readServingPools(input),
     readProviderData(input),
@@ -155,6 +155,7 @@ export async function readMultiTokenPoolGuardFacts(
     ...(remotePoolServes.size && { remotePoolServes }),
     hookCallers,
     servingPools,
+    unservedTokens,
     additionalPoolDataBytes,
     additionalPoolData,
     providerDataRefused: provided.refused,
@@ -185,8 +186,11 @@ async function readServingPools({
   blockTag,
   poolAddress,
   requests,
-}: ReadMultiTokenPoolGuardFactsInput): Promise<string[]> {
-  const { serving } = await readPoolsServingPoolConfigManager(chain, {
+}: ReadMultiTokenPoolGuardFactsInput): Promise<{
+  servingPools: string[]
+  unservedTokens: Set<string>
+}> {
+  const { serving, diverged, entries } = await readPoolsServingPoolConfigManager(chain, {
     poolConfigManager,
     version,
     tokenAdminRegistry,
@@ -194,7 +198,16 @@ async function readServingPools({
     ...(poolAddress !== undefined && { targetPool: poolAddress }),
     blockTag,
   })
-  return [...new Set([...(poolAddress ? [getAddress(poolAddress)] : []), ...serving])].sort()
+  return {
+    servingPools: [
+      ...new Set([...(poolAddress ? [getAddress(poolAddress)] : []), ...serving]),
+    ].sort(),
+    // tokens this PCM's pools do not send yet: the registry names another pool, or none
+    unservedTokens: new Set([
+      ...diverged.map((d) => getAddress(d.token)),
+      ...[...entries].filter(([, e]) => e.pool === null).map(([t]) => getAddress(t)),
+    ]),
+  }
 }
 
 /** What each lane's token provider adds to a send, after the write. */
@@ -511,6 +524,7 @@ export async function readRemoteMultiTokenPoolSide(
     | 'remoteSendsData'
     | 'remoteProviderRefused'
     | 'remoteSendsLegacy'
+    | 'remoteAcceptsLegacyFrom'
     | 'remoteSideUnread'
     | 'remoteHasHook'
     | 'remoteDestGasOverhead'
@@ -548,10 +562,18 @@ export async function readRemoteMultiTokenPoolSide(
     remoteHasHook,
     ...(backFee.isEnabled && { remoteDestGasOverhead: backFee.destGasOverhead }),
   }
-  const remoteSendsLegacy =
-    decodeLaneConnection(resultToObject(connection!), String).poolDataFormat === 'legacy'
+  const laneBack = decodeLaneConnection(resultToObject(connection!), (b) =>
+    decodeRemoteAddress(b, localSelector),
+  )
+  const remoteSendsLegacy = laneBack.poolDataFormat === 'legacy'
+  // the pools the lane back accepts legacy data from (E11 review B1's legacy-send rule)
+  const legacyFrom = {
+    remoteAcceptsLegacyFrom: laneBack.remotePools
+      .filter((p) => p.allowLegacyPoolData)
+      .map((p) => p.address),
+  }
   const provider = decodeTokenProfileFields(resultToObject(config!)).additionalPoolDataProvider
-  if (!provider) return { remoteSendsData: '0x', remoteSendsLegacy, ...gas }
+  if (!provider) return { remoteSendsData: '0x', remoteSendsLegacy, ...legacyFrom, ...gas }
   const [remoteAcceptsOutbound, adds] = await Promise.all([
     isDataValid(uidProviderContract(remote, provider), remoteToken, localSelector, sends),
     readProviderPoolData(remote, provider, remoteToken, localSelector),
@@ -559,6 +581,7 @@ export async function readRemoteMultiTokenPoolSide(
   return {
     remoteAcceptsOutbound,
     remoteSendsLegacy,
+    ...legacyFrom,
     ...gas,
     ...('refused' in adds
       ? {
