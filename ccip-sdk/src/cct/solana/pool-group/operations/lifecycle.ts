@@ -1,12 +1,17 @@
 /**
- * Pool-group lifecycle and roles (S3a): `create_group` (with `set_group_roles` and `add_group_chain`),
- * `set_group_roles`, `set_group_settings`, `transfer_group_ownership`, `accept_group_ownership`.
- * Program of record: chainlink-ccip-solana 7558722,
+ * Pool-group lifecycle, roles and the owner's admin rules (S3a, S7): `create_group` (with
+ * `grant_role` and `add_group_chain`), `grant_role`, `revoke_role`, `renounce_role`,
+ * `migrate_group`, `set_group_fee_recipient`, `set_group_settings`, and the OpenZeppelin
+ * `AccessControlDefaultAdminRules` lifecycle of the owner: `transfer_group_ownership`,
+ * `accept_group_ownership`, `cancel_group_ownership_transfer`, `change_group_admin_delay`,
+ * `renounce_group_ownership`. Program of record: chainlink-ccip-solana 61671e4 (2g),
  * `burnmint-token-pool/src/instructions/groups/lifecycle.rs` and `chains.rs`.
  *
- * Every op pre-flights `authority` against the decoded group with the program's rules (owner for
- * roles, settings and transfer; the proposed owner for accept; anyone for create), then runs the
- * shared write guard on the exact instructions and seals a snapshot.
+ * Every op pre-flights `authority` against the decoded group with the program's gate (roles.ts):
+ * the owner of a migrated group for grants, settings and the owner lifecycle; the holder for a
+ * renounce; `FEE_COLLECTOR_ROLE` for the fee recipient; the proposed owner, after the delay, for
+ * accept; anyone for create and migrate. Then it runs the shared write guard on the exact
+ * instructions and seals a snapshot whose re-check re-reads the group.
  *
  * @packageDocumentation
  */
@@ -24,7 +29,9 @@ import {
   SystemProgram,
 } from '@solana/web3.js'
 
+import { CCIPWalletInvalidError } from '../../../../errors/index.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
+import { isWallet } from '../../../../solana/types.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaExecuteParams, SolanaGenerateParams } from '../../operation.ts'
@@ -35,12 +42,31 @@ import {
   validateUniqueChainSelectors,
 } from '../../validate.ts'
 import { MAX_POOL_GROUP_CHAINS, poolGroupPdas, poolGroupsCoder } from '../accounts.ts'
-import { decodeRoles, keyOrNull, toBigInt } from '../decode.ts'
+import { keyOrNull, toBigInt } from '../decode.ts'
 import { clockUnixTimestamp } from '../lane.ts'
 import { type PoolGroupPackItem, firstTransactionItemCount } from '../packer.ts'
 import { createPoolGroupProgram, getPoolGroupProgramFeatures } from '../program.ts'
-import type { PoolGroupRoles } from '../types.ts'
-import type { PoolGroupJudgement } from '../write-guard.ts'
+import {
+  MAX_ROLE_HOLDERS,
+  decodeAdminRules,
+  decodeLegacyRoles,
+  decodeRoleTable,
+  idlGroupRole,
+  isMigrated,
+  migratedRoles,
+  parsePoolGroupRole,
+  passesGate,
+  policyClasses,
+  requireGate,
+  roleOfIdl,
+  schedulePassed,
+} from '../roles.ts'
+import {
+  type PoolGroupRole,
+  type PoolGroupRoles,
+  POOL_GROUP_POLICY_CLASSES,
+  POOL_GROUP_ROLES,
+} from '../types.ts'
 import {
   type ParsedPoolGroupWrite,
   type PoolGroupWritePlan,
@@ -49,20 +75,33 @@ import {
 } from '../write-operation.ts'
 import type {
   AcceptPoolGroupOwnershipParams,
+  CancelPoolGroupOwnershipTransferParams,
+  ChangePoolGroupAdminDelayParams,
+  ChangePoolGroupAdminDelayResult,
   CreatePoolGroupParams,
   CreatePoolGroupResult,
+  GrantPoolGroupRoleParams,
+  MigratePoolGroupParams,
+  MigratePoolGroupResult,
   PoolGroupExecuteResult,
   PoolGroupFollowUp,
   PoolGroupGuardOptions,
-  SetPoolGroupRolesParams,
+  PoolGroupMigrationRunbookParams,
+  PoolGroupMigrationRunbookResult,
+  RenouncePoolGroupOwnershipParams,
+  RenouncePoolGroupRoleParams,
+  RollbackPoolGroupAdminDelayParams,
+  SetPoolGroupFeeRecipientParams,
   SetPoolGroupSettingsParams,
   TransferPoolGroupOwnershipParams,
+  TransferPoolGroupOwnershipResult,
 } from '../write-types.ts'
 import {
   type ParsedPoolGroupRef,
   decodeOwned,
   orThrow,
   parsePoolGroupProgram,
+  parsePoolGroupRef,
   readPoolGroup,
   validateSelector,
 } from './common.ts'
@@ -100,60 +139,64 @@ const DEFAULT_MAX_BPS_FEE = 1_000
 const MAX_MIN_CCV_ACTIVATION_DELAY = 30n * 24n * 60n * 60n
 /** The default notice of a CCV change: 1 day. */
 const DEFAULT_MIN_CCV_ACTIVATION_DELAY = 86_400n
+/** `ADMIN_DELAY_INCREASE_WAIT` (groups.rs): 5 days. */
+const ADMIN_DELAY_INCREASE_WAIT = 5n * 24n * 60n * 60n
+/** `i64::MAX`: the delay must keep every later schedule in range. */
+const I64_MAX = (1n << 63n) - 1n
 /** `Allowlist` account discriminator. */
 const ALLOWLIST_DISCRIMINATOR = BorshAccountsCoder.accountDiscriminator('Allowlist')
 /** The SECURITY class bit (`PolicyClass::bit`). */
 const SECURITY_BIT = 8
+/** Grants that go in the first transaction with `create_group`; the rest follow it. */
+const FIRST_ITEM_GRANTS = 4
 
-const ROLE_NAMES = [
-  'policyAdmin',
-  'connectionAdmin',
-  'feeAdmin',
-  'rateLimitAdmin',
-  'securityAdmin',
-  'pauser',
-  'unpauser',
-] as const satisfies readonly (keyof PoolGroupRoles)[]
+/** The 2f grants D1 keeps only so nobody loses a sliver of power: revocable after migrating. */
+const MIGRATION_ONLY_GRANTS = [
+  ['policyAdmin', 'TOKEN_MANAGER_ROLE', 'removing members (close_group_members)'],
+  ['policyAdmin', 'PAUSER_ROLE', "setting a chain's driven-lane pause (set_group_chain_lanes)"],
+  ['connectionAdmin', 'PAUSER_ROLE', 'the same driven-lane pause'],
+] as const
 
-/** Parses a role update: known names only, each a key or `null`. */
-function parseRoles(operation: string, param: string, value: unknown): Partial<PoolGroupRoles> {
+/**
+ * Parses role grants: known role names, each a list of at most 4 distinct keys.
+ * @throws {@link CCTParamsInvalidError} if a role or key is invalid, or a role has too many holders
+ */
+function parseGrants(
+  operation: string,
+  param: string,
+  value: unknown,
+): Partial<Record<PoolGroupRole, PublicKey[]>> {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
-    throw new CCTParamsInvalidError(operation, param, 'must be an object of roles')
-  const out: Partial<PoolGroupRoles> = {}
-  for (const [name, holder] of Object.entries(value)) {
-    const role = ROLE_NAMES.find((r) => r === name)
-    if (!role)
+    throw new CCTParamsInvalidError(operation, param, 'must be an object of role → holders')
+  const out: Partial<Record<PoolGroupRole, PublicKey[]>> = {}
+  for (const [name, holders] of Object.entries(value)) {
+    const role = parsePoolGroupRole(operation, `${param}.${name}`, name)
+    if (holders === undefined) continue
+    if (!Array.isArray(holders) || holders.length > MAX_ROLE_HOLDERS)
       throw new CCTParamsInvalidError(
         operation,
         `${param}.${name}`,
-        `is not a pool group role (${ROLE_NAMES.join(', ')})`,
+        `must be an array of at most ${MAX_ROLE_HOLDERS} holders (MAX_ROLE_HOLDERS)`,
       )
-    if (holder === undefined) continue
-    out[role] =
-      holder === null ? null : parsePublicKey(operation, `${param}.${name}`, holder).toBase58()
+    const keys = holders.map((h: unknown, i) =>
+      parsePublicKey(operation, `${param}.${name}[${i}]`, h),
+    )
+    if (new Set(keys.map((k) => k.toBase58())).size !== keys.length)
+      throw new CCTParamsInvalidError(operation, `${param}.${name}`, 'must not repeat a holder')
+    if (keys.some((k) => k.equals(PublicKey.default)))
+      throw new CCTParamsInvalidError(
+        operation,
+        `${param}.${name}`,
+        'must not hold the default key',
+      )
+    out[role] = keys
   }
   return out
 }
 
-/** All seven roles, each from `of`. */
-function rolesFrom<T>(of: (role: (typeof ROLE_NAMES)[number]) => T) {
-  return {
-    policyAdmin: of('policyAdmin'),
-    connectionAdmin: of('connectionAdmin'),
-    feeAdmin: of('feeAdmin'),
-    rateLimitAdmin: of('rateLimitAdmin'),
-    securityAdmin: of('securityAdmin'),
-    pauser: of('pauser'),
-    unpauser: of('unpauser'),
-  }
-}
-
-/** Roles in the IDL's `GroupRoles` shape (`Pubkey::default()` = unassigned). */
-const toIdlRoles = (roles: PoolGroupRoles) =>
-  rolesFrom((r) => {
-    const holder = roles[r]
-    return holder === null ? PublicKey.default : new PublicKey(holder)
-  })
+/** Every (role, holder) pair of grants, in role index order. */
+const grantPairs = (grants: Partial<Record<PoolGroupRole, PublicKey[]>>) =>
+  POOL_GROUP_ROLES.flatMap((role) => (grants[role] ?? []).map((account) => ({ role, account })))
 
 /** Validates a CCV notice in seconds (`number` or `bigint`). */
 function parseDelay(operation: string, value: unknown): bigint {
@@ -161,6 +204,28 @@ function parseDelay(operation: string, value: unknown): bigint {
   validateBigInt(operation, 'minCCVActivationDelay', v, 0n, MAX_MIN_CCV_ACTIVATION_DELAY)
   return v
 }
+
+/** The owner-signed single item of a write. */
+const ownerItem = (ix: TransactionInstruction, authority: PublicKey): PoolGroupPackItem => ({
+  tokenAddresses: [],
+  instructions: [ix],
+  signerRoles: { [authority.toBase58()]: 'pool-group-owner' },
+})
+
+/** The role-holder-signed single item of a write. */
+const roleItem = (ix: TransactionInstruction, authority: PublicKey): PoolGroupPackItem => ({
+  tokenAddresses: [],
+  instructions: [ix],
+  signerRoles: { [authority.toBase58()]: 'pool-group-role' },
+})
+
+/** The admin rules and owner fields a lifecycle snapshot seals (re-read on the re-check). */
+const adminExpected = (group: Awaited<ReturnType<typeof readPoolGroup>>['group'], now: bigint) => ({
+  'group.version': group.version,
+  'group.owner': group.owner.toBase58(),
+  'group.proposedOwner': keyOrNull(group.proposedOwner),
+  'group.admin': decodeAdminRules(group.admin, now),
+})
 
 // ─── create ──────────────────────────────────────────────────────────────────────────────────
 
@@ -172,18 +237,17 @@ type ParsedCreate = ParsedPoolGroupWrite & {
   maxBpsFee: number
   openMembership: boolean
   minCCVActivationDelay: bigint
-  roles: PoolGroupRoles
+  grants: Partial<Record<PoolGroupRole, PublicKey[]>>
   chains: bigint[]
   /** What the caller passed explicitly: on a resume only these are compared and written. */
   requested: {
     maxBpsFee?: number
     openMembership?: boolean
     minCCVActivationDelay?: bigint
-    roles: Partial<PoolGroupRoles>
   }
 }
 
-/** Creates a pool group, with roles and chains. */
+/** Creates a pool group, with role grants and chains. */
 export class CreatePoolGroup extends PoolGroupWriteOperation<
   CreatePoolGroupParams,
   ParsedCreate,
@@ -199,14 +263,10 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
     validateInteger(this.name, 'maxBpsFee', maxBpsFee, 0, MAX_FEE_BPS)
     if (params.openMembership !== undefined && typeof params.openMembership !== 'boolean')
       throw new CCTParamsInvalidError(this.name, 'openMembership', 'must be a boolean')
-    const updates =
+    const grants =
       params.initialRoles === undefined
         ? {}
-        : parseRoles(this.name, 'initialRoles', params.initialRoles)
-    const authority = base.authority.toBase58()
-    const roles: PoolGroupRoles = rolesFrom((r) =>
-      r in updates ? (updates[r] ?? null) : authority,
-    )
+        : parseGrants(this.name, 'initialRoles', params.initialRoles)
     const chains = params.initialChains ?? []
     if (!Array.isArray(chains))
       throw new CCTParamsInvalidError(this.name, 'initialChains', 'must be an array')
@@ -231,7 +291,7 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
         params.minCCVActivationDelay === undefined
           ? DEFAULT_MIN_CCV_ACTIVATION_DELAY
           : parseDelay(this.name, params.minCCVActivationDelay),
-      roles,
+      grants,
       chains,
       requested: {
         ...(params.maxBpsFee !== undefined && { maxBpsFee }),
@@ -239,20 +299,20 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
         ...(params.minCCVActivationDelay !== undefined && {
           minCCVActivationDelay: parseDelay(this.name, params.minCCVActivationDelay),
         }),
-        roles: updates,
       },
     }
   }
 
   /**
-   * A new group: `create_group` + `set_group_roles` as the first item (atomic, so the squatting
-   * guard holds), then one `add_group_chain` per chain. An existing group the authority owns (an
-   * earlier run's first transaction landed): a resume, with `set_group_settings` and
-   * `set_group_roles` for what differs from the request first, then the missing chains. Anyone
-   * else's: refused.
-   * @throws {@link CCTParamsInvalidError} if someone else owns a group at the id, or a resume asks
-   *   for a higher fee cap
-   * @throws {@link CCTOperationUnsupportedError} if the program has no pool groups
+   * A new group: `create_group` with the first grants as the first item (atomic, so the squatting
+   * guard holds), then the other grants, then one `add_group_chain` per chain. An existing group the
+   * authority owns (an earlier run's first transaction landed): a resume, with `set_group_settings`
+   * for what differs from the request first, the grants not held yet, then the missing chains.
+   * Anyone else's: refused.
+   * @throws {@link CCTParamsInvalidError} if someone else owns a group at the id, a resume asks for a
+   *   higher fee cap, a role would exceed 4 holders, or chains are asked for and `authority` would
+   *   hold neither `CONFIG_ROLE` nor `POLICY_ROLE` (nor all six type roles)
+   * @throws {@link CCTOperationUnsupportedError} if the program has no pool groups, or no role table
    */
   protected async plan(
     chain: SolanaChain,
@@ -277,12 +337,15 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
         'poolGroupId',
         `a pool group at ${group.toBase58()} already exists and is owned by ${decoded.owner.toBase58()}: a known id can be front-run, so leave poolGroupId unset (a fresh random id)`,
       )
+    if (decoded && !isMigrated(decoded))
+      requireGate(this.name, decoded, authority, { kind: 'owner' }, 'grant_role')
     if (!decoded) {
       const features = await getPoolGroupProgramFeatures(chain, program)
-      if (!features.includes('groups'))
-        throw new CCTOperationUnsupportedError(this.name, 'missing', {
-          context: { poolProgram: program.toBase58(), feature: 'groups' },
-        })
+      for (const feature of ['groups', 'roles'] as const)
+        if (!features.includes(feature))
+          throw new CCTOperationUnsupportedError(this.name, 'missing', {
+            context: { poolProgram: program.toBase58(), feature },
+          })
       if (parsed.callerChoseId)
         chain.logger.warn(
           `${this.name}: poolGroupId ${groupId.toBase58()} was chosen by the caller; anyone who sees it can create the group first (the op then refuses). Leave it unset for a fresh random id`,
@@ -296,10 +359,39 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
         'initialChains',
         `the pool group already has ${have.size} chains; ${missing.length} more exceed ${MAX_POOL_GROUP_CHAINS}`,
       )
+    // the role table after the grants: chains need CONFIG, POLICY or all six type roles
+    const before = decoded
+      ? decodeRoleTable(decoded)
+      : decodeRoleTable({ version: 2, roles: { sets: [] } })
+    const grants = grantPairs(parsed.grants).filter(
+      (g) => !before[g.role].includes(g.account.toBase58()),
+    )
+    for (const role of POOL_GROUP_ROLES) {
+      const count = before[role].length + grants.filter((g) => g.role === role).length
+      if (count > MAX_ROLE_HOLDERS)
+        throw new CCTParamsInvalidError(
+          this.name,
+          `initialRoles.${role}`,
+          `would hold ${count} holders, above ${MAX_ROLE_HOLDERS} (TooManyRoleHolders): revoke one first`,
+        )
+    }
+    const after = { version: 2, owner: authority, roles: tableOf(before, grants) }
+    if (missing.length && !passesGate(after, authority, policyClasses(POOL_GROUP_POLICY_CLASSES)))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'initialRoles',
+        `adding chains (add_group_chain) needs CONFIG_ROLE, POLICY_ROLE or all six type roles, and a new group's owner holds no role: pass initialRoles: { CONFIG_ROLE: ['${authority.toBase58()}'] } (or POLICY_ROLE), or add the chains later with a role holder`,
+      )
+    const grantIx = (g: { role: PoolGroupRole; account: PublicKey }) =>
+      client.methods
+        .grantRole({ role: idlGroupRole(g.role), account: g.account })
+        .accountsStrict({ group, authority, ...eventAccounts(program) })
+        .instruction()
     const signerRoles = { [authority.toBase58()]: 'pool-group-owner' } as const
     const items: PoolGroupPackItem[] = []
     let expected: Record<string, unknown> = { 'group.exists': false }
     let judged = false
+    let laterGrants = grants
     if (!decoded) {
       const create = await client.methods
         .createGroup({
@@ -315,25 +407,22 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
           ...eventAccounts(program),
         })
         .instruction()
-      const roles = await client.methods
-        .setGroupRoles({ roles: toIdlRoles(parsed.roles) })
-        .accountsStrict({ group, authority, ...eventAccounts(program) })
-        .instruction()
+      const first = grants.slice(0, FIRST_ITEM_GRANTS)
+      laterGrants = grants.slice(FIRST_ITEM_GRANTS)
       items.push({
         tokenAddresses: [],
-        instructions: [create, roles],
+        instructions: [create, ...(await Promise.all(first.map(grantIx)))],
         createdPdas: [group],
         signerRoles,
       })
     } else {
-      // a resume: the settings and roles the caller asked for, where the group differs
+      // a resume: the settings the caller asked for, where the group differs
       const now = orThrow(clockUnixTimestamp(clock), SYSVAR_CLOCK_PUBKEY.toBase58())
       const { requested } = parsed
       const current = {
         maxBpsFee: decoded.maxBpsFee,
         openMembership: decoded.openMembership,
         minCCVActivationDelay: minCCVActivationDelayOf(decoded, now),
-        roles: decodeRoles(decoded.roles),
       }
       // a decrease already scheduled (an earlier run's) is satisfied: re-sending it would push its
       // time back (`set_min_ccv_activation_delay` restarts the notice)
@@ -384,30 +473,19 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
         })
         judged = lowering
       }
-      // roles a bare create_group left unset take the defaults; otherwise only the ones passed
-      const unset = ROLE_NAMES.every((r) => current.roles[r] === null)
-      const roles: PoolGroupRoles = unset ? parsed.roles : { ...current.roles, ...requested.roles }
-      if (ROLE_NAMES.some((r) => roles[r] !== current.roles[r]))
-        items.push({
-          tokenAddresses: [],
-          instructions: [
-            await client.methods
-              .setGroupRoles({ roles: toIdlRoles(roles) })
-              .accountsStrict({ group, authority, ...eventAccounts(program) })
-              .instruction(),
-          ],
-          signerRoles,
-        })
       expected = {
         'group.owner': decoded.owner.toBase58(),
+        'group.version': decoded.version,
         'group.chainSelectors': [...have].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
         'group.maxBpsFee': current.maxBpsFee,
         'group.openMembership': current.openMembership,
         'group.minCCVActivationDelay': current.minCCVActivationDelay,
-        'group.roles': current.roles,
+        'group.roles': before,
       }
     }
-    // after the settings: a chain added now copies the cap they set
+    for (const g of laterGrants)
+      items.push({ tokenAddresses: [], instructions: [await grantIx(g)], signerRoles })
+    // after the settings and grants: a chain added now copies the cap, and its signer holds a role
     for (const selector of missing) {
       const record = poolGroupPdas.groupChain(program, group, selector)
       items.push({
@@ -428,9 +506,10 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
         signerRoles,
       })
     }
-    // a new group: the chains after the first transaction cannot be simulated (nor land) before
-    // it, so they are a resume (same id) once it has landed; the signed form runs it at once
-    let deferred: bigint[] = []
+    // a new group: what does not fit the first transaction cannot be simulated (nor land) before
+    // it, so it is a resume (same id) once it has landed; the signed form runs it at once
+    let deferredChains: bigint[] = []
+    let deferredGrants = false
     if (!decoded) {
       const fit = await firstTransactionItemCount({
         operation: this.name,
@@ -440,7 +519,9 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
         ...(parsed.budget && { budget: parsed.budget }),
         ...(parsed.durableNonces && { durableNonces: parsed.durableNonces }),
       })
-      deferred = missing.slice(fit - 1)
+      const dropped = items.length - fit
+      deferredChains = missing.slice(Math.max(0, missing.length - dropped))
+      deferredGrants = dropped > missing.length
       items.splice(fit)
     }
     return {
@@ -455,12 +536,15 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
       judgeFilter: (ix) => ix.data.subarray(0, 8).equals(SET_GROUP_SETTINGS),
       expected,
       extra,
-      ...(deferred.length && {
+      ...((deferredChains.length || deferredGrants) && {
         followUps: () => [
           {
             operation: 'createPoolGroup',
-            reason: `${deferred.length} chain(s) did not fit the first transaction and need the group it creates: once it has landed, run createPoolGroup again with the same poolGroupId (a resume builds only the missing chains)`,
-            inputs: { poolGroupId: groupId.toBase58(), initialChains: deferred },
+            reason: `grants or chain(s) did not fit the first transaction and need the group it creates: once it has landed, run createPoolGroup again with the same poolGroupId, initialRoles and initialChains (a resume builds only what is missing)`,
+            inputs: {
+              poolGroupId: groupId.toBase58(),
+              initialChains: deferredChains.length ? deferredChains : missing,
+            },
           },
         ],
       }),
@@ -468,8 +552,8 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
   }
 
   /**
-   * Signs and sends; chains that did not fit the first transaction are added by resuming (same
-   * id) once it has landed, until every chain is there.
+   * Signs and sends; grants and chains that did not fit the first transaction are added by
+   * resuming (same id) once it has landed, until everything is there.
    */
   override async execute(
     chain: SolanaChain,
@@ -478,8 +562,8 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
     const first = await super.execute(chain, params)
     const transactions = [...first.transactions]
     let last = first
-    // at most MAX_POOL_GROUP_CHAINS / 1 resumes; each adds at least one chain
-    for (let i = 0; i < MAX_POOL_GROUP_CHAINS; i++) {
+    // each resume adds at least one grant or chain
+    for (let i = 0; i < MAX_POOL_GROUP_CHAINS + POOL_GROUP_ROLES.length * MAX_ROLE_HOLDERS; i++) {
       if (!last.followUps?.some((f) => f.operation === this.name)) break
       last = await super.execute(chain, { ...params, poolGroupId: first.poolGroupId })
       transactions.push(...last.transactions)
@@ -496,7 +580,7 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
     }
   }
 
-  /** The create (and chain) instructions of a proposal. */
+  /** The create, grant, settings and chain instructions of a proposal. */
   protected fromInstructions(
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
@@ -505,18 +589,25 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
     const ixs = decodeOne(
       this.name,
       instructions,
-      ['createGroup', 'setGroupRoles', 'setGroupSettings', 'addGroupChain'],
+      ['createGroup', 'grantRole', 'setGroupSettings', 'addGroupChain'],
       false,
     )
     const authority = ixs[0]!.ix.keys[1]!.pubkey
     const create = ixs.find((i) => i.name === 'createGroup')
-    const roles = ixs.find((i) => i.name === 'setGroupRoles')
     const settings = ixs.find((i) => i.name === 'setGroupSettings')
     const groupId = create ? keyField(this.name, create.data, 'params', 'groupId') : null
     const source = create ?? settings
-    const decodedRoles = rolesFrom((r) =>
-      roles ? keyOrNull(keyField(this.name, roles.data, 'params', 'roles', r)) : null,
-    )
+    const grants: Partial<Record<PoolGroupRole, PublicKey[]>> = {}
+    for (const g of ixs.filter((i) => i.name === 'grantRole')) {
+      const role = roleOfIdl(field(g.data, 'params', 'role'))
+      if (!role)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'transactions',
+          'a grant_role names no known role',
+        )
+      grants[role] = [...(grants[role] ?? []), keyField(this.name, g.data, 'params', 'account')]
+    }
     const delay = bigField(field(source?.data, 'params', 'minCcvActivationDelay'))
     const maxBpsFee = field(source?.data, 'params', 'maxBpsFee')
     const openMembership = field(source?.data, 'params', 'openMembership')
@@ -532,80 +623,404 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
       maxBpsFee: Number(maxBpsFee ?? DEFAULT_MAX_BPS_FEE),
       openMembership: openMembership === true,
       minCCVActivationDelay: delay ?? 0n,
-      roles: decodedRoles,
+      grants,
       chains: ixs
         .filter((i) => i.name === 'addGroupChain')
         .map((i) => bigField(field(i.data, 'params', 'remoteChainSelector')) ?? 0n),
-      // a resume proposal: what its settings and roles instructions write
-      requested: {
-        ...(settings && {
-          maxBpsFee: Number(maxBpsFee),
-          openMembership: openMembership === true,
-          ...(delay !== undefined && { minCCVActivationDelay: delay }),
-        }),
-        roles: roles ? decodedRoles : {},
-      },
+      // a resume proposal: what its settings instruction writes
+      requested: settings
+        ? {
+            maxBpsFee: Number(maxBpsFee),
+            openMembership: openMembership === true,
+            ...(delay !== undefined && { minCCVActivationDelay: delay }),
+          }
+        : {},
     }
+  }
+}
+
+/** A decoded-shaped role table: `roles` plus `grants`, for the gates. */
+function tableOf(
+  roles: PoolGroupRoles,
+  grants: readonly { role: PoolGroupRole; account: PublicKey }[],
+) {
+  return {
+    sets: POOL_GROUP_ROLES.map((role) => {
+      const holders = [
+        ...roles[role].map((h) => new PublicKey(h)),
+        ...grants.filter((g) => g.role === role).map((g) => g.account),
+      ]
+      return { count: holders.length, holders }
+    }),
   }
 }
 
 // ─── roles ───────────────────────────────────────────────────────────────────────────────────
 
-type ParsedRoles = ParsedGroupWrite & { roles: Partial<PoolGroupRoles> }
+type ParsedRoleWrite = ParsedGroupWrite & { role: PoolGroupRole; account: PublicKey }
 
-/** Sets pool group roles, merged with the current ones. */
-export class SetPoolGroupRoles extends PoolGroupWriteOperation<
-  SetPoolGroupRolesParams,
-  ParsedRoles
+/** `grant_role` or `revoke_role`: the owner changes one holder of one role. */
+abstract class RoleWrite extends PoolGroupWriteOperation<
+  GrantPoolGroupRoleParams,
+  ParsedRoleWrite
 > {
-  readonly name = 'setPoolGroupRoles'
+  protected abstract readonly grants: boolean
 
   /** @throws {@link CCTParamsInvalidError} if a param is invalid */
-  protected override prepare(params: SolanaGenerateParams<SetPoolGroupRolesParams>): ParsedRoles {
-    const roles = parseRoles(this.name, 'roles', params.roles)
-    if (!Object.keys(roles).length)
-      throw new CCTParamsInvalidError(this.name, 'roles', 'must set at least one role')
-    return { ...parseGroupWrite(this.name, params), roles }
+  protected override prepare(
+    params: SolanaGenerateParams<GrantPoolGroupRoleParams>,
+  ): ParsedRoleWrite {
+    const account = parsePublicKey(this.name, 'account', params.account)
+    if (account.equals(PublicKey.default))
+      throw new CCTParamsInvalidError(this.name, 'account', 'must not be the default key')
+    return {
+      ...parseGroupWrite(this.name, params),
+      role: parsePoolGroupRole(this.name, 'role', params.role),
+      account,
+    }
   }
 
-  /** `set_group_roles` with every role: the current ones, overwritten by `roles`. */
+  /**
+   * One `grant_role` / `revoke_role`; a write that changes nothing (already held, or not held) is
+   * refused, as on EVM, and so is a fifth holder (`TooManyRoleHolders`).
+   * @throws {@link CCTParamsInvalidError} if `authority` is not the owner of a migrated group, or
+   *   the write changes nothing
+   */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedRoles,
+    parsed: ParsedRoleWrite,
   ): Promise<PoolGroupWritePlan<object>> {
-    const { ref, authority } = parsed
+    const { ref, authority, role, account } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)
-    requireOwner(this.name, group.owner, authority, 'set_group_roles')
-    const current = decodeRoles(group.roles)
-    const merged = { ...current, ...parsed.roles }
-    const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
-      .methods.setGroupRoles({ roles: toIdlRoles(merged) })
+    const ixName = this.grants ? 'grant_role' : 'revoke_role'
+    requireOwner(this.name, group, authority, ixName)
+    const roles = decodeRoleTable(group)
+    const held = roles[role].includes(account.toBase58())
+    if (held === this.grants)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'account',
+        held
+          ? `${account.toBase58()} already holds ${role} on the pool group; granting it again changes nothing`
+          : `${account.toBase58()} does not hold ${role} on the pool group; revoking it changes nothing`,
+      )
+    if (this.grants && roles[role].length >= MAX_ROLE_HOLDERS)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'role',
+        `${role} has ${MAX_ROLE_HOLDERS} holders already (TooManyRoleHolders): revoke one first`,
+      )
+    const methods = createPoolGroupProgram(chain, ref.program, parsed.payer).methods
+    const args = { role: idlGroupRole(role), account }
+    const ix = await (this.grants ? methods.grantRole(args) : methods.revokeRole(args))
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
       .instruction()
     return {
       group: ref.group,
-      items: [
-        {
-          tokenAddresses: [],
-          instructions: [ix],
-          signerRoles: { [authority.toBase58()]: 'pool-group-owner' },
-        },
-      ],
-      judge: {},
-      expected: { 'group.owner': group.owner.toBase58(), 'group.roles': current },
+      items: [ownerItem(ix, authority)],
+      // a role changes who may write, never what a lane reads
+      judge: null,
+      expected: {
+        'group.version': group.version,
+        'group.owner': group.owner.toBase58(),
+        [`group.roles.${role}`]: roles[role],
+      },
       extra: {},
     }
   }
 
-  /** The roles a proposal sets (all seven). */
+  /** The role and account a proposal grants or revokes. */
   protected fromInstructions(
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
-  ): ParsedRoles {
-    const [one] = decodeOne(this.name, instructions, ['setGroupRoles'])
-    const roles = rolesFrom((r) => keyOrNull(keyField(this.name, one!.data, 'params', 'roles', r)))
-    return { ...proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions), roles }
+  ): ParsedRoleWrite {
+    const [one] = decodeOne(this.name, instructions, [this.grants ? 'grantRole' : 'revokeRole'])
+    const role = roleOfIdl(field(one!.data, 'params', 'role'))
+    if (!role) throw new CCTParamsInvalidError(this.name, 'transactions', 'names no known role')
+    return {
+      ...proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions),
+      role,
+      account: keyField(this.name, one!.data, 'params', 'account'),
+    }
+  }
+}
+
+/** Grants a pool group role (owner only). */
+export class GrantPoolGroupRole extends RoleWrite {
+  readonly name = 'grantPoolGroupRole'
+  protected readonly grants = true
+}
+
+/** Revokes a pool group role (owner only). */
+export class RevokePoolGroupRole extends RoleWrite {
+  readonly name = 'revokePoolGroupRole'
+  protected readonly grants = false
+}
+
+type ParsedRenounce = ParsedGroupWrite & { role: PoolGroupRole }
+
+/** Gives up a pool group role `authority` holds. */
+export class RenouncePoolGroupRole extends PoolGroupWriteOperation<
+  RenouncePoolGroupRoleParams,
+  ParsedRenounce
+> {
+  readonly name = 'renouncePoolGroupRole'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<RenouncePoolGroupRoleParams>,
+  ): ParsedRenounce {
+    return {
+      ...parseGroupWrite(this.name, params),
+      role: parsePoolGroupRole(this.name, 'role', params.role),
+    }
+  }
+
+  /**
+   * `renounce_role` by the holder.
+   * @throws {@link CCTParamsInvalidError} if the group is not migrated or `authority` does not hold
+   *   the role (renouncing changes nothing)
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: ParsedRenounce,
+  ): Promise<PoolGroupWritePlan<object>> {
+    const { ref, authority, role } = parsed
+    const { group } = await readPoolGroup(this.name, chain, ref)
+    requireGate(this.name, group, authority, { kind: 'role', role }, 'renounce_role')
+    if (role === 'CONFIG_ROLE' && decodeRoleTable(group).CONFIG_ROLE.length === 1)
+      chain.logger.warn(
+        `${this.name}: ${authority.toBase58()} is the last CONFIG_ROLE holder; only the owner can grant it again`,
+      )
+    const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
+      .methods.renounceRole({ role: idlGroupRole(role) })
+      .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
+      .instruction()
+    return {
+      group: ref.group,
+      items: [roleItem(ix, authority)],
+      judge: null,
+      expected: {
+        'group.version': group.version,
+        [`group.roles.${role}`]: decodeRoleTable(group)[role],
+      },
+      extra: {},
+    }
+  }
+
+  /** The role a proposal renounces (its signer is the holder). */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedRenounce {
+    const [one] = decodeOne(this.name, instructions, ['renounceRole'])
+    const role = roleOfIdl(field(one!.data, 'params', 'role'))
+    if (!role) throw new CCTParamsInvalidError(this.name, 'transactions', 'names no known role')
+    return { ...proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions), role }
+  }
+}
+
+// ─── migration and fee recipient ─────────────────────────────────────────────────────────────
+
+/** Migrates a 2a-2f pool group to the role table (permissionless). */
+export class MigratePoolGroup extends PoolGroupWriteOperation<
+  MigratePoolGroupParams,
+  ParsedGroupWrite,
+  MigratePoolGroupResult
+> {
+  readonly name = 'migratePoolGroup'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<MigratePoolGroupParams>,
+  ): ParsedGroupWrite {
+    return parseGroupWrite(this.name, params)
+  }
+
+  /**
+   * `migrate_group`, paid by `payer`. `followUps` is the runbook: grant `FEE_COLLECTOR_ROLE`, set the
+   * fee recipient (joins are refused until then), and the optional revokes of the migration-only
+   * grants (D1).
+   * @throws {@link CCTParamsInvalidError} if the group is migrated already (`GroupAlreadyMigrated`)
+   * @throws {@link CCTOperationUnsupportedError} if the program has no role table (pre-2g)
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: ParsedGroupWrite,
+  ): Promise<PoolGroupWritePlan<MigratePoolGroupResult>> {
+    const { ref, payer } = parsed
+    const { group } = await readPoolGroup(this.name, chain, ref)
+    if (isMigrated(group))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'poolGroupAddress',
+        `the pool group is migrated already (version ${group.version}, GroupAlreadyMigrated)`,
+      )
+    const features = await getPoolGroupProgramFeatures(chain, ref.program, { groupExists: true })
+    if (!features.includes('roles'))
+      throw new CCTOperationUnsupportedError(this.name, 'missing', {
+        context: { poolProgram: ref.program.toBase58(), feature: 'roles' },
+      })
+    const legacy = decodeLegacyRoles(group.legacyRoles)
+    const owner = group.owner.toBase58()
+    const roles = migratedRoles(owner, legacy)
+    const ix = await createPoolGroupProgram(chain, ref.program, payer)
+      .methods.migrateGroup()
+      .accountsStrict({
+        group: ref.group,
+        payer,
+        systemProgram: SystemProgram.programId,
+        ...eventAccounts(ref.program),
+      })
+      .instruction()
+    return {
+      group: ref.group,
+      items: [
+        { tokenAddresses: [], instructions: [ix], signerRoles: { [payer.toBase58()]: 'payer' } },
+      ],
+      // the transfer path never reads the Group: no lane changes
+      judge: null,
+      expected: {
+        'group.version': group.version,
+        'group.owner': owner,
+        'group.legacyRoles': legacy,
+      },
+      extra: { migratedRoles: roles },
+      followUps: () => postMigrationFollowUps(owner, legacy, null),
+    }
+  }
+
+  /** A proposal's group (its payer signs). */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedGroupWrite {
+    const [one] = decodeOne(this.name, instructions, ['migrateGroup'])
+    return proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions)
+  }
+}
+
+/**
+ * The runbook after `migratePoolGroup` (12 §4, N1): grant `FEE_COLLECTOR_ROLE` (the owner may grant
+ * it to itself), set the fee recipient as that holder (joins refuse until then, and a 2f member
+ * leaving before it keeps its fees in its vault), and the optional revokes of the migration-only
+ * grants (D1: each brings a whole EVM role for a 2f sliver).
+ * @param feeCollector - Who will hold `FEE_COLLECTOR_ROLE`; defaults to the owner.
+ * @internal
+ */
+export function postMigrationFollowUps(
+  owner: string,
+  legacy: Pick<ReturnType<typeof decodeLegacyRoles>, 'policyAdmin' | 'connectionAdmin'>,
+  feeCollector: string | null,
+): PoolGroupFollowUp[] {
+  const collector = feeCollector ?? owner
+  return [
+    {
+      operation: 'grantPoolGroupRole',
+      reason:
+        'only a FEE_COLLECTOR_ROLE holder sets the fee recipient (N1), and the migration grants nobody that role',
+      inputs: { role: 'FEE_COLLECTOR_ROLE', account: collector },
+    },
+    {
+      operation: 'setPoolGroupFeeRecipient',
+      reason:
+        'join_group refuses a group with no fee recipient (GroupFeeRecipientRequired), and leaving members sweep their in-token fees to it: set it as the FEE_COLLECTOR_ROLE holder',
+      inputs: { authority: collector, feeRecipient: collector },
+    },
+    ...MIGRATION_ONLY_GRANTS.flatMap(([key, role, sliver]) => {
+      const holder = legacy[key]
+      return holder
+        ? [
+            {
+              operation: 'revokePoolGroupRole',
+              reason: `optional (D1): ${key} ${holder} got ${role} only for ${sliver}; revoke it if that power is not wanted`,
+              inputs: { role, account: holder },
+            },
+          ]
+        : []
+    }),
+  ]
+}
+
+type ParsedFeeRecipient = ParsedGroupWrite & { feeRecipient: PublicKey }
+
+/** Sets the pool group's fee recipient (`FEE_COLLECTOR_ROLE` only). */
+export class SetPoolGroupFeeRecipient extends PoolGroupWriteOperation<
+  SetPoolGroupFeeRecipientParams,
+  ParsedFeeRecipient
+> {
+  readonly name = 'setPoolGroupFeeRecipient'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<SetPoolGroupFeeRecipientParams>,
+  ): ParsedFeeRecipient {
+    const feeRecipient = parsePublicKey(this.name, 'feeRecipient', params.feeRecipient)
+    if (feeRecipient.equals(PublicKey.default))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'feeRecipient',
+        'must not be the default key (InvalidInputs)',
+      )
+    return { ...parseGroupWrite(this.name, params), feeRecipient }
+  }
+
+  /**
+   * `set_group_fee_recipient`.
+   * @throws {@link CCTParamsInvalidError} if `authority` does not hold `FEE_COLLECTOR_ROLE`, or the
+   *   recipient is already set to it
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: ParsedFeeRecipient,
+  ): Promise<PoolGroupWritePlan<object>> {
+    const { ref, authority, feeRecipient } = parsed
+    const { group, now } = await readPoolGroup(this.name, chain, ref)
+    requireGate(
+      this.name,
+      group,
+      authority,
+      { kind: 'role', role: 'FEE_COLLECTOR_ROLE' },
+      'set_group_fee_recipient',
+    )
+    const current = decodeAdminRules(group.admin, now).feeRecipient
+    if (current === feeRecipient.toBase58())
+      throw new CCTParamsInvalidError(
+        this.name,
+        'feeRecipient',
+        `is the fee recipient already; setting it again changes nothing`,
+      )
+    const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
+      .methods.setGroupFeeRecipient(feeRecipient)
+      .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
+      .instruction()
+    return {
+      group: ref.group,
+      items: [roleItem(ix, authority)],
+      judge: null,
+      expected: {
+        'group.version': group.version,
+        'group.roles.FEE_COLLECTOR_ROLE': decodeRoleTable(group).FEE_COLLECTOR_ROLE,
+        'group.admin.feeRecipient': current,
+      },
+      extra: {},
+    }
+  }
+
+  /** The recipient a proposal sets. */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedFeeRecipient {
+    const [one] = decodeOne(this.name, instructions, ['setGroupFeeRecipient'])
+    return {
+      ...proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions),
+      feeRecipient: keyField(this.name, one!.data, 'feeRecipient'),
+    }
   }
 }
 
@@ -675,7 +1090,7 @@ export class SetPoolGroupSettings extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority } = parsed
     const { group, now } = await readPoolGroup(this.name, chain, ref)
-    requireOwner(this.name, group.owner, authority, 'set_group_settings')
+    requireOwner(this.name, group, authority, 'set_group_settings')
     const maxBpsFee = parsed.maxBpsFee ?? group.maxBpsFee
     if (maxBpsFee > group.maxBpsFee)
       throw new CCTParamsInvalidError(
@@ -768,14 +1183,15 @@ export class SetPoolGroupSettings extends PoolGroupWriteOperation<
   }
 }
 
-// ─── ownership ───────────────────────────────────────────────────────────────────────────────
+// ─── ownership (OpenZeppelin AccessControlDefaultAdminRules) ────────────────────────────────
 
-type ParsedTransfer = ParsedGroupWrite & { proposedOwner: PublicKey }
+type ParsedTransfer = ParsedGroupWrite & { proposedOwner: PublicKey | null }
 
-/** Proposes a new pool group owner. */
+/** Schedules a pool group ownership transfer (or, with `proposedOwner: null`, a renounce). */
 export class TransferPoolGroupOwnership extends PoolGroupWriteOperation<
   TransferPoolGroupOwnershipParams,
-  ParsedTransfer
+  ParsedTransfer,
+  TransferPoolGroupOwnershipResult
 > {
   readonly name = 'transferPoolGroupOwnership'
 
@@ -783,43 +1199,54 @@ export class TransferPoolGroupOwnership extends PoolGroupWriteOperation<
   protected override prepare(
     params: SolanaGenerateParams<TransferPoolGroupOwnershipParams>,
   ): ParsedTransfer {
-    const proposedOwner = parsePublicKey(this.name, 'proposedOwner', params.proposedOwner)
-    if (proposedOwner.equals(PublicKey.default))
-      throw new CCTParamsInvalidError(this.name, 'proposedOwner', 'must not be the default key')
+    const proposedOwner =
+      params.proposedOwner === null
+        ? null
+        : parsePublicKey(this.name, 'proposedOwner', params.proposedOwner)
+    if (proposedOwner?.equals(PublicKey.default))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'proposedOwner',
+        'pass null to schedule a renounce, not the default key',
+      )
     return { ...parseGroupWrite(this.name, params), proposedOwner }
   }
 
-  /** `transfer_group_ownership`; a pending proposal is replaced (it cannot be cancelled). */
+  /**
+   * `transfer_group_ownership`, scheduled after the admin delay in force; a pending transfer is
+   * replaced (warned).
+   * @throws {@link CCTParamsInvalidError} if `authority` is not the owner of a migrated group, or
+   *   proposes itself
+   */
   protected async plan(
     chain: SolanaChain,
     parsed: ParsedTransfer,
-  ): Promise<PoolGroupWritePlan<object>> {
+  ): Promise<PoolGroupWritePlan<TransferPoolGroupOwnershipResult>> {
     const { ref, authority, proposedOwner } = parsed
-    const { group } = await readPoolGroup(this.name, chain, ref)
-    requireOwner(this.name, group.owner, authority, 'transfer_group_ownership')
-    if (proposedOwner.equals(group.owner))
+    const { group, now } = await readPoolGroup(this.name, chain, ref)
+    requireOwner(this.name, group, authority, 'transfer_group_ownership')
+    if (proposedOwner?.equals(group.owner))
       throw new CCTParamsInvalidError(this.name, 'proposedOwner', 'is already the owner')
+    const admin = decodeAdminRules(group.admin, now)
     const pending = keyOrNull(group.proposedOwner)
-    if (pending && pending !== proposedOwner.toBase58())
+    if (admin.transferSchedule !== null)
       chain.logger.warn(
-        `${this.name}: replaces the pending proposal to ${pending}, which can then no longer accept`,
+        `${this.name}: replaces the pending ${pending ? `transfer to ${pending}` : 'renounce'} (cancelled)`,
+      )
+    if (!proposedOwner && admin.feeRecipient === null)
+      chain.logger.warn(
+        `${this.name}: renounce_group_ownership will refuse until a FEE_COLLECTOR_ROLE holder sets the fee recipient (GroupFeeRecipientRequired)`,
       )
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
-      .methods.transferGroupOwnership({ proposedOwner })
+      .methods.transferGroupOwnership({ proposedOwner: proposedOwner ?? PublicKey.default })
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
       .instruction()
     return {
       group: ref.group,
-      items: [
-        {
-          tokenAddresses: [],
-          instructions: [ix],
-          signerRoles: { [authority.toBase58()]: 'pool-group-owner' },
-        },
-      ],
-      judge: {},
-      expected: { 'group.owner': group.owner.toBase58(), 'group.proposedOwner': pending },
-      extra: {},
+      items: [ownerItem(ix, authority)],
+      judge: null,
+      expected: adminExpected(group, now),
+      extra: { acceptAfter: now + admin.delay },
     }
   }
 
@@ -830,16 +1257,17 @@ export class TransferPoolGroupOwnership extends PoolGroupWriteOperation<
     guardOptions: PoolGroupGuardOptions,
   ): ParsedTransfer {
     const [one] = decodeOne(this.name, instructions, ['transferGroupOwnership'])
+    const proposed = keyField(this.name, one!.data, 'params', 'proposedOwner')
     return {
       ...proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions),
-      proposedOwner: keyField(this.name, one!.data, 'params', 'proposedOwner'),
+      proposedOwner: proposed.equals(PublicKey.default) ? null : proposed,
     }
   }
 }
 
 type ParsedAccept = ParsedGroupWrite
 
-/** Accepts pool group ownership: every role cleared, SECURITY reset. */
+/** Accepts pool group ownership once the admin delay passed; roles are kept. */
 export class AcceptPoolGroupOwnership extends PoolGroupWriteOperation<
   AcceptPoolGroupOwnershipParams,
   ParsedAccept
@@ -854,24 +1282,37 @@ export class AcceptPoolGroupOwnership extends PoolGroupWriteOperation<
   }
 
   /**
-   * `accept_group_ownership` with every chain record (writable). Lanes the SECURITY reset leaves
-   * failing closed are warnings; `followUps` lists the new team's writes.
-   * @throws {@link CCTParamsInvalidError} if `authority` is not the proposed owner
+   * `accept_group_ownership`: swaps the owner and changes nothing else (D3, D6), so no lane is
+   * judged. `followUps` lists the roles the previous team holds (kept: revoke what is not wanted)
+   * and the hook lists and lookup table it administers.
+   * @throws {@link CCTParamsInvalidError} if `authority` is not the proposed owner, a renounce is
+   *   pending, or the admin delay has not passed (`AdminDelayNotPassed`)
    */
   protected async plan(
     chain: SolanaChain,
     parsed: ParsedAccept,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority } = parsed
-    const { group } = await readPoolGroup(this.name, chain, ref)
+    const { group, now } = await readPoolGroup(this.name, chain, ref)
+    if (!isMigrated(group))
+      requireGate(this.name, group, authority, { kind: 'owner' }, 'accept_group_ownership')
     const proposed = keyOrNull(group.proposedOwner)
+    const admin = decodeAdminRules(group.admin, now)
     if (proposed !== authority.toBase58())
       throw new CCTParamsInvalidError(
         this.name,
         'authority',
         proposed
           ? `${authority.toBase58()} is not the proposed owner (${proposed}), who alone signs accept_group_ownership`
-          : 'no ownership transfer is pending: the owner proposes one with transferPoolGroupOwnership',
+          : admin.transferSchedule !== null
+            ? 'a renounce is scheduled, not a transfer: the owner completes it with renouncePoolGroupOwnership'
+            : 'no ownership transfer is pending: the owner proposes one with transferPoolGroupOwnership',
+      )
+    if (admin.transferSchedule === null || !schedulePassed(admin.transferSchedule, now))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'authority',
+        `the admin delay has not passed (AdminDelayNotPassed): the transfer can be accepted after unix time ${admin.transferSchedule ?? 0n} (the cluster time is ${now})`,
       )
     const records = chainRecordMetas(ref.program, ref.group, group.chainSelectors)
     const policyIds = Array.from({ length: group.nextPolicyId }, (_, i) => i)
@@ -899,9 +1340,6 @@ export class AcceptPoolGroupOwnership extends PoolGroupWriteOperation<
         ? [{ policyId, policy: decodeOwned('policy', info, policyKeys[i]!, ref.program) }]
         : []
     })
-    const securityPolicies = policies
-      .filter(({ policy }) => (policy.classes & SECURITY_BIT) !== 0)
-      .map(({ policyId }) => policyId)
     // named SECURITY policies name hook lists too: their defaults and their chain records
     const policyRecords = policies.flatMap(({ policyId, policy }) =>
       (policy.classes & SECURITY_BIT) === 0
@@ -938,85 +1376,41 @@ export class AcceptPoolGroupOwnership extends PoolGroupWriteOperation<
       const admin = decodeOwned(kind, info, new PublicKey(l), ref.program).admin
       return admin.toBase58() === previousOwner
     })
-    const roles = decodeRoles(group.roles)
+    const roles = decodeRoleTable(group)
     const hookTable = keyOrNull(group.hookLookupTable)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.acceptGroupOwnership()
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
-      .remainingAccounts(records)
       .instruction()
-    const followUps = (judgement: PoolGroupJudgement | null): PoolGroupFollowUp[] => {
-      const bySelector = new Map<bigint, string[]>()
-      for (const l of judgement?.failingClosed ?? [])
-        bySelector.set(l.remoteChainSelector, [
-          ...(bySelector.get(l.remoteChainSelector) ?? []),
-          l.tokenAddress,
-        ])
-      return [
-        ...(ROLE_NAMES.some((r) => roles[r] !== null)
-          ? [
-              {
-                operation: 'setPoolGroupRoles',
-                reason:
-                  'accepting clears every role, so keys the previous owner appointed keep no power: assign the new team its roles',
-              },
-            ]
-          : []),
-        ...securityPolicies.map((policyId) => ({
-          operation: 'resetPoolGroupPolicySecurity',
-          reason: `named SECURITY policy ${policyId} carries the previous security generation: lanes taking SECURITY from it fail closed until it is reset`,
-          inputs: { policyId },
-        })),
-        ...(judgement?.unreadable ?? []).map((lane) => ({
-          operation: 'checkMultiTokenPoolLane',
-          reason:
-            'the lane could not be read after the accept, so it was not judged: check it (its accounts may be of a layout this SDK does not decode)',
-          inputs: {
-            tokenAddress: lane.tokenAddress,
-            remoteChainSelector: lane.remoteChainSelector,
-          },
-        })),
-        ...[...bySelector].map(([remoteChainSelector, tokenAddresses]) => ({
-          operation: 'syncPoolGroupCCVs',
-          reason:
-            'these lanes fail closed after the SECURITY reset (a cancelled pending CCV set, or a stale named SECURITY policy): reset any named policy, then re-sync',
-          inputs: { remoteChainSelector, tokenAddresses },
-        })),
-        ...ownerLists.map((list) => ({
-          operation: 'transferPoolGroupListAdmin',
-          reason: `the hook list ${list} is administered by the previous owner ${previousOwner}, who must hand it over (acceptPoolGroupListAdmin by the new admin)`,
-          inputs: { list },
-        })),
-        ...(hookTable
-          ? [
-              {
-                operation: 'setPoolGroupSettings',
-                reason: `the hook lookup table ${hookTable} was set by the previous team: check its contents, or replace it with hookLookupTable`,
-              },
-            ]
-          : []),
-      ]
-    }
+    const kept = POOL_GROUP_ROLES.flatMap((role) =>
+      roles[role].filter((h) => h !== authority.toBase58()).map((account) => ({ role, account })),
+    )
+    const followUps = (): PoolGroupFollowUp[] => [
+      ...kept.map(({ role, account }) => ({
+        operation: 'revokePoolGroupRole',
+        reason: `accepting keeps every role (D3): ${account} still holds ${role}; revoke it if the new team does not want it`,
+        inputs: { role, account },
+      })),
+      ...ownerLists.map((list) => ({
+        operation: 'transferPoolGroupListAdmin',
+        reason: `the hook list ${list} is administered by the previous owner ${previousOwner}, who must hand it over (acceptPoolGroupListAdmin by the new admin)`,
+        inputs: { list },
+      })),
+      ...(hookTable
+        ? [
+            {
+              operation: 'setPoolGroupSettings',
+              reason: `the hook lookup table ${hookTable} was set by the previous team: check its contents, or replace it with hookLookupTable`,
+            },
+          ]
+        : []),
+    ]
     return {
       group: ref.group,
-      items: [
-        {
-          tokenAddresses: [],
-          instructions: [ix],
-          signerRoles: { [authority.toBase58()]: 'pool-group-owner' },
-        },
-      ],
-      // the reset is what accepting does: lanes it leaves failing closed (now, or when a cancelled
-      // pending CCV set a lane copied comes due) are reported, with fixes; a hand-over is never
-      // blocked, so lanes it opens are reported too
-      judge: { failsClosedSeverity: 'warning', goingLiveSeverity: 'warning' },
-      expected: {
-        'group.owner': previousOwner,
-        'group.proposedOwner': proposed,
-        'group.roles': roles,
-        'group.chainSelectors': group.chainSelectors.map(toBigInt),
-        'group.securityGeneration': group.securityGeneration,
-      },
+      items: [ownerItem(ix, authority)],
+      // accepting only swaps the owner (D6): no lane reads it
+      judge: null,
+      expected: adminExpected(group, now),
       followUps,
       extra: {},
     }
@@ -1033,11 +1427,272 @@ export class AcceptPoolGroupOwnership extends PoolGroupWriteOperation<
   }
 }
 
+/** An owner-only lifecycle write with no params beyond the group. */
+abstract class OwnerAdminWrite<
+  P extends object,
+  X extends object = object,
+> extends PoolGroupWriteOperation<
+  P & CancelPoolGroupOwnershipTransferParams,
+  ParsedGroupWrite & { delay?: bigint },
+  X
+> {
+  /** The IDL instruction. */
+  protected abstract readonly ix:
+    | 'cancelGroupOwnershipTransfer'
+    | 'renounceGroupOwnership'
+    | 'changeGroupAdminDelay'
+  /** The program's instruction name, for errors. */
+  protected abstract readonly ixName: string
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<P & CancelPoolGroupOwnershipTransferParams>,
+  ) {
+    return parseGroupWrite(this.name, params)
+  }
+
+  /** The precondition at `now`, and the result fields; throws when the write cannot succeed. */
+  protected abstract check(
+    admin: ReturnType<typeof decodeAdminRules>,
+    now: bigint,
+    parsed: ParsedGroupWrite & { delay?: bigint },
+  ): X
+
+  /**
+   * The owner-signed instruction.
+   * @throws {@link CCTParamsInvalidError} if `authority` is not the owner of a migrated group, or
+   *   the precondition fails
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: ParsedGroupWrite & { delay?: bigint },
+  ): Promise<PoolGroupWritePlan<X>> {
+    const { ref, authority } = parsed
+    const { group, now } = await readPoolGroup(this.name, chain, ref)
+    requireOwner(this.name, group, authority, this.ixName)
+    const admin = decodeAdminRules(group.admin, now)
+    const extra = this.check(admin, now, parsed)
+    const methods = createPoolGroupProgram(chain, ref.program, parsed.payer).methods
+    const builder =
+      this.ix === 'changeGroupAdminDelay'
+        ? methods.changeGroupAdminDelay(
+            parsed.delay === undefined ? null : new BN(parsed.delay.toString()),
+          )
+        : this.ix === 'renounceGroupOwnership'
+          ? methods.renounceGroupOwnership()
+          : methods.cancelGroupOwnershipTransfer()
+    const ix = await builder
+      .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
+      .instruction()
+    return {
+      group: ref.group,
+      items: [ownerItem(ix, authority)],
+      judge: null,
+      expected: adminExpected(group, now),
+      extra,
+    }
+  }
+
+  /** A proposal of this instruction (its signer is the owner). */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedGroupWrite & { delay?: bigint } {
+    const [one] = decodeOne(this.name, instructions, [this.ix])
+    const delay = bigField(field(one!.data, 'newDelay'))
+    return {
+      ...proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions),
+      ...(delay !== undefined && { delay }),
+    }
+  }
+}
+
+/** Cancels a pending ownership transfer or renounce. */
+export class CancelPoolGroupOwnershipTransfer extends OwnerAdminWrite<CancelPoolGroupOwnershipTransferParams> {
+  readonly name = 'cancelPoolGroupOwnershipTransfer'
+  protected readonly ix = 'cancelGroupOwnershipTransfer'
+  protected readonly ixName = 'cancel_group_ownership_transfer'
+
+  /** @throws {@link CCTParamsInvalidError} if nothing is pending */
+  protected check(admin: ReturnType<typeof decodeAdminRules>) {
+    if (admin.transferSchedule === null)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'poolGroupAddress',
+        'has no pending ownership transfer or renounce to cancel',
+      )
+    return {}
+  }
+}
+
+/** Completes a scheduled renounce of the pool group's ownership, for good. */
+export class RenouncePoolGroupOwnership extends OwnerAdminWrite<RenouncePoolGroupOwnershipParams> {
+  readonly name = 'renouncePoolGroupOwnership'
+  protected readonly ix = 'renounceGroupOwnership'
+  protected readonly ixName = 'renounce_group_ownership'
+
+  /**
+   * @throws {@link CCTParamsInvalidError} if no renounce is scheduled, its delay has not passed
+   *   (`AdminDelayNotPassed`), or no fee recipient is set (`GroupFeeRecipientRequired`)
+   */
+  protected check(admin: ReturnType<typeof decodeAdminRules>, now: bigint) {
+    if (admin.transferSchedule === null)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'poolGroupAddress',
+        'no renounce is scheduled: run transferPoolGroupOwnership with proposedOwner: null first',
+      )
+    if (!schedulePassed(admin.transferSchedule, now))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'poolGroupAddress',
+        `the admin delay has not passed (AdminDelayNotPassed): renounce after unix time ${admin.transferSchedule} (the cluster time is ${now})`,
+      )
+    if (admin.feeRecipient === null)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'poolGroupAddress',
+        'no fee recipient is set (GroupFeeRecipientRequired): a FEE_COLLECTOR_ROLE holder sets it with setPoolGroupFeeRecipient first, so leaving members never strand their fees',
+      )
+    return {}
+  }
+}
+
+/** Changes the admin delay (OZ `changeDefaultAdminDelay`). */
+export class ChangePoolGroupAdminDelay extends OwnerAdminWrite<
+  ChangePoolGroupAdminDelayParams,
+  ChangePoolGroupAdminDelayResult
+> {
+  readonly name = 'changePoolGroupAdminDelay'
+  protected readonly ix = 'changeGroupAdminDelay'
+  protected readonly ixName = 'change_group_admin_delay'
+
+  /** @throws {@link CCTParamsInvalidError} if `delay` is invalid */
+  protected override prepare(params: SolanaGenerateParams<ChangePoolGroupAdminDelayParams>) {
+    validateBigInt(this.name, 'delay', params.delay, 0n, I64_MAX)
+    return { ...parseGroupWrite(this.name, params), delay: params.delay }
+  }
+
+  /** When the new delay applies: an increase after `min(delay, 5 days)`, a decrease after the difference. */
+  protected check(
+    admin: ReturnType<typeof decodeAdminRules>,
+    now: bigint,
+    parsed: ParsedGroupWrite & { delay?: bigint },
+  ): ChangePoolGroupAdminDelayResult {
+    const delay = parsed.delay ?? 0n
+    const wait =
+      delay > admin.delay
+        ? delay < ADMIN_DELAY_INCREASE_WAIT
+          ? delay
+          : ADMIN_DELAY_INCREASE_WAIT
+        : admin.delay - delay
+    return { appliesAfter: now + wait }
+  }
+}
+
+/** Rolls back a pending admin delay change (OZ `rollbackDefaultAdminDelay`). */
+export class RollbackPoolGroupAdminDelay extends OwnerAdminWrite<RollbackPoolGroupAdminDelayParams> {
+  readonly name = 'rollbackPoolGroupAdminDelay'
+  protected readonly ix = 'changeGroupAdminDelay'
+  protected readonly ixName = 'change_group_admin_delay'
+
+  /** @throws {@link CCTParamsInvalidError} if no delay change is pending */
+  protected check(admin: ReturnType<typeof decodeAdminRules>) {
+    if (admin.pendingDelay === null)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'poolGroupAddress',
+        'has no pending admin delay change to roll back',
+      )
+    return {}
+  }
+}
+
+/**
+ * Runs the post-migration runbook with `wallet` (see {@link PoolGroupMigrationRunbookParams}): each
+ * step re-reads the group, runs only when needed, and is skipped into `followUps` when the wallet
+ * is not its signer.
+ * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+ * @throws the errors of the ops it runs
+ * @internal
+ */
+export async function runPoolGroupMigrationRunbook(
+  chain: SolanaChain,
+  params: SolanaExecuteParams<PoolGroupMigrationRunbookParams>,
+): Promise<PoolGroupMigrationRunbookResult> {
+  const { wallet, feeCollector: collectorParam, feeRecipient: recipientParam, ...rest } = params
+  if (!isWallet(wallet)) throw new CCIPWalletInvalidError(wallet)
+  const name = 'runPoolGroupMigrationRunbook'
+  const me = wallet.publicKey.toBase58()
+  const ops = POOL_GROUP_LIFECYCLE_OPERATIONS
+  const read = async () => (await readPoolGroup(name, chain, parsePoolGroupRef(name, rest))).group
+  const transactions: PoolGroupMigrationRunbookResult['transactions'] = []
+  const ran: PoolGroupMigrationRunbookResult['ran'] = []
+  let group = await read()
+  const legacy = decodeLegacyRoles(group.legacyRoles)
+  if (!isMigrated(group)) {
+    transactions.push(
+      ...(await ops.migratePoolGroup.execute(chain, { ...rest, wallet })).transactions,
+    )
+    ran.push('migratePoolGroup')
+    group = await read()
+  }
+  const owner = group.owner.toBase58()
+  const collector = collectorParam
+    ? parsePublicKey(name, 'feeCollector', collectorParam).toBase58()
+    : owner
+  const recipient = recipientParam
+    ? parsePublicKey(name, 'feeRecipient', recipientParam).toBase58()
+    : collector
+  const followUps: PoolGroupFollowUp[] = []
+  const all = postMigrationFollowUps(owner, legacy, collector)
+  if (!decodeRoleTable(group).FEE_COLLECTOR_ROLE.includes(collector)) {
+    if (me === owner) {
+      transactions.push(
+        ...(
+          await ops.grantPoolGroupRole.execute(chain, {
+            ...rest,
+            role: 'FEE_COLLECTOR_ROLE',
+            account: collector,
+            wallet,
+          })
+        ).transactions,
+      )
+      ran.push('grantPoolGroupRole')
+    } else followUps.push(all[0]!)
+  }
+  const { now } = await readPoolGroup(name, chain, parsePoolGroupRef(name, rest))
+  if (decodeAdminRules((await read()).admin, now).feeRecipient !== recipient) {
+    if (me === collector && !followUps.length) {
+      transactions.push(
+        ...(
+          await ops.setPoolGroupFeeRecipient.execute(chain, {
+            ...rest,
+            feeRecipient: recipient,
+            wallet,
+          })
+        ).transactions,
+      )
+      ran.push('setPoolGroupFeeRecipient')
+    } else followUps.push({ ...all[1]!, inputs: { authority: collector, feeRecipient: recipient } })
+  }
+  return { transactions, ran, followUps: [...followUps, ...all.slice(2)] }
+}
+
 /** The lifecycle ops, by name: the snapshot check runs their re-checks. @internal */
 export const POOL_GROUP_LIFECYCLE_OPERATIONS = {
   createPoolGroup: new CreatePoolGroup(),
-  setPoolGroupRoles: new SetPoolGroupRoles(),
+  grantPoolGroupRole: new GrantPoolGroupRole(),
+  revokePoolGroupRole: new RevokePoolGroupRole(),
+  renouncePoolGroupRole: new RenouncePoolGroupRole(),
+  migratePoolGroup: new MigratePoolGroup(),
+  setPoolGroupFeeRecipient: new SetPoolGroupFeeRecipient(),
   setPoolGroupSettings: new SetPoolGroupSettings(),
   transferPoolGroupOwnership: new TransferPoolGroupOwnership(),
   acceptPoolGroupOwnership: new AcceptPoolGroupOwnership(),
+  cancelPoolGroupOwnershipTransfer: new CancelPoolGroupOwnershipTransfer(),
+  changePoolGroupAdminDelay: new ChangePoolGroupAdminDelay(),
+  rollbackPoolGroupAdminDelay: new RollbackPoolGroupAdminDelay(),
+  renouncePoolGroupOwnership: new RenouncePoolGroupOwnership(),
 }

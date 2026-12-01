@@ -10,7 +10,7 @@ import type { IdlTypes } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
 import type { TokenTransferFeeConfig } from '../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-7558722/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-61671e4/BURN_MINT_TOKEN_POOL.ts'
 import { decodeTokenPoolFinality } from '../../../solana/token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'
@@ -20,7 +20,6 @@ import {
   type PoolGroupHookConfig,
   type PoolGroupLaneMode,
   type PoolGroupPolicyClass,
-  type PoolGroupRoles,
   type PoolGroupSections,
   POOL_GROUP_POLICY_CLASSES,
 } from './types.ts'
@@ -146,19 +145,6 @@ export function decodeSections(
       allowDroppingDefaultCCVs: security.allowDroppingDefaultCcvs,
       hook: security.hook ? decodeHookConfig(security.hook) : null,
     },
-  }
-}
-
-/** IDL `GroupRoles` → {@link PoolGroupRoles}. @internal */
-export function decodeRoles(roles: Types['GroupRoles']): PoolGroupRoles {
-  return {
-    policyAdmin: keyOrNull(roles.policyAdmin),
-    connectionAdmin: keyOrNull(roles.connectionAdmin),
-    feeAdmin: keyOrNull(roles.feeAdmin),
-    rateLimitAdmin: keyOrNull(roles.rateLimitAdmin),
-    securityAdmin: keyOrNull(roles.securityAdmin),
-    pauser: keyOrNull(roles.pauser),
-    unpauser: keyOrNull(roles.unpauser),
   }
 }
 

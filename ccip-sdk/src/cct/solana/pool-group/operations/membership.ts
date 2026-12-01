@@ -1,6 +1,9 @@
 /**
- * Membership (S5): `join_group`, `set_member_remote_tokens`, `close_group_members`. Program of
- * record: chainlink-ccip-solana 7558722, `burnmint-token-pool/src/instructions/groups/members.rs`.
+ * Membership (S5, 2g roles in S7): `join_group`, `set_member_remote_tokens`, `close_group_members`.
+ * Program of record: chainlink-ccip-solana 61671e4, `burnmint-token-pool/src/instructions/groups/members.rs`.
+ * 2g: a closed group's join is approved by a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder
+ * (`group_approver`) and needs a fee recipient and an empty in-token fee vault; remote-token
+ * changes are CONNECTION's (the pool owner only drops chains); a leave sweeps the in-token fees.
  *
  * A join hands the pool group's owner and admins its tokens' driven-lane CONNECTION, so the group's
  * owner must be `expectedOwner` (defaults to `authority`) and the result echoes who can change what
@@ -31,6 +34,7 @@ import {
 import { decodeSections } from '../decode.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
+import { passesGate, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
 import type {
@@ -56,15 +60,20 @@ import { feeVaultTokenAccount, laneBatchItems, meta, missingFeeVaults } from './
 import {
   type CloseLaneEntry,
   type MemberChains,
+  CLOSE_MEMBER_ACCOUNTS,
   admitsLive,
   closeLaneEntry,
+  feeVaultBalances,
   memberChainsOf,
   memberEntriesOf,
+  memberFeeSweeps,
   parseMemberChains,
   pausedBothWays,
   publicRemoteTokens,
+  rentOwnerOf,
   requireAdmissionAcknowledged,
   requireDrained,
+  requireJoinFees,
   requireOwnRemoteTokens,
   requireRentReceiver,
 } from './members-common.ts'
@@ -83,7 +92,7 @@ import {
   fittedItems,
   keyField,
   laneId,
-  membershipCoSigner,
+  membershipApprover,
   optionalSigner,
   parseGroupWrite,
   parseLaneKeys,
@@ -92,6 +101,7 @@ import {
   readPoolStates,
   requireExpectedGroupOwner,
   sealLanes,
+  signerRole,
   unsealLanes,
 } from './write-common.ts'
 
@@ -164,11 +174,11 @@ type JoinExtra = JoinPoolGroupResult & Pick<PoolGroupUnsignedResult, 'poolGroupT
 type ParsedJoin = ParsedGroupWrite & {
   rentReceiver?: PublicKey
   entries: JoinEntry[]
-  poolGroupOwner?: PublicKey
+  groupApprover?: PublicKey
   acknowledged: PoolGroupLaneKey[]
 }
 
-/** Tokens join a pool group (batched): the pool owner signs, with the group owner unless open. */
+/** Tokens join a pool group (batched): the pool owner signs, with a group approver unless open. */
 export class JoinPoolGroup extends PoolGroupWriteOperation<
   JoinPoolGroupParams,
   ParsedJoin,
@@ -201,8 +211,8 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       ...(params.rentReceiver !== undefined && {
         rentReceiver: parsePublicKey(this.name, 'rentReceiver', params.rentReceiver),
       }),
-      ...(params.poolGroupOwner !== undefined && {
-        poolGroupOwner: parsePublicKey(this.name, 'poolGroupOwner', params.poolGroupOwner),
+      ...(params.groupApprover !== undefined && {
+        groupApprover: parsePublicKey(this.name, 'groupApprover', params.groupApprover),
       }),
       acknowledged: parseLaneKeys(
         this.name,
@@ -237,10 +247,10 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
     ])
     requireExpectedGroupOwner(this.name, group.owner, ref.expectedOwner ?? authority)
     requireRentReceiver(this.name, rentReceiver, receiverInfo)
-    const owner = membershipCoSigner(
+    const owner = membershipApprover(
       this.name,
       group,
-      parsed.poolGroupOwner,
+      parsed.groupApprover,
       authority,
       parsed.budget,
     )
@@ -260,6 +270,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       entries.map((e) => e.mint),
       authority,
     )
+    requireJoinFees(this.name, group, await feeVaultBalances(chain, ref.program, pools))
     const next = registryInfo
       ? decodePoolGroupRegistry(
           decodeOwnedData(registryInfo, registryAddress, ref.program),
@@ -310,7 +321,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
           .accountsStrict({
             group: ref.group,
             groupRegistry: registryAddress,
-            groupOwner: owner,
+            groupApprover: owner,
             authority,
             systemProgram: SystemProgram.programId,
             ...eventAccounts(ref.program),
@@ -319,7 +330,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
           .instruction(),
       {
         [authority.toBase58()]: 'pool-owner',
-        ...(owner && !owner.equals(authority) && { [owner.toBase58()]: 'pool-group-owner' }),
+        ...(owner && !owner.equals(authority) && { [owner.toBase58()]: 'pool-group-role' }),
       },
       await missingFeeVaults(chain, ref.program, parsed.payer, pools),
     )
@@ -342,6 +353,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         'group.owner': group.owner.toBase58(),
         'group.openMembership': group.openMembership,
         'registry.nextMemberIndex': next,
+        'group.feeRecipient': group.admin.feeRecipient.toBase58(),
         'chains.admission': admissionExpected(records),
         ...sealLanes('acknowledgeLiveAdmission', parsed.acknowledged),
       },
@@ -374,7 +386,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       ...proposalBase(ref, first.ix.keys[3]!.pubkey, guardOptions),
       rentReceiver: keyField(this.name, first.data, 'params', 'rentReceiver'),
       entries,
-      ...(owner && { poolGroupOwner: owner }),
+      ...(owner && { groupApprover: owner }),
       // the admission gate runs again with what the caller acknowledged (S5 review M1)
       acknowledged: unsealLanes(sealed, 'acknowledgeLiveAdmission'),
     }
@@ -409,7 +421,7 @@ type ParsedSetRemoteTokens = ParsedGroupWrite & {
   createLanesPaused: boolean
 }
 
-/** A member's remote tokens, with add/remove semantics (the token owner). */
+/** A member's remote tokens, with add/remove semantics (CONNECTION; the token owner only drops). */
 export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
   SetPoolGroupMemberRemoteTokensParams,
   ParsedSetRemoteTokens,
@@ -539,7 +551,6 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       chain,
       ref.program,
       mints.map((m) => new PublicKey(m)),
-      authority,
     )
     if (parsed.rentReceiver) {
       const [info] = await getMultipleAccountsInfoPaged(chain.connection, [parsed.rentReceiver])
@@ -560,6 +571,29 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       after.map(({ mint, chains }) => ({ mint, chains })),
       all,
     )
+    // 2g (members.rs set_member_remote_tokens): any change is CONNECTION's (token_gate); the pool
+    // owner may only drop chains (its opt-out), and alone replaces the rent receiver
+    const byTokenOwner = pools.every((p) => p.state.owner.equals(authority))
+    const onlyDrops = after.every(({ before, chains }) =>
+      [...chains].every(([s, t]) => {
+        const old = before.get(s)
+        return !!old && old.token.equals(t.token) && old.decimals === t.decimals
+      }),
+    )
+    if (parsed.rentReceiver && !byTokenOwner)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'rentReceiver',
+        `only each member's pool owner replaces its rent receiver; ${authority.toBase58()} does not own every pool named`,
+      )
+    if (!(byTokenOwner && onlyDrops))
+      requireGate(
+        this.name,
+        group,
+        authority,
+        { kind: 'token', needed: { all: roleBit('CONNECTION_ROLE') } },
+        `set_member_remote_tokens${byTokenOwner ? ' beyond dropping chains (the pool owner only drops)' : ''}`,
+      )
     // the member's driven lanes (its payer entries): dropped, re-pointed, or new chains admitted
     const laneKeys = after.flatMap(({ mint, member }) =>
       member.lanePayers.map((p) => ({
@@ -651,7 +685,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         .accountsStrict({
           group: ref.group,
           groupRegistry: registry,
-          groupOwner: null,
+          groupApprover: null,
           authority,
           systemProgram: SystemProgram.programId,
           ...eventAccounts(ref.program),
@@ -698,7 +732,19 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
           ]
         : []),
     ]
-    const signerRoles = { [authority.toBase58()]: 'pool-owner' as const }
+    const signerRoles = {
+      [authority.toBase58()]:
+        byTokenOwner && onlyDrops ? ('pool-owner' as const) : signerRole(group.owner, authority),
+    }
+    // the paused creation's set_lane_pause(true, true): the owner or PAUSER_ROLE (2g pause.rs)
+    if (parsed.createLanesPaused && createPaused.length)
+      requireGate(
+        this.name,
+        group,
+        authority,
+        { kind: 'pause', current: [false, false], requested: [true, true] },
+        'set_lane_pause (the paused creation)',
+      )
     // created paused: each member's write with its lanes' creation and pause, one transaction each
     const pausedIxs = parsed.createLanesPaused
       ? await pausedLaneInstructions(chain, ref, parsed.payer, authority, createPaused)
@@ -868,7 +914,11 @@ export async function closeLanesInstructions(
           systemProgram: SystemProgram.programId,
           ...eventAccounts(ref.program),
         })
-        .remainingAccounts([...records, meta(groupOwner, true), ...lanes.flatMap((l) => l.metas)])
+        .remainingAccounts([
+          ...records,
+          meta(rentOwnerOf(groupOwner, authority), true),
+          ...lanes.flatMap((l) => l.metas),
+        ])
         .instruction(),
     )
   }
@@ -881,7 +931,7 @@ type ParsedCloseMembers = ParsedGroupWrite & {
   lanes: { mints: PublicKey[] } | { members: PublicKey[] }
 }
 
-/** Closes memberships: the token owner, or the pool group owner or policy admin. */
+/** Closes memberships: the token owner (leaving), or a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder (removing). */
 export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
   ClosePoolGroupMembersParams,
   ParsedCloseMembers
@@ -899,11 +949,13 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
   }
 
   /**
-   * `close_group_members`: the group owner's wallet (the fallback receiver), then per member its
-   * `GroupMember`, pool `State` and rent receiver.
+   * `close_group_members`: the group owner's wallet (the fallback receiver; the signer once the
+   * owner renounced), then per member its `GroupMember`, pool `State`, rent receiver and the five
+   * fee-sweep accounts (mint, token program, fee vault PDA, its token account, the fee recipient's
+   * token account, created first when the vault holds fees).
    * @throws {@link CCTParamsInvalidError} if a token is not a member, still has driven lanes
-   *   (close them with closePoolGroupLanes), or `authority` is neither its pool owner nor the group
-   *   owner or policy admin
+   *   (close them with closePoolGroupLanes), or `authority` is neither its pool owner nor a
+   *   `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder
    */
   protected async plan(
     chain: SolanaChain,
@@ -941,16 +993,18 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
     })
     const mints = members.map((m) => new PublicKey(m.mint))
     const pools = await readPoolStates(this.name, chain, ref.program, mints)
-    const roles = (await import('../decode.ts')).decodeRoles(group.roles)
-    const admin = group.owner.equals(authority) || roles.policyAdmin === authority.toBase58()
+    const admin = passesGate(group, authority, { kind: 'members' })
     pools.forEach((p, i) => {
       if (!admin && !p.state.owner.equals(authority))
         throw new CCTParamsInvalidError(
           this.name,
           'authority',
-          `${authority.toBase58()} is neither the pool owner of ${members[i]!.mint} nor the pool group owner or policy admin, who close a membership`,
+          `${authority.toBase58()} is neither the pool owner of ${members[i]!.mint} (leaving) nor a CONFIG_ROLE or TOKEN_MANAGER_ROLE holder of the pool group (removing), who close a membership`,
         )
     })
+    // 2g D11: each member's in-token fee vault balance moves to the group fee recipient in the
+    // same instruction (members.rs sweep_member_fees); its token account must exist then
+    const sweeps = await memberFeeSweeps(chain, ref.program, parsed.payer, group, pools)
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
     const entries = members.map((m, i) => ({
       mint: mints[i]!,
@@ -958,8 +1012,12 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
         meta(addresses[i]!, true),
         meta(pools[i]!.address, false),
         meta(new PublicKey(m.rentReceiver), true),
+        ...sweeps[i]!.metas,
       ],
     }))
+    const prelude = new Map(
+      sweeps.flatMap((sw, i) => (sw.create ? [[mints[i]!.toBase58(), sw.create] as const] : [])),
+    )
     const items = await fittedItems(
       this.name,
       chain,
@@ -971,29 +1029,43 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
           .accountsStrict({
             group: ref.group,
             groupRegistry: poolGroupPdas.groupRegistry(ref.program, ref.group),
-            groupOwner: null,
+            groupApprover: null,
             authority,
             systemProgram: SystemProgram.programId,
             ...eventAccounts(ref.program),
           })
-          .remainingAccounts([meta(group.owner, true), ...chunk.flatMap((e) => e.metas)])
+          .remainingAccounts([
+            meta(rentOwnerOf(group.owner, authority), true),
+            ...chunk.flatMap((e) => e.metas),
+          ])
           .instruction(),
       {
         signerRoles: { [authority.toBase58()]: admin ? 'pool-group-role' : 'pool-owner' },
         tokenAddressesOf: (chunk) => chunk.map((e) => e.mint.toBase58()),
         describe: (e) => `the member ${e.mint.toBase58()}`,
+        ...(prelude.size && {
+          simulate: false,
+          preludeOf: (chunk: typeof entries) =>
+            chunk.flatMap((e) => {
+              const ix = prelude.get(e.mint.toBase58())
+              return ix ? [ix] : []
+            }),
+        }),
       },
     )
     return {
       group: ref.group,
       items,
       judge: { failsClosedSeverity: 'error' },
-      expected: { 'members.laneCount': members.map((m) => [m.mint, m.laneCount]) },
+      expected: {
+        'members.laneCount': members.map((m) => [m.mint, m.laneCount]),
+        'group.feeRecipient': group.admin.feeRecipient.toBase58(),
+      },
       extra: {},
     }
   }
 
-  /** The members a proposal closes (after 7 accounts and the owner's wallet: member first). */
+  /** The members a proposal closes (after 7 accounts and the owner's wallet: 8 per member, member first). */
   protected fromInstructions(
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
@@ -1002,7 +1074,7 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
     const ixs = decodeOne(this.name, instructions, ['closeGroupMembers'], false)
     return {
       ...proposalBase(ref, ixs[0]!.ix.keys[3]!.pubkey, guardOptions),
-      lanes: { members: everyLane(ixs, 8, 3) },
+      lanes: { members: everyLane(ixs, 8, CLOSE_MEMBER_ACCOUNTS) },
     }
   }
 }

@@ -1,7 +1,7 @@
 /**
  * Pool-group chain records and the group default (S3b): `add_group_chain`, `remove_group_chain`,
  * `set_group_chain_policy`, `inherit_group_default`, `set_group_default`. Program of record:
- * chainlink-ccip-solana 7558722, `burnmint-token-pool/src/instructions/groups/chains.rs`.
+ * chainlink-ccip-solana 61671e4, `burnmint-token-pool/src/instructions/groups/chains.rs`.
  *
  * Each op pre-flights `authority` with the program's gate (`can_manage_policies` for the record
  * lifecycle, `can_write_class` for a section), merges a section update over the record's current
@@ -20,6 +20,13 @@ import type { SolanaGenerateParams } from '../../operation.ts'
 import { MAX_POOL_GROUP_CHAINS, poolGroupPdas } from '../accounts.ts'
 import { decodeClassBits, toBigInt } from '../decode.ts'
 import { createPoolGroupProgram } from '../program.ts'
+import {
+  FINALITY_WRITE,
+  finalityDiffers,
+  policyClasses,
+  requireGate,
+  sectionWriteRoles,
+} from '../roles.ts'
 import {
   type SectionWrite,
   assertDefaultPoolsFit,
@@ -54,8 +61,6 @@ import {
   idlPolicyClass,
   parseGroupWrite,
   proposalBase,
-  requireClassWriter,
-  requirePolicyManager,
   signerRole,
 } from './write-common.ts'
 
@@ -116,7 +121,7 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
   /**
    * `add_group_chain`. A lookup table in `budget.lookupTableAddresses` that holds the group's
    * other chain records gets an extend follow-up.
-   * @throws {@link CCTParamsInvalidError} if `authority` is not the owner or policy admin, the
+   * @throws {@link CCTParamsInvalidError} if `authority` holds neither `CONFIG_ROLE`, `POLICY_ROLE` nor every type role, the
    *   chain exists, or the group has 24 chains
    */
   protected async plan(
@@ -125,7 +130,13 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)
-    requirePolicyManager(this.name, group, authority, 'add_group_chain')
+    requireGate(
+      this.name,
+      group,
+      authority,
+      policyClasses(POOL_GROUP_POLICY_CLASSES),
+      'add_group_chain',
+    )
     const selectors = group.chainSelectors.map(toBigInt)
     if (selectors.includes(selector))
       throw new CCTParamsInvalidError(
@@ -222,7 +233,7 @@ export class RemovePoolGroupChain extends PoolGroupWriteOperation<
   /**
    * `remove_group_chain` (rent to the owner). Named policies that still have a record for the
    * chain get a close follow-up.
-   * @throws {@link CCTParamsInvalidError} if `authority` is not the owner or policy admin, the
+   * @throws {@link CCTParamsInvalidError} if `authority` holds neither `CONFIG_ROLE`, `POLICY_ROLE` nor every type role, the
    *   chain record does not exist, or lanes still use it
    */
   protected async plan(
@@ -231,7 +242,13 @@ export class RemovePoolGroupChain extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector } = parsed
     const { group, address, record } = await readGroupChain(this.name, chain, ref, selector)
-    requirePolicyManager(this.name, group, authority, 'remove_group_chain')
+    requireGate(
+      this.name,
+      group,
+      authority,
+      policyClasses(POOL_GROUP_POLICY_CLASSES),
+      'remove_group_chain',
+    )
     if (record.memberLaneCount !== 0)
       throw new CCTParamsInvalidError(
         this.name,
@@ -339,7 +356,7 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
 
   /**
    * `set_group_chain_policy` with the section merged over the record's.
-   * @throws {@link CCTParamsInvalidError} if `authority` may not write the class, the class still
+   * @throws {@link CCTParamsInvalidError} if `authority` fails the field-level policy gate (`CONFIG_ROLE`, `POLICY_ROLE` or the type roles of the fields it changes), the class still
    *   follows the default without `detachFromPoolGroupDefault`, the fee is above the cap, or a lane
    *   guard refuses
    */
@@ -350,8 +367,16 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
     const { ref, authority, selector, section } = parsed
     const cls = sectionClass(section)
     const { group, address, record } = await readGroupChain(this.name, chain, ref, selector)
-    requireClassWriter(this.name, group, authority, cls, 'set_group_chain_policy')
-    if ((record.inheritsDefault & classBit(cls)) !== 0 && !parsed.detach)
+    const follows = (record.inheritsDefault & classBit(cls)) !== 0
+    const arg = sectionArg(this.name, section, record.policy, group.maxBpsFee)
+    requireGate(
+      this.name,
+      group,
+      authority,
+      { kind: 'policy', needed: sectionWriteRoles(record.policy, arg, follows) },
+      'set_group_chain_policy',
+    )
+    if (follows && !parsed.detach)
       throw new CCTParamsInvalidError(
         this.name,
         'detachFromPoolGroupDefault',
@@ -360,7 +385,7 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setGroupChainPolicy({
         remoteChainSelector: new BN(selector.toString()),
-        section: sectionArg(this.name, section, record.policy, group.maxBpsFee),
+        section: arg,
       })
       .accountsStrict({
         group: ref.group,
@@ -435,7 +460,7 @@ export class InheritPoolGroupDefault extends PoolGroupWriteOperation<
 
   /**
    * `inherit_group_default`.
-   * @throws {@link CCTParamsInvalidError} if `authority` may not write the class, the class
+   * @throws {@link CCTParamsInvalidError} if `authority` fails the field-level policy gate (`CONFIG_ROLE`, `POLICY_ROLE` or the type roles of the fields it changes), the class
    *   already follows the default, or a lane guard refuses
    */
   protected async plan(
@@ -444,7 +469,23 @@ export class InheritPoolGroupDefault extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector, policyClass: cls } = parsed
     const { group, address, record } = await readGroupChain(this.name, chain, ref, selector)
-    requireClassWriter(this.name, group, authority, cls, 'inherit_group_default')
+    // re-following moves every field of the class; a finality the default does not share is
+    // CONFIG_ROLE's alone (D7, chains.rs inherit_group_default)
+    requireGate(this.name, group, authority, policyClasses([cls]), 'inherit_group_default')
+    if (
+      cls === 'connection' &&
+      finalityDiffers(
+        record.policy.connection.allowedFinalityConfig,
+        group.defaultPolicy.connection.allowedFinalityConfig,
+      )
+    )
+      requireGate(
+        this.name,
+        group,
+        authority,
+        { kind: 'policy', needed: { all: FINALITY_WRITE } },
+        'inherit_group_default (it changes the allowed finality)',
+      )
     if ((record.inheritsDefault & classBit(cls)) !== 0)
       throw new CCTParamsInvalidError(
         this.name,
@@ -527,7 +568,7 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
 
   /**
    * `set_group_default` with every chain record (writable), merged over the default.
-   * @throws {@link CCTParamsInvalidError} if `authority` may not write the class, the fee is above
+   * @throws {@link CCTParamsInvalidError} if `authority` fails the field-level policy gate (`CONFIG_ROLE`, `POLICY_ROLE` or the type roles of the fields it changes), the fee is above
    *   the cap, or a lane guard refuses
    */
   protected async plan(
@@ -537,7 +578,14 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
     const { ref, authority, section } = parsed
     const cls = sectionClass(section)
     const { group } = await readPoolGroup(this.name, chain, ref)
-    requireClassWriter(this.name, group, authority, cls, 'set_group_default')
+    const arg = sectionArg(this.name, section, group.defaultPolicy, group.maxBpsFee)
+    requireGate(
+      this.name,
+      group,
+      authority,
+      { kind: 'policy', needed: sectionWriteRoles(group.defaultPolicy, arg, false) },
+      'set_group_default',
+    )
     const records = chainRecordMetas(ref.program, ref.group, group.chainSelectors)
     const infos = await getMultipleAccountsInfoPaged(
       chain.connection,
@@ -554,9 +602,7 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
     })
     assertDefaultPoolsFit(this.name, section, following)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
-      .methods.setGroupDefault({
-        section: sectionArg(this.name, section, group.defaultPolicy, group.maxBpsFee),
-      })
+      .methods.setGroupDefault({ section: arg })
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
       .remainingAccounts(records)
       .instruction()

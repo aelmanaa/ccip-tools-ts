@@ -1,6 +1,6 @@
 /**
  * Helpers every pool-group write op shares: instruction accounts, proposal decoding for the
- * snapshot re-checks, the owner gate and the parsed write base.
+ * snapshot re-checks, the owner and membership gates and the parsed write base.
  *
  * @packageDocumentation
  */
@@ -15,10 +15,17 @@ import type { SolanaGenerateParams } from '../../operation.ts'
 import { deriveEventAuthorityPda, deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
 import { poolGroupPdas, poolGroupsCoder } from '../accounts.ts'
-import { decodeRoles, toBigInt } from '../decode.ts'
+import { toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
 import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
 import { type PoolState, poolState } from '../remote-lane.ts'
+import {
+  type GroupRoleFacts,
+  decodeRoleTable,
+  isMigrated,
+  passesGate,
+  requireGate,
+} from '../roles.ts'
 import type { PoolGroupLaneKey, PoolGroupPolicyClass } from '../types.ts'
 import { type ParsedPoolGroupWrite, parseWriteBase } from '../write-operation.ts'
 import type {
@@ -90,19 +97,19 @@ export function decodeOne(
   })
 }
 
-/** The pool group owner check of roles, settings and transfer (`GroupOwnerOnly`). @internal */
+/**
+ * The pool group owner check of grants, settings and the owner lifecycle (`GroupOwnerOnly`: the
+ * owner of a migrated group).
+ * @throws {@link CCTParamsInvalidError} (param `authority`) otherwise
+ * @internal
+ */
 export function requireOwner(
   operation: string,
-  owner: PublicKey,
+  group: GroupRoleFacts,
   authority: PublicKey,
   ix: string,
 ): void {
-  if (!owner.equals(authority))
-    throw new CCTParamsInvalidError(
-      operation,
-      'authority',
-      `${authority.toBase58()} is not the pool group owner (${owner.toBase58()}), who alone signs ${ix}`,
-    )
+  requireGate(operation, group, authority, { kind: 'owner' }, ix)
 }
 
 /** The group chain records of every chain, in `chain_selectors` order, writable. @internal */
@@ -158,71 +165,6 @@ export const signerRole = (
   authority: PublicKey,
 ): 'pool-group-owner' | 'pool-group-role' =>
   owner.equals(authority) ? 'pool-group-owner' : 'pool-group-role'
-
-const holds = (holder: string | null, authority: PublicKey) =>
-  holder !== null && holder === authority.toBase58()
-
-/**
- * `Group::can_manage_policies`: the owner or the policy admin (chain records, named policies and
- * their records).
- * @throws {@link CCTParamsInvalidError} (param `authority`) otherwise
- * @internal
- */
-export function requirePolicyManager(
-  operation: string,
-  group: { owner: PublicKey; roles: Parameters<typeof decodeRoles>[0] },
-  authority: PublicKey,
-  ix: string,
-): void {
-  if (group.owner.equals(authority) || holds(decodeRoles(group.roles).policyAdmin, authority))
-    return
-  throw new CCTParamsInvalidError(
-    operation,
-    'authority',
-    `${authority.toBase58()} is neither the pool group owner (${group.owner.toBase58()}) nor its policy admin, who sign ${ix}`,
-  )
-}
-
-/**
- * `Group::can_write_class`: FEE is the fee admin's alone; any other class the owner, the policy
- * admin or the class admin.
- * @throws {@link CCTParamsInvalidError} (param `authority`) otherwise
- * @internal
- */
-export function requireClassWriter(
-  operation: string,
-  group: { owner: PublicKey; roles: Parameters<typeof decodeRoles>[0] },
-  authority: PublicKey,
-  cls: PoolGroupPolicyClass,
-  ix: string,
-): void {
-  const roles = decodeRoles(group.roles)
-  const admin = {
-    connection: roles.connectionAdmin,
-    fee: roles.feeAdmin,
-    rateLimit: roles.rateLimitAdmin,
-    security: roles.securityAdmin,
-  }[cls]
-  if (cls === 'fee') {
-    if (holds(admin, authority)) return
-    throw new CCTParamsInvalidError(
-      operation,
-      'authority',
-      `FEE is written by the fee admin alone (${admin ?? 'unset: the owner assigns it with setPoolGroupRoles'}), not ${authority.toBase58()} (${ix})`,
-    )
-  }
-  if (
-    group.owner.equals(authority) ||
-    holds(roles.policyAdmin, authority) ||
-    holds(admin, authority)
-  )
-    return
-  throw new CCTParamsInvalidError(
-    operation,
-    'authority',
-    `${authority.toBase58()} may not write ${cls}: the owner, the policy admin or the ${cls} admin signs ${ix}`,
-  )
-}
 
 /** `PolicyClass` as the IDL enum value. @internal */
 export function idlPolicyClass(cls: PoolGroupPolicyClass) {
@@ -402,8 +344,8 @@ export function ccvSyncFollowUps(
 }
 
 /**
- * Membership writes hand the pool group's owner and admins the lanes' CONNECTION trust: refuse a
- * group whose owner is not `expectedOwner` (defaults to `authority`).
+ * Membership writes hand the pool group's role holders the lanes' configuration: refuse a group
+ * whose owner (who grants every role) is not `expectedOwner` (defaults to `authority`).
  * @throws {@link CCTParamsInvalidError} (param `expectedOwner`) otherwise
  * @internal
  */
@@ -416,38 +358,42 @@ export function requireExpectedGroupOwner(
     throw new CCTParamsInvalidError(
       operation,
       'expectedOwner',
-      `the pool group is owned by ${owner.toBase58()}, not ${expectedOwner.toBase58()}: its owner, policy admin and connection admin can change what these lanes trust. To proceed, pass expectedOwner: ${owner.toBase58()}`,
+      `the pool group is owned by ${owner.toBase58()}, not ${expectedOwner.toBase58()}: its owner grants the roles that configure these lanes (CONFIG_ROLE, TOKEN_MANAGER_ROLE and the type roles). To proceed, pass expectedOwner: ${owner.toBase58()}`,
     )
 }
 
 /**
- * The pool group owner who co-signs a membership write (`require_membership_approved`), or `null`
- * with open membership. One Squads vault signs for one key, so a second signer is refused there.
- * @throws {@link CCTParamsInvalidError} (param `poolGroupOwner`) if it is not the group's owner, or
- *   two signers would be needed under Squads
+ * The `group_approver` who co-signs a membership write (`require_membership_approved`: a
+ * `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder), or `null` with open membership. Defaults to
+ * `authority` when it holds one of them. One Squads vault signs for one key, so a second signer is
+ * refused there.
+ * @throws {@link CCTParamsInvalidError} (param `groupApprover`) if it holds neither role, none is
+ *   given and `authority` holds neither, or two signers would be needed under Squads
  * @internal
  */
-export function membershipCoSigner(
+export function membershipApprover(
   operation: string,
-  group: { owner: PublicKey; openMembership: boolean },
-  poolGroupOwner: PublicKey | undefined,
+  group: GroupRoleFacts & { openMembership: boolean },
+  groupApprover: PublicKey | undefined,
   authority: PublicKey,
   budget: ParsedPoolGroupWrite['budget'],
 ): PublicKey | null {
-  const owner = group.openMembership ? null : (poolGroupOwner ?? group.owner)
-  if (owner && !owner.equals(group.owner))
+  if (group.openMembership) return null
+  const approver =
+    groupApprover ?? (passesGate(group, authority, { kind: 'members' }) ? authority : undefined)
+  if (!approver || !passesGate(group, approver, { kind: 'members' }))
     throw new CCTParamsInvalidError(
       operation,
-      'poolGroupOwner',
-      `the pool group owner is ${group.owner.toBase58()}, who co-signs while membership is closed`,
+      'groupApprover',
+      `membership is closed: a CONFIG_ROLE or TOKEN_MANAGER_ROLE holder of the pool group co-signs (GroupOwnerSignatureRequired); ${approver ? `${approver.toBase58()} holds neither` : 'pass groupApprover'}${isMigrated(group) ? '' : ' (the group is not migrated: migratePoolGroup first)'}`,
     )
-  if (owner && !owner.equals(authority) && budget?.executor === 'squads-v4')
+  if (!approver.equals(authority) && budget?.executor === 'squads-v4')
     throw new CCTParamsInvalidError(
       operation,
-      'poolGroupOwner',
-      'the pool owner and the pool group owner must both sign, and one Squads vault signs for one key: open the membership (setPoolGroupSettings openMembership), or hold both roles in one vault',
+      'groupApprover',
+      'the pool owner and the group approver must both sign, and one Squads vault signs for one key: open the membership (setPoolGroupSettings openMembership), or hold both in one vault',
     )
-  return owner
+  return approver
 }
 
 /**
@@ -486,20 +432,28 @@ export async function readPoolStates(
   })
 }
 
+/** The roles that can rewrite what a linked lane trusts (its CONNECTION source and inline remote). */
+const TRUST_ROLES = [
+  'CONFIG_ROLE',
+  'POLICY_ROLE',
+  'TOKEN_MANAGER_ROLE',
+  'CONNECTION_ROLE',
+  'REMOTE_POOL_ROLE',
+] as const
+
 /**
- * The trust echo of a membership write: the owner, the admins who can rewrite CONNECTION, and the
- * CONNECTION pools the lanes trust by chain.
+ * The trust echo of a membership write: the owner (who grants every role), the holders of the roles
+ * that can rewrite CONNECTION, and the CONNECTION pools the lanes trust by chain.
  * @internal
  */
 export function poolGroupTrustOf(
-  group: { owner: PublicKey; roles: Parameters<typeof decodeRoles>[0] },
+  group: GroupRoleFacts,
   remotePools: { remoteChainSelector: bigint; addresses: string[] }[],
 ): NonNullable<PoolGroupUnsignedResult['poolGroupTrust']> {
-  const roles = decodeRoles(group.roles)
+  const roles = decodeRoleTable(group)
   return {
     owner: group.owner.toBase58(),
-    policyAdmin: roles.policyAdmin,
-    connectionAdmin: roles.connectionAdmin,
+    connectionWriters: Object.fromEntries(TRUST_ROLES.map((r) => [r, roles[r]])),
     remotePools,
   }
 }

@@ -133,6 +133,11 @@ export class WithdrawFeeTokens extends SolanaOperation<
       opts.recipient,
     )
     const feeVault = deriveTokenPoolFeeVaultPda(poolProgram, mint)
+    // a pool-groups program (2g D2) takes the mint's GroupMember PDA and refuses while it exists:
+    // a member's fees are the group FEE_COLLECTOR_ROLE's; loaded on first use
+    const { groupMemberWithdrawAccounts } =
+      await import('../../pool-group/operations/member-admin.ts')
+    const memberAccounts = await groupMemberWithdrawAccounts(this.name, chain, poolProgram, mint)
 
     const instructions = [
       createAssociatedTokenAccountIdempotentInstruction(
@@ -161,6 +166,7 @@ export class WithdrawFeeTokens extends SolanaOperation<
           feeTokenProgram,
           authority: opts.authority,
         })
+        .remainingAccounts(memberAccounts)
         .instruction(),
     ]
 

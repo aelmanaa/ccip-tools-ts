@@ -14,8 +14,8 @@ import { type TransactionInstruction, Keypair, PublicKey, SystemProgram } from '
 import { memoize } from 'micro-memoize'
 
 import { newProgram } from '../../../solana/coder.ts'
-import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-7558722/BASE_TOKEN_POOL.ts'
-import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-7558722/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-61671e4/BASE_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-61671e4/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import {
   SIMULATION_PAYER,
@@ -109,6 +109,11 @@ async function probeInstruction(
         .instruction()
     case 'drivenLanes':
       return program.methods.materializeGroupLanes(new BN(1)).accountsStrict(lanes).instruction()
+    case 'roles':
+      return program.methods
+        .observeGroupRole({ role: { config: {} } })
+        .accountsStrict({ group })
+        .instruction()
     case 'drivenLanesV2Layout':
       // the older layout's `by_token_owner: bool` cannot decode 2
       return program.methods

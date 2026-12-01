@@ -1,6 +1,6 @@
 /**
  * Pool-group pauses (S4): `set_group_pause`, `set_group_chain_pause`, `set_lane_pause`. Program of
- * record: chainlink-ccip-solana 7558722, `burnmint-token-pool/src/instructions/groups/pause.rs`.
+ * record: chainlink-ccip-solana 61671e4, `burnmint-token-pool/src/instructions/groups/pause.rs`.
  *
  * A pause is the emergency action: it is simulated but never judged, so it never needs
  * `getProgramAccounts` and never refuses on what is wrong with the lanes it stops (as on EVM). A
@@ -32,10 +32,11 @@ import {
   GROUP_CHAIN_POLICY_FIXED_LEN,
   poolGroupPdas,
 } from '../accounts.ts'
-import { decodeRoles, toBigInt } from '../decode.ts'
+import { toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
 import { readPoolState } from '../multi-token-pool-lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
+import { type GroupRoleFacts, type PoolGroupGate, requireGate } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
 import type {
@@ -63,43 +64,33 @@ import {
   unsealLanes,
 } from './write-common.ts'
 
-/** The pause roles of a decoded group. */
-type PauseGate = { owner: PublicKey; roles: Parameters<typeof decodeRoles>[0] }
-
 /** A pause direction pair: outbound, inbound. */
 type Flags = readonly [boolean, boolean]
 
 /**
- * `Group::can_set_pause`: setting a flag needs the owner or the pauser, clearing one the owner or the
- * unpauser; an unchanged flag needs neither.
+ * `Group::can_set_pause`: setting a flag needs the owner or `PAUSER_ROLE`, clearing one the owner
+ * or `UNPAUSER_ROLE`; an unchanged flag needs neither.
  * @throws {@link CCTParamsInvalidError} (param `authority`) otherwise
  * @internal
  */
 export function requirePauseGate(
   operation: string,
-  group: PauseGate,
+  group: GroupRoleFacts,
   authority: PublicKey,
   current: readonly boolean[],
   requested: readonly boolean[],
   ix: string,
 ): void {
-  const roles = decodeRoles(group.roles)
-  const is = (holder: string | null) => holder !== null && holder === authority.toBase58()
-  const owner = group.owner.equals(authority)
-  const pausing = current.some((c, i) => !c && requested[i])
-  const unpausing = current.some((c, i) => c && !requested[i])
-  if (pausing && !owner && !is(roles.pauser))
-    throw new CCTParamsInvalidError(
-      operation,
-      'authority',
-      `${authority.toBase58()} is neither the pool group owner (${group.owner.toBase58()}) nor its pauser (${roles.pauser ?? 'unset'}), who set a pause with ${ix}`,
-    )
-  if (unpausing && !owner && !is(roles.unpauser))
-    throw new CCTParamsInvalidError(
-      operation,
-      'authority',
-      `${authority.toBase58()} is neither the pool group owner (${group.owner.toBase58()}) nor its unpauser (${roles.unpauser ?? 'unset'}), who clear a pause with ${ix}`,
-    )
+  requireGate(operation, group, authority, { kind: 'pause', current, requested }, ix)
+}
+
+/** `Group::holds_pause_role`: the owner, `PAUSER_ROLE` or `UNPAUSER_ROLE`. */
+const ANY_PAUSE_ROLE: PoolGroupGate = {
+  kind: 'either',
+  gates: [
+    { kind: 'pause', current: [false], requested: [true] },
+    { kind: 'pause', current: [true], requested: [false] },
+  ],
 }
 
 /**
@@ -517,7 +508,8 @@ export class SetPoolGroupLanePause extends PoolGroupWriteOperation<
    * `set_lane_pause`, one instruction per distinct (outbound, inbound) pair after the merge, each
    * with as many lanes as fit. Lanes that already hold their flags are left out.
    * @throws {@link CCTParamsInvalidError} if a lane is missing or not linked to the pool group,
-   *   `authority` is neither the pool owner nor allowed to move a flag, or a lane it makes live
+   *   `authority` may not move a flag (the owner or `PAUSER_ROLE` sets, the owner or
+   *   `UNPAUSER_ROLE` clears; the lanes' pool owner no longer does), or a lane it makes live
    *   fails the lane check
    */
   protected async plan(
@@ -529,7 +521,8 @@ export class SetPoolGroupLanePause extends PoolGroupWriteOperation<
       'selectors' in parsed.lanes
         ? parsed.lanes.selectors
         : await selectorsOfV2s(chain, ref.program, mint, parsed.lanes.v2s)
-    const [{ group }, pool, states] = await Promise.all([
+    // the mint's pool State must exist (the instruction's first account); its owner signs nothing
+    const [{ group }, , states] = await Promise.all([
       readPoolGroup(this.name, chain, ref),
       readPoolState(this.name, chain, ref.program, mint),
       readPoolGroupLaneStates(
@@ -538,19 +531,8 @@ export class SetPoolGroupLanePause extends PoolGroupWriteOperation<
         selectors.map((selector) => ({ mint, selector })),
       ),
     ])
-    const laneOwner = pool.state.owner.equals(authority)
-    // `holds_pause_role`: the lane owner, or the group owner, pauser or unpauser, signs at all
-    const roles = decodeRoles(group.roles)
-    if (
-      !laneOwner &&
-      !group.owner.equals(authority) &&
-      ![roles.pauser, roles.unpauser].includes(authority.toBase58())
-    )
-      throw new CCTParamsInvalidError(
-        this.name,
-        'authority',
-        `${authority.toBase58()} is neither the lanes' pool owner (${pool.state.owner.toBase58()}) nor the pool group owner, pauser or unpauser, who sign set_lane_pause`,
-      )
+    // `holds_pause_role` signs at all; the token owner no longer does (2g, pause.rs)
+    requireGate(this.name, group, authority, ANY_PAUSE_ROLE, 'set_lane_pause')
     const byFlags = new Map<string, { flags: Flags; selectors: bigint[] }>()
     const current: Record<string, Flags> = {}
     const cleared: boolean[] = []
@@ -566,7 +548,7 @@ export class SetPoolGroupLanePause extends PoolGroupWriteOperation<
       const was: Flags = [ext.pausedOutbound, ext.pausedInbound]
       const next: Flags = [parsed.pausedOutbound ?? was[0], parsed.pausedInbound ?? was[1]]
       current[String(selector)] = was
-      if (!laneOwner) requirePauseGate(this.name, group, authority, was, next, 'set_lane_pause')
+      requirePauseGate(this.name, group, authority, was, next, 'set_lane_pause')
       if (was[0] === next[0] && was[1] === next[1]) return
       cleared.push(clears(was, next))
       const key = next.join()
@@ -610,7 +592,7 @@ export class SetPoolGroupLanePause extends PoolGroupWriteOperation<
               .remainingAccounts(metas)
               .instruction(),
           {
-            [authority.toBase58()]: laneOwner ? 'pool-owner' : signerRole(group.owner, authority),
+            [authority.toBase58()]: signerRole(group.owner, authority),
           },
         )),
       )

@@ -8,9 +8,9 @@
  * the moment it is admitted. The lane check then runs on its real accounts and
  * `setPoolGroupLanePause` lifts the pause (an op that makes lanes live).
  *
- * Program of record: chainlink-ccip-solana 7558722, `members.rs:596-733` (materialize: anyone
- * signs), `pause.rs:158-203` (`set_lane_pause`: the lane owner, or the group owner or pauser to set a
- * flag; the lane must exist).
+ * Program of record: chainlink-ccip-solana 61671e4 (2g), `members.rs` (materialize: anyone signs),
+ * `pause.rs` (`set_lane_pause`: the group owner or `PAUSER_ROLE` to set a flag, the lane must exist;
+ * the token owner no longer pauses). The caller pre-flights the pause gate (`requirePauseGate`).
  *
  * @packageDocumentation
  */
@@ -34,7 +34,7 @@ import { eventAccounts } from './write-common.ts'
 /**
  * Per mint, in first-seen order: `materialize_group_lanes` for each of its lanes' chains, then one
  * `set_lane_pause` that pauses every one of those lanes both ways. `authority` signs both (it pays
- * the lane rent and must be the pools' owner, or the pool group owner or pauser).
+ * the lane rent and must be the pool group owner or a `PAUSER_ROLE` holder).
  * @internal
  */
 export async function pausedLaneInstructions(

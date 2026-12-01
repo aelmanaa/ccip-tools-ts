@@ -9,7 +9,7 @@ import {
   SYSVAR_CLOCK_PUBKEY,
 } from '@solana/web3.js'
 
-import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-7558722/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-61671e4/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
   deriveTokenPoolChainConfigOverridePda,

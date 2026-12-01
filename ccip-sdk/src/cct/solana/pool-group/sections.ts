@@ -12,7 +12,7 @@ import { Buffer } from 'buffer'
 
 import { type IdlTypes, BN } from '@coral-xyz/anchor'
 
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-7558722/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-61671e4/BURN_MINT_TOKEN_POOL.ts'
 import { getAddressBytes } from '../../../utils.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'

@@ -218,10 +218,18 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
   ...lazyRechecks(
     [
       'createPoolGroup',
-      'setPoolGroupRoles',
+      'grantPoolGroupRole',
+      'revokePoolGroupRole',
+      'renouncePoolGroupRole',
+      'migratePoolGroup',
+      'setPoolGroupFeeRecipient',
       'setPoolGroupSettings',
       'transferPoolGroupOwnership',
       'acceptPoolGroupOwnership',
+      'cancelPoolGroupOwnershipTransfer',
+      'changePoolGroupAdminDelay',
+      'rollbackPoolGroupAdminDelay',
+      'renouncePoolGroupOwnership',
     ],
     async () => (await import('./lifecycle.ts')).POOL_GROUP_LIFECYCLE_OPERATIONS,
   ),
@@ -286,6 +294,10 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
   ...lazyRechecks(
     ['joinPoolGroup', 'setPoolGroupMemberRemoteTokens', 'closePoolGroupMembers'],
     async () => (await import('./membership.ts')).POOL_GROUP_MEMBERSHIP_OPERATIONS,
+  ),
+  ...lazyRechecks(
+    ['withdrawPoolGroupMemberFeeTokens', 'setPoolGroupMemberLaneInline'],
+    async () => (await import('./member-admin.ts')).POOL_GROUP_MEMBER_ADMIN_OPERATIONS,
   ),
   ...lazyRechecks(
     ['setPoolGroupChainLanes', 'materializePoolGroupLanes', 'closePoolGroupLanes'],

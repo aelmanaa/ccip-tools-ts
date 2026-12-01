@@ -16,14 +16,16 @@ import type { RateLimitConfig } from '../../rate-limit.ts'
 
 /**
  * Pool-group features a pool program may have, probed per instruction: `groups` (pool groups and
- * policies), `hooks` (allowlists, blocklists and policy engines), `drivenLanes` (group-driven lanes)
- * and `drivenLanesV2Layout` (the current `close_group_lanes` layout).
+ * policies), `hooks` (allowlists, blocklists and policy engines), `drivenLanes` (group-driven lanes),
+ * `drivenLanesV2Layout` (the current `close_group_lanes` layout) and `roles` (the EVM-parity role
+ * table, stage 2g: `grant_role`, `migrate_group`, the admin delay and the fee recipient).
  */
 export const POOL_GROUP_FEATURES = [
   'groups',
   'hooks',
   'drivenLanes',
   'drivenLanesV2Layout',
+  'roles',
 ] as const
 /** One pool-group feature. */
 export type PoolGroupFeature = (typeof POOL_GROUP_FEATURES)[number]
@@ -161,22 +163,78 @@ export type PoolGroupSections = {
   security: PoolGroupSecuritySection
 }
 
-/** The seven roles; `null` = unset (never held). FEE is `feeAdmin`'s alone: the owner is not a fee writer. */
-export type PoolGroupRoles = {
-  /** Any class of any chain record, and chain record lifecycle. */
+/**
+ * The 12 pool-group roles, by the EVM `PoolConfigManager` role names (A26: a holder of a role on one
+ * family holds the same-named role, with the same powers, on the other), in the program's
+ * `GroupRole` index order. The group owner is `DEFAULT_ADMIN_ROLE` ({@link POOL_GROUP_OWNER_ROLE}):
+ * it grants and revokes every role and pauses, but makes no configuration write unless it grants
+ * itself one.
+ */
+export const POOL_GROUP_ROLES = [
+  'CONFIG_ROLE',
+  'POLICY_ROLE',
+  'CONNECTION_ROLE',
+  'REMOTE_POOL_ROLE',
+  'RATE_LIMIT_ROLE',
+  'FEE_ROLE',
+  'DEST_OVERHEAD_ROLE',
+  'SECURITY_ROLE',
+  'TOKEN_MANAGER_ROLE',
+  'PAUSER_ROLE',
+  'UNPAUSER_ROLE',
+  'FEE_COLLECTOR_ROLE',
+] as const
+/** One pool-group role (the EVM `PoolConfigManagerGrantableRole` names). */
+export type PoolGroupRole = (typeof POOL_GROUP_ROLES)[number]
+/** The group owner's role name in signer hints and `blockedBy.actor`, as on EVM. */
+export const POOL_GROUP_OWNER_ROLE = 'DEFAULT_ADMIN_ROLE'
+
+/** Every role's holders (at most 4 each, `MAX_ROLE_HOLDERS`); empty on a group not migrated. */
+export type PoolGroupRoles = Record<PoolGroupRole, string[]>
+
+/**
+ * The seven 2a-2f keys of a version-1 group, which `migratePoolGroup` maps onto the role table
+ * (`GroupRoleTable::migrated`) and clears; `null` = unset.
+ */
+export type PoolGroupLegacyRoles = {
+  /** Mapped to `POLICY_ROLE`, `TOKEN_MANAGER_ROLE` and `PAUSER_ROLE`. */
   policyAdmin: string | null
-  /** CONNECTION. */
+  /** Mapped to `CONNECTION_ROLE`, `REMOTE_POOL_ROLE` and `PAUSER_ROLE`. */
   connectionAdmin: string | null
-  /** FEE. */
+  /** Mapped to `FEE_ROLE` and `DEST_OVERHEAD_ROLE`. */
   feeAdmin: string | null
-  /** RATE_LIMIT and bucket resets. */
+  /** Mapped to `RATE_LIMIT_ROLE`. */
   rateLimitAdmin: string | null
-  /** SECURITY (CCVs, hooks). */
+  /** Mapped to `SECURITY_ROLE`. */
   securityAdmin: string | null
-  /** Sets pauses. */
+  /** Mapped to `PAUSER_ROLE`. */
   pauser: string | null
-  /** Clears pauses. */
+  /** Mapped to `UNPAUSER_ROLE`. */
   unpauser: string | null
+}
+
+/**
+ * The owner's `DEFAULT_ADMIN_ROLE` rules (OpenZeppelin `AccessControlDefaultAdminRules`, as the EVM
+ * PCM) and the fee recipient, at the cluster time. A schedule passes once the cluster time is
+ * strictly after it (`_hasSchedulePassed`).
+ */
+export type PoolGroupAdminRules = {
+  /** The admin delay in force (`defaultAdminDelay`), in seconds. */
+  delay: bigint
+  /** A delay change not applied yet (`pendingDefaultAdminDelay`). */
+  pendingDelay: {
+    /** The new delay, in seconds. */
+    delay: bigint
+    /** Unix time it applies after. */
+    appliesAt: bigint
+  } | null
+  /**
+   * The pending transfer (`proposedOwner` set) or renounce (`proposedOwner` null): unix time it can
+   * complete after; `null` when none is scheduled.
+   */
+  transferSchedule: bigint | null
+  /** Receives a leaving member's in-token fee vault balance; set only by `FEE_COLLECTOR_ROLE`. */
+  feeRecipient: string | null
 }
 
 /** Result of `getPoolGroup` (IDL account decode, a superset of `observe_group`). */
@@ -191,8 +249,14 @@ export type GetPoolGroupResult = {
   owner: string
   /** Proposed owner, if a transfer is pending. */
   proposedOwner: string | null
-  /** Roles. */
+  /** The account layout: 1 (2a-2f, holds no role until `migratePoolGroup`) or 2 (the role table). */
+  version: number
+  /** Role holders (empty on version 1). */
   roles: PoolGroupRoles
+  /** The 2a-2f keys `migratePoolGroup` maps (version 1 only; `null` once migrated). */
+  legacyRoles: PoolGroupLegacyRoles | null
+  /** Admin delay, pending transfer and fee recipient (all unset on version 1). */
+  admin: PoolGroupAdminRules
   /** Cap on every BPS fee of the group's records. */
   maxBpsFee: number
   /** Joining needs only the lane owner. */
@@ -214,7 +278,7 @@ export type GetPoolGroupResult = {
   ccvEpochCounter: bigint
   /** Next named policy id. */
   nextPolicyId: number
-  /** Bumped on each ownership change. */
+  /** Bumped by a 2f ownership acceptance (named SECURITY records then need `resetPoolGroupPolicySecurity`); a 2g acceptance leaves it. */
   securityGeneration: number
   /** Lookup table of hook accounts, if set. */
   hookLookupTable: string | null
