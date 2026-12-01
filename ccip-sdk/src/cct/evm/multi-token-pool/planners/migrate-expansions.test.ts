@@ -70,6 +70,7 @@ export function legacyOf(over: Partial<MigrationLegacy> = {}): MigrationLegacy {
     burnAddress: null,
     mints: true,
     burns: true,
+    owner: OPERATOR,
     ...over,
   }
 }
@@ -441,5 +442,25 @@ describe('migration expansion goldens (E11 review)', () => {
       ),
     )
     assert.ok(formats.includes('long'), `planned ${formats.join()}`)
+  })
+
+  it('M6: the legacy pool owner and the hooks owner sign their steps (another actor: blockedBy)', async () => {
+    const OPS_EOA = getAddress('0x' + 'e7'.repeat(20))
+    const HOOKS_OWNER = getAddress('0x' + 'e8'.repeat(20))
+    const r = await migrate(
+      migrationCtx({
+        legacy: legacyOf({
+          owner: OPS_EOA,
+          hooks: HOOKS,
+          hooksOwner: HOOKS_OWNER,
+          hooksCallers: [],
+        }),
+      }),
+    )
+    assert.equal(
+      byName(r.specs, 'p1AddRemoteMultiTokenPoolToLegacy')[0]?.step.signer.address,
+      OPS_EOA,
+    )
+    assert.equal(byName(r.specs, 'p1AuthorizeHooks')[0]?.step.signer.address, HOOKS_OWNER)
   })
 })

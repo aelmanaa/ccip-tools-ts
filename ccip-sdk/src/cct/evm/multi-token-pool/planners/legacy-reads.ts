@@ -6,7 +6,7 @@
  * @packageDocumentation
  */
 
-import { ZeroAddress, getAddress } from 'ethers'
+import { Contract, ZeroAddress, getAddress } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
 import { networkInfo } from '../../../../networks.ts'
@@ -86,6 +86,10 @@ export type MigrationLegacy = {
    * security hook): the flag and its members (E11 review M2, spec S10).
    */
   allowlist?: { enabled: boolean; members: string[] }
+  /** The legacy pool's owner (its `addRemotePool` and fee withdrawal sign as it; E11 review M6). */
+  owner: string
+  /** The legacy hooks' owner, when it has hooks (the fold and the authorization sign as it). */
+  hooksOwner?: string
 }
 
 /**
@@ -143,6 +147,20 @@ export async function readMigrationLegacy(
           : [],
       }))
   const hasHooks = hooks !== ZeroAddress
+  const ownerOf = async (address: string) =>
+    getAddress(
+      String(
+        await new Contract(
+          address,
+          ['function owner() view returns (address)'],
+          chain.provider,
+        ).getFunction('owner')({ blockTag }),
+      ),
+    )
+  const [owner, hooksOwner] = await Promise.all([
+    ownerOf(legacy),
+    hasHooks ? ownerOf(hooks) : Promise.resolve(undefined),
+  ])
   const [ccvs, threshold, hooksCallers] = hasHooks
     ? await Promise.all([
         OPS.ccvs.query(chain, { advancedPoolHooks: hooks }),
@@ -171,5 +189,7 @@ export async function readMigrationLegacy(
     mints,
     burns,
     ...(allowlist && { allowlist }),
+    owner,
+    ...(hooksOwner && { hooksOwner }),
   }
 }
