@@ -463,4 +463,44 @@ describe('migration expansion goldens (E11 review)', () => {
     )
     assert.equal(byName(r.specs, 'p1AuthorizeHooks')[0]?.step.signer.address, HOOKS_OWNER)
   })
+
+  it('X1: only the second switcher accepts legacy data from the remote multi-token pool; legacy pools always', async () => {
+    const poolsOf = async (order: 'first' | 'second') => {
+      const r = await migrate(migrationCtx(), migrationParams({}, order))
+      const rec = r.specs
+        .flatMap(
+          (x) =>
+            (x.step.inputs.set as
+              | {
+                  remoteChainSelector?: bigint
+                  remotePools?: { address: string; allowLegacyPoolData: boolean }[]
+                }[]
+              | undefined) ?? [],
+        )
+        .find((x) => x.remotePools && x.remoteChainSelector === FUJI)
+      assert.ok(rec, names(r.specs).join())
+      return new Map(rec.remotePools!.map((p) => [getAddress(p.address), p.allowLegacyPoolData]))
+    }
+    const first = await poolsOf('first')
+    assert.equal(
+      first.get(REMOTE_MTTP),
+      false,
+      'the first switcher never takes legacy data from it',
+    )
+    assert.equal(first.get(REMOTE_LEGACY), true)
+    const second = await poolsOf('second')
+    assert.equal(second.get(REMOTE_MTTP), true, 'the second switcher takes it during the window')
+    assert.equal(second.get(REMOTE_LEGACY), true)
+  })
+
+  it('X9: the legacy mint and burn roles go only after the switch', async () => {
+    const r = await migrate(migrationCtx())
+    const [setPool] = byName(r.specs, 'p2SetPool')
+    assert.ok(setPool, names(r.specs).join())
+    for (const name of ['p2RevokeLegacyMint', 'p2RevokeLegacyBurn']) {
+      const [revoke] = byName(r.specs, name)
+      assert.ok(revoke, name)
+      assert.ok(revoke.step.dependsOn.includes(setPool.step.id), `${name} waits for the switch`)
+    }
+  })
 })
