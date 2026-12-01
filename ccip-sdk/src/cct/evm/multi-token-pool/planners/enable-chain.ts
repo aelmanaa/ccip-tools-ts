@@ -453,7 +453,56 @@ export async function expandEnablement(
   }
   const afterRecords = [...afterPause, ...recordIds, ...(connectionId ? [connectionId] : [])]
 
-  // ── 3. subset adds of the listed tokens ──
+  // ── 3. inline connections for counterparts the provider does not answer (before the subset adds:
+  // a subset add opens the token's lane, which the store refuses with no connection: P4-E1) ──
+  const inlineStepOf = new Map<string, string>()
+  const inline = parsed.remoteTokens.filter((r) => {
+    if (deferred.includes(r.tokenAddress)) return false
+    const now = state.tokens
+      .find((t) => getAddress(t.tokenAddress) === r.tokenAddress)
+      ?.inline.connection?.find((c) => c.remoteChainSelector === C)
+    return !now || !sameRemote(now.remoteToken, r.remoteTokenAddress)
+  })
+  for (const chunk of stableChunks(
+    parsed.remoteTokens,
+    parsed.chunkSize,
+    (r) => inline.includes(r),
+    (r) => r.tokenAddress,
+  ).chunks) {
+    const inputs = {
+      ...base,
+      set: chunk.items.map((r) => ({
+        tokenAddress: r.tokenAddress,
+        remoteChainSelector: C,
+        remoteToken: r.remoteTokenAddress,
+      })),
+      confirmOpening: opening(chunk.items.map((r) => r.tokenAddress)),
+    }
+    const inlineId = stepId(ctx, 'applyMultiTokenPoolInlineConnectionConfigUpdates', C, chunk.key)
+    for (const r of chunk.items) inlineStepOf.set(r.tokenAddress, inlineId)
+    specs.push(
+      specOf(
+        ctx,
+        {
+          id: inlineId,
+          name: 'setInlineConnections',
+          operation: 'applyMultiTokenPoolInlineConnectionConfigUpdates',
+          dependsOn: afterRecords,
+          summary: `set ${chunk.items.length} inline connection(s) to chain ${C}`,
+          inputs,
+          writeSet: chunk.items.map((r) =>
+            keys.inline(pcm.address, 'connection', r.tokenAddress, C),
+          ),
+          guardReads: [],
+          signer: pcmSigner(ctx, tokenRolesGate('connection')),
+          progress: chunk.items.length,
+        },
+        { run: bindOp(chain, OPS.inline, { ...inputs, ...guards } as never) },
+      ),
+    )
+  }
+
+  // ── 4. subset adds of the listed tokens, each after its tokens' inline connections ──
   if (!openToAll) {
     const subset = (connectionNow?.subsetTokens ?? []).map((t) => getAddress(t))
     // the store adds only a token assigned the connection policy (TokenNotInPolicy): a listed token
@@ -490,7 +539,10 @@ export async function expandEnablement(
             id: stepId(ctx, 'applyMultiTokenPoolSubsetTokenUpdates', C, chunk.key),
             name: 'addSubsetTokens',
             operation: 'applyMultiTokenPoolSubsetTokenUpdates',
-            dependsOn: afterRecords,
+            dependsOn: [
+              ...afterRecords,
+              ...new Set(chunk.items.flatMap((t) => inlineStepOf.get(t) ?? [])),
+            ],
             summary: `admit ${chunk.items.length} token(s) to chain ${C}`,
             inputs,
             writeSet: [keys.subset(pcm.address, P.connection, C)],
@@ -502,51 +554,6 @@ export async function expandEnablement(
         ),
       )
     }
-  }
-
-  // ── 4. inline connections for counterparts the provider does not answer ──
-  const inline = parsed.remoteTokens.filter((r) => {
-    if (deferred.includes(r.tokenAddress)) return false
-    const now = state.tokens
-      .find((t) => getAddress(t.tokenAddress) === r.tokenAddress)
-      ?.inline.connection?.find((c) => c.remoteChainSelector === C)
-    return !now || !sameRemote(now.remoteToken, r.remoteTokenAddress)
-  })
-  for (const chunk of stableChunks(
-    parsed.remoteTokens,
-    parsed.chunkSize,
-    (r) => inline.includes(r),
-    (r) => r.tokenAddress,
-  ).chunks) {
-    const inputs = {
-      ...base,
-      set: chunk.items.map((r) => ({
-        tokenAddress: r.tokenAddress,
-        remoteChainSelector: C,
-        remoteToken: r.remoteTokenAddress,
-      })),
-      confirmOpening: opening(chunk.items.map((r) => r.tokenAddress)),
-    }
-    specs.push(
-      specOf(
-        ctx,
-        {
-          id: stepId(ctx, 'applyMultiTokenPoolInlineConnectionConfigUpdates', C, chunk.key),
-          name: 'setInlineConnections',
-          operation: 'applyMultiTokenPoolInlineConnectionConfigUpdates',
-          dependsOn: afterRecords,
-          summary: `set ${chunk.items.length} inline connection(s) to chain ${C}`,
-          inputs,
-          writeSet: chunk.items.map((r) =>
-            keys.inline(pcm.address, 'connection', r.tokenAddress, C),
-          ),
-          guardReads: [],
-          signer: pcmSigner(ctx, tokenRolesGate('connection')),
-          progress: chunk.items.length,
-        },
-        { run: bindOp(chain, OPS.inline, { ...inputs, ...guards } as never) },
-      ),
-    )
   }
 
   // ── 1. (now that the writes are known) pause the chain first ──
