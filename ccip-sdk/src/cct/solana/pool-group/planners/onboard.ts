@@ -74,9 +74,10 @@ import {
   laneUnpauseStep,
   materializeSteps,
   memberRemoteTokensGate,
+  membershipApproverOf,
+  membershipStepSigner,
   opBase,
   opStep,
-  poolOwnerSigner,
   readPlanState,
   recordAdmits,
   recordRuns,
@@ -820,6 +821,21 @@ export function expandOnboardingFrom(
       (x) => x.mint,
     ).chunkKeyOf)
       admitIdOf.set(t.mint, runScopedId(ctx, 'admitPausedLanes', key))
+  // live P4-S1: a closed group's membership writes are co-signed by a CONFIG/TOKEN_MANAGER holder
+  const approver = membershipApproverOf(
+    ctx,
+    state.group ??
+      (parsed.create
+        ? {
+            created: {
+              ...(parsed.create.openMembership !== undefined && {
+                openMembership: parsed.create.openMembership,
+              }),
+              ...(parsed.create.initialRoles && { initialRoles: parsed.create.initialRoles }),
+            },
+          }
+        : null),
+  )
   if (parsed.laneKind === 'driven') {
     const joinIdOf = new Map<string, string>()
     for (const [i, token] of parsed.tokens.entries()) {
@@ -849,6 +865,7 @@ export function expandOnboardingFrom(
       ).chunks) {
         const id = stepId(ctx, 'joinPoolGroup', key)
         for (const t of chunk) joinIdOf.set(t.mint, id)
+        const joinSigner = membershipStepSigner(ctx, owner, approver)
         // a live chain is listed later, in the transaction that creates its lane paused (M6)
         const members: PoolGroupMemberEntry[] = chunk.map((t) => {
           const live = new Set(liveOf(t).map((r) => r.selector))
@@ -870,11 +887,16 @@ export function expandOnboardingFrom(
               guardReads: [
                 ...new Set(chunk.flatMap((t) => t.remotes.map((r) => keys.chain(g, r.selector)))),
               ],
-              signer: poolOwnerSigner(ctx, owner),
+              signer: joinSigner.signer,
               progress: chunk.length,
             },
             POOL_GROUP_MEMBERSHIP_OPERATIONS.joinPoolGroup,
-            { ...opBase(ctx), poolGroupMembers: members },
+            {
+              ...opBase(ctx),
+              poolGroupMembers: members,
+              ...(approver && { groupApprover: approver }),
+            },
+            { authority: joinSigner.authority },
           ),
         )
       }
@@ -993,6 +1015,7 @@ export function expandOnboardingFrom(
         ).chunks) {
           const id = stepId(ctx, 'initPoolGroupLanes', selector, key)
           for (const t of chunk) laneStepOf.set(keys.lane(t.mint, selector), id)
+          const initSigner = membershipStepSigner(ctx, owner, approver)
           specs.push(
             opStep(
               ctx,
@@ -1004,12 +1027,13 @@ export function expandOnboardingFrom(
                 summary: `create ${chunk.length} linked lane(s) toward ${selector}`,
                 writeSet: chunk.map((t) => keys.lane(t.mint, selector)),
                 guardReads: [keys.chain(g, selector)],
-                signer: poolOwnerSigner(ctx, owner),
+                signer: initSigner.signer,
                 progress: chunk.length,
               },
               POOL_GROUP_LANE_OPERATIONS.initPoolGroupLanes,
               {
                 ...opBase(ctx),
+                ...(approver && { groupApprover: approver }),
                 remoteChainSelector: selector,
                 lanes: chunk.map((t) => {
                   const r = t.remotes.find((x) => x.selector === selector)!
@@ -1027,6 +1051,7 @@ export function expandOnboardingFrom(
                   security: 'default',
                 },
               },
+              { authority: initSigner.authority },
             ),
           )
         }

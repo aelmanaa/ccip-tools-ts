@@ -24,7 +24,14 @@ import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
 import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
-import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from '@solana/web3.js'
+import {
+  Keypair,
+  LAMPORTS_PER_SOL,
+  PublicKey,
+  SystemProgram,
+  TransactionMessage,
+  VersionedTransaction,
+} from '@solana/web3.js'
 
 import '../../../../index.ts'
 import { reachableRpcEndpoint, rpcEndpoint } from '../../../../../../scripts/test-endpoints.ts'
@@ -42,7 +49,7 @@ import { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
-import { allRoles, setGroupRolesOnFork } from '../roles.test.helpers.ts'
+import { allRoles, patchGroupData, roleTable, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
 import { toPoolGroupSquadsBatch } from '../squads.ts'
 import type { GeneratePoolGroupPlanResult, SolanaMultiTokenPoolRemoteChainConfig } from './types.ts'
@@ -530,6 +537,103 @@ describe(
       // the SDK's outer limit covers what each execute consumed (the calibrated overhead)
       if (!process.env.CALIBRATE)
         for (const x of squads.executeCU) assert.ok(x.consumed <= x.limit, JSON.stringify(x))
+    })
+  },
+)
+
+describe(
+  'live P4-S1: a closed pool group with a separate approver (Devnet fork)',
+  { skip: !isSurfpoolAvailable(), timeout: 1_200_000 },
+  () => {
+    const owner = Keypair.generate()
+    const approver = Keypair.generate()
+    let fx: Awaited<ReturnType<typeof forkFixture>>
+    let cct: SolanaTokenManager
+    let getChain: ChainGetter
+    before(async () => {
+      fx = await forkFixture(18_975, owner.publicKey)
+      cct = SolanaTokenManager.fromChain(fx.chain)
+      for (const key of [owner, approver]) {
+        const sig = await fx.chain.connection.requestAirdrop(key.publicKey, 20 * LAMPORTS_PER_SOL)
+        await fx.chain.connection.confirmTransaction(sig)
+      }
+      // closed membership; the pool owner holds every role but CONFIG and TOKEN_MANAGER, which a
+      // separate key holds (one write: owner, roles and the setting together)
+      const info = (await fx.chain.connection.getAccountInfo(new PublicKey(G2)))!
+      const { CONFIG_ROLE: _c, TOKEN_MANAGER_ROLE: _t, ...ownerRoles } = allRoles(owner.publicKey)
+      const data = patchGroupData(Buffer.from(info.data), (v) =>
+        Object.assign(v, {
+          owner: owner.publicKey,
+          openMembership: false,
+          roles: roleTable({ ...ownerRoles, TOKEN_MANAGER_ROLE: [approver.publicKey] }),
+        }),
+      )
+      await surfnetRequest(fx.chain.connection, 'surfnet_setAccount', [
+        G2,
+        {
+          data: data.toString('hex'),
+          lamports: info.lamports,
+          owner: info.owner.toBase58(),
+          executable: false,
+        },
+      ])
+      const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
+      getChain = async (selector) => {
+        if (selector === SEPOLIA) return sepolia
+        throw new CCTParamsInvalidError('test', 'getChain', `no RPC for ${selector}`)
+      }
+    })
+    after(() => stopFork(fx.fork))
+
+    it('the join is the approver step: never refused at send; co-signed, it lands', async () => {
+      const wallet = new AnchorWallet(owner)
+      const remoteChain = await sepoliaConfig(cct)
+      const enable = await cct.enableMultiTokenPoolChain({
+        ...g,
+        remoteChain,
+        tokenAddresses: 'all-members',
+        getChain,
+        wallet,
+      })
+      assert.equal(enable.blockedBy, undefined, enable.blockedBy?.reason ?? '')
+      const tokens = onboardingTokens.slice(0, 1)
+      const params = {
+        ...g,
+        tokens,
+        runId: enable.runId,
+        landedStepIds: enable.steps.map((s) => s.id),
+        getChain,
+      }
+      // signed by the pool owner: the join waits for the approver instead of failing at send
+      const signed = await cct.onboardMultiTokenPoolTokens({ ...params, wallet })
+      assert.ok(!signed.steps.some((st) => st.name === 'joinPoolGroup'))
+      assert.equal(signed.blockedBy?.actor?.address, approver.publicKey.toBase58())
+      // unsigned: the join names both signers; signed by both, it lands
+      const unsigned = await cct.generateUnsignedOnboardMultiTokenPoolTokens({
+        ...params,
+        payer: owner.publicKey.toBase58(),
+      })
+      const join = unsigned.ready.find((r) => r.step.name === 'joinPoolGroup')
+      assert.ok(join, JSON.stringify(unsigned.blockedBy?.reason ?? ''))
+      assert.equal(join.step.inputs.groupApprover, approver.publicKey.toBase58())
+      for (const tx of join.transactions) {
+        assert.deepEqual(
+          tx.requiredSigners.map((r) => r.address).sort(),
+          [owner.publicKey.toBase58(), approver.publicKey.toBase58()].sort(),
+        )
+        const { blockhash } = await fx.chain.connection.getLatestBlockhash()
+        const vtx = new VersionedTransaction(
+          new TransactionMessage({
+            payerKey: owner.publicKey,
+            recentBlockhash: blockhash,
+            instructions: tx.instructions,
+          }).compileToV0Message(tx.lookupTables),
+        )
+        vtx.sign([owner, approver])
+        await fx.chain.connection.confirmTransaction(await fx.chain.connection.sendTransaction(vtx))
+      }
+      const members = await cct.getPoolGroupMembers({ ...g })
+      assert.ok(members.poolGroupMembers.some((m) => m.tokenAddress === tokens[0]!.tokenAddress))
     })
   },
 )

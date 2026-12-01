@@ -19,6 +19,7 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import { selectReady } from '../../../multi-token-pool-plan-engine.ts'
 import { deriveTokenPoolFeeVaultPda } from '../../programs/token-pool.ts'
 import type { PoolState } from '../remote-lane.ts'
+import { emptyPoolGroupRoles } from '../roles.ts'
 import type {
   GetPoolGroupChainResult,
   GetPoolGroupLaneResult,
@@ -89,6 +90,8 @@ const group = {
   poolGroupId: 'gid',
   remoteChainSelectors: [SEPOLIA],
   admin: { delay: 0n, pendingDelay: null, transferSchedule: null, feeRecipient: OWNER },
+  openMembership: false,
+  roles: { ...emptyPoolGroupRoles(), CONFIG_ROLE: [OWNER] },
 }
 function record(over: Partial<GetPoolGroupChainResult> = {}): GetPoolGroupChainResult {
   return {
@@ -189,6 +192,31 @@ describe('onboarding goldens', () => {
     ])
     assert.equal(x.specs[3]!.step.id, id('unpausePoolGroupChainLanes', SEPOLIA, 'run-r1'))
     assert.deepEqual(x.specs[3]!.step.dependsOn, [id('checkLanes')])
+  })
+
+  it('live P4-S1: a closed group with a separate approver: the join is co-signed by it, and is its step', () => {
+    const ms = mints(1)
+    const APPROVER = Keypair.generate().publicKey.toBase58()
+    const base = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const withRoles = (over: object) => ({ ...base, group: { ...base.group!, ...over } })
+    const joinOf = (state: PlanState) =>
+      expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), inputs(state)).specs.find(
+        (sp) => sp.step.operation === 'joinPoolGroup',
+      )!.step
+    // the actor (pool owner) holds no approving role: the TOKEN_MANAGER holder co-signs
+    const separated = joinOf(
+      withRoles({ roles: { ...emptyPoolGroupRoles(), TOKEN_MANAGER_ROLE: [APPROVER] } }),
+    )
+    assert.equal(separated.inputs.groupApprover, APPROVER)
+    assert.equal(separated.inputs.authority, OWNER)
+    assert.equal(separated.signer.address, APPROVER)
+    assert.deepEqual(separated.signer.anyOf, ['CONFIG_ROLE', 'TOKEN_MANAGER_ROLE'])
+    // the actor approves itself: its own step, co-signer = itself
+    const self = joinOf(base)
+    assert.equal(self.inputs.groupApprover, OWNER)
+    assert.equal(self.signer.kind, 'pool-owner')
+    // open membership: no co-signer
+    assert.equal(joinOf(withRoles({ openMembership: true })).inputs.groupApprover, undefined)
   })
 
   it('N1: no fee recipient blocks the joins, naming FEE_COLLECTOR_ROLE and setPoolGroupFeeRecipient', () => {
