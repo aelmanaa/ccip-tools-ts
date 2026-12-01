@@ -273,7 +273,7 @@ export async function freshStack(f: Fork, livePool: string) {
       ),
       1,
     )
-  return { cct, poolAddress, pcm, router: live.router, tar, operator, wallet }
+  return { cct, poolAddress, pcm, stores, router: live.router, tar, operator, wallet }
 }
 
 /** Disabled buckets, every one (the chain's shared rate limits). */
