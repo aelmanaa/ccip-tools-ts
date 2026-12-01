@@ -992,6 +992,32 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.deepEqual(run('outbound', { paused: true }).errors, ['UID_MISMATCH'])
   })
 
+  it('B1 (E11 review): refuses a legacy send toward a remote multi-token pool that refuses legacy data from this chain', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const run = (acceptsFrom: string[] | undefined, unserved = false) =>
+      judge(inlineLane(T1, { format: 'legacy', bytes: 64 }), {
+        facts: goodFacts({
+          ...(unserved && { unservedTokens: new Set([T1]) }),
+          remoteLanes: new Map([
+            [
+              lane,
+              {
+                ...knownRemote(),
+                ...(acceptsFrom && { remoteAcceptsLegacyFrom: acceptsFrom }),
+              } as MultiTokenPoolRemoteLaneFacts,
+            ],
+          ]),
+        }),
+      })
+    assert.ok(run([]).errors.includes('POOL_DATA_FORMAT_MISMATCH'))
+    assert.ok(run([OTHER_POOL]).errors.includes('POOL_DATA_FORMAT_MISMATCH'))
+    assert.ok(!run([POOL]).errors.includes('POOL_DATA_FORMAT_MISMATCH'))
+    // the token is not sent through this PCM's pools yet (mid-migration, before the switch)
+    assert.ok(!run([], true).errors.includes('POOL_DATA_FORMAT_MISMATCH'))
+    // not read (a remote that is not a multi-token pool): the rule does not apply
+    assert.ok(!run(undefined).errors.includes('POOL_DATA_FORMAT_MISMATCH'))
+  })
+
   it('refuses legacy data from a remote pool this lane does not accept it from', () => {
     const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
     const withRemote = (pools: { address: string; allowLegacyPoolData: boolean }[]) =>
