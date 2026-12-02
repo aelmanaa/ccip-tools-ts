@@ -642,6 +642,29 @@ describe('migration expansion goldens (E11 review)', () => {
     )
   })
 
+  it("N-m1: the gas floor is the hook each lane resolves here, not the legacy pool's", async () => {
+    const H = getAddress('0x' + 'ce'.repeat(20))
+    // no legacy hooks; the inline security record names a hook: that lane's floor is 300,000
+    const plan = (gas: number) =>
+      migrate(
+        migrationCtx({
+          reads: { remoteGasBudget: async () => ({ gas, source: 'pool' as const }) },
+        }),
+        migrationParams({
+          records: {
+            ...migrationParams().records,
+            security: {
+              inline: { outboundCCVs: [ZeroAddress], inboundCCVs: [ZeroAddress], hook: H },
+            },
+          },
+        }),
+      )
+    assert.match(
+      (await readyOf(await plan(250_000)))?.reason ?? '',
+      /destGasOverhead 250000 \(pool\), below the multi-token pool's 300000/,
+    )
+  })
+
   it('S11: the inbound fold waits for the remote outbound fold, read from the chain; the attestation only where unreadable', async () => {
     const X = getAddress('0x' + '7c'.repeat(20))
     const legacy = legacyOf({

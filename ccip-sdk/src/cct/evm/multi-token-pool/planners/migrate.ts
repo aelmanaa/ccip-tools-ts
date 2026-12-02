@@ -809,6 +809,21 @@ export async function expandMigration(
   }
   // the hooks the security records name authorize the multi-token pool (an AdvancedPoolHooks only:
   // a MultiTokenPoolHooks is authorized by its deploy)
+  // the hook each lane resolves on this side once migrated (the release here runs it): the copied
+  // legacy hooks, the inline record's, or the policy record for that chain, else its default
+  // (E11 re-check N-m1: the gas floor is per lane)
+  const laneHook = (c: bigint): string | null => {
+    const sec = parsed.records.security
+    if (sec === 'copy-legacy') return hook
+    if ('inline' in sec) return sec.inline.hook
+    const named = records.policies.security.filter(
+      (r) => r.policyName.toLowerCase() === sec.policy.toLowerCase(),
+    )
+    const record =
+      named.find((r) => r.remoteChainSelector === c) ??
+      named.find((r) => r.remoteChainSelector === 0n)
+    return record?.securityConfig.hook ?? null
+  }
   // only where the security records resolve to the legacy hooks: another hook is the caller's to
   // authorize (the lane guard's HOOK_CALLER_MISSING), never these (E11 review minor 4)
   const securityNamesLegacyHooks = (() => {
@@ -984,7 +999,7 @@ export async function expandMigration(
           evaluate: async () =>
             unfolded ??
             orderBlock(parsed, remoteState) ??
-            (await budgetBlock(ctx, parsed, legacyRemotes, hook)) ??
+            (await budgetBlock(ctx, parsed, legacyRemotes, laneHook)) ??
             (await verificationBlock(
               ctx,
               pool,
@@ -1152,15 +1167,16 @@ async function budgetBlock(
   ctx: PlannerContext,
   parsed: ParsedMigration,
   legacyRemotes: Record<string, { remoteToken: string; remotePools: string[] }>,
-  hook: string | null,
+  laneHook: (remoteChainSelector: bigint) => string | null,
 ): Promise<MultiTokenPoolPlanBlock | null> {
-  // the migrated token has no pool data provider (onboarded without one)
-  const floor = minDestGasOverheadFor(
-    { hook: hook !== null, provider: false },
-    ctx.thresholds.minDestGasOverhead,
-  )
   for (const [key, lr] of Object.entries(legacyRemotes)) {
     const c = BigInt(key)
+    // per lane: the hook that lane resolves here; the migrated token has no pool data provider
+    // (onboarded without one)
+    const floor = minDestGasOverheadFor(
+      { hook: laneHook(c) !== null, provider: false },
+      ctx.thresholds.minDestGasOverhead,
+    )
     const remotePool = parsed.remotes.find((r) => r.chain === c)?.pool ?? lr.remotePools[0]
     if (!remotePool) continue
     const budget = await readsOf(ctx).remoteGasBudget(ctx.chain, ctx.getChain, {
