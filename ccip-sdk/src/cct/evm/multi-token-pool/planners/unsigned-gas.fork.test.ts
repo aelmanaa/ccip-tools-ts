@@ -7,9 +7,12 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
+import { Wallet } from 'ethers'
+
 import type { ChainGetter } from '../../../../chain.ts'
 import '../../../../solana/index.ts'
 import { withForkRetry } from '../../../../evm/fork-retry.test.helpers.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
   type Fork,
   FUJI_POOL,
@@ -117,6 +120,29 @@ describe(
         }),
       )
       assert.equal(bare.transactions[0]!.gasLimit, undefined)
+    })
+
+    it('PX-O2: a step whose actor defaulted to a sender without its role names actors as the remedy', async () => {
+      const [s, f] = [await side(sepolia, SEPOLIA_POOL), await side(fuji, FUJI_POOL)]
+      const [sToken, fToken] = [await s.newToken(1), await f.newToken(1)]
+      const stranger = Wallet.createRandom().address
+      await assert.rejects(
+        withForkRetry(() =>
+          s.cct.generateUnsignedOnboardMultiTokenPoolTokens({
+            ...onboarding(s, [sToken], [fToken], fuji.chain.network.chainSelector, getChain),
+            sender: stranger,
+          }),
+        ),
+        (e: unknown) => {
+          assert.ok(e instanceof CCTParamsInvalidError, String(e))
+          assert.equal(e.context.param, 'sender')
+          assert.match(
+            String(e.context.reason),
+            /defaulted to sender .*name the account that holds it in actors/,
+          )
+          return true
+        },
+      )
     })
   },
 )
