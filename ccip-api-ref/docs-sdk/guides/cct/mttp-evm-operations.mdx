@@ -118,7 +118,7 @@ console.log(connection?.remoteToken, connection?.isOutboundPaused)
 
 ## A compromised remote pool
 
-When a pool on a remote chain X is compromised, it must be trusted nowhere before inbound transfers from X resume. `findMultiTokenPoolRemotePoolTrust` runs the four scans the containment runbook calls for, at one block: the remote pool policy records, the inline remote pool records, the lanes as they resolve (policy pools brought in by `trustPolicyRemotePools` too), and, with `administrator`, the issuer's legacy pools in this chain's registry. A reverted read fails the scan. `clear` is `true` when the pool appears in none of them.
+When a pool on a remote chain X is compromised, it must be trusted nowhere before inbound transfers from X resume. `findMultiTokenPoolRemotePoolTrust` runs the four scans the containment runbook calls for, at one block: the remote pool policy records, the inline remote pool records, the lanes as they resolve (policy pools brought in by `trustPolicyRemotePools` too), and, with `administrator`, the issuer's legacy pools in this chain's registry. A reverted read fails the scan. `clear` is `true` only when all four scans ran and the pool appears in none of them. A scan that could not run is listed with its reason in `incomplete`: without `administrator` the legacy pools are not scanned, and when the issuer has other multi-token pools, their PoolConfigManagers are not scanned from this one (run the scan on each).
 
 With `getChain`, it also lists this pool's tokens whose registry pool on X is the compromised one: they must not send there. It never reads the compromised pool itself; X's registry is `remoteTokenAdminRegistry`, or found from another pool the lanes trust. The issuer scan reads every token of this chain's registry, so it can take minutes on a busy chain.
 
@@ -147,7 +147,8 @@ if (scan.remoteRegistry && 'tokens' in scan.remoteRegistry)
   for (const t of scan.remoteRegistry.tokens) console.log('pooled at it on X', t.tokenAddress)
 // 3. remove it from each record (applyMultiTokenPoolRemotePoolPolicyConfigUpdates,
 //    applyMultiTokenPoolInlineRemotePoolConfigUpdates), scan again, and unpause inbound only once
-console.log(scan.clear ? 'clear: unpause inbound from X' : 'still trusted: keep inbound paused')
+for (const reason of scan.incomplete) console.log('not scanned:', reason)
+console.log(scan.clear ? 'clear: unpause inbound from X' : 'not clear: keep inbound paused')
 ```
 
 Then stop the tokens listed under `remoteRegistry` outbound toward X (`stopMultiTokenPoolLanes`) before unpausing outbound: their release on X would run in the compromised pool.
