@@ -201,6 +201,7 @@ export class FindMultiTokenPoolRemotePoolTrust extends EVMQuery<
             chain,
             registryReader(chain, tokenAdminRegistry, blockTag),
             params.administrator,
+            params.poolAddress,
             X,
             isP,
           )
@@ -332,7 +333,8 @@ function registryReader(chain: EVMChain, registry: string, blockTag: number): Re
 /**
  * Scan 3: the issuer's tokens whose registry pool is a non-MTTP pool trusting P on X
  * (`getRemotePools(X)`, or `getRemotePool(X)` on 1.5.0, through the core reader); tokens without a
- * pool are skipped, another MTTP is listed for its own PCM scan. A chain the pool does not support
+ * pool and tokens of the scanned pool itself (`ownPool`) are skipped, another MTTP is listed for
+ * its own PCM scan. A chain the pool does not support
  * trusts nothing there; any other failure fails the scan.
  * @internal
  */
@@ -340,6 +342,7 @@ export async function scanLegacyPools(
   chain: Pick<EVMChain, 'typeAndVersion' | 'getTokenPoolRemotes'>,
   registry: RegistryReader,
   administrator: string,
+  ownPool: string,
   X: bigint,
   isP: (a: string) => boolean,
 ): Promise<NonNullable<FindMultiTokenPoolRemotePoolTrustResult['legacyPools']>> {
@@ -350,6 +353,7 @@ export async function scanLegacyPools(
     if (getAddress(config.administrator) !== getAddress(administrator)) continue
     if (getAddress(config.tokenPool) === ZeroAddress) continue // no pool: skipped (spec)
     const pool = getAddress(config.tokenPool)
+    if (pool === getAddress(ownPool)) continue // the pool being scanned: its PCM is scans 1, 2, 4
     const [type] = await chain.typeAndVersion(pool)
     if (isMultiTokenPoolType(type)) {
       otherMultiTokenPools.push({ tokenAddress, pool })
