@@ -2,7 +2,7 @@
 id: mttp-solana-sending
 title: 'Sending through a pool group'
 description: 'Send a token whose Solana lane belongs to a pool group: quoting the transfer, what the send pre-flight checks, and allowing faster-than-finality transfers on chain records.'
-sidebar_label: Sending
+sidebar_label: Solana pool group sends
 ---
 
 # Sending through a pool group
@@ -56,14 +56,22 @@ On a public testnet, a lane at a 20 BPS fee quoted a net of 998,000,000 for 1,00
 
 ## What the send pre-flight checks
 
-Before it builds the transaction, `sendMessage` checks each token against its source pool, so a send the pool would refuse fails before you sign. For a lane in a group, it resolves each class as a transfer does:
+Before it builds the transaction, `sendMessage` checks each token against its source pool, so a send the pool would refuse fails before you sign. For a lane in a group, it resolves each class as a transfer does, once `@chainlink/ccip-sdk/cct/solana` has been imported in the process:
 
 1. **Pauses.** A group, chain, driven-lanes or lane pause on the outbound side refuses with `CCIPTokenTransferPausedError`.
 2. **Allowed finality**, from the CONNECTION class of the chain record or named policy the lane reads. A requested depth the record does not allow refuses with `CCIPFinalityNotAllowedError`, before any simulation.
 3. **The rate limit.** A full-finality send is checked against the outbound bucket; an FTF send against the outbound FTF bucket, or the outbound bucket when the lane has no FTF bucket. A lane whose RATE_LIMIT comes from a record keeps its buckets on the lane, but consumes them under the record's configs: the record's capacity caps the stored tokens, without a refill. The pre-flight reads the buckets that way, and checks the amount net of the BPS fee of the lane's FEE source. An amount over the bucket refuses with `CCIPRateLimitExceededError`.
 4. **The pool's own checks.** It simulates the pool's `lockOrBurn` with your address. What the program checks on the send path, such as admission of a driven lane (`GroupLaneNotEnabled`), the BPS fee cap and the hooks of the lane's SECURITY source, then refuses before signing as `CCIPSourcePoolRevertError`.
 
+Moving a lane's RATE_LIMIT to another source (`assignPoolGroupLanePolicies`, for example from the chain record to inline) never refills its buckets: they keep what they hold under the old configs, capped at the new capacity. The first sends after the switch can then be refused until the buckets refill at their rate. The SDK logs a warning with what each bucket holds, its refill rate and the time until it is full. To refill at once, write the lane's inline limits with `setPoolGroupMemberLaneInline`, even if they equal the stored ones: the write is built whenever a bucket is below its capacity, and setting the limits fills both buckets. For a lane on a record, use `resetPoolGroupLaneBuckets`.
+
 A lane whose accounts were closed has no remote config anymore: the send fails because the token's remote chain is not configured.
+
+Import `@chainlink/ccip-sdk/cct/solana` before you send over a lane in a group, even when you only send. The core `SolanaChain` does not include the pool-group code: the import registers it. Without the import, the pre-flight reads such a lane as a standard one, from the lane's own accounts. It then checks the lane's own buckets, fee and allowed finality, not the record's, and skips the pause and finality checks above. The SDK logs a warning once per such lane ("import @chainlink/ccip-sdk/cct/solana for the full pre-flight"). The pool's own simulation (step 4) still refuses what the program refuses.
+
+```ts
+import '@chainlink/ccip-sdk/cct/solana' // registers the pool-group lane reads for the send pre-flight
+```
 
 ## Faster-than-finality depth
 

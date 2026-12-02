@@ -44,9 +44,14 @@ import {
   surfnetRequest,
 } from '../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../solana/index.ts'
+import { decodeTokenPoolChainConfig } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
-import { deriveTokenPoolConfigPda, deriveTokenPoolFeeVaultPda } from '../programs/token-pool.ts'
+import {
+  deriveTokenPoolChainConfigPda,
+  deriveTokenPoolConfigPda,
+  deriveTokenPoolFeeVaultPda,
+} from '../programs/token-pool.ts'
 import { readTokenPoolChainConfigV2 } from '../token-pool/operations/chain-config-v2.ts'
 import { decodePoolGroupIdlAccount } from './accounts.ts'
 import { listPoolGroupMemberFeeBalances } from './operations/member-admin.ts'
@@ -70,14 +75,18 @@ describe(
     const [config, fee, poolOwner] = [Keypair.generate(), Keypair.generate(), Keypair.generate()]
     const ref = { poolProgramAddress: PROGRAM, poolGroupAddress: LINKED_GROUP }
     let lane: { tokenAddress: string; remoteChainSelector: bigint }
+    let chain: SolanaChain
+    const warnings: string[] = []
 
     before(async () => {
       const started = await startFork({ upstreamUrl: rpcEndpoint('RPC_SOLANA_DEVNET'), port: PORT })
       Object.assign(fork, started)
       const { connection } = started
-      cct = SolanaTokenManager.fromChain(
-        new SolanaChain(connection, networkInfo('solana-devnet'), { apiClient: null }),
-      )
+      chain = new SolanaChain(connection, networkInfo('solana-devnet'), { apiClient: null })
+      Object.assign(chain, {
+        logger: { ...chain.logger, warn: (...a: unknown[]) => void warnings.push(a.join(' ')) },
+      })
+      cct = SolanaTokenManager.fromChain(chain)
       for (const key of [config, fee, poolOwner]) {
         const sig = await connection.requestAirdrop(key.publicKey, 10 * LAMPORTS_PER_SOL)
         await connection.confirmTransaction(sig)
@@ -238,6 +247,112 @@ describe(
         after.find((b) => b.feeTokenAddress === NATIVE_MINT.toBase58()),
         undefined,
       )
+    })
+
+    it('live PX-S1: a switch to inline RATE_LIMIT warns of low buckets; the equal inline write then refills them', async () => {
+      const { connection } = fork
+      assert.ok(connection)
+      const wallet = new AnchorWallet(config)
+      // the lane's own outbound bucket: enabled at 1,000,000, holding nothing (as a switch leaves it)
+      const address = deriveTokenPoolChainConfigPda(
+        new PublicKey(PROGRAM),
+        lane.remoteChainSelector,
+        new PublicKey(lane.tokenAddress),
+      )
+      const info = (await connection.getAccountInfo(address))!
+      const data = Buffer.from(info.data)
+      const base = decodeTokenPoolChainConfig(data)
+      const remote =
+        4 +
+        base.remote.poolAddresses.reduce((n, p) => n + 4 + p.address.length, 0) +
+        4 +
+        base.remote.tokenAddress.address.length +
+        1
+      const at = 8 + remote + (8 + 8 + 1 + 8 + 8) // the outbound bucket, after the inbound one
+      data.writeBigUInt64LE(0n, at)
+      data.writeBigUInt64LE(BigInt(Math.floor(Date.now() / 1000)), at + 8)
+      data.writeUInt8(1, at + 16)
+      data.writeBigUInt64LE(1_000_000n, at + 17)
+      data.writeBigUInt64LE(1n, at + 25)
+      await surfnetRequest(connection, 'surfnet_setAccount', [
+        address.toBase58(),
+        {
+          data: data.toString('hex'),
+          lamports: info.lamports,
+          owner: info.owner.toBase58(),
+          executable: false,
+        },
+      ])
+      const current = await cct.getPoolGroupLane({ ...ref, ...lane })
+      const src = current.classSource
+      assert.ok(src, 'a linked lane has class sources')
+      const asInput = (c: (typeof src)['connection']) =>
+        c.kind === 'policy' ? { kind: 'policy' as const, policyId: c.policyId } : { kind: c.kind }
+      // the lane takes RATE_LIMIT from a record: switch it to inline (a no-op switch first if inline)
+      if (src.rateLimit.kind === 'inline')
+        await cct.assignPoolGroupLanePolicies({
+          ...ref,
+          remoteChainSelector: lane.remoteChainSelector,
+          tokenAddresses: [lane.tokenAddress],
+          classSource: {
+            connection: asInput(src.connection),
+            fee: asInput(src.fee),
+            rateLimit: { kind: 'default' },
+            security: asInput(src.security),
+          },
+          wallet,
+        })
+      warnings.length = 0
+      await cct.assignPoolGroupLanePolicies({
+        ...ref,
+        remoteChainSelector: lane.remoteChainSelector,
+        tokenAddresses: [lane.tokenAddress],
+        classSource: {
+          connection: asInput(src.connection),
+          fee: asInput(src.fee),
+          rateLimit: { kind: 'inline' },
+          security: asInput(src.security),
+        },
+        wallet,
+      })
+      assert.ok(
+        warnings.some((w) => /outbound bucket holds \d+ of 1000000/.test(w)),
+        warnings.join('\n'),
+      )
+      // the inline limits the operator wants equal the stored ones: built anyway (the bucket is low)
+      const stored = decodeTokenPoolChainConfig(
+        Buffer.from((await connection.getAccountInfo(address))!.data),
+      )
+      const cfg = (b: typeof stored.outboundRateLimit) => ({
+        enabled: b.cfg.enabled,
+        capacity: BigInt(b.cfg.capacity.toString()),
+        rate: BigInt(b.cfg.rate.toString()),
+      })
+      const update = {
+        kind: 'rateLimits' as const,
+        inbound: cfg(stored.inboundRateLimit),
+        outbound: cfg(stored.outboundRateLimit),
+      }
+      const write = await cct.setPoolGroupMemberLaneInline({ ...ref, ...lane, update, wallet })
+      assert.ok(write.transactions.length > 0)
+      // full now: the same write builds nothing
+      let after = decodeTokenPoolChainConfig(
+        Buffer.from((await connection.getAccountInfo(address))!.data),
+      ).outboundRateLimit
+      for (let i = 0; i < 20 && after.tokens.toString() !== '1000000'; i++) {
+        await new Promise((r) => setTimeout(r, 500))
+        after = decodeTokenPoolChainConfig(
+          Buffer.from((await connection.getAccountInfo(address))!.data),
+        ).outboundRateLimit
+      }
+      assert.equal(after.tokens.toString(), '1000000')
+      const again = await cct.generateUnsignedSetPoolGroupMemberLaneInline({
+        ...ref,
+        ...lane,
+        update,
+        payer: config.publicKey.toBase58(),
+      })
+      assert.deepEqual(again.transactions, [])
     })
   },
 )

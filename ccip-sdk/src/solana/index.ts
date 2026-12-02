@@ -143,6 +143,7 @@ import { IDL as CCIP_OFFRAMP_V2_IDL } from './idl/2.0.0/CCIP_OFFRAMP.ts'
 import { IDL as CCIP_ROUTER_V2_IDL } from './idl/2.0.0/CCIP_ROUTER.ts'
 import { simulateLockOrBurn as simulateLockOrBurnSolana } from './lock-or-burn.ts'
 import { getTransactionsForAddress } from './logs.ts'
+import { solanaPoolGroupResolver, warnUnresolvedPoolGroupLane } from './pool-group-hook.ts'
 import {
   type SolanaSendLane,
   generateUnsignedCcipSendV2,
@@ -2219,6 +2220,8 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
    * `finalityDepth`/`finalitySafe` are only returned with `opts.destChainSelector`, for that lane,
    * along with `tokenTransferFeeConfig`. A lane without a 2.0 config allows only finalized
    * transfers, without fees (`finalityDepth: 0`, `tokenTransferFeeConfig.isEnabled: false`).
+   * A pool-group lane's finality and fee come from its policy records only once
+   * `@chainlink/ccip-sdk/cct/solana` has been imported (otherwise its own `ChainConfigV2`).
    */
   async getTokenPoolConfig(
     tokenPool: string,
@@ -2288,9 +2291,17 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
     }
     // a pool-group lane takes CONNECTION's finality and FEE from the record each class comes
     // from, as transfers do (resolve_lane_policy_with); only a group-linked v2 lane has one
-    if (chainConfigV2 && chainConfig) {
-      const { poolGroupLaneConfig } = await import('../cct/solana/pool-group/lane.ts')
-      const group = await poolGroupLaneConfig(
+    // (registered by @chainlink/ccip-sdk/cct/solana; without it the lane reads as standard)
+    const resolver = solanaPoolGroupResolver()
+    if (chainConfig)
+      warnUnresolvedPoolGroupLane(this.logger, {
+        tokenPool,
+        mint: config.mint.toBase58(),
+        remoteChainSelector: opts.destChainSelector,
+        chainConfig: chainConfig.data,
+      })
+    if (resolver && chainConfigV2 && chainConfig) {
+      const group = await resolver.laneConfig(
         this.connection,
         tokenPoolProgram,
         config.mint,
@@ -2344,6 +2355,12 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
    * override; `null` when it's unset or disabled, as FTF transfers then use the standard limits.
    * They also return each remote's allowed `finalityDepth`/`finalitySafe`, as
    * {@link SolanaChain.getTokenPoolConfig} does for one lane.
+   *
+   * A pool-group (multi-token pool) lane is read as transfers see it (its status each way, and the
+   * buckets its policy record applies) only once `@chainlink/ccip-sdk/cct/solana` has been imported
+   * in the process; without it, such a lane reads as a standard one (its own accounts), so the send
+   * pre-flight (`checkSendMessage`) may check the wrong buckets, fee or finality. Import
+   * `@chainlink/ccip-sdk/cct/solana` before sending over a pool-group lane.
    */
   async getTokenPoolRemotes(
     tokenPool: string,
@@ -2484,13 +2501,20 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
         ...decodeTokenPoolFinality(finality),
       }
       overrides.set(name, override?.data ?? null)
+      warnUnresolvedPoolGroupLane(this.logger, {
+        tokenPool,
+        mint: config.mint.toBase58(),
+        remoteChainSelector: networkInfo(name).chainSelector,
+        chainConfig: laneAccounts[name]!.chainConfig.data,
+      })
     }
 
     // a pool-group lane whose RATE_LIMIT comes from a policy record consumes its buckets under the
     // record's configs, not its own (live P5-S2): the buckets the send pre-flight checks
-    if (overrides.size) {
-      const { poolGroupRemoteBuckets } = await import('../cct/solana/pool-group/lane.ts')
-      const resolved = await poolGroupRemoteBuckets(
+    // (registered by @chainlink/ccip-sdk/cct/solana; without it every lane reads as standard)
+    const resolver = solanaPoolGroupResolver()
+    if (resolver && overrides.size) {
+      const resolved = await resolver.remoteBuckets(
         this.connection,
         tokenPoolProgram,
         config.mint,

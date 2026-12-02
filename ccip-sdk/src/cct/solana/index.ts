@@ -6,6 +6,9 @@
 
 import type { Connection } from '@solana/web3.js'
 
+// core SolanaChain reads pool-group lanes (send pre-flight) through this registration
+import './pool-group/register.ts'
+
 import type { ChainContext } from '../../chain.ts'
 import { ChainFamily } from '../../networks.ts'
 import type { SolanaChain } from '../../solana/index.ts'
@@ -5136,7 +5139,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Builds the unsigned `assign_lane_policies` transactions: assigns lanes' classes to inline, the
    * group default or named policies.
    * @remarks Refuses a pool group whose owner is not `expectedOwner`, when given; the
-   * result echoes the owner, the CONNECTION writers and pools (`poolGroupTrust`). Lanes go as many per instruction as one transaction fits. Signer: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE`, or every type role of each class whose source changes (`CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` when the lane's effective finality changes); no lane owner signs. Each transaction lists `requiredSigners` and
+   * result echoes the owner, the CONNECTION writers and pools (`poolGroupTrust`). Lanes go as many per instruction as one transaction fits. Signer: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE`, or every type role of each class whose source changes (`CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` when the lane's effective finality changes); no lane owner signs. A RATE_LIMIT source switch never refills the buckets (they keep what they hold, capped at the new capacity): a bucket that comes out below its new capacity is logged as a warning with what it holds and when it is full; refill it by writing the inline limits (`setPoolGroupMemberLaneInline`) or, on a record, `resetPoolGroupLaneBuckets`. Each transaction lists `requiredSigners` and
    * carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -5165,7 +5168,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Signs and sends `assign_lane_policies` with `opts.wallet` as payer and default authority:
    * assigns lanes' classes to inline, the group default or named policies.
    * @remarks Refuses a pool group whose owner is not `expectedOwner`, when given; the
-   * result echoes the owner, the CONNECTION writers and pools (`poolGroupTrust`). Lanes go as many per instruction as one transaction fits. Signer: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE`, or every type role of each class whose source changes (`CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` when the lane's effective finality changes); no lane owner signs. Re-reads merged and snapshotted state right
+   * result echoes the owner, the CONNECTION writers and pools (`poolGroupTrust`). Lanes go as many per instruction as one transaction fits. Signer: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE`, or every type role of each class whose source changes (`CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` when the lane's effective finality changes); no lane owner signs. A RATE_LIMIT source switch never refills the buckets (they keep what they hold, capped at the new capacity): a bucket that comes out below its new capacity is logged as a warning with what it holds and when it is full; refill it by writing the inline limits (`setPoolGroupMemberLaneInline`) or, on a record, `resetPoolGroupLaneBuckets`. Re-reads merged and snapshotted state right
    * before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
@@ -6498,7 +6501,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * A rate-limit write refills both of the lane's buckets to capacity, even when it sets the same
    * configs or changes one direction only (the program sets both directions, and
    * `set_token_bucket_config` starts full; an EVM MTTP record write keeps the level), so a
-   * rate-limit write equal to the lane's configs in both directions builds nothing, with a warning.
+   * rate-limit write equal to the lane's configs in both directions builds nothing (with a warning) only when both buckets are full; over a lower bucket it is built, and refills it.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
