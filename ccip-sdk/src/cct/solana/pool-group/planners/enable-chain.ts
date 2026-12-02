@@ -375,6 +375,21 @@ export function expandEnablementFrom(
   }
   const afterAdd = addId ? [addId] : []
   const sectionIds: string[] = []
+  // P7-O5: a record this plan creates with no allowed finality given allows finalized transfers
+  // only, so a plan that configures faster-than-finality buckets or fees would see FTF sends refused
+  const connection = parsed.sections.find((x) => x.policyClass === 'connection')
+  const ftfRequested = parsed.sections.some(
+    (x) =>
+      (x.policyClass === 'rateLimit' &&
+        !!(
+          x.rateLimit.fastFinalityOutbound?.enabled || x.rateLimit.fastFinalityInbound?.enabled
+        )) ||
+      (x.policyClass === 'fee' && (x.tokenTransferFeeConfig.fastFinalityTransferFeeBps ?? 0) > 0),
+  )
+  if (!record && ftfRequested && !connection?.connection.allowedFinality)
+    ctx.chain.logger.warn(
+      `${NAME}: the new chain record of ${C} allows finalized transfers only (allowedFinality depth 0), but the plan configures faster-than-finality limits or fees: those sends are refused (InvalidRequestedFinality); pass the CONNECTION allowedFinality to allow them`,
+    )
   for (const section of parsed.sections) {
     // a new record copies the default: CONNECTION's finality starts at full finality
     const update: PoolGroupSectionUpdate =
@@ -387,7 +402,9 @@ export function expandEnablementFrom(
     if (record && sectionHolds(record.policy, update)) continue
     const inherits = record?.inheritsDefault.includes(update.policyClass) ?? true
     // a record this run added (its addPoolGroupChain landed) is still "created by this plan": its
-    // sections detach on their own, on the call after the add as on the first (live P7-S2)
+    // sections detach on their own, on the call after the add as on the first (live P7-S2). This
+    // trusts the caller's landedStepIds (run-scoped ids): a forged one skips the detach consent
+    // (review minor 7)
     const ours = !record || ctx.landed.has(stepId(ctx, 'addPoolGroupChain', C))
     if (record && !ours && inherits && !parsed.detach)
       throw new CCTParamsInvalidError(

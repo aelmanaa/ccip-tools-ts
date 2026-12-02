@@ -479,6 +479,40 @@ describe('enablement goldens', () => {
     lookupTables: [],
   })
 
+  it('P7-O5: a new record left at finality depth 0 warns when the plan configures FTF limits', () => {
+    const ms = mints(1)
+    const warnings: string[] = []
+    const ctx = {
+      ...ctxOf(),
+      chain: {
+        network: networkInfo('solana-devnet'),
+        logger: { warn: (m: unknown) => void warnings.push(String(m)) },
+      } as unknown as SolanaChain,
+    }
+    const ftf = {
+      ...BUCKETS,
+      fastFinalityOutbound: { enabled: true, capacity: 100n, rate: 1n },
+    }
+    const bare = stateOf(
+      undefined,
+      ms.map((m, i) => member(m, i)),
+      [],
+      ms,
+    )
+    // a new record copies the group default policy
+    const state = { ...bare, group: { ...bare.group!, defaultPolicy: record().policy } }
+    expandEnablementFrom(
+      ctx,
+      enable({ remoteChain: { ...remoteChain, rateLimits: ftf } }),
+      enableInputs(state, ms),
+    )
+    assert.match(warnings.join('\n'), /allows finalized transfers only/)
+    // no FTF configured: no warning
+    warnings.length = 0
+    expandEnablementFrom(ctx, enable({}), enableInputs(state, ms))
+    assert.deepEqual(warnings, [])
+  })
+
   it('live P7-S2: a record this run added needs no detach on the next call', () => {
     const ms = mints(1)
     const noDetach = enable({ solana: {} })
