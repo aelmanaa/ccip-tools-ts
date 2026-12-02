@@ -78,35 +78,49 @@ const byName = (specs: StepSpec<string>[], name: string) =>
 const idsOf = (specs: StepSpec<string>[], name: string) => byName(specs, name).map((s) => s.step.id)
 
 describe('stack deployment expansion goldens (E12 review M4)', () => {
-  it("N1: a later unsigned round that names this stack's deploys (landed or pending) resumes discovery", async () => {
+  it('N1: a later round knows its deploys exactly: a pending one from its receipt, a landed unknown one blocks', async () => {
     const scratch = deployedState({
       deployed: {},
       storeCallers: {},
       ownership: {},
       admin: undefined as never,
     })
-    const resumedWith = async (o: { landed?: string[]; pending?: string[] }) => {
-      let resume: boolean | undefined
+    const STORE = getAddress('0x' + '5a'.repeat(20))
+    const round = async (o: { landed?: boolean; pending?: boolean; resume?: boolean }) => {
+      const seen: { resume?: boolean; created?: Record<string, string> } = {}
       const ctx = ctxOf(scratch)
       ctx.reads = {
         ...ctx.reads,
-        stackState: async (_c, parsed) => {
-          resume = parsed.resume
+        deployedBy: async () => STORE,
+        stackState: async (_c, parsed, _d, _b, created) => {
+          seen.resume = parsed.resume
+          seen.created = created
           return structuredClone(scratch)
         },
       }
-      // round 1 gives the deploy ids, anchored on the deployer
       const r1 = await expandStack(ctx, parseStack('deployMultiTokenPoolStack', { router: ROUTER }))
-      const store = r1.specs.find((x) => x.step.operation === 'deployPolicyStore')?.step.id
-      assert.ok(store, 'round 1 deploys the stores')
-      ctx.landed = new Set(o.landed ? [store!] : [])
-      if (o.pending) ctx.pending = new Set([store!])
-      await expandStack(ctx, parseStack('deployMultiTokenPoolStack', { router: ROUTER }))
-      return resume
+      const store = r1.specs.find((x) => x.step.operation === 'deployPolicyStore')!.step.id
+      ctx.landed = new Set(o.landed ? [store] : [])
+      if (o.pending) ctx.pending = new Map([[store, '0x' + 'ab'.repeat(32)]])
+      const r = await expandStack(
+        ctx,
+        parseStack('deployMultiTokenPoolStack', {
+          router: ROUTER,
+          ...(o.resume && { resume: true }),
+        }),
+      )
+      return { r, seen }
     }
-    assert.equal(await resumedWith({}), false)
-    assert.equal(await resumedWith({ landed: [] }), true)
-    assert.equal(await resumedWith({ pending: [] }), true)
+    // pending: its receipt names the store, handed to discovery as created; no deployer scan
+    const pending = await round({ pending: true })
+    assert.equal(pending.seen.resume, false)
+    assert.ok(Object.values(pending.seen.created ?? {}).includes(STORE))
+    // landed, address unknown: blocked with the remedy, nothing re-planned
+    const lost = await round({ landed: true })
+    assert.deepEqual(lost.r.specs, [])
+    assert.match(lost.r.blockedBy?.reason ?? '', /landed .*pass deployed .*resume: true/)
+    // the caller's resume opts into the scan: no block
+    assert.equal((await round({ landed: true, resume: true })).r.blockedBy, undefined)
   })
 
   it('M1/M6: the transfers wait for every wiring step; the admin begin waits for the transfers', async () => {
