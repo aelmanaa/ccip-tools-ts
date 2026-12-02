@@ -20,6 +20,7 @@ import {
   type BurnmintTokenPoolGroups,
   IDL as POOL_GROUPS_BURN_MINT_IDL,
 } from '../../../solana/idl/pool-groups-61671e4/BURN_MINT_TOKEN_POOL.ts'
+import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-group-hook.ts'
 import { toLeArray } from '../../../utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
 import type { PoolDataFormat } from '../../multi-token-pool.ts'
@@ -28,10 +29,8 @@ import type { PoolGroupPolicyClass } from './types.ts'
 /** Borsh coder of the pool-groups program's IDL. @internal */
 export const poolGroupsCoder = sizedCoder(POOL_GROUPS_BURN_MINT_IDL)
 
-/** `ChainConfig` marker of a lane whose `ChainConfigV2` carries a tail: sha256("ccip_tokenpool:lane_extended")[..8]. @internal */
-export const LANE_LINKED_MARKER = Buffer.from('9addeb7061135af4', 'hex')
-/** `ChainConfig` marker of a group-driven lane: sha256("ccip_tokenpool:lane_group_driven")[..8]. @internal */
-export const LANE_DRIVEN_MARKER = Buffer.from('081f1f6e7b0e9308', 'hex')
+// the lane markers live in core, which detects a pool-group lane without the cct code
+export { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-group-hook.ts'
 
 // `ChainConfig::INIT_SPACE`: RemoteConfig (pool vec prefix 4, token RemoteAddress 4 + 64, decimals 1)
 // and two RateLimitTokenBucket (tokens 8, last_updated 8, cfg: enabled 1, capacity 8, rate 8)

@@ -34,7 +34,7 @@ import {
   deriveTokenPoolChainConfigOverridePda,
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../../solana/token-pool.ts'
-import { resolveATA } from '../../../../solana/utils.ts'
+import { convertRateLimiter, resolveATA } from '../../../../solana/utils.ts'
 import { encodeAddressToAny, getAddressBytes } from '../../../../utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { parseRemoteAddress, parseUniqueRemoteAddresses } from '../../../remote-address.ts'
@@ -598,7 +598,12 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
           rateKey(toIdlRateLimit(bucketCfg(base.outboundRateLimit))),
         ]
         expected[`${at}.rateLimits`] = stored
-        unchanged = rateKey(pair.inbound) === stored[0] && rateKey(pair.outbound) === stored[1]
+        // equal configs build nothing only when both buckets are already full: the write refills
+        // them, which is how a user tops up buckets a source switch left low (live PX-S1)
+        unchanged =
+          rateKey(pair.inbound) === stored[0] &&
+          rateKey(pair.outbound) === stored[1] &&
+          bucketsFull(base.inboundRateLimit, base.outboundRateLimit)
       } else {
         const override =
           overrideInfo?.owner.equals(ref.program) &&
@@ -627,7 +632,8 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
           rateKey(pair.inbound) ===
             rateKey(toIdlRateLimit(bucketCfg(override.base.inboundRateLimit))) &&
           rateKey(pair.outbound) ===
-            rateKey(toIdlRateLimit(bucketCfg(override.base.outboundRateLimit)))
+            rateKey(toIdlRateLimit(bucketCfg(override.base.outboundRateLimit))) &&
+          bucketsFull(override.base.inboundRateLimit, override.base.outboundRateLimit)
       }
     } else {
       const current = await readTokenPoolChainConfigV2(chain, ref.program, mint, selector)
@@ -685,7 +691,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
     if (unchanged && request.kind !== 'exact') {
       // not silent (review minor 2): the caller sees why no transaction came back
       chain.logger.warn(
-        `${this.name}: ${where}'s ${kind} already equal the requested configs in both directions; no transaction built (writing them would refill both buckets)`,
+        `${this.name}: ${where}'s ${kind} already equal the requested configs in both directions and both buckets are full; no transaction built`,
       )
       return { group: ref.group, items: [], judge: null, expected, extra: {} }
     }
@@ -758,6 +764,17 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       request: { kind: 'exact', idl: update },
     }
   }
+}
+
+/**
+ * Whether every enabled bucket holds its capacity as of now (refill accrued): a write of the same
+ * configs then changes nothing, since `set_token_bucket_config` would refill a full bucket to full.
+ */
+function bucketsFull(...buckets: Parameters<typeof convertRateLimiter>[0][]): boolean {
+  return buckets.every((b) => {
+    const state = convertRateLimiter(b)
+    return !state || state.tokens >= state.capacity
+  })
 }
 
 /** A decoded bucket's config, for comparison. */

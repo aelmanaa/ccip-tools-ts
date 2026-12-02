@@ -90,6 +90,8 @@ function linkedChain(
     extraHolders?: RoleHolders
     /** The lane's FTF override account data. */
     override?: Buffer
+    /** The lane's ChainConfig data (default: linked or driven marker, disabled buckets). */
+    cc?: Buffer
   } = {},
 ) {
   const v2 = chainConfigV2Data({
@@ -99,7 +101,7 @@ function linkedChain(
   })
   if (opts.finalityFlags !== undefined) v2.writeUInt16LE(opts.finalityFlags, 50)
   const accounts: Accounts = lane({
-    cc: chainConfigData(opts.driven ? LANE_DRIVEN_MARKER : LANE_LINKED_MARKER),
+    cc: opts.cc ?? chainConfigData(opts.driven ? LANE_DRIVEN_MARKER : LANE_LINKED_MARKER),
     v2,
     extra: [[GCP, groupChainData()]],
   })
@@ -426,6 +428,100 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     assert.equal((await ftf(limits.inbound, limits.outbound)).count, 0)
     assert.equal((await ftf(other, limits.outbound)).count, 1)
     assert.equal((await ftf(limits.inbound, other)).count, 1)
+  })
+
+  it('live PX-S1: equal configs over a low bucket are written (the write refills); over a full one, skipped', async () => {
+    const outbound = { enabled: true, capacity: 1_000, rate: 1 }
+    const now = Math.floor(Date.now() / 1000)
+    const ccWith = (tokens: number) =>
+      chainConfigData(
+        LANE_LINKED_MARKER,
+        undefined,
+        undefined,
+        { tokens, lastUpdated: now },
+        outbound,
+      )
+    const { inboundRateLimit } = decodeTokenPoolChainConfig(chainConfigData(LANE_LINKED_MARKER))
+    const update = {
+      kind: 'rateLimits' as const,
+      inbound: {
+        enabled: inboundRateLimit.cfg.enabled,
+        capacity: BigInt(inboundRateLimit.cfg.capacity.toString()),
+        rate: BigInt(inboundRateLimit.cfg.rate.toString()),
+      },
+      outbound: { enabled: true, capacity: 1_000n, rate: 1n },
+    }
+    const built = (tokens: number) =>
+      inline
+        .generate(linkedChain({ cc: ccWith(tokens) }), {
+          ...asAuthority(holder('RATE_LIMIT_ROLE')),
+          ...lanePart,
+          update,
+        })
+        .then(
+          (r) => r.transactions.length,
+          (e: unknown) => {
+            // a write goes on to the write guard's simulation, which this mock chain lacks
+            if (e instanceof TypeError && /simulateTransaction/.test(e.message)) return 1
+            throw e
+          },
+        )
+    // a source switch left the bucket at 10 of 1,000: the equal write is built, and refills it
+    assert.equal(await built(10), 1)
+    // full: nothing to refill, nothing built
+    assert.equal(await built(1_000), 0)
+  })
+
+  it('live PX-S1: moving RATE_LIMIT to inline warns when a bucket comes out below its capacity', async () => {
+    const assign = POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies
+    const now = Math.floor(Date.now() / 1000)
+    const warningsFor = async (
+      tokens: number,
+      rateLimit: 'inline' | 'default',
+      from: 0 | 1 = 1,
+    ) => {
+      const chain = linkedChain({
+        sources: [0, 0, from, 0],
+        cc: chainConfigData(
+          LANE_LINKED_MARKER,
+          undefined,
+          undefined,
+          { tokens, lastUpdated: now },
+          { enabled: true, capacity: 1_000, rate: 1 },
+        ),
+      })
+      const warnings: string[] = []
+      Object.assign(chain, {
+        logger: { ...chain.logger, warn: (m: unknown) => void warnings.push(String(m)) },
+      })
+      await assign
+        .generate(chain, {
+          ...asAuthority(holder('CONFIG_ROLE')),
+          remoteChainSelector: SEPOLIA,
+          tokenAddresses: [MINT.toBase58()],
+          classSource: {
+            connection: { kind: 'default' },
+            fee: { kind: 'default' },
+            rateLimit: { kind: rateLimit },
+            security: { kind: 'default' },
+          },
+        })
+        .catch((e: unknown) => {
+          // the build goes on to the write guard's simulation, which this mock chain lacks
+          if (!(e instanceof TypeError && /simulateTransaction/.test(e.message))) throw e
+        })
+      return warnings.filter((w) => /never refills/.test(w))
+    }
+    const low = await warningsFor(10, 'inline')
+    assert.equal(low.length, 1)
+    assert.match(low[0]!, /outbound bucket holds 10 of 1000/)
+    assert.match(low[0]!, /setPoolGroupMemberLaneInline/)
+    // the carried tokens are capped by the old (record) config too: 1,000 stored is 100 after
+    assert.match((await warningsFor(1_000, 'inline'))[0]!, /holds 100 of 1000/)
+    // inline back to the record: 1,000 held covers its capacity, no warning
+    assert.deepEqual(await warningsFor(1_000, 'default', 0), [])
+    // no switch: no warning
+    assert.deepEqual(await warningsFor(10, 'default'), [])
   })
 
   it('refuses rate limits from a policy, a remote write on a driven lane and an unlinked lane', async () => {

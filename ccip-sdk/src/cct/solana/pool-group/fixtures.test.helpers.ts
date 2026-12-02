@@ -124,6 +124,8 @@ export function chainConfigData(
     tokens: 500,
     lastUpdated: Math.floor(Date.now() / 1000),
   },
+  /** The stored outbound config (default: disabled). */
+  outboundCfg?: { enabled: boolean; capacity: number; rate: number },
 ): Buffer {
   const body = encodeType('ChainConfig', (v) => {
     const base = v.base as {
@@ -133,6 +135,12 @@ export function chainConfigData(
     // a stored bucket of 500 tokens, under a disabled stored config
     base.outboundRateLimit.tokens = bn(bucket.tokens)
     base.outboundRateLimit.lastUpdated = bn(bucket.lastUpdated)
+    if (outboundCfg)
+      base.outboundRateLimit.cfg = {
+        enabled: outboundCfg.enabled,
+        capacity: bn(outboundCfg.capacity),
+        rate: bn(outboundCfg.rate),
+      }
     base.remote.poolAddresses = pools.map((address) => ({ address }))
     base.remote.tokenAddress = { address: token }
     base.remote.decimals = 18
