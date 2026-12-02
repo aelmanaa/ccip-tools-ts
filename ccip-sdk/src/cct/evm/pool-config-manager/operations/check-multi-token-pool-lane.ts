@@ -36,7 +36,9 @@ import {
   TRANSFER_DIRECTIONS,
   evaluateMultiTokenPoolGuards,
   guardLaneKey,
+  liveIn,
   multiTokenPoolChainLanes,
+  multiTokenPoolRampFindings,
   requiredMultiTokenPoolGuardFacts,
   validateMultiTokenPoolGuardOptions,
 } from '../guards.ts'
@@ -181,6 +183,14 @@ export class CheckMultiTokenPoolLane extends EVMQuery<
         },
       })
       findings.push(...evaluated.findings)
+      // ramps: every direction the lane is live in needs v2 ramps (C-1)
+      const ramps = multiTokenPoolRampFindings(
+        key,
+        TRANSFER_DIRECTIONS.filter((d) => liveIn(projected!, d)),
+        facts,
+      )
+      findings.push(...ramps.findings)
+      evaluated.factFailures.push(...ramps.failures)
       // fail closed: a fact that could not be read is an error finding, never a pass
       for (const f of evaluated.factFailures)
         if (f.scope === 'remote')

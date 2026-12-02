@@ -12,6 +12,7 @@ import {
   CCIPContractNotRouterError,
   CCIPTokenPoolChainConfigNotFoundError,
 } from '../../../errors/index.ts'
+import { interfaces } from '../../../evm/const.ts'
 import { EVMChain } from '../../../evm/index.ts'
 import { decodeLaneConnection, decodeTokenProfileFields } from '../../../evm/multi-token-pool.ts'
 import { resultToObject } from '../../../evm/types.ts'
@@ -34,6 +35,7 @@ import {
   resolveMultiTokenPool,
   uidProviderContract,
 } from '../multi-token-pool/contracts.ts'
+import { readRampVersions } from '../multi-token-pool/router-ramps.ts'
 import { isMissingFunction, isNotCcipContract, readContractTypeOrNull } from '../query.ts'
 import { toTokenTransferFeeConfig } from '../token-pool/contracts.ts'
 import { GetAdvancedPoolHooks } from '../token-pool/operations/get-advanced-pool-hooks.ts'
@@ -144,6 +146,9 @@ export async function readMultiTokenPoolGuardFacts(
         remotePoolServes.set(poolServesKey(remoteChainSelector, address, remoteToken), served)
     }),
   )
+  const rampVersions = requests.rampChains?.length
+    ? await readServingRampVersions(chain, servingPools, requests.rampChains, blockTag)
+    : undefined
   const { localAcceptsInbound, localAcceptsLegacy } = await readLocalAcceptance(
     input,
     provided.providers,
@@ -161,7 +166,32 @@ export async function readMultiTokenPoolGuardFacts(
     providerDataRefused: provided.refused,
     localAcceptsInbound,
     localAcceptsLegacy,
+    ...(rampVersions && { rampVersions }),
   }
+}
+
+/**
+ * The ramps of each serving pool's Router for `chains`, with their versions (C-1): one Router read
+ * per pool, and each distinct Router's ramps once. Transport errors propagate.
+ */
+async function readServingRampVersions(
+  chain: EVMChain,
+  servingPools: readonly string[],
+  chains: readonly bigint[],
+  blockTag: number,
+) {
+  const routers = await Promise.all(
+    servingPools.map(async (pool) =>
+      getAddress(
+        resultToObject(
+          await new Contract(pool, interfaces.MultiTokenPool_v2_1, chain.provider).getFunction(
+            'getRouter',
+          )({ blockTag }),
+        ) as string,
+      ),
+    ),
+  )
+  return readRampVersions(chain, [...new Set(routers)].sort(), chains, blockTag)
 }
 
 async function readHookCallers(chain: EVMChain, hooks: readonly string[], blockTag: number) {
