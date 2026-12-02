@@ -938,6 +938,24 @@ export const HOOK_DEST_GAS_OVERHEAD = 100_000
  * @internal
  */
 export const PROVIDER_DEST_GAS_OVERHEAD = 30_000
+
+/**
+ * The SDK's minimum destination gas for a release (A27, C5): 200,000, plus 100,000 when a hook
+ * resolves on the releasing side, plus 30,000 when the token has a pool data provider there; or the
+ * caller's `minDestGasOverhead`. The one floor the guard and the planners share.
+ * @internal
+ */
+export function minDestGasOverheadFor(
+  release: { hook: boolean; provider: boolean },
+  minDestGasOverhead?: number,
+): number {
+  return (
+    minDestGasOverhead ??
+    DEFAULT_MIN_DEST_GAS_OVERHEAD +
+      (release.hook ? HOOK_DEST_GAS_OVERHEAD : 0) +
+      (release.provider ? PROVIDER_DEST_GAS_OVERHEAD : 0)
+  )
+}
 /** Long pool data without additional data: decimals, source token and two offsets/lengths. @internal */
 export const LONG_POOL_DATA_BYTES = 192
 /** Legacy pool data: the decimals word. @internal */

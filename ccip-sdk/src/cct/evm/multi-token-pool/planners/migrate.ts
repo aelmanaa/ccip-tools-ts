@@ -31,10 +31,9 @@ import {
   type MultiTokenPoolLaneFinding,
   type MultiTokenPoolPlanBlock,
   type MultiTokenPoolRateLimits,
-  DEFAULT_MIN_DEST_GAS_OVERHEAD,
-  HOOK_DEST_GAS_OVERHEAD,
   LEGACY_POOL_DATA_BYTES,
   longPoolDataBytes,
+  minDestGasOverheadFor,
 } from '../../../multi-token-pool.ts'
 import { decodeRemoteAddress } from '../../../remote-address.ts'
 import {
@@ -1150,9 +1149,11 @@ async function budgetBlock(
   legacyRemotes: Record<string, { remoteToken: string; remotePools: string[] }>,
   hook: string | null,
 ): Promise<MultiTokenPoolPlanBlock | null> {
-  const floor =
-    ctx.thresholds.minDestGasOverhead ??
-    DEFAULT_MIN_DEST_GAS_OVERHEAD + (hook ? HOOK_DEST_GAS_OVERHEAD : 0)
+  // the migrated token has no pool data provider (onboarded without one)
+  const floor = minDestGasOverheadFor(
+    { hook: hook !== null, provider: false },
+    ctx.thresholds.minDestGasOverhead,
+  )
   for (const [key, lr] of Object.entries(legacyRemotes)) {
     const c = BigInt(key)
     const remotePool = parsed.remotes.find((r) => r.chain === c)?.pool ?? lr.remotePools[0]
