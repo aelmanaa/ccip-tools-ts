@@ -11,7 +11,12 @@ import { sealMultiTokenPoolSnapshot } from '../../canonical.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
 import type { MultiTokenPoolRemoteAttestation } from '../../multi-token-pool.ts'
 import { MAX_ATTESTATION_SECONDS, attestationRefusal, remoteChainOf } from './guard-facts.ts'
-import { assertSnapshotHolds, guardOptionsOf, readTransitionInboundStops } from './guard-run.ts'
+import {
+  assertSnapshotHolds,
+  guardOptionsOf,
+  isPauseOn,
+  readTransitionInboundStops,
+} from './guard-run.ts'
 
 const OP = 'applyMultiTokenPoolInlineFeeConfigUpdates'
 const T = getAddress('0x' + 'a1'.repeat(20))
@@ -189,5 +194,23 @@ describe('readTransitionInboundStops (A31)', () => {
     )
     assert.deepEqual([...stops.values()], [false])
     assert.equal(stops.size, 1)
+  })
+})
+
+describe('D7 (M15): only a pause set is a pause', () => {
+  it('an unpause, or a flag cleared, never counts as a pause', () => {
+    const T = '0x' + '7a'.repeat(20)
+    assert.equal(isPauseOn({ kind: 'setGlobalPause', paused: true }), true)
+    assert.equal(isPauseOn({ kind: 'setGlobalPause', paused: false }), false)
+    assert.equal(isPauseOn({ kind: 'setTokenPause', tokenAddress: T, outbound: true }), true)
+    assert.equal(
+      isPauseOn({ kind: 'setTokenPause', tokenAddress: T, outbound: false, inbound: false }),
+      false,
+    )
+    assert.equal(isPauseOn({ kind: 'setChainPause', remoteChainSelector: 1n, inbound: true }), true)
+    assert.equal(
+      isPauseOn({ kind: 'setChainPause', remoteChainSelector: 1n, outbound: false }),
+      false,
+    )
   })
 })

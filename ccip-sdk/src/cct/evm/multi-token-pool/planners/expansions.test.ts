@@ -681,6 +681,14 @@ describe('data provider change expansion goldens (A31)', () => {
     const enough = await change({ remoteGas: 230_000 })
     assert.equal(byName(enough.specs, 'setProvider').length, 1)
     assert.equal(enough.blockedBy, undefined)
+    // a hook on this lane runs in the same release (M10): 330,000 then
+    const hooked = await expandDataProvider(
+      ctxOf(stateOf(inlineLane(T1, { hook: getAddress('0x' + 'ce'.repeat(20)) }), [T1]), {
+        remoteGas: 300_000,
+      }),
+      parseDataProvider('op', { poolAddress: POOL, tokenAddress: T1, provider: UID, ...drained }),
+    )
+    assert.match(hooked.blockedBy?.reason ?? '', /below 330000/)
   })
 
   it('A18: a UID provider the factory does not map the token to is refused first, before any step', async () => {
