@@ -35,6 +35,7 @@ import {
   UnpauseMultiTokenPoolChains,
 } from '../../pool-config-manager/operations/index.ts'
 import {
+  type MultiTokenPoolRecordChange,
   type MultiTokenPoolRecordState,
   applyMultiTokenPoolRecordChanges,
   multiTokenPoolSupportedChains,
@@ -353,6 +354,45 @@ export async function expandEnablement(
     },
     security: { securityConfig: parsed.security },
   } as const
+  // what this run changes on lanes other tokens already have on the chain (A32, P1 re-check): the
+  // security record and the connection's provider. Blocked before any step when a live lane moves
+  const provider = await resolveProvider(ctx, parsed, state.policies.remoteTokenAddressProviders)
+  const providerNow =
+    state.policies.remoteTokenAddressProviders.find((p) => p.policyName === P.connection)
+      ?.provider ?? null
+  const providerChanges =
+    provider !== undefined &&
+    (provider === null
+      ? providerNow !== null
+      : !providerNow || getAddress(providerNow) !== provider)
+  {
+    const secRecord = { policyName: P.security, remoteChainSelector: C, ...desired.security }
+    const secNow = state.policies.security.find(
+      (r) => r.policyName === P.security && r.remoteChainSelector === C,
+    )
+    const block = await liveSecurityBlock(
+      ctx,
+      state,
+      C,
+      [
+        ...(secNow && canonicalHash(secNow) === canonicalHash(secRecord)
+          ? []
+          : [{ kind: 'setPolicyRecord' as const, type: 'security' as const, record: secRecord }]),
+        ...(providerChanges
+          ? [
+              {
+                kind: 'setRemoteTokenAddressProvider' as const,
+                policyName: P.connection,
+                provider: provider ?? null,
+              },
+            ]
+          : []),
+      ],
+      reached,
+      blockTag,
+    )
+    if (block) return { specs: [], blockedBy: block, findings, observedAt: BigInt(blockTag) }
+  }
   const recordIds: string[] = []
   for (const type of ['remotePool', 'rateLimit', 'fee', 'destOverhead', 'security'] as const) {
     const now = (
@@ -360,16 +400,6 @@ export async function expandEnablement(
     ).find((r) => r.policyName === P[type] && r.remoteChainSelector === C)
     const record = { policyName: P[type], remoteChainSelector: C, ...desired[type] }
     if (now && canonicalHash(now) === canonicalHash(record)) continue
-    if (type === 'security') {
-      const block = await liveSecurityBlock(
-        ctx,
-        state,
-        { policyName: P.security, remoteChainSelector: C, securityConfig: parsed.security },
-        reached,
-        blockTag,
-      )
-      if (block) return { specs: [], blockedBy: block, findings, observedAt: BigInt(blockTag) }
-    }
     const id = stepId(ctx, OPS[type].name, C)
     const inputs = { ...base, recordsToSet: [record] }
     specs.push(
@@ -391,16 +421,7 @@ export async function expandEnablement(
     )
     recordIds.push(id)
   }
-  const provider = await resolveProvider(ctx, parsed, state.policies.remoteTokenAddressProviders)
-  const providerNow =
-    state.policies.remoteTokenAddressProviders.find((p) => p.policyName === P.connection)
-      ?.provider ?? null
-  if (
-    provider !== undefined &&
-    (provider === null
-      ? providerNow !== null
-      : !providerNow || getAddress(providerNow) !== provider)
-  ) {
+  if (providerChanges) {
     const id = stepId(ctx, 'applyMultiTokenPoolRemoteTokenAddressProviderUpdates', P.connection)
     const inputs = {
       ...base,
@@ -682,50 +703,67 @@ export async function expandEnablement(
 }
 
 /**
- * The live lanes of other tokens a chain's security record would move (A32, P1 review 3): a token
- * already on the chain under the policy resolves its CCVs and hook from that record, so a write
- * that changes them is the caller's to confirm (`evm.confirmSecurityChanges`), never the
- * planner's. Blocks before any step, naming the lanes; `undefined` when none moves or all are
- * confirmed. Compared as the guard does: the effective lists, `[]` as the defaults.
+ * The live lanes of other tokens this run's chain-level writes would move (A32, P1 review 3 and its
+ * re-check): a token already on the chain under the policies resolves its CCVs and hook from the
+ * security record, and its remote token from the connection's provider. A change the guard would
+ * refuse mid-run (SECURITY_CHANGED, HOOK_CHANGED, REMOTE_TOKEN_CHANGED) blocks before any step,
+ * naming the lanes and the remedies; `undefined` when nothing live moves, or every lane is confirmed.
+ * Compared as the guard does: the effective lists (`[]` is the defaults); a remote token set where
+ * there was none is no change.
  */
 async function liveSecurityBlock(
   ctx: PlannerContext,
   state: MultiTokenPoolRecordState,
-  record: {
-    policyName: string
-    remoteChainSelector: bigint
-    securityConfig: MultiTokenPoolSecurityConfig
-  },
+  C: bigint,
+  changes: MultiTokenPoolRecordChange[],
   reached: boolean,
   blockTag: number,
 ): Promise<MultiTokenPoolPlanBlock | undefined> {
-  if (!reached) return undefined
-  const C = record.remoteChainSelector
+  if (!reached || !changes.length) return undefined
   const keys = state.tokens
     .filter((t) => multiTokenPoolSupportedChains(state, t.tokenAddress).includes(C))
     .map((t) => ({ tokenAddress: t.tokenAddress, remoteChainSelector: C }))
-  await readsOf(ctx).fillProviderAnswers(ctx.chain, state, keys, blockTag)
-  const projected = applyMultiTokenPoolRecordChanges(state, [
-    { kind: 'setPolicyRecord', type: 'security', record },
-  ])
+  const reads = readsOf(ctx)
+  await reads.fillProviderAnswers(ctx.chain, state, keys, blockTag)
+  const projected = applyMultiTokenPoolRecordChanges(state, changes)
+  // the new provider's answers, for the lanes it will resolve
+  await reads.fillProviderAnswers(ctx.chain, projected, keys, blockTag)
   const after = resolveMultiTokenPoolLanes(projected, keys)
   const effective = (l: readonly string[]) =>
     [...new Set((l.length ? l : [ZeroAddress]).map((a) => a.toLowerCase()))].sort().join()
   const confirmed = new Set((ctx.confirmSecurityChanges ?? []).map(guardLaneKey))
-  const moved = resolveMultiTokenPoolLanes(state, keys).filter((b, i) => {
+  // the guard waives a security move on these once it reads the remote side stopped
+  const drained = new Set((ctx.confirmInboundDrained ?? []).map(guardLaneKey))
+  const security: string[] = []
+  const remoteToken: string[] = []
+  resolveMultiTokenPoolLanes(state, keys).forEach((b, i) => {
     const a = after[i]!
-    if (!b.connection.hasConnection || !a.connection.hasConnection) return false
-    if (confirmed.has(guardLaneKey(b))) return false
-    return (
-      effective(b.verification.outboundCCVs) !== effective(a.verification.outboundCCVs) ||
-      effective(b.verification.inboundCCVs) !== effective(a.verification.inboundCCVs) ||
-      (b.verification.hook ?? ZeroAddress).toLowerCase() !==
-        (a.verification.hook ?? ZeroAddress).toLowerCase()
+    if (!b.connection.hasConnection || !a.connection.hasConnection) return
+    if (confirmed.has(guardLaneKey(b))) return
+    if (
+      !drained.has(guardLaneKey(b)) &&
+      (effective(b.verification.outboundCCVs) !== effective(a.verification.outboundCCVs) ||
+        effective(b.verification.inboundCCVs) !== effective(a.verification.inboundCCVs) ||
+        (b.verification.hook ?? ZeroAddress).toLowerCase() !==
+          (a.verification.hook ?? ZeroAddress).toLowerCase())
     )
+      security.push(b.tokenAddress)
+    if (b.connection.remoteToken !== null && b.connection.remoteToken !== a.connection.remoteToken)
+      remoteToken.push(b.tokenAddress)
   })
-  if (!moved.length) return undefined
+  if (!security.length && !remoteToken.length) return undefined
+  const lanes = [...new Set([...security, ...remoteToken])]
   return {
-    reason: `the security record of policy ${record.policyName} for chain ${C} would change the CCVs or hook of ${moved.length} live lane(s) of other tokens (${moved.map((l) => l.tokenAddress).join(', ')}): pending messages that lack the new CCVs revert. Stop those lanes first (stopMultiTokenPoolLanes), or once that is accepted list them in evm.confirmSecurityChanges`,
+    reason: `this run would move live lanes of other tokens on chain ${C}: ${[
+      ...(security.length
+        ? [`the CCVs or hook of ${security.join(', ')} (the security record)`]
+        : []),
+      ...(remoteToken.length
+        ? [`the remote token of ${remoteToken.join(', ')} (the connection's provider)`]
+        : []),
+    ].join(
+      '; ',
+    )}. Pending messages would revert. Per lane, either have the remote side stop sending toward this chain and, once its earlier messages executed here, list the lane in evm.confirmInboundDrained (a pause or stop here only holds them back${remoteToken.length ? '; a remote token change needs the drain, then evm.confirmSecurityChanges' : ''}); or, the risk accepted, list it in evm.confirmSecurityChanges: ${lanes.map((t) => `{ tokenAddress: '${t}', remoteChainSelector: ${C}n }`).join(', ')}`,
     remoteChainSelector: C,
   }
 }
