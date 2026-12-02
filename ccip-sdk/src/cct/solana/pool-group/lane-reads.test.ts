@@ -16,7 +16,7 @@ import {
   deriveTokenPoolChainConfigPda,
   deriveTokenPoolProgramDataPda,
 } from '../programs/token-pool.ts'
-import { LANE_LINKED_MARKER, poolGroupPdas } from './accounts.ts'
+import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER, poolGroupPdas } from './accounts.ts'
 import {
   type Accounts,
   CCV,
@@ -40,6 +40,7 @@ import {
   lane,
   policyChainData,
 } from './fixtures.test.helpers.ts'
+import { isUnread, lanePauseStatus, poolGroupLaneConfig, readPoolGroupLaneState } from './lane.ts'
 import {
   GetPoolGroup,
   GetPoolGroupLane,
@@ -388,5 +389,38 @@ describe('lane accounts', () => {
       deriveTokenPoolChainConfigPda(PROGRAM, SEPOLIA, MINT).toBase58(),
     )
     assert.ok(poolGroupPdas.groupChain(PROGRAM, GROUP, SEPOLIA).equals(GCP))
+  })
+})
+
+describe('docs review 1 follow-ups: what the send pre-flight reads (review C4, C5)', () => {
+  const drivenOn = (laneMode: 'allMembers' | 'subset') =>
+    lane({
+      cc: chainConfigData(LANE_DRIVEN_MARKER),
+      v2: chainConfigV2Data({ group: GROUP, driven: true, memberIndex: 3 }),
+      extra: [[GCP, groupChainData({ laneMode })]],
+    })
+  const pause = async (laneMode: 'allMembers' | 'subset') => {
+    const chain = chainWith(drivenOn(laneMode))
+    const state = await readPoolGroupLaneState(chain.connection, PROGRAM, MINT, SEPOLIA)
+    if (!state || isUnread(state)) return assert.fail('the lane reads')
+    return lanePauseStatus(state, 'outbound')
+  }
+  it('C4: a driven lane its subset record does not admit is paused at chain scope; all-members is not', async () => {
+    assert.deepEqual(await pause('subset'), {
+      status: 'paused',
+      scope: 'chain',
+      direction: 'outbound',
+    })
+    assert.equal(await pause('allMembers'), undefined)
+  })
+  it('C5: a standard lane costs no read beyond the ChainConfig core already holds', async () => {
+    const calls = { multi: 0 }
+    const chain = chainWith(lane({ cc: chainConfigData(), v2: chainConfigV2Data() }), { calls })
+    const before = calls.multi
+    assert.equal(
+      await poolGroupLaneConfig(chain.connection, PROGRAM, MINT, SEPOLIA, chainConfigData()),
+      null,
+    )
+    assert.equal(calls.multi, before)
   })
 })
