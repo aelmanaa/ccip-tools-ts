@@ -11,7 +11,7 @@ import { getAddress, isError } from 'ethers'
 
 import { CCIPError, CCIPWalletInvalidError } from '../../../../errors/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
-import { CCTTxNotConfirmedError } from '../../../errors.ts'
+import { CCTParamsInvalidError, CCTTxNotConfirmedError } from '../../../errors.ts'
 import { evaluateExpansion, runSignedPlan } from '../../../multi-token-pool-plan-engine.ts'
 import type {
   MultiTokenPoolExecutedStep,
@@ -95,7 +95,9 @@ export async function generateFlow<Name extends string>(
   const built: GenerateMultiTokenPoolPlanResult<Name>['ready'] = []
   const findings = [...plan.findings]
   for (const spec of ready) {
-    const b = await spec.run!.generate(spec.step.signer.address)
+    const b = await spec.run!.generate(spec.step.signer.address).catch((err: unknown) => {
+      throw actorRemedy(ctx, spec, err)
+    })
     const txs = b.transaction.transactions
     const each = await estimateEach(ctx, spec.step.signer.address, txs)
     const gas = each?.reduce((a, g) => a + g, 0n)
@@ -248,4 +250,31 @@ async function estimateEach(
     }
   }
   return each
+}
+
+/**
+ * A step refused on its `sender` whose signer is an actor the caller did not name (it defaulted to
+ * the run's actor): the refusal also names `actors` as the remedy (PX-O2). Any other error as is.
+ * @internal
+ */
+export function actorRemedy(
+  ctx: Pick<PlannerContext, 'actor'>,
+  spec: Pick<StepSpec<string>, 'step'>,
+  err: unknown,
+): unknown {
+  const { signer, name } = spec.step
+  if (
+    !(err instanceof CCTParamsInvalidError) ||
+    err.context.param !== 'sender' ||
+    !ctx.actor ||
+    !signer.address ||
+    getAddress(signer.address) !== getAddress(ctx.actor)
+  )
+    return err
+  return new CCTParamsInvalidError(
+    typeof err.context.operation === 'string' ? err.context.operation : name,
+    'sender',
+    `${typeof err.context.reason === 'string' ? err.context.reason : err.message}. Step ${name} is signed by the ${signer.kind} actor, which defaulted to sender ${ctx.actor}: name the account that holds it in actors (e.g. actors: { '${signer.kind}': '0x…' }), and its steps come back built for it`,
+    { cause: err },
+  )
 }
