@@ -10,6 +10,7 @@ import type { TypedContract } from 'ethers-abitype'
 import type Router_ABI from '../../../evm/abi/Router.ts'
 import { interfaces } from '../../../evm/const.ts'
 import type { EVMChain } from '../../../evm/index.ts'
+import { isNotCcipContract } from '../query.ts'
 
 /** A Router's OnRamp and sorted OffRamps per chain, at `blockTag`: one `getOffRamps` per Router. @internal */
 export async function readRouterRamps(
@@ -49,8 +50,9 @@ export type RouterRampVersions = {
 
 /**
  * Each Router's ramps for each chain, with the version each ramp reports (`typeAndVersion`), keyed
- * by chain selector. A ramp that reports no version is kept with `version: undefined`, which the
- * rule reads as not v2. Transport errors propagate.
+ * by chain selector. A ramp that reports no version (no `typeAndVersion`, or an unparseable one) is
+ * kept with `version: undefined`, which the rule reads as not v2. Transport errors propagate: an
+ * unread version is never "not v2" (review M3).
  * @internal
  */
 export async function readRampVersions(
@@ -59,13 +61,7 @@ export async function readRampVersions(
   chains: readonly bigint[],
   blockTag: number,
 ): Promise<Map<string, RouterRampVersions[]>> {
-  const versionOf = async (address: string): Promise<RampVersion> => ({
-    address,
-    version: await chain.typeAndVersion(address).then(
-      ([, version]) => version,
-      () => undefined,
-    ),
-  })
+  const versionOf = (address: string) => rampVersionOf(chain, address)
   const out = new Map<string, RouterRampVersions[]>()
   for (const router of routers) {
     const ramps = await readRouterRamps(chain, router, chains, blockTag)
@@ -88,4 +84,23 @@ export async function readRampVersions(
 export function isV2Ramp(version: string | undefined): boolean {
   const major = Number(version?.split('.')[0])
   return Number.isInteger(major) && major >= 2
+}
+
+/**
+ * A ramp and the version it reports: `undefined` only when it is not a CCIP contract (no
+ * `typeAndVersion`, or an unparseable one). Transport errors propagate (review M3).
+ * @internal
+ */
+export async function rampVersionOf(
+  chain: Pick<EVMChain, 'typeAndVersion'>,
+  address: string,
+): Promise<RampVersion> {
+  const version = await chain.typeAndVersion(address).then(
+    ([, v]) => v,
+    (err: unknown) => {
+      if (isNotCcipContract(err)) return undefined
+      throw err
+    },
+  )
+  return { address, version }
 }

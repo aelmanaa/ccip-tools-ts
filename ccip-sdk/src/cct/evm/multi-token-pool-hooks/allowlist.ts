@@ -5,11 +5,14 @@
  * @packageDocumentation
  */
 
-import { ZeroAddress, getAddress, isError } from 'ethers'
+import { ZeroAddress, getAddress, id, isError } from 'ethers'
 
 import type { EVMChain } from '../../../evm/index.ts'
 import { resultToObject } from '../../../evm/types.ts'
 import { multiTokenPoolHooksContract } from '../multi-token-pool/contracts.ts'
+
+/** The selector of `SenderNotAllowed(address)`, the hooks' one allowlist denial. */
+const SENDER_NOT_ALLOWED = id('SenderNotAllowed(address)').slice(0, 10)
 
 /** A hook's allowlist: its flag, its members, and whether it refuses a sender in neither list. @internal */
 export type HooksAllowlist = {
@@ -21,8 +24,8 @@ export type HooksAllowlist = {
 
 /**
  * Reads `hooks`' allowlist at `blockTag` (latest when omitted), probing `checkAllowList` with
- * `stranger`: probe every compared hook with the same sender. A revert of the probe is a refusal;
- * a transport error propagates.
+ * `stranger`: probe every compared hook with the same sender. Only a `SenderNotAllowed` revert is a
+ * refusal (spec:1505); any other revert, and a transport error, propagates (the guard fails closed).
  * @internal
  */
 export async function readHooksAllowlist(
@@ -39,7 +42,8 @@ export async function readHooksAllowlist(
     contract.checkAllowList(stranger, at).then(
       () => false,
       (err: unknown) => {
-        if (isError(err, 'CALL_EXCEPTION')) return true
+        // only SenderNotAllowed is a denial (spec:1505); any other revert gives no answer
+        if (isError(err, 'CALL_EXCEPTION') && err.data?.startsWith(SENDER_NOT_ALLOWED)) return true
         throw err
       },
     ),

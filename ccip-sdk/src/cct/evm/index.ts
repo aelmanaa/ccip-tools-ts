@@ -5370,8 +5370,9 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Incident containment's scans for a compromised remote pool P on chain X (spec "Remote pool
    * compromise", step 5): every remote pool policy record, inline remote pool record, issuer legacy
-   * pool and resolved lane that still trusts P. P must appear nowhere (`clear`) before X's inbound is
-   * unpaused.
+   * pool and resolved lane that still trusts P. P must appear nowhere before X's inbound is unpaused:
+   * `clear` is `true` only when all four scans ran in full and found nothing; `incomplete` says
+   * what was not scanned (no `administrator`, or another multi-token pool's PCM).
    * @remarks The PoolConfigManager and registry reads are at one block (`blockNumber`); a reverted
    * read fails the scan. `administrator` adds the issuer's legacy (non-MTTP) pools (one read per
    * token in this chain's registry: thousands on a busy chain, so expect minutes); `getChain` adds
@@ -9049,7 +9050,9 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * connection first, then any subset (a subset before the connection is refused `NO_CONNECTION`),
    * then lift the stop with {@link liftMultiTokenPoolLaneStops} without `restore` (a token on a rate
    * limit policy goes back to it; otherwise pass `rateLimits`), then unpause; the lane check
-   * confirms the lane is live.
+   * confirms the lane is live. A security record changed while the lane was closed is not compared
+   * with the hook before the close (the allowlist gate needs a connection on both sides): compare the
+   * hook's allowlist with the one it had before reopening.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
    * @example
    * ```typescript

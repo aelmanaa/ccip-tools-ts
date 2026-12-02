@@ -58,6 +58,23 @@ describe('zkSync VM detection (C-8)', () => {
     assert.equal(await isZkSyncVM(chainAnswering(async () => '0x').chain), false)
   })
 
+  it('a chain named zkSync is refused without a probe; a refused probe names itself (review minor 9)', async () => {
+    const { chain, calls } = chainAnswering(async () => {
+      throw rpcError(-32601, 'Method not found')
+    })
+    const named = { ...(chain as object), network: { name: 'ethereum-testnet-sepolia-zksync-1' } }
+    await assert.rejects(assertNotZkSyncVM(named as never, 'op'), /zkSync VM/)
+    assert.equal(calls(), 0)
+    const gated = chainAnswering(async () => {
+      throw rpcError(-32003, 'method not whitelisted')
+    })
+    await assert.rejects(
+      assertNotZkSyncVM(gated.chain, 'op'),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && /refused the zks_L1ChainId probe/.test(e.message),
+    )
+  })
+
   it('fails closed: any other failure propagates, and is probed again next time', async () => {
     let fail = true
     const { chain, calls } = chainAnswering(async () => {

@@ -110,7 +110,15 @@ export type FindMultiTokenPoolRemotePoolTrustResult = {
         /** Why X's registry could not be found (pass `remoteTokenAdminRegistry`). */
         unlocated: string
       }
-  /** P appears in no policy record, inline record, legacy pool or resolved lane. */
+  /**
+   * Why the scans are not complete (empty: all four ran in full): the legacy pool scan skipped
+   * without `administrator`, or other multi-token pools of the issuer whose PCMs were not scanned.
+   */
+  incomplete: string[]
+  /**
+   * Every scan ran in full and P appears in no policy record, inline record, legacy pool or resolved
+   * lane: the inbound unpause may proceed (step 6). `false` while `incomplete` lists anything.
+   */
   clear: boolean
 }
 
@@ -213,13 +221,40 @@ export class FindMultiTokenPoolRemotePoolTrust extends EVMQuery<
       resolvedLanes,
       ...(legacyPools && { legacyPools }),
       ...(remoteRegistry && { remoteRegistry }),
-      clear:
-        !policyRecords.length &&
-        !inlineRecords.length &&
-        !resolvedLanes.length &&
-        !legacyPools?.trusting.length,
+      ...trustVerdict({ policyRecords, inlineRecords, resolvedLanes, legacyPools }),
     }
   }
+}
+
+/**
+ * Whether the scans are complete, and P found nowhere (review M2): a skipped legacy scan, or another
+ * multi-token pool whose PCM was not scanned, leaves them incomplete, never clear.
+ * @internal
+ */
+export function trustVerdict(
+  scans: Pick<
+    FindMultiTokenPoolRemotePoolTrustResult,
+    'policyRecords' | 'inlineRecords' | 'resolvedLanes' | 'legacyPools'
+  >,
+): Pick<FindMultiTokenPoolRemotePoolTrustResult, 'incomplete' | 'clear'> {
+  const incomplete = [
+    ...(scans.legacyPools
+      ? []
+      : ["the issuer's legacy pools were not scanned: pass administrator"]),
+    ...(scans.legacyPools?.otherMultiTokenPools.length
+      ? [
+          `the PoolConfigManagers of other multi-token pools were not scanned: ${scans.legacyPools.otherMultiTokenPools
+            .map((p) => `${p.pool} (${p.tokenAddress})`)
+            .join(', ')}; run this scan on each`,
+        ]
+      : []),
+  ]
+  const found =
+    scans.policyRecords.length +
+    scans.inlineRecords.length +
+    scans.resolvedLanes.length +
+    (scans.legacyPools?.trusting.length ?? 0)
+  return { incomplete, clear: !incomplete.length && !found }
 }
 
 /**
