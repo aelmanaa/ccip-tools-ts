@@ -18,7 +18,7 @@ import { type AccountInfo, type Connection, PublicKey, SYSVAR_CLOCK_PUBKEY } fro
 
 const SYSVAR_PROGRAM_ID = new PublicKey('Sysvar1111111111111111111111111111111111111')
 
-import type { RateLimiterState } from '../../../chain.ts'
+import type { LaneStatus, RateLimiterState, TokenTransferFeeConfig } from '../../../chain.ts'
 import {
   type TokenPoolChainConfig,
   decodeTokenPoolChainConfig,
@@ -43,6 +43,7 @@ import {
   poolGroupChainAdmits,
   poolGroupPdas,
 } from './accounts.ts'
+import { decodeFeeConfig } from './decode.ts'
 import { POOL_GROUP_POLICY_CLASSES } from './types.ts'
 
 /** A fact that could not be read: absent, or not as the program writes it. @internal */
@@ -390,6 +391,33 @@ export function lanePauses(state: PoolGroupLaneState): {
   }
 }
 
+/**
+ * The lane's pause in one direction, with the shared scope mapping: pool-group pause → `'global'`;
+ * chain record pause, `drivenLanesPaused` or a chain record that does not admit a driven member →
+ * `'chain'`; the lane's own pause → `'token'`. `undefined` when nothing pauses it (an unlinked lane
+ * has no pause).
+ * @internal
+ */
+export function lanePauseStatus(
+  state: PoolGroupLaneState,
+  direction: 'outbound' | 'inbound',
+): Extract<LaneStatus, { status: 'paused' }> | undefined {
+  const { ext, groupChain } = state
+  if (!ext?.poolGroupAddress || !groupChain) return undefined
+  const gcp = groupChain.record
+  const out = direction === 'outbound'
+  if (gcp.groupPaused) return { status: 'paused', scope: 'global', direction }
+  const { admitted } = lanePauses(state)
+  if (
+    (out ? gcp.pausedOutbound : gcp.pausedInbound) ||
+    (state.kind === 'driven' && (gcp.drivenLanesPaused || admitted === false))
+  )
+    return { status: 'paused', scope: 'chain', direction }
+  if (out ? ext.pausedOutbound : ext.pausedInbound)
+    return { status: 'paused', scope: 'token', direction }
+  return undefined
+}
+
 /** A stored bucket under `cfg` (`consume_under`: the tokens capped at its capacity, no refill). */
 function bucketUnder(
   stored: TokenPoolChainConfig['outboundRateLimit'],
@@ -459,11 +487,22 @@ export function laneRateLimiters(
   }
 }
 
+/** What core's send pre-flight reads for a pool-group lane ({@link poolGroupRemoteBuckets}). */
+export type PoolGroupRemoteView = {
+  /** The buckets transfers consume, when RATE_LIMIT comes from a policy record; else `null` (the lane's own). */
+  buckets: NonNullable<Exclude<ReturnType<typeof laneRateLimiters>, Unread>> | null
+  /** The lane's status each way: a pause, else `'ok'` (so core checks finality and the FTF bucket). */
+  outboundStatus: LaneStatus
+  inboundStatus: LaneStatus
+}
+
 /**
- * The buckets core's send pre-flight reads for a pool-group lane (live P5-S2): for each lane whose
- * `ChainConfig` carries a pool-group marker and whose RATE_LIMIT comes from a policy record, the
- * buckets transfers consume ({@link laneRateLimiters}); inline and standard lanes are left out (core
- * reads their own buckets). A lane that cannot be read is left out too (the simulation judges it).
+ * What core's send pre-flight reads for each pool-group lane (a `ChainConfig` with a pool-group
+ * marker, linked to a group; live P5-S2, review M1, docs review): its pause status each way, and,
+ * with RATE_LIMIT from a policy record, the buckets transfers consume ({@link laneRateLimiters}).
+ * A status makes core check the requested finality and the FTF bucket, as the pool does. Standard
+ * and unlinked lanes are left out (core reads their own state), as is a lane that cannot be read
+ * (the simulation judges it).
  * @internal
  */
 export async function poolGroupRemoteBuckets(
@@ -477,8 +516,8 @@ export async function poolGroupRemoteBuckets(
     /** The lane's raw `ChainConfigOverride` data, as core read it, or `null` when it has none. */
     override: Buffer | null
   }[],
-): Promise<Map<bigint, NonNullable<Exclude<ReturnType<typeof laneRateLimiters>, Unread>>>> {
-  const out = new Map<bigint, NonNullable<Exclude<ReturnType<typeof laneRateLimiters>, Unread>>>()
+): Promise<Map<bigint, PoolGroupRemoteView>> {
+  const out = new Map<bigint, PoolGroupRemoteView>()
   // the group lanes, read in parallel (standard lanes cost no read)
   const group = lanes.filter(({ selector, chainConfig }) => {
     const base = decodeLaneChainConfig(
@@ -506,10 +545,51 @@ export async function poolGroupRemoteBuckets(
         continue // an unreadable override: left to the simulation
       }
     }
-    const resolved = laneRateLimiters(state, decoded)
-    if (resolved && !isUnread(resolved)) out.set(selector, resolved)
+    const buckets = laneRateLimiters(state, decoded)
+    if (isUnread(buckets)) continue
+    out.set(selector, {
+      buckets,
+      outboundStatus: lanePauseStatus(state, 'outbound') ?? { status: 'ok' },
+      inboundStatus: lanePauseStatus(state, 'inbound') ?? { status: 'ok' },
+    })
   }
   return out
+}
+
+/**
+ * The allowed finality and transfer fee a pool-group lane's transfers apply
+ * (`resolve_lane_policy_with`): CONNECTION's finality and FEE's config from the record each class
+ * comes from; `undefined` fields are inline (the lane's own `ChainConfigV2`). `null` for a lane
+ * that is not linked to a group, or that cannot be read.
+ * @internal
+ */
+export async function poolGroupLaneConfig(
+  connection: Connection,
+  program: PublicKey,
+  mint: PublicKey,
+  selector: bigint,
+  /** The lane's `ChainConfig` data: a standard lane (no pool-group marker) costs no read. */
+  chainConfig: Buffer,
+): Promise<{
+  allowedFinalityConfig?: { flags: number; blockDepth: number }
+  tokenTransferFeeConfig?: TokenTransferFeeConfig
+} | null> {
+  const base = decodeLaneChainConfig(
+    chainConfig,
+    deriveTokenPoolChainConfigPda(program, selector, mint),
+  )
+  if (isUnread(base) || decodePoolGroupLaneMarker(chainConfig, base) === 'standard') return null
+  const state = await readPoolGroupLaneState(connection, program, mint, selector)
+  if (!state || isUnread(state) || !state.ext?.poolGroupAddress) return null
+  const connectionSection = laneSectionsFor(state, 'connection')
+  const fee = laneSectionsFor(state, 'fee')
+  if (isUnread(connectionSection) || isUnread(fee)) return null
+  return {
+    ...(connectionSection && {
+      allowedFinalityConfig: connectionSection.connection.allowedFinalityConfig,
+    }),
+    ...(fee && { tokenTransferFeeConfig: decodeFeeConfig(fee.fee.tokenTransferFeeConfig) }),
+  }
 }
 
 /** `OVERRIDE_GROUP_RATE_LIMITED` (burnmint-token-pool `state.rs`): an override the group governs. */
