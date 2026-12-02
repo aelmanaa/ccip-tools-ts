@@ -25,6 +25,7 @@ export {
 export {
   type FindMultiTokenPoolRemotePoolTrustParams,
   type FindMultiTokenPoolRemotePoolTrustResult,
+  type RemotePoolTrustTokenPool,
   FindMultiTokenPoolRemotePoolTrust,
 } from './find-multi-token-pool-remote-pool-trust.ts'
 export {
