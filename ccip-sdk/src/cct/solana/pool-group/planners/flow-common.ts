@@ -334,8 +334,10 @@ function finalityChanges(next: FinalityAllowed, current: FinalityAllowed | undef
  * The co-signer of a membership write on a closed pool group (`group_approver`: a `CONFIG_ROLE` or
  * `TOKEN_MANAGER_ROLE` holder; live P4-S1), or `undefined` with open membership. The actors decide
  * first; otherwise a holder from the group's role table (the run's actor when it holds one). A
- * group this run creates: its first `TOKEN_MANAGER_ROLE` / `CONFIG_ROLE` grant, else the creator
- * (the run grants it `CONFIG_ROLE`).
+ * group this run creates: a holder among the `initialRoles` the create step grants (the caller's,
+ * or the `CONFIG_ROLE` the run grants the creator). `null` when the group is closed and no one
+ * holds either role: no one can co-sign, so the membership writes are blocked, never sent to fail
+ * (review minor 3).
  * @internal
  */
 export function membershipApproverOf(
@@ -344,20 +346,18 @@ export function membershipApproverOf(
     | Pick<GetPoolGroupResult, 'openMembership' | 'roles'>
     | { created: { openMembership?: boolean; initialRoles?: Partial<Record<string, string[]>> } }
     | null,
-): string | undefined {
+): string | undefined | null {
   if (!group) return undefined
-  const hint = groupSigner(ctx, { kind: 'members' })
-  const resolved = resolvedAddress(ctx, hint)
+  const resolved = resolvedAddress(ctx, groupSigner(ctx, { kind: 'members' }))
   if ('created' in group) {
     if (group.created.openMembership) return undefined
-    const roles = group.created.initialRoles
-    if (!roles) return resolvedAddress(ctx, { kind: 'pool-group-owner', on: hint.on })
+    const roles = group.created.initialRoles ?? {}
     const holders = [...(roles.TOKEN_MANAGER_ROLE ?? []), ...(roles.CONFIG_ROLE ?? [])]
-    return holders.includes(resolved) ? resolved : holders[0]
+    return holders.includes(resolved) ? resolved : (holders[0] ?? null)
   }
   if (group.openMembership) return undefined
   const holders = [...group.roles.TOKEN_MANAGER_ROLE, ...group.roles.CONFIG_ROLE]
-  return holders.includes(resolved) ? resolved : (holders[0] ?? resolved)
+  return holders.includes(resolved) ? resolved : (holders[0] ?? null)
 }
 
 /**
