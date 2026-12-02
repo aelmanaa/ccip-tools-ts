@@ -100,6 +100,7 @@ import {
   type GetMultiTokenPoolStackResult,
   type GetMultiTokenPoolStateResult,
   type MultiTokenPoolReadParams,
+  type MultiTokenPoolStackFinding,
   type SetMultiTokenPoolRouterParams,
   type SetPoolConfigManagerParams,
   type TransferMultiTokenPoolHooksOwnershipParams,
@@ -120,16 +121,28 @@ import {
   TransferPolicyStoreOwnership,
 } from './multi-token-pool/operations/index.ts'
 import {
+  type CloseMultiTokenPoolLaneParams,
+  type DeployMultiTokenPoolStackParams,
   type EVMMultiTokenPoolPlan,
   type EnableMultiTokenPoolChainParams,
   type ExecuteMultiTokenPoolPlanResult,
   type GenerateMultiTokenPoolPlanResult,
+  type MigrateTokenPoolToMultiTokenPoolParams,
   type MultiTokenPoolChainEnablementStepName,
+  type MultiTokenPoolDataProviderStepName,
+  type MultiTokenPoolLaneClosureStepName,
+  type MultiTokenPoolMigrationStepName,
+  type MultiTokenPoolStackAddresses,
+  type MultiTokenPoolStackDeploymentStepName,
   type MultiTokenPoolTokenOnboardingStepName,
   type MultiTokenPoolTokenRemovalStepName,
   type OnboardMultiTokenPoolTokensParams,
+  type PoolConfigManagerReplacementStepName,
   type RemoveMultiTokenPoolTokenParams,
+  type ReplacePoolConfigManagerParams,
+  type SetMultiTokenPoolTokenDataProviderParams,
   EVM_MULTI_TOKEN_POOL_PLANNERS,
+  EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS,
 } from './multi-token-pool/planners/index.ts'
 import type {
   MultiTokenPoolUnsealedTransactionResult,
@@ -8799,7 +8812,9 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Cost: every PoolConfigManager write is one call per chunk of tokens (`evm.chunkSize`, default
    * 50), so it does not grow with N. Each token still costs three writes that take one token and
    * its own administrator: its mint and burn roles, the TokenAdminRegistry accept and `setPool`
-   * (an EOA run is 10 + 3N transactions). When one Safe or multisig is every token's
+   * (an EOA run is 10 + 3N transactions when the TokenAdminRegistry owner already proposed each
+   * token's administrator; 10 + 4N with `evm.registryModule`, whose `registerAdmin` the token owner
+   * sends; a lock-flavor token has no role grant). When one Safe or multisig is every token's
    * administrator, those land in its MultiSend batches with the rest
    * ({@link generateUnsignedOnboardMultiTokenPoolTokens}).
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a token's lane
@@ -8931,7 +8946,9 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * @remarks The token is paused outbound and its lanes' outbound buckets stopped; each lane then waits
    * (`blockedBy`) until its remote side stops sending here (read through `getChain` for an EVM
    * multi-token pool remote) and its in-flight messages drained, which the caller confirms by listing
-   * the lane in `evm.confirmClosing` (also the attestation of an unread remote's stop). Then the
+   * the lane in `evm.confirmInFlightDrained` (an unread remote's stop in
+   * `evm.confirmRemoteOutboundStopped`); the planner builds the guard's `confirmClosing` from the
+   * drain. Then the
    * connection goes (subsets, the policy assignment, the inline connections), the other records, the
    * profile, and with `registryAddress` the registry entry (`setPool` to zero). The pause is never
    * lifted. Each step is an existing op with its guards.
@@ -8976,7 +8993,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
    * @example
    * ```typescript
-   * const { steps, blockedBy } = await cct.removeMultiTokenPoolToken({ ...params, evm: { confirmClosing }, wallet })
+   * const { steps, blockedBy } = await cct.removeMultiTokenPoolToken({ ...params, evm: { confirmInFlightDrained: [lane] }, wallet })
    * ```
    */
   removeMultiTokenPoolToken(
@@ -8985,12 +9002,387 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     return EVM_MULTI_TOKEN_POOL_PLANNERS.tokenRemoval.execute(this.chain, opts)
   }
 
+  // ── EVM-only planners (lane close, PoolConfigManager swap, migration) ──
+  /**
+   * Plans closing one token's lane to one chain (destructive) from chain state; builds nothing.
+   * @remarks The lane's outbound buckets stop (a full inline rate limit record, never lifted); it
+   * then waits (`blockedBy`) until its remote side stops sending here (read through `getChain` for
+   * an EVM multi-token pool remote) and the messages in flight either way drained, which the caller
+   * confirms by listing the lane in `evm.confirmInFlightDrained` (an unread remote's stop in
+   * `evm.confirmRemoteOutboundStopped`; the planner builds the guard's `confirmClosing` from the
+   * drain). Then its connection goes, and only its: an
+   * inline connection is removed; a subset-only policy record drops the token from that subset; a
+   * policy record open to every token closes for this token only with its policy assignment, so the
+   * token's other lanes from that policy first move to inline connections (same remote token) and
+   * every subset of the policy drops it. The last step verifies the lane resolves no connection.
+   * Each step is an existing op with its guards. To take the token out of the pool, use
+   * {@link getMultiTokenPoolTokenRemovalPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolLaneClosurePlan({
+   *   poolAddress: '0xMultiTokenPool...', tokenAddress: '0xToken...',
+   *   remoteChainSelector: 14767482510784806043n, getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getMultiTokenPoolLaneClosurePlan(
+    opts: CloseMultiTokenPoolLaneParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolLaneClosureStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.laneClosure.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of a lane close (up to `maxReadySteps`, default 20), each with its own
+   * op on current state, as the step's actor.
+   * @remarks Same plan as {@link getMultiTokenPoolLaneClosurePlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready } = await cct.generateUnsignedCloseMultiTokenPoolLane({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedCloseMultiTokenPoolLane(
+    opts: CloseMultiTokenPoolLaneParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolLaneClosureStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.laneClosure.generate(this.chain, opts)
+  }
+
+  /**
+   * Closes one token's lane to one chain with `opts.wallet` (destructive): lands each ready step the
+   * wallet is the actor of, re-planning after each one, until done or blocked (a remote side still
+   * sending, an unconfirmed drain, a step for another actor).
+   * @remarks Same plan as {@link getMultiTokenPoolLaneClosurePlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.closeMultiTokenPoolLane({ ...params, evm: { confirmInFlightDrained: [lane] }, wallet })
+   * ```
+   */
+  closeMultiTokenPoolLane(
+    opts: EVMExecuteParams<CloseMultiTokenPoolLaneParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolLaneClosureStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.laneClosure.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans pointing a multi-token pool at another PoolConfigManager from chain state; builds nothing.
+   * @remarks Five steps, each an existing op with its guards: each store of the new PCM authorizes it
+   * (store owner); the roles in `roles` are granted on it (its admin; nothing carries over by
+   * itself, and a copy of the old holders needs `excludeAccounts` and a complete role scan); the
+   * pool switches (pool owner: the same registry, refused over other stores while the pool serves
+   * lanes, every lane the new PCM resolves checked); it waits (`blockedBy`) until no other pool the
+   * registry names calls the old PCM; the old PCM leaves its stores (F4). After the switch, pass the
+   * replaced PCM as `previousPoolConfigManager` (the steps name it as `oldPoolConfigManager`).
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the new PCM is not
+   *   one, uses other stores while the pool serves lanes, or a role copy's scan is incomplete
+   * @example
+   * ```typescript
+   * const plan = await cct.getPoolConfigManagerReplacementPlan({
+   *   poolAddress: '0xMultiTokenPool...', newPoolConfigManager: '0xNewPcm...',
+   *   roles: { grants: [{ role: 'CONFIG_ROLE', account: '0xSafe...' }] }, getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getPoolConfigManagerReplacementPlan(
+    opts: ReplacePoolConfigManagerParams,
+  ): Promise<EVMMultiTokenPoolPlan<PoolConfigManagerReplacementStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.pcmReplacement.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of a PoolConfigManager swap (up to `maxReadySteps`, default 20), each
+   * with its own op on current state, as the step's actor (store owners, the new PCM's admin, the
+   * pool owner).
+   * @remarks Same plan as {@link getPoolConfigManagerReplacementPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready } = await cct.generateUnsignedReplacePoolConfigManager({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedReplacePoolConfigManager(
+    opts: ReplacePoolConfigManagerParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<PoolConfigManagerReplacementStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.pcmReplacement.generate(this.chain, opts)
+  }
+
+  /**
+   * Points a multi-token pool at another PoolConfigManager with `opts.wallet`: lands each ready step
+   * the wallet is the actor of, re-planning after each one, until done or blocked (another pool
+   * still calls the old PCM, a step for another actor).
+   * @remarks Same plan as {@link getPoolConfigManagerReplacementPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.replacePoolConfigManager({ ...params, wallet })
+   * ```
+   */
+  replacePoolConfigManager(
+    opts: EVMExecuteParams<ReplacePoolConfigManagerParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<PoolConfigManagerReplacementStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.pcmReplacement.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans moving one burn-and-mint token on this chain from its legacy single-token pool (1.5.1 or
+   * later) to a multi-token pool, from where the migration stands; builds nothing.
+   * @remarks The spec's three phases (chainlink-ccip `multi-token-pool-spec.md`, "Token pool
+   * migration", `fafa17ca`), each step an existing op with its guards.
+   * - Phase 1, while the registry still names the legacy pool: with `foldLegacyThresholdCCVs`, the
+   *   threshold CCVs move into the base lists outbound first, then per lane, once the remote side
+   *   folded its outbound and its earlier messages drained (`evm.confirmThresholdFoldDrained`; the
+   *   messages in flight requested only the base CCVs), inbound, then the threshold clears. A fold
+   *   the SDK cannot prove from the remote chain needs `evm.confirmRemoteThresholdFolded` too: a
+   *   legacy 2.0 side's hooks refuse a base list that repeats a threshold CCV
+   *   (`_assertNoDuplicatedBetweenLists`), so a folded side reads like a cleared one, unless its
+   *   hooks logged the former threshold list in about the last 50,000 blocks (`CCVConfigUpdated`). The
+   *   profile and every record are copied from the legacy pool or taken from `records` (nothing is
+   *   copied silently; `destOverhead` is measured, never copied). A pre-2.0 allowlist moves to
+   *   `hooks`, which must enforce the same list. The legacy pool trusts each remote multi-token pool,
+   *   and each lane's connection waits for every remote side, a lane that stays legacy included, to
+   *   trust this one. The lanes send legacy pool data and accept it from every legacy pool, and from
+   *   the remote multi-token pool only where this chain switches second.
+   * - Phase 2, once every remote side trusts this multi-token pool (read through `getChain`; an
+   *   unreadable side through `evm.confirmRemoteReady`), the switch order holds (an unreadable side's
+   *   switch through `evm.confirmRemoteSwitched`), and the pool's on-chain CCVs and hook match the
+   *   legacy pool's: pause, `setPool`, the lane check, unpause, then the legacy pool's mint and burn
+   *   roles go and its fees are withdrawn.
+   * - Phase 3, per lane once both sides switched: long pool data goes out (overhead first) and never
+   *   goes back; the second switcher stops accepting legacy data from the first's multi-token pool
+   *   once those messages drained (`evm.confirmLegacyDrained`), keeping every legacy pool's
+   *   permission.
+   *
+   * A 1.5.0 pool must be upgraded first. A side that cannot be read and is not attested holds every
+   * step: it is never taken as not switched.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the legacy pool is
+   *   not a burn-and-mint pool of 1.5.1 or later, the registry names neither pool, a record source
+   *   cannot be copied, `hooks` does not enforce the legacy allowlist, or an attestation names a side
+   *   the SDK reads
+   * @throws {@link CCIPError} (transient) if a read fails, local or remote through `getChain`: the
+   *   core error is rethrown, never taken as a missing fact
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolMigrationPlan({
+   *   legacyPoolAddress: '0xLegacyPool...', poolAddress: '0xMultiTokenPool...', tokenAddress: '0xToken...',
+   *   registryAddress: '0xRouter...',
+   *   remotes: [{ remoteChainSelector: 14767482510784806043n, remoteMultiTokenPool: '0xRemoteMttp...', switchOrder: 'first' }],
+   *   records: { rateLimit: 'copy-legacy', fee: 'copy-legacy', destOverhead: { inline: { destGasOverhead: 300_000, destBytesOverhead: 32 } }, security: 'copy-legacy' }, // the gas measured on the destination
+   *   foldLegacyThresholdCCVs: false, getChain, sender: '0xSafe...',
+   * })
+   * ```
+   */
+  getMultiTokenPoolMigrationPlan(
+    opts: MigrateTokenPoolToMultiTokenPoolParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolMigrationStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.migration.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of a migration (up to `maxReadySteps`, default 20), each with its own op on
+   * current state, as the step's actor (the PCM roles, the token's role admin, the legacy pool and
+   * hooks owners, the token admin).
+   * @remarks Same plan as {@link getMultiTokenPoolMigrationPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready } = await cct.generateUnsignedMigrateTokenPoolToMultiTokenPool({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedMigrateTokenPoolToMultiTokenPool(
+    opts: MigrateTokenPoolToMultiTokenPoolParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolMigrationStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.migration.generate(this.chain, opts)
+  }
+
+  /**
+   * Migrates a token with `opts.wallet`: lands each ready step the wallet is the actor of,
+   * re-planning after each one, until done or blocked (a remote side not ready, legacy messages still
+   * draining, a step for another actor).
+   * @remarks Same plan as {@link getMultiTokenPoolMigrationPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.migrateTokenPoolToMultiTokenPool({ ...params, wallet })
+   * ```
+   */
+  migrateTokenPoolToMultiTokenPool(
+    opts: EVMExecuteParams<MigrateTokenPoolToMultiTokenPoolParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolMigrationStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.migration.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans changing a registered token's additional pool data provider (A24, A31), without building
+   * any transaction. One provider field adds this chain's data and validates what arrives, so every
+   * lane is judged both ways against the peer's provider (read through `getChain`): where the new
+   * provider refuses what the peer sends, the peer's outbound toward this chain must read stopped;
+   * where the peer refuses what this chain will send, this run pauses the token's outbound. Each lane
+   * whose validation changes needs its in-flight messages confirmed drained
+   * (`evm.confirmInFlightDrained`). A mismatched lane stays paused until the peer's provider matches:
+   * this run unpauses only after the lane check passes with no transition confirmed.
+   * @remarks EVM only (Solana has no provider). Run it on each side of a lane: setting a UID provider
+   * on chains A and B is B's outbound toward A paused and drained, A's run, A's outbound toward B
+   * drained, B's run, then each side's pauses lifted by its own run.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the token has no
+   *   registered profile, or the new provider refuses to produce data for the token
+   * @example
+   * ```typescript
+   * const plan = await cct.getMultiTokenPoolDataProviderPlan({
+   *   poolAddress: '0xMultiTokenPool...', tokenAddress: '0xToken...', provider: '0xUidProvider...',
+   *   getChain, evm: { confirmInFlightDrained: [{ tokenAddress: '0xToken...', remoteChainSelector: 14767482510784806043n }] },
+   * })
+   * ```
+   */
+  getMultiTokenPoolDataProviderPlan(
+    opts: SetMultiTokenPoolTokenDataProviderParams,
+  ): Promise<EVMMultiTokenPoolPlan<MultiTokenPoolDataProviderStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.dataProvider.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of a provider change (up to `maxReadySteps`, default 20), each with its
+   * own op on current state, as the step's actor (the PCM roles).
+   * @remarks Same plan as {@link getMultiTokenPoolDataProviderPlan}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const { ready } = await cct.generateUnsignedSetMultiTokenPoolTokenDataProvider({ ...params, sender: safe })
+   * ```
+   */
+  generateUnsignedSetMultiTokenPoolTokenDataProvider(
+    opts: SetMultiTokenPoolTokenDataProviderParams,
+  ): Promise<GenerateMultiTokenPoolPlanResult<MultiTokenPoolDataProviderStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.dataProvider.generate(this.chain, opts)
+  }
+
+  /**
+   * Changes a token's provider with `opts.wallet`, re-planning after each step, until done or
+   * blocked (a peer still sending, a drain not confirmed, a peer whose provider does not match yet).
+   * @remarks Same plan as {@link getMultiTokenPoolDataProviderPlan}.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { steps, blockedBy } = await cct.setMultiTokenPoolTokenDataProvider({ ...params, wallet })
+   * ```
+   */
+  setMultiTokenPoolTokenDataProvider(
+    opts: EVMExecuteParams<SetMultiTokenPoolTokenDataProviderParams>,
+  ): Promise<ExecuteMultiTokenPoolPlanResult<MultiTokenPoolDataProviderStepName>> {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.dataProvider.execute(this.chain, opts)
+  }
+
+  /**
+   * Plans deploying and wiring a multi-token pool stack (design §8.2), without building any
+   * transaction: the three policy stores, the PoolConfigManager over them, the pool over the PCM,
+   * the providers, the PCM authorized on its stores, the role grants, then the hand-over to
+   * `newOwner` (pool and stores two-step, the PCM default admin after its delay) and the deployer's
+   * renounces. Each step is an existing op.
+   * @remarks A run builds on what it deploys; a later call resumes from `deployed`, or with `resume`
+   * from the deployer's last `nonceWindow` CREATE addresses. Every contract taken over is held to the
+   * request: its type, the SDK's vendored code (2.1.0 or 2.1.0-dev, by code hash), its wiring (the
+   * pool names the PCM, the PCM the stores), the Router, RMN proxy and TokenAdminRegistry, the
+   * provider's token factory, and an owner that is the deployer or `newOwner`. A `deployed` anchor
+   * that fails is refused; a scanned candidate that fails is skipped, and two that pass are refused.
+   * The TAR and the RMN proxy come from the Router unless given. Steps whose contracts do not exist
+   * yet carry `ZeroAddress` placeholders and depend on their deploys (never ready); the result's
+   * `deployed` lists what exists, and `stackFindings` the stack's audit once its pool exists (as
+   * {@link getMultiTokenPoolStack} reports it: e.g. `ZERO_ADMIN_DELAY`, `OWNER_MISMATCH`).
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `sender` is missing,
+   *   an anchor is not this stack's (wiring, request, owner or code), or `resume` finds two
+   *   candidates of a type
+   * @throws {@link CCTContractTypeInvalidError} if an anchor is not the expected contract type
+   * @example
+   * ```typescript
+   * const { steps, deployed } = await cct.getMultiTokenPoolStackDeploymentPlan({ router: '0xRouter...', newOwner: '0xSafe...', sender: '0xDeployer...' })
+   * ```
+   */
+  getMultiTokenPoolStackDeploymentPlan(opts: DeployMultiTokenPoolStackParams): Promise<
+    EVMMultiTokenPoolPlan<MultiTokenPoolStackDeploymentStepName> & {
+      /** The stack's addresses as deployed so far. */
+      deployed: MultiTokenPoolStackAddresses
+      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it;
+       * `undefined` when that read failed (see `stackAuditError`). */
+      stackFindings?: MultiTokenPoolStackFinding[]
+      /** Why the audit could not be read; the run's own result is complete. */
+      stackAuditError?: string
+    }
+  > {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.plan(this.chain, opts)
+  }
+
+  /**
+   * Builds every ready step of a stack deployment (up to `maxReadySteps`, default 20), each with its
+   * own op on current state, as the step's signer: the deployer's deploys and wiring first; the
+   * accepts are `newOwner`'s and become ready in a later wave, after the transfers land.
+   * @remarks Same plan as {@link getMultiTokenPoolStackDeploymentPlan}. The unsigned form keeps no
+   * memory between calls: a later wave passes the earlier deploys' ids in `pendingStepHashes` (or
+   * `landedStepIds`), which turns `resume` on, so discovery finds them from the deployer's CREATE
+   * addresses instead of deploying a second stack; or pass `resume: true` (or `deployed`) yourself.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @example
+   * ```typescript
+   * const opts = { router: '0xRouter...', newOwner: '0xSafe...', sender: '0xDeployer...', resume: true }
+   * let wave = await cct.generateUnsignedDeployMultiTokenPoolStack(opts)
+   * // send wave.ready, then build the next wave from what landed
+   * wave = await cct.generateUnsignedDeployMultiTokenPoolStack({ ...opts, landedStepIds: wave.ready.map((r) => r.step.id) })
+   * ```
+   */
+  generateUnsignedDeployMultiTokenPoolStack(opts: DeployMultiTokenPoolStackParams): Promise<
+    GenerateMultiTokenPoolPlanResult<MultiTokenPoolStackDeploymentStepName> & {
+      /** The stack's addresses as deployed so far. */
+      deployed: MultiTokenPoolStackAddresses
+      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it;
+       * `undefined` when that read failed (see `stackAuditError`). */
+      stackFindings?: MultiTokenPoolStackFinding[]
+      /** Why the audit could not be read; the run's own result is complete. */
+      stackAuditError?: string
+    }
+  > {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.generate(this.chain, opts)
+  }
+
+  /**
+   * Deploys and wires a stack with `opts.wallet` as the deployer, re-reading and re-planning after
+   * every step, until done or blocked (an accept for `newOwner`, the admin delay).
+   * @remarks Same plan as {@link getMultiTokenPoolStackDeploymentPlan}; a rerun resumes from chain
+   * state.
+   * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
+   * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
+   * @example
+   * ```typescript
+   * const { deployed, blockedBy } = await cct.deployMultiTokenPoolStack({ router: '0xRouter...', newOwner: '0xSafe...', wallet })
+   * ```
+   */
+  deployMultiTokenPoolStack(opts: EVMExecuteParams<DeployMultiTokenPoolStackParams>): Promise<
+    ExecuteMultiTokenPoolPlanResult<MultiTokenPoolStackDeploymentStepName> & {
+      /** The stack's addresses as deployed so far. */
+      deployed: MultiTokenPoolStackAddresses
+      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it;
+       * `undefined` when that read failed (see `stackAuditError`). */
+      stackFindings?: MultiTokenPoolStackFinding[]
+      /** Why the audit could not be read; the run's own result is complete. */
+      stackAuditError?: string
+    }
+  > {
+    return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.execute(this.chain, opts)
+  }
+
   // ── Deploys ──
   /**
    * Builds an unsigned deployment of a multi-token pool policy store. `type` selects it (`ConnectionPolicyStore`, `FeePolicyStore` or `SecurityPolicyStore`); `authorizedCallers` (its PoolConfigManager) are a constructor argument. The deployed address is only known once mined; use
    * {@link deployPolicyStore} to receive `{ hash, contractAddress, verification }`.
-   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * @remarks Deploys the release `2.1.0`: bytecode pinned to chainlink-ccip `fafa17ca`
+   * (chainlink-ccip#2426); stacks deployed at `2.1.0-dev` (`c950d9bc`) keep reading. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
    * paris, via_ir, the contract's optimizer runs). The PCM takes the stores' addresses, so a store deployed first authorizes its PCM afterwards with {@link updatePolicyStoreAuthorizedCallers}. The sequence: three stores → {@link deployPoolConfigManager} → authorize the PCM on each store → {@link deployMultiTokenPool}.
    * @throws {@link CCTParamsInvalidError} if `type` is not a store type, or a caller is invalid or duplicated
    * @example
@@ -9009,8 +9401,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Deploys a multi-token pool policy store. `type` selects it (`ConnectionPolicyStore`, `FeePolicyStore` or `SecurityPolicyStore`); `authorizedCallers` (its PoolConfigManager) are a constructor argument. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
    * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
-   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * @remarks Deploys the release `2.1.0`: bytecode pinned to chainlink-ccip `fafa17ca`
+   * (chainlink-ccip#2426); stacks deployed at `2.1.0-dev` (`c950d9bc`) keep reading. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
    * paris, via_ir, the contract's optimizer runs). The PCM takes the stores' addresses, so a store deployed first authorizes its PCM afterwards with {@link updatePolicyStoreAuthorizedCallers}. The sequence: three stores → {@link deployPoolConfigManager} → authorize the PCM on each store → {@link deployMultiTokenPool}.
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
@@ -9032,8 +9424,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Builds an unsigned deployment of a PoolConfigManager over three policy stores and a TokenAdminRegistry (all immutable). `admin` (`DEFAULT_ADMIN_ROLE`) defaults to `sender`. The deployed address is only known once mined; use
    * {@link deployPoolConfigManager} to receive `{ hash, contractAddress, verification }`.
-   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * @remarks Deploys the release `2.1.0`: bytecode pinned to chainlink-ccip `fafa17ca`
+   * (chainlink-ccip#2426); stacks deployed at `2.1.0-dev` (`c950d9bc`) keep reading. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
    * paris, via_ir, the contract's optimizer runs). Each store is checked against its slot (`typeAndVersion`) before the build; a given `router` must resolve to `tokenAdminRegistry`. The stores must then authorize the PCM ({@link updatePolicyStoreAuthorizedCallers}).
    * @throws {@link CCTParamsInvalidError} if an address is invalid, a store is not of its slot's type, `router` uses another registry, or neither `admin` nor `sender` is given
    * @example
@@ -9057,8 +9449,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Deploys a PoolConfigManager over three policy stores and a TokenAdminRegistry (all immutable). `admin` (`DEFAULT_ADMIN_ROLE`) defaults to `sender`. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
    * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
-   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * @remarks Deploys the release `2.1.0`: bytecode pinned to chainlink-ccip `fafa17ca`
+   * (chainlink-ccip#2426); stacks deployed at `2.1.0-dev` (`c950d9bc`) keep reading. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
    * paris, via_ir, the contract's optimizer runs). Each store is checked against its slot (`typeAndVersion`) before the build; a given `router` must resolve to `tokenAdminRegistry`. The stores must then authorize the PCM ({@link updatePolicyStoreAuthorizedCallers}).
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
@@ -9085,8 +9477,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Builds an unsigned deployment of a multi-token pool (`type: 'BurnMintMultiTokenPool'`) on its PoolConfigManager. As {@link deployTokenPool}, `router` and `rmnProxy` are required and non-zero. The deployed address is only known once mined; use
    * {@link deployMultiTokenPool} to receive `{ hash, contractAddress, verification }`.
-   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * @remarks Deploys the release `2.1.0`: bytecode pinned to chainlink-ccip `fafa17ca`
+   * (chainlink-ccip#2426); stacks deployed at `2.1.0-dev` (`c950d9bc`) keep reading. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
    * paris, via_ir, the contract's optimizer runs). The pool serves no token until its PCM registers one and {@link setPool} points the token at it (which runs the lane check).
    * @throws {@link CCTParamsInvalidError} if `type` is unsupported or an address is invalid or zero
    * @example
@@ -9107,8 +9499,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Deploys a multi-token pool (`type: 'BurnMintMultiTokenPool'`) on its PoolConfigManager. As {@link deployTokenPool}, `router` and `rmnProxy` are required and non-zero. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
    * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
-   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * @remarks Deploys the release `2.1.0`: bytecode pinned to chainlink-ccip `fafa17ca`
+   * (chainlink-ccip#2426); stacks deployed at `2.1.0-dev` (`c950d9bc`) keep reading. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
    * paris, via_ir, the contract's optimizer runs). The pool serves no token until its PCM registers one and {@link setPool} points the token at it (which runs the lane check).
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
@@ -9132,8 +9524,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Builds an unsigned deployment of a multi-token pool provider: `type` selects `SameAddressRemoteTokenAddressProvider` (no args) or `FactoryTokenWithUIDPoolDataProvider` (`tokenFactory`). The deployed address is only known once mined; use
    * {@link deployMultiTokenPoolProvider} to receive `{ hash, contractAddress, verification }`.
-   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * @remarks Deploys the release `2.1.0`: bytecode pinned to chainlink-ccip `fafa17ca`
+   * (chainlink-ccip#2426); stacks deployed at `2.1.0-dev` (`c950d9bc`) keep reading. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
    * paris, via_ir, the contract's optimizer runs). Attach it per token through the PCM's token config.
    * @throws {@link CCTParamsInvalidError} if `type` is unsupported or `tokenFactory` is invalid or zero
    * @example
@@ -9154,8 +9546,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Deploys a multi-token pool provider: `type` selects `SameAddressRemoteTokenAddressProvider` (no args) or `FactoryTokenWithUIDPoolDataProvider` (`tokenFactory`). Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
    * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
-   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * @remarks Deploys the release `2.1.0`: bytecode pinned to chainlink-ccip `fafa17ca`
+   * (chainlink-ccip#2426); stacks deployed at `2.1.0-dev` (`c950d9bc`) keep reading. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
    * paris, via_ir, the contract's optimizer runs). Attach it per token through the PCM's token config.
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
@@ -9179,8 +9571,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Builds an unsigned deployment of multi-token pool hooks (`MultiTokenPoolHooks`, or `MultiTokenPoolHooksExternalBlocklist` with a `blocklist`). `authorizedCallers` are the pools that call them. The deployed address is only known once mined; use
    * {@link deployMultiTokenPoolHooks} to receive `{ hash, contractAddress, verification }`.
-   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * @remarks Deploys the release `2.1.0`: bytecode pinned to chainlink-ccip `fafa17ca`
+   * (chainlink-ccip#2426); stacks deployed at `2.1.0-dev` (`c950d9bc`) keep reading. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
    * paris, via_ir, the contract's optimizer runs). An empty `allowlist` disables the allowlist for the contract's life. A non-zero `policyEngine` (and `blocklist`) must have code: the constructor calls it.
    * @throws {@link CCTParamsInvalidError} if `type` is unsupported, a list is invalid or duplicated, `blocklist` is given for the base hooks, or a non-zero `policyEngine`/`blocklist` has no code
    * @example
@@ -9202,8 +9594,8 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   /**
    * Deploys multi-token pool hooks (`MultiTokenPoolHooks`, or `MultiTokenPoolHooksExternalBlocklist` with a `blocklist`). `authorizedCallers` are the pools that call them. Signs and submits with `opts.wallet`; resolves to the tx hash, the deployed
    * address, and a `verification` ({@link ExplorerVerificationInput}) for a block explorer.
-   * @remarks `2.1.0-dev`: bytecode pinned to chainlink-ccip `c950d9bc` until contracts-ccip ships
-   * MTTP. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
+   * @remarks Deploys the release `2.1.0`: bytecode pinned to chainlink-ccip `fafa17ca`
+   * (chainlink-ccip#2426); stacks deployed at `2.1.0-dev` (`c950d9bc`) keep reading. An explorer verifies it with the compiler settings its artifact header names (solc 0.8.26,
    * paris, via_ir, the contract's optimizer runs). An empty `allowlist` disables the allowlist for the contract's life. A non-zero `policyEngine` (and `blocklist`) must have code: the constructor calls it.
    * @throws {@link CCIPWalletInvalidError} if `wallet` is not a valid signer
    * @throws {@link CCIPWalletChainMismatchError} if `wallet` is connected to a different chain
@@ -10606,8 +10998,11 @@ export type * from './pool-config-manager/records.ts'
 export type * from './multi-token-pool/planners/index.ts'
 export {
   MULTI_TOKEN_POOL_CHAIN_ENABLEMENT_STEPS,
+  MULTI_TOKEN_POOL_LANE_CLOSURE_STEPS,
+  MULTI_TOKEN_POOL_MIGRATION_STEPS,
   MULTI_TOKEN_POOL_TOKEN_ONBOARDING_STEPS,
   MULTI_TOKEN_POOL_TOKEN_REMOVAL_STEPS,
+  POOL_CONFIG_MANAGER_REPLACEMENT_STEPS,
   toSafeTransactions,
 } from './multi-token-pool/planners/index.ts'
 export type {

@@ -34,7 +34,7 @@ import { EVMTokenManager } from '../../index.ts'
 import { noteMinedBlock } from '../../mined-block.ts'
 import { ApplyMultiTokenPoolInlineRateLimitBucketUpdates } from './apply-multi-token-pool-inline-rate-limit-bucket-updates.ts'
 import { ApplyMultiTokenPoolRateLimitPolicyBucketUpdates } from './apply-multi-token-pool-rate-limit-policy-bucket-updates.ts'
-import { mined as minedOn, skipOnLaneDrift } from './fork.test.helpers.ts'
+import { mined as minedOn, mttpForkOptions, skipOnLaneDrift } from './fork.test.helpers.ts'
 import {
   LiftMultiTokenPoolLaneStops,
   StopMultiTokenPoolLanes,
@@ -86,9 +86,7 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
         chainId: 11155111,
         // a free port: several sessions run these forks on one machine, a fixed one collides
         port: await freePort(),
-        retries: 8,
-        timeout: 15_000,
-        forkRetryBackoff: 1_000,
+        ...mttpForkOptions('RPC_SEPOLIA'),
       },
       {},
     )
@@ -174,6 +172,64 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
       }),
     )
     assert.deepEqual(await laneView(CORE_POOL, INLINE_TOKEN), before)
+  })
+
+  it('C7 through the op: a lift refills a stopped bucket (0 held) to its capacity, and warns RATE_LIMIT_REFILL', async (t) => {
+    if (!deployed) return t.skip('mttp-core not deployed')
+    if (
+      await skipOnLaneDrift(
+        t,
+        chain,
+        { poolAddress: CORE_POOL, tokenAddress: INLINE_TOKEN, remoteChainSelector: FUJI },
+        getChain,
+      )
+    )
+      return
+    const lanes = [{ tokenAddress: INLINE_TOKEN, remoteChainSelector: FUJI }]
+    const wallet = await signer(CORE_CONFIG)
+    const bucket = new ApplyMultiTokenPoolInlineRateLimitBucketUpdates()
+    const outbound = (config: RateLimitConfig) => ({
+      poolAddress: CORE_POOL,
+      getChain,
+      updates: [{ ...lanes[0]!, direction: 'outbound' as const, fastFinality: false, config }],
+    })
+    // the lane gets an outbound limit (a tightening: never refused), then is stopped outbound
+    const capacity = 10n ** 24n
+    await mined(
+      bucket.execute(chain, { ...outbound({ enabled: true, capacity, rate: 10n ** 20n }), wallet }),
+    )
+    const built = await stop.generate(chain, {
+      poolAddress: CORE_POOL,
+      lanes,
+      direction: 'outbound',
+      sender: CORE_CONFIG,
+    })
+    await mined(
+      stop.execute(chain, {
+        poolAddress: CORE_POOL,
+        lanes,
+        direction: 'outbound',
+        wallet,
+        expectedSnapshot: built.snapshot,
+      }),
+    )
+    // the lift restores the limit: the stopped bucket (0 held) starts full
+    const restore = {
+      poolAddress: CORE_POOL,
+      lanes,
+      direction: 'outbound' as const,
+      getChain,
+      restore: built.snapshot,
+    }
+    const lifting = await lift.generate(chain, { ...restore, sender: CORE_CONFIG })
+    const refill = lifting.warnings.filter((w) => w.check === 'RATE_LIMIT_REFILL')
+    assert.ok(
+      refill.some((w) => w.reason.includes(`outbound bucket holds 0 now and ${capacity} after`)),
+      JSON.stringify(lifting.warnings.map((w) => w.reason)),
+    )
+    await mined(lift.execute(chain, { ...restore, wallet }))
+    // back to no outbound limit, as the fixture was
+    await mined(bucket.execute(chain, { ...outbound({ enabled: false }), wallet }))
   })
 
   it('lifts a policy lane from chain state: the inline record goes, the policy applies again', async (t) => {
@@ -343,6 +399,77 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
     )
     assert.equal(check.ok, false)
     assert.ok(check.changed.some((c) => c.path === 'guardInputsHash'))
+  })
+
+  it('D7: a pause of a token whose registry pool calls another PCM (or none) warns PAUSE_UNSERVED', async (t) => {
+    if (!deployed) return t.skip('mttp-core not deployed')
+    // CCIP-BnM: registered on a v1.x burn-mint pool, which calls no PCM
+    const BNM = '0xFd57b4ddBf88a4e07fF4e34C487b99af2Fe82a05'
+    const { tokens } = await withForkRetry(() =>
+      cct.getMultiTokenPoolConfiguredTokens({ poolAddress: V5V9_POOL }),
+    )
+    const build = (tokenAddresses: string[]) =>
+      withForkRetry(() =>
+        cct.generateUnsignedPauseMultiTokenPoolTokens({
+          poolAddress: V5V9_POOL,
+          sender: V5V9_OPERATOR,
+          tokenAddresses,
+          direction: 'both',
+        }),
+      )
+    const unserved = (await build([BNM])).warnings.filter((w) => w.check === 'PAUSE_UNSERVED')
+    assert.equal(unserved.length, 1)
+    assert.equal(unserved[0]!.tokenAddress, BNM)
+    assert.match(unserved[0]!.reason, /does not call PCM .*stops none of its transfers/)
+    // a token this PCM serves: nothing to warn
+    const served = (await build([tokens[0]!])).warnings.filter((w) => w.check === 'PAUSE_UNSERVED')
+    assert.deepEqual(served, [])
+  })
+
+  it('confirmTimeoutMs: a slow chain ends a signed write with its hash, retryable; a longer limit waits it out', async (t) => {
+    if (!deployed) return t.skip('mttp-core not deployed')
+    const provider = chain.provider as JsonRpcProvider
+    const snapshot = await provider.send('evm_snapshot', [])
+    try {
+      const wallet = await signer(V5V9_OPERATOR)
+      const { tokens } = await withForkRetry(() =>
+        cct.getMultiTokenPoolConfiguredTokens({ poolAddress: V5V9_POOL }),
+      )
+      const token = tokens[0]!
+      // a slow chain: no block per transaction, one every 8 seconds
+      await provider.send('evm_setAutomine', [false])
+      await provider.send('evm_setIntervalMining', [8])
+      const short = await cct
+        .pauseMultiTokenPoolTokens({
+          poolAddress: V5V9_POOL,
+          tokenAddresses: [token],
+          direction: 'outbound',
+          wallet,
+          confirmTimeoutMs: 2_000,
+        })
+        .then(
+          () => undefined,
+          (e: unknown) => e,
+        )
+      assert.ok(short instanceof CCTTxNotConfirmedError && short.isTransient, String(short))
+      const hash = String(short.context.txHash)
+      // the transaction was sent and still lands: its hash is what to check before resuming
+      await provider.send('evm_mine', [])
+      assert.equal((await provider.getTransactionReceipt(hash))?.status, 1)
+      // a limit above the block time waits it out
+      const long = await cct.pauseMultiTokenPoolTokens({
+        poolAddress: V5V9_POOL,
+        tokenAddresses: [token],
+        direction: 'inbound',
+        wallet,
+        confirmTimeoutMs: 60_000,
+      })
+      assert.equal((await provider.getTransactionReceipt(long.hash))?.status, 1)
+    } finally {
+      await provider.send('evm_setIntervalMining', [0])
+      await provider.send('evm_setAutomine', [true])
+      await provider.send('evm_revert', [snapshot])
+    }
   })
 
   it('an unpause judges only the lanes it makes live (R3 M2: token-paused lanes never block it)', async (t) => {

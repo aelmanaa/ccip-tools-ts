@@ -76,6 +76,7 @@ export class CheckMultiTokenPoolLane extends EVMQuery<
     validateMultiTokenPoolGuardOptions(this.name, '', {
       minDestGasOverhead: params.minDestGasOverhead,
       maxTransferFeeBps: params.maxTransferFeeBps,
+      migrationWindowChains: params.migrationWindowChains,
     })
     return params
   }
@@ -173,6 +174,9 @@ export class CheckMultiTokenPoolLane extends EVMQuery<
           }),
           ...(params.maxTransferFeeBps !== undefined && {
             maxTransferFeeBps: params.maxTransferFeeBps,
+          }),
+          ...(params.migrationWindowChains?.length && {
+            migrationWindowChains: params.migrationWindowChains,
           }),
         },
       })

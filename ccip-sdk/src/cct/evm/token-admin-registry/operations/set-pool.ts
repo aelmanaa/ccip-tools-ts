@@ -24,6 +24,11 @@
  * and `execute` rebuilds before it sends and refuses if anything moved. Its signed result carries
  * `affectedLanes`, `warnings` and `snapshot`.
  *
+ * Known gap (D6): a switch away from a multi-token pool (a rollback to a legacy pool after a failed
+ * migration) is main's calldata, unjudged: pending long-format inbound messages then fail on the
+ * legacy pool, and remote multi-token pools keep sending long data. Follow the spec's rollback steps
+ * (drain, switch the remote sides back to legacy data) before the switch.
+ *
  * @packageDocumentation
  */
 
@@ -37,6 +42,7 @@ import { CCTParamsInvalidError, CCTStateChangedError } from '../../../errors.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolLaneKey,
+  MultiTokenPoolRemoteAttestation,
   MultiTokenPoolSnapshot,
   MultiTokenPoolSnapshotCheck,
 } from '../../../multi-token-pool.ts'
@@ -47,6 +53,7 @@ import { recheckSealedFacts, refusedRecheck } from '../../multi-token-pool/write
 import { type EVMExecuteParams, EVMOperation, callTx } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
 import { snapshotChanges } from '../../pool-config-manager/guard-run.ts'
+import { validateMultiTokenPoolGuardOptions } from '../../pool-config-manager/guards.ts'
 import { CheckMultiTokenPoolLane } from '../../pool-config-manager/operations/check-multi-token-pool-lane.ts'
 import {
   laneKey,
@@ -81,6 +88,17 @@ export type SetPoolParams = {
   requireOutboundPause?: boolean
   /** Multi-token pools only: resolves the remote chains the lane check reads. */
   getChain?: ChainGetter
+  /** Multi-token pools only: the lane check's attestations, where the family has no reader. */
+  remoteAttestations?: MultiTokenPoolRemoteAttestation[]
+  /** Multi-token pools only: lowest resolved `destGasOverhead` the lane check accepts (EVM destinations). */
+  minDestGasOverhead?: number
+  /** Multi-token pools only: highest resolved transfer fee the lane check accepts, in bps. */
+  maxTransferFeeBps?: number
+  /**
+   * Multi-token pools only: remote chains whose lanes may accept legacy pool data from a remote
+   * multi-token pool (the migration planner's window on its own lanes).
+   */
+  migrationWindowChains?: bigint[]
 }
 
 /** Unsigned `setPool`; for a multi-token pool, the lanes it makes live and the non-refused findings. */
@@ -164,6 +182,12 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
       validateOneOf(this.name, 'checkLanes', p.checkLanes, ['fund-loss', 'all'] as const)
     if (p.requireOutboundPause !== undefined)
       validateBoolean(this.name, 'requireOutboundPause', p.requireOutboundPause)
+    // the lane check's thresholds, as every MTTP write takes them (E10 review m8)
+    validateMultiTokenPoolGuardOptions(this.name, '', {
+      minDestGasOverhead: p.minDestGasOverhead,
+      maxTransferFeeBps: p.maxTransferFeeBps,
+      migrationWindowChains: p.migrationWindowChains,
+    })
     return p
   }
 
@@ -198,6 +222,10 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
         ...facts,
         'confirm.checkLanes': p.checkLanes ?? 'fund-loss',
         'confirm.requireOutboundPause': !!p.requireOutboundPause,
+        // the thresholds judged with: a re-check rebuilds with them (attestations expire: passed fresh)
+        'confirm.minDestGasOverhead': p.minDestGasOverhead ?? null,
+        'confirm.maxTransferFeeBps': p.maxTransferFeeBps ?? null,
+        'confirm.migrationWindowChains': (p.migrationWindowChains ?? []).map(String),
       },
     })
     return { ...unsigned, ...judged, snapshot }
@@ -231,7 +259,9 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
           { context: { changed } },
         )
     }
-    const { response, receipt } = await submit(chain, params.wallet, unsigned, this.name)
+    const { response, receipt } = await submit(chain, params.wallet, unsigned, this.name, {
+      ...(params.confirmTimeoutMs !== undefined && { confirmTimeoutMs: params.confirmTimeoutMs }),
+    })
     if (!unsigned.snapshot) return { hash: response.hash }
     noteMinedBlock(chain, receipt.blockNumber)
     const { family: _, transactions: __, ...impact } = unsigned
@@ -284,6 +314,18 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
       ...(snapshot.expected['confirm.requireOutboundPause'] === true && {
         requireOutboundPause: true,
       }),
+      ...(typeof snapshot.expected['confirm.minDestGasOverhead'] === 'number' && {
+        minDestGasOverhead: snapshot.expected['confirm.minDestGasOverhead'],
+      }),
+      ...(typeof snapshot.expected['confirm.maxTransferFeeBps'] === 'number' && {
+        maxTransferFeeBps: snapshot.expected['confirm.maxTransferFeeBps'],
+      }),
+      ...(Array.isArray(snapshot.expected['confirm.migrationWindowChains']) &&
+        (snapshot.expected['confirm.migrationWindowChains'] as string[]).length && {
+          migrationWindowChains: (
+            snapshot.expected['confirm.migrationWindowChains'] as string[]
+          ).map((c) => BigInt(c)),
+        }),
       ...(getChain && { getChain }),
     }
     let rebuilt: SetPoolUnsignedTx
@@ -370,7 +412,17 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
     for (const lane of lanes) {
       const { lane: read, findings } = await this.#laneCheck.checkWith(
         chain,
-        { ...lane, poolAddress: pool, ...(p.getChain && { getChain: p.getChain }) },
+        {
+          ...lane,
+          poolAddress: pool,
+          ...(p.getChain && { getChain: p.getChain }),
+          ...(p.remoteAttestations && { remoteAttestations: p.remoteAttestations }),
+          ...(p.minDestGasOverhead !== undefined && { minDestGasOverhead: p.minDestGasOverhead }),
+          ...(p.maxTransferFeeBps !== undefined && { maxTransferFeeBps: p.maxTransferFeeBps }),
+          ...(p.migrationWindowChains?.length && {
+            migrationWindowChains: p.migrationWindowChains,
+          }),
+        },
         pool,
         pcm,
       )

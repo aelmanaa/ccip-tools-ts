@@ -48,6 +48,11 @@ export type ApplyMultiTokenPoolRemoteTokenAddressProviderUpdatesParams =
 /**
  * Sets connection policies' remote token address providers. A provider answers the remote token of
  * every policy lane at once, so every lane of the policy is judged again.
+ * @remarks Known gaps: a provider's answers can change outside the PCM (a custom provider's own
+ * writes), which no guard sees (D2); and a lane that resolves its remote token through a provider
+ * while it sends `legacy` data is not flagged, though legacy data has no source-token check, so a
+ * provider that later answers another trusted remote token mints the wrong asset (D3). Prefer
+ * `SameAddressRemoteTokenAddressProvider`, or long data, on such lanes.
  * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the policy does not
  *   exist, the provider has no code, a same-address provider serves a non-EVM chain, `sender` lacks
  *   the gate, or a lane guard refuses; `context.recordType` is `'connection'`

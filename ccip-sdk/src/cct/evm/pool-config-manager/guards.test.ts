@@ -17,7 +17,7 @@ import {
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import { policyStoresOf } from '../multi-token-pool/contracts.ts'
 import { attestedRemoteFacts } from './guard-facts.ts'
-import { judgedLanesOf, laneJudgingOf } from './guard-run.ts'
+import { bucketTokensOf, judgedLanesOf, laneJudgingOf } from './guard-run.ts'
 import {
   type MultiTokenPoolGuardFacts,
   type MultiTokenPoolGuardOptions,
@@ -33,6 +33,9 @@ import {
   multiTokenPoolMakesLive,
   multiTokenPoolPcmCheckedLanes,
   multiTokenPoolPcmLaneCheck,
+  multiTokenPoolRefillFindings,
+  poolServesKey,
+  requiredMultiTokenPoolGuardFacts,
   validateMultiTokenPoolGuardOptions,
 } from './guards.ts'
 import { C1, REMOTE_A, RPOOL, empty, inlineLane, on } from './projection.test.helpers.ts'
@@ -189,6 +192,430 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.equal(gasFindings(judge(inlineLane(T1, { gas: 250_000 })))[0]?.severity, 'warning')
   })
 
+  it('D1/D8: a CCV or hook change on a live lane is refused unless paused, stopped or confirmed; a shared engine is warned', () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const X = getAddress('0x' + '7c'.repeat(20))
+    const H2 = getAddress('0x' + 'ce'.repeat(20))
+    const engine = getAddress('0x' + 'ee'.repeat(20))
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1, { hook: HOOK }))
+    const security = (ccvs: string[], hook: string | null): MultiTokenPoolRecordChange =>
+      inlineLane(T1, { ccvs, hook }).find((c) => c.kind === 'setInline' && c.type === 'security')!
+    const callers = new Map([
+      [HOOK, [POOL, OTHER_POOL]],
+      [H2, [POOL, OTHER_POOL]],
+    ])
+    const run = (
+      changes: MultiTokenPoolRecordChange[],
+      o: { confirmed?: boolean; facts?: object } = {},
+    ) =>
+      judge(changes, {
+        base,
+        facts: goodFacts({ hookCallers: callers, ...o.facts }),
+        ...(o.confirmed && { options: { confirmSecurityChanges: [lane] } }),
+      })
+    // the CCVs change on a live lane: refused; confirmed: a warning
+    const ccvs = security([ZeroAddress, X], HOOK)
+    assert.ok(run([ccvs]).errors.includes('SECURITY_CHANGED'))
+    const confirmed = run([ccvs], { confirmed: true })
+    assert.ok(!confirmed.errors.includes('SECURITY_CHANGED'))
+    assert.ok(
+      confirmed.findings.some((f) => f.check === 'SECURITY_CHANGED' && f.severity === 'warning'),
+    )
+    // the hook changes: refused; both hooks on one engine: also warned (policies keyed by hook)
+    const swapped = run([security([ZeroAddress], H2)], {
+      facts: {
+        hookEngines: new Map([
+          [getAddress(HOOK), engine],
+          [H2, engine],
+        ]),
+      },
+    })
+    assert.ok(swapped.errors.includes('HOOK_CHANGED'))
+    assert.ok(
+      swapped.findings.some(
+        (f) =>
+          f.check === 'HOOK_CHANGED' &&
+          f.severity === 'warning' &&
+          /share policy engine/.test(f.reason),
+      ),
+    )
+    // D8: two hooks without a policy engine share nothing (M5)
+    const noEngine = run([security([ZeroAddress], H2)], {
+      facts: {
+        hookEngines: new Map([
+          [getAddress(HOOK), ZeroAddress],
+          [H2, ZeroAddress],
+        ]),
+      },
+    })
+    assert.ok(!noEngine.findings.some((f) => /share policy engine/.test(f.reason)))
+  })
+
+  it('A32: an inbound change is judged on a connected lane, paused or not; waived by the remote stop with the drain confirmed', () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const key = guardLaneKey(lane)
+    const X = getAddress('0x' + '7c'.repeat(20))
+    const H2 = getAddress('0x' + 'ce'.repeat(20))
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1, { hook: HOOK }))
+    const sec = (outboundCCVs: string[], inboundCCVs: string[], hook: string | null) =>
+      ({
+        kind: 'setInline',
+        type: 'security',
+        record: { ...lane, securityConfig: { outboundCCVs, inboundCCVs, hook } },
+      }) as MultiTokenPoolRecordChange
+    const pause = (outbound: boolean, inbound: boolean): MultiTokenPoolRecordChange => ({
+      kind: 'setTokenPause',
+      tokenAddress: T1,
+      outbound,
+      inbound,
+    })
+    const callers = new Map([
+      [HOOK, [POOL, OTHER_POOL]],
+      [H2, [POOL, OTHER_POOL]],
+    ])
+    const run = (
+      changes: MultiTokenPoolRecordChange[],
+      o: { stopped?: boolean; drained?: boolean } = {},
+    ) =>
+      judge(changes, {
+        base,
+        facts: goodFacts({
+          hookCallers: callers,
+          ...(o.stopped !== undefined && {
+            transitionInboundStopped: new Map([[key, o.stopped]]),
+          }),
+        }),
+        ...(o.drained && { options: { confirmInboundDrained: [lane] } }),
+      })
+    const security = (r: ReturnType<typeof run>, check = 'SECURITY_CHANGED') =>
+      r.findings.filter((f) => f.check === check && f.severity === 'error')
+    // inbound only (M3): refused, and paused both ways it still is (pending messages wait)
+    const inbound = sec([ZeroAddress], [ZeroAddress, X], HOOK)
+    assert.match(security(run([inbound]))[0]?.reason ?? '', /inbound CCVs/)
+    assert.equal(security(run([inbound, pause(true, true)])).length, 1)
+    // the remote stopped and the drain confirmed: waived; either alone is not
+    assert.equal(security(run([inbound], { stopped: true, drained: true })).length, 0)
+    assert.equal(security(run([inbound], { stopped: false, drained: true })).length, 1)
+    assert.equal(security(run([inbound], { stopped: true })).length, 1)
+    // outbound only: a local outbound pause still waives it
+    const outbound = sec([ZeroAddress, X], [ZeroAddress], HOOK)
+    assert.equal(security(run([outbound])).length, 1)
+    assert.equal(security(run([outbound, pause(true, false)])).length, 0)
+    // the hook on a lane paused outbound, live inbound (M4): still refused, for inbound
+    const hook = run([sec([ZeroAddress], [ZeroAddress], H2), pause(true, false)])
+    assert.match(security(hook, 'HOOK_CHANGED')[0]?.reason ?? '', /\(inbound\)/)
+    // the same effective lists: [] and [address(0)] both resolve the defaults, no change
+    assert.equal(security(run([sec([], [], HOOK)])).length, 0)
+  })
+
+  it('D2 (A32): a remote token set where the connected lane had none is no change', () => {
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const after = applyMultiTokenPoolRecordChanges(base, [
+      inlineLane(T1, { remoteToken: REMOTE_B }).find(
+        (c) => c.kind === 'setInline' && c.type === 'connection',
+      )!,
+    ])
+    const [l] = multiTokenPoolAffectedLanes(base, after)
+    type Lane = NonNullable<typeof l>['before']
+    // a connection policy without a provider answer yet: connected, no remote token
+    const unset: Lane = {
+      ...l!.before,
+      connection: { ...l!.before.connection, remoteToken: null },
+    }
+    const check = (before: Lane) =>
+      evaluateMultiTokenPoolGuards({
+        after,
+        lanes: [{ before, after: l!.after }],
+        chainLanes: multiTokenPoolChainLanes(after, [C1]),
+        facts: goodFacts(),
+      }).findings.filter((f) => f.check === 'REMOTE_TOKEN_CHANGED')
+    assert.deepEqual(check(unset), [])
+    assert.equal(check(l!.before).length, 1)
+  })
+
+  it('D2: a connected lane whose remote token changes is refused unless confirmed, paused or not', () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const moved = inlineLane(T1, { remoteToken: REMOTE_B }).find(
+      (c) => c.kind === 'setInline' && c.type === 'connection',
+    )!
+    const paused: MultiTokenPoolRecordChange = {
+      kind: 'setTokenPause',
+      tokenAddress: T1,
+      outbound: true,
+      inbound: true,
+    }
+    const run = (changes: MultiTokenPoolRecordChange[], confirmed = false) =>
+      judge(changes, {
+        base,
+        facts: goodFacts(),
+        ...(confirmed && { options: { confirmSecurityChanges: [lane] } }),
+      }).findings.filter((f) => f.check === 'REMOTE_TOKEN_CHANGED')
+    assert.equal(run([moved])[0]?.severity, 'error')
+    // a pause leaves the old remote token's pending messages failing: still refused
+    assert.equal(run([moved, paused])[0]?.severity, 'error')
+    assert.equal(run([moved], true)[0]?.severity, 'warning')
+    // the same remote token rewritten: nothing to report
+    const same = inlineLane(T1).find((c) => c.kind === 'setInline' && c.type === 'connection')!
+    assert.deepEqual(run([same]), [])
+  })
+
+  it('C7: a bucket started afresh warns when it will hold more than now, on every affected lane', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const limits = (outbound: { capacity: bigint; rate: bigint }): MultiTokenPoolRecordChange => ({
+      kind: 'setInline',
+      type: 'rateLimit',
+      record: {
+        tokenAddress: T1,
+        remoteChainSelector: C1,
+        rateLimits: {
+          outbound: { enabled: true, ...outbound },
+          inbound: { enabled: true, capacity: 100n, rate: 1n },
+          fastFinalityOutbound: { enabled: false, capacity: 0n, rate: 0n },
+          fastFinalityInbound: { enabled: false, capacity: 0n, rate: 0n },
+        },
+      },
+    })
+    const refills = (change: MultiTokenPoolRecordChange, held: bigint, state = base) => {
+      const after = applyMultiTokenPoolRecordChanges(state, [change])
+      return multiTokenPoolRefillFindings(
+        multiTokenPoolAffectedLanes(state, after),
+        { before: state, after },
+        new Map([[lane, { outbound: held }]]),
+      )
+    }
+    // a lowered capacity (100 → 50) still refills to 50
+    const r = refills(limits({ capacity: 50n, rate: 1n }), 10n)
+    assert.equal(r.length, 1)
+    assert.equal(r[0]!.severity, 'warning')
+    assert.match(r[0]!.reason, /outbound bucket holds 10 now and 50 after this write/)
+    // the boundary (M11): holding exactly the new capacity is no refill
+    assert.deepEqual(refills(limits({ capacity: 50n, rate: 1n }), 50n), [])
+    // a rate-only change refills too (M12)
+    assert.equal(refills(limits({ capacity: 100n, rate: 2n }), 10n).length, 1)
+    // the same config: nothing starts afresh
+    assert.deepEqual(refills(limits({ capacity: 100n, rate: 1n }), 10n), [])
+  })
+
+  it('C7: an inline record removed for a policy with the same config starts the policy bucket afresh', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const same = { enabled: true, capacity: 100n, rate: 1n }
+    const off = { enabled: false, capacity: 0n, rate: 0n }
+    const rateLimits = {
+      outbound: same,
+      inbound: same,
+      fastFinalityOutbound: off,
+      fastFinalityInbound: off,
+    }
+    const base = applyMultiTokenPoolRecordChanges(empty(), [
+      ...inlineLane(T1),
+      {
+        kind: 'setPolicyRecord',
+        type: 'rateLimit',
+        record: { policyName: 'p', remoteChainSelector: 0n, rateLimits },
+      },
+      { kind: 'assignPolicy', type: 'rateLimit', tokenAddress: T1, policyName: 'p' },
+    ] as MultiTokenPoolRecordChange[])
+    const after = applyMultiTokenPoolRecordChanges(base, [
+      { kind: 'removeInline', type: 'rateLimit', tokenAddress: T1, remoteChainSelector: C1 },
+    ] as MultiTokenPoolRecordChange[])
+    const r = multiTokenPoolRefillFindings(
+      multiTokenPoolAffectedLanes(base, after),
+      { before: base, after },
+      new Map([[lane, { outbound: 10n, inbound: 10n }]]),
+    )
+    assert.deepEqual(
+      r.map((f) => f.check),
+      ['RATE_LIMIT_REFILL', 'RATE_LIMIT_REFILL'],
+    )
+    assert.match(r[0]!.reason, /now from policy-default:p/)
+  })
+
+  it('C7 (minor 9): a fast-finality bucket switched on starts full beside the default one', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const ftfOn: MultiTokenPoolRecordChange = {
+      kind: 'setInline',
+      type: 'rateLimit',
+      record: {
+        tokenAddress: T1,
+        remoteChainSelector: C1,
+        rateLimits: {
+          outbound: { enabled: true, capacity: 100n, rate: 1n },
+          inbound: { enabled: true, capacity: 100n, rate: 1n },
+          fastFinalityOutbound: { enabled: true, capacity: 40n, rate: 1n },
+          fastFinalityInbound: { enabled: false, capacity: 0n, rate: 0n },
+        },
+      },
+    }
+    const after = applyMultiTokenPoolRecordChanges(base, [ftfOn])
+    const r = multiTokenPoolRefillFindings(
+      multiTokenPoolAffectedLanes(base, after),
+      { before: base, after },
+      new Map([[lane, { outbound: 10n }]]),
+    )
+    assert.equal(r.length, 1)
+    assert.match(
+      r[0]!.reason,
+      /fastFinalityOutbound bucket is switched on: .*outbound bucket, which holds 10 now, and gets 40/,
+    )
+  })
+
+  it('C7 (M13): the bucket read keeps all four buckets, the fast-finality ones included', () => {
+    const t = (tokens: bigint) => ({ tokens })
+    const m = bucketTokensOf([
+      {
+        tokenAddress: T1,
+        remoteChainSelector: C1,
+        outbound: t(1n),
+        inbound: t(2n),
+        fastFinalityOutbound: t(3n),
+        fastFinalityInbound: t(4n),
+      },
+    ])
+    assert.deepEqual(m.get(guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })), {
+      outbound: 1n,
+      inbound: 2n,
+      fastFinalityOutbound: 3n,
+      fastFinalityInbound: 4n,
+    })
+  })
+
+  it('A32: a dest-gas floor an existing lane already misses warns on writes that leave its gas alone; setting it is an error', () => {
+    const key = { tokenAddress: T1, remoteChainSelector: C1 }
+    const lane = guardLaneKey(key)
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1, { gas: 200_000 }))
+    const remote = (o: object) =>
+      new Map([
+        [
+          lane,
+          {
+            ...knownRemote(),
+            remoteSendsData: '0x',
+            remoteHasHook: false,
+            ...o,
+          } as MultiTokenPoolRemoteLaneFacts,
+        ],
+      ])
+    const severity = (
+      changes: MultiTokenPoolRecordChange[],
+      o: { facts?: object; providerChanged?: Set<string>; from?: typeof base } = {},
+    ) => {
+      const from = o.from ?? base
+      const after = applyMultiTokenPoolRecordChanges(from, changes)
+      return evaluateMultiTokenPoolGuards({
+        after,
+        lanes: multiTokenPoolAffectedLanes(from, after),
+        chainLanes: multiTokenPoolChainLanes(after, [C1]),
+        facts: goodFacts(o.facts),
+        ...(o.providerChanged && { providerChanged: o.providerChanged }),
+      })
+        .findings.filter((f) => f.check === 'DEST_GAS_OVERHEAD_TOO_LOW')
+        .map((f) => f.severity)
+    }
+    const rateOnly: MultiTokenPoolRecordChange = {
+      kind: 'setInline',
+      type: 'rateLimit',
+      record: {
+        ...key,
+        rateLimits: {
+          outbound: { enabled: true, capacity: 50n, rate: 1n },
+          inbound: { enabled: true, capacity: 100n, rate: 1n },
+          fastFinalityOutbound: { enabled: false, capacity: 0n, rate: 0n },
+          fastFinalityInbound: { enabled: false, capacity: 0n, rate: 0n },
+        },
+      },
+    }
+    const gas = (g: number) =>
+      inlineLane(T1, { gas: g }).find((c) => c.kind === 'setInline' && c.type === 'destOverhead')!
+    // forward: the remote token's provider refuses (M9: a refusing provider counts too)
+    const forward = { remoteLanes: remote({ remoteProviderRefused: 'TokenNotFromFactory' }) }
+    assert.deepEqual(severity([rateOnly], { facts: forward }), ['warning'])
+    assert.deepEqual(severity([gas(210_000)], { facts: forward }), ['error'])
+    assert.deepEqual(severity([gas(230_000)], { facts: forward }), [])
+    // reverse: the remote lane back's gas is short for this token's provider
+    const reverse = {
+      remoteLanes: remote({ remoteAcceptsOutbound: true, remoteDestGasOverhead: 200_000 }),
+      additionalPoolData: new Map([[lane, '0x' + 'ab'.repeat(32)]]),
+      additionalPoolDataBytes: new Map([[lane, 32]]),
+      localAcceptsInbound: new Map([[lane, true]]),
+    }
+    const lifted = gas(260_000)
+    assert.deepEqual(severity([lifted], { facts: reverse }), ['warning'])
+    // going live counts as setting it (A32 ruling): an unpause of a short lane is an error, both
+    // ways; a write that leaves it paused, its gas alone, stays a warning
+    const pause = (outbound: boolean, inbound: boolean): MultiTokenPoolRecordChange => ({
+      kind: 'setTokenPause',
+      tokenAddress: T1,
+      outbound,
+      inbound,
+    })
+    const paused = applyMultiTokenPoolRecordChanges(base, [pause(true, true)])
+    assert.deepEqual(severity([pause(false, true)], { facts: forward, from: paused }), ['error'])
+    assert.deepEqual(severity([rateOnly], { facts: forward, from: paused }), ['warning'])
+    const pausedLifted = applyMultiTokenPoolRecordChanges(paused, [lifted])
+    assert.deepEqual(severity([pause(true, false)], { facts: reverse, from: pausedLifted }), [
+      'error',
+    ])
+    assert.deepEqual(severity([rateOnly], { facts: reverse, from: pausedLifted }), ['warning'])
+    assert.deepEqual(
+      severity([lifted], { facts: reverse, providerChanged: new Set([getAddress(T1)]) }),
+      ['error'],
+    )
+  })
+
+  it('C5: a pool data provider raises the floor on the side that validates, both ways', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const UID = '0x' + 'ab'.repeat(32)
+    // forward: the remote token's provider validates in the remote release (this lane's gas)
+    const forward = (gas: number) =>
+      judge(inlineLane(T1, { gas }), {
+        facts: goodFacts({
+          remoteLanes: new Map([
+            [
+              lane,
+              {
+                ...knownRemote(),
+                remoteAcceptsOutbound: true,
+                remoteSendsData: '0x',
+              } as MultiTokenPoolRemoteLaneFacts,
+            ],
+          ]),
+        }),
+      }).errors
+    assert.ok(forward(200_000).includes('DEST_GAS_OVERHEAD_TOO_LOW'))
+    assert.ok(!forward(230_000).includes('DEST_GAS_OVERHEAD_TOO_LOW'))
+    // reverse: this token's provider validates in this chain's release (the remote lane back's gas)
+    const reverse = (remoteGas: number) =>
+      judge(inlineLane(T1, { gas: 230_000 }), {
+        facts: goodFacts({
+          remoteLanes: new Map([
+            [
+              lane,
+              {
+                ...knownRemote(),
+                remoteSendsData: UID,
+                remoteAcceptsOutbound: true,
+                remoteDestGasOverhead: remoteGas,
+              } as MultiTokenPoolRemoteLaneFacts,
+            ],
+          ]),
+          additionalPoolData: new Map([[lane, UID]]),
+          additionalPoolDataBytes: new Map([[lane, 32]]),
+          localAcceptsInbound: new Map([[lane, true]]),
+        }),
+      }).findings.filter(
+        (f) => f.check === 'DEST_GAS_OVERHEAD_TOO_LOW' && /lane back/.test(f.reason),
+      )
+    assert.equal(reverse(200_000).length, 1)
+    assert.match(
+      reverse(200_000)[0]!.reason,
+      /pool data provider runs in this chain's release.*Setting transfer budgets/,
+    )
+    assert.equal(reverse(230_000).length, 0)
+  })
+
   it('refuses gas below the minimum, raised when a hook resolves on the releasing side (G1, A26)', () => {
     const remote = (o: { remoteHasHook?: boolean; remoteDestGasOverhead?: number }) =>
       goodFacts({
@@ -214,7 +641,7 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.deepEqual(back.errors, ['DEST_GAS_OVERHEAD_TOO_LOW'])
     assert.match(
       back.findings[0]!.reason,
-      /remote lane back's destGasOverhead 200000 is below the SDK minimum 300000 .* for a safety margin/,
+      /remote lane back's destGasOverhead 200000 is below the SDK minimum 300000 .* runs in this chain's release/,
     )
     assert.deepEqual(judge(inlineLane(T1, { gas: 200_000 }), { facts: lowBack }).errors, [])
     assert.deepEqual(
@@ -901,6 +1328,17 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
       ).errors,
       ['UID_MISMATCH'],
     )
+    // the remedy keeps allowLegacyPoolData, as the spec does (C9)
+    assert.match(
+      run(
+        { remoteSendsData: UID },
+        {
+          localAcceptsLegacy: new Map([[lane, false]]),
+          localAcceptsInbound: new Map([[lane, true]]),
+        },
+      ).findings.find((f) => f.check === 'UID_MISMATCH')!.reason,
+      /use no provider, or one that accepts empty data/,
+    )
     // the provider refuses to produce data for its own token: every send reverts
     assert.deepEqual(
       run(
@@ -921,6 +1359,99 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
       run({ remoteSideUnread: 'unknown variant' }, {}).factFailures.map((f) => f.reason),
       ['unknown variant'],
     )
+  })
+
+  it('A31: a confirmed provider transition is a warning only on that lane, in a direction read stopped', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const UID = '0x' + 'ab'.repeat(32)
+    const pausedOut: MultiTokenPoolRecordChange = {
+      kind: 'setTokenPause',
+      tokenAddress: T1,
+      outbound: true,
+    }
+    const confirm = (
+      directions: ('inbound' | 'outbound')[],
+      tokenAddress = T1,
+    ): MultiTokenPoolGuardOptions => ({
+      confirmProviderTransition: [{ tokenAddress, remoteChainSelector: C1, directions }],
+    })
+    const run = (
+      mismatch: 'inbound' | 'outbound',
+      o: { options?: MultiTokenPoolGuardOptions; stopped?: boolean; paused?: boolean } = {},
+    ) =>
+      judge(o.paused ? [...inlineLane(T1), pausedOut] : inlineLane(T1), {
+        facts: goodFacts({
+          remoteLanes: new Map([
+            [
+              lane,
+              {
+                ...knownRemote(),
+                remoteSendsData: mismatch === 'inbound' ? '0x' : UID,
+                remoteAcceptsOutbound: mismatch === 'outbound' ? false : true,
+              } as MultiTokenPoolRemoteLaneFacts,
+            ],
+          ]),
+          additionalPoolData: new Map([[lane, UID]]),
+          additionalPoolDataBytes: new Map([[lane, 32]]),
+          localAcceptsInbound: new Map([[lane, mismatch !== 'inbound']]),
+          ...(o.stopped !== undefined && {
+            transitionInboundStopped: new Map([[lane, o.stopped]]),
+          }),
+        }),
+        ...(o.options && { options: o.options }),
+      })
+    const warned = (r: ReturnType<typeof run>) =>
+      r.errors.length === 0 &&
+      r.findings.some(
+        (f) =>
+          f.check === 'UID_MISMATCH' && f.severity === 'warning' && /stays paused/.test(f.reason),
+      )
+    // inbound: confirmed and the remote read stopped → a warning that says the lane stays paused
+    assert.ok(warned(run('inbound', { options: confirm(['inbound']), stopped: true })))
+    // the remote still sends, or could not be read (no stop fact): an error
+    assert.deepEqual(run('inbound', { options: confirm(['inbound']), stopped: false }).errors, [
+      'UID_MISMATCH',
+    ])
+    assert.deepEqual(run('inbound', { options: confirm(['inbound']) }).errors, ['UID_MISMATCH'])
+    // another lane's confirmation, or the other direction's, never downgrades
+    const T9 = getAddress('0x' + '99'.repeat(20))
+    assert.deepEqual(run('inbound', { options: confirm(['inbound'], T9), stopped: true }).errors, [
+      'UID_MISMATCH',
+    ])
+    assert.deepEqual(run('inbound', { options: confirm(['outbound']), stopped: true }).errors, [
+      'UID_MISMATCH',
+    ])
+    // outbound: only while this token's outbound is paused
+    assert.ok(warned(run('outbound', { options: confirm(['outbound']), paused: true })))
+    assert.deepEqual(run('outbound', { options: confirm(['outbound']) }).errors, ['UID_MISMATCH'])
+    // unconfirmed: an error, paused or not
+    assert.deepEqual(run('outbound', { paused: true }).errors, ['UID_MISMATCH'])
+  })
+
+  it('B1 (E11 review): refuses a legacy send toward a remote multi-token pool that refuses legacy data from this chain', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const run = (acceptsFrom: string[] | undefined, unserved = false) =>
+      judge(inlineLane(T1, { format: 'legacy', bytes: 64 }), {
+        facts: goodFacts({
+          ...(unserved && { unservedTokens: new Set([T1]) }),
+          remoteLanes: new Map([
+            [
+              lane,
+              {
+                ...knownRemote(),
+                ...(acceptsFrom && { remoteAcceptsLegacyFrom: acceptsFrom }),
+              } as MultiTokenPoolRemoteLaneFacts,
+            ],
+          ]),
+        }),
+      })
+    assert.ok(run([]).errors.includes('POOL_DATA_FORMAT_MISMATCH'))
+    assert.ok(run([OTHER_POOL]).errors.includes('POOL_DATA_FORMAT_MISMATCH'))
+    assert.ok(!run([POOL]).errors.includes('POOL_DATA_FORMAT_MISMATCH'))
+    // the token is not sent through this PCM's pools yet (mid-migration, before the switch)
+    assert.ok(!run([], true).errors.includes('POOL_DATA_FORMAT_MISMATCH'))
+    // not read (a remote that is not a multi-token pool): the rule does not apply
+    assert.ok(!run(undefined).errors.includes('POOL_DATA_FORMAT_MISMATCH'))
   })
 
   it('refuses legacy data from a remote pool this lane does not accept it from', () => {
@@ -1061,5 +1592,34 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.equal(at([{ lane, remotePools: 'not-a-list' }]), 'confirmDropped[0].remotePools')
     assert.equal(at([{ lane, flags: ['everything'] }]), 'confirmDropped[0].flags[0]')
     assert.equal(at([{ lane, remotePools: [addr(0xf1)], flags: ['allowLegacyPoolData'] }]), 'ok')
+  })
+
+  it('warns when an added remote pool does not serve the remote token (O-E2)', () => {
+    const lanes = inlineLane(T1, { pools: [{ address: RPOOL, allowLegacyPoolData: false }] })
+    const facts = (served: boolean) =>
+      goodFacts({ remotePoolServes: new Map([[poolServesKey(C1, RPOOL, REMOTE_A), served]]) })
+    const mismatch = (r: ReturnType<typeof judge>) =>
+      r.findings.filter((f) => f.check === 'REMOTE_LANE_MISMATCH' && f.severity === 'warning')
+    assert.match(
+      mismatch(judge(lanes, { facts: facts(false) }))[0]?.reason ?? '',
+      /does not serve remote token/,
+    )
+    assert.deepEqual(mismatch(judge(lanes, { facts: facts(true) })), [])
+    // an unread pool raises nothing (the warning is only raised on a read)
+    assert.deepEqual(mismatch(judge(lanes)), [])
+  })
+
+  it('asks whether a pool serves the token only for pools the write adds, on EVM lanes (O-E2)', () => {
+    const after = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const [lane] = resolveMultiTokenPoolLanes(after, [
+      { tokenAddress: T1, remoteChainSelector: C1 },
+    ])
+    assert.deepEqual(requiredMultiTokenPoolGuardFacts([lane!], [lane!]).poolServes, undefined)
+    const [none] = resolveMultiTokenPoolLanes(empty(), [
+      { tokenAddress: T1, remoteChainSelector: C1 },
+    ])
+    assert.deepEqual(requiredMultiTokenPoolGuardFacts([lane!], [none!]).poolServes, [
+      { remoteChainSelector: C1, address: RPOOL, remoteToken: lane!.connection.remoteToken },
+    ])
   })
 })

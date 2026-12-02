@@ -161,8 +161,11 @@ export abstract class MultiTokenPoolWriteOperation<
   ): Promise<SignedResultOf<Tx> & X> {
     const sender = await this.resolveWalletSender(params.wallet, params.sender)
     const first = await this.generate(chain, { ...params, sender })
-    const unsigned = first.snapshot ? await this.rebuild(chain, params, sender, first) : first
-    const { response, receipt } = await submit(chain, params.wallet, unsigned, this.name)
+    const built = first.snapshot ? await this.rebuild(chain, params, sender, first) : first
+    const unsigned = await withGasMargin(chain, sender, built)
+    const { response, receipt } = await submit(chain, params.wallet, unsigned, this.name, {
+      ...(params.confirmTimeoutMs !== undefined && { confirmTimeoutMs: params.confirmTimeoutMs }),
+    })
     // the next read or build on this provider never pins before this write (ethers' block cache)
     noteMinedBlock(chain, receipt.blockNumber)
     const { family: _, transactions: __, ...impact } = unsigned
@@ -272,4 +275,33 @@ export function refusedRecheck(err: unknown): MultiTokenPoolSnapshotCheck {
         ],
         findings: [],
       }
+}
+
+/** The gas margin of an MTTP write: 20% over the estimate, as core's execution path floors its gas. */
+export const MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT = 120n
+
+/**
+ * Each transaction without a gas limit gets the estimate from `sender` plus
+ * {@link MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT}: an exact estimate left under 1% headroom on live MTTP
+ * writes, and store reads vary with state between the estimate and the block. An estimate that fails
+ * leaves the limit unset, so the send surfaces the revert as before.
+ * @internal
+ */
+export async function withGasMargin<Tx extends UnsignedEVMTx>(
+  chain: EVMChain,
+  sender: string,
+  unsigned: Tx,
+): Promise<Tx> {
+  const transactions = await Promise.all(
+    unsigned.transactions.map(async (tx) => {
+      if (tx.gasLimit != null || !tx.to) return tx
+      const estimate = await chain.provider
+        .estimateGas({ ...tx, from: sender })
+        .catch(() => undefined)
+      return estimate === undefined
+        ? tx
+        : { ...tx, gasLimit: (estimate * MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT) / 100n }
+    }),
+  )
+  return { ...unsigned, transactions }
 }

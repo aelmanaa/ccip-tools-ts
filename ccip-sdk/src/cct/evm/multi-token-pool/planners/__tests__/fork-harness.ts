@@ -20,6 +20,7 @@ import { EVMTokenManager } from '../../../index.ts'
 import {
   deployed,
   mined,
+  mttpForkOptions,
   patientReceipt,
 } from '../../../pool-config-manager/operations/fork.test.helpers.ts'
 import { POLICY_STORE_TYPES } from '../../contracts.ts'
@@ -65,9 +66,7 @@ export async function fork(rpc: RpcEnvName, chainId: number): Promise<Fork> {
       forkUrl: rpcEndpoint(rpc),
       chainId,
       port: await freePort(),
-      retries: 8,
-      timeout: 15_000,
-      forkRetryBackoff: 1_000,
+      ...mttpForkOptions(rpc),
     },
     {},
   )
@@ -83,7 +82,14 @@ export async function impersonate(provider: JsonRpcProvider, account: string) {
   return provider.getSigner(account)
 }
 
-export type Resume = { runId?: string; landedStepIds?: string[] }
+export type Resume = { runId?: string; landedStepIds?: string[] } & Record<string, unknown>
+
+/** What a recovered run landed: its executed steps, and the step in flight once mined. */
+export type Recovered = {
+  executed: { id: string; hashes?: string[] }[]
+  /** The step in flight, mined: its id and its transaction. */
+  mined?: { id: string; txHash: string }
+}
 export type SignedRun = {
   runId: string
   steps: { id: string; name: string }[]
@@ -94,13 +100,17 @@ export type SignedRun = {
  * A signed planner run, resumed across fork confirmation timeouts: the step in flight is waited for
  * by its hash (never resent), then the same run goes on with every landed id; a transaction that
  * times out a 4th time fails the run. The result's steps are every step of the run's calls.
+ * `recover` adds the params a planner needs to build on what landed (the stack planner's `deployed`
+ * anchors: a landed deploy is never guessed from the deployer's addresses).
  */
 export async function settled<R extends SignedRun>(
   provider: JsonRpcProvider,
   call: (resume: Resume) => Promise<R>,
   from: Resume = {},
+  recover?: (all: Recovered[]) => Record<string, unknown>,
 ): Promise<R> {
   const landed = [...(from.landedStepIds ?? [])]
+  const recovered: Recovered[] = []
   const before: SignedRun['steps'] = []
   let resume: Resume = { ...from }
   // timeouts per transaction: a long run on a slow fork times out on many, each one recovered
@@ -123,14 +133,40 @@ export async function settled<R extends SignedRun>(
       const receipt = await patientReceipt(provider, ctx.txHash)
       before.push(...ctx.executedSteps)
       landed.push(...ctx.executedSteps.map((st) => st.id))
-      if (receipt?.status === 1 && ctx.pendingStepId) {
-        landed.push(ctx.pendingStepId)
-        before.push({ id: ctx.pendingStepId, name: ctx.pendingStepId.split('/')[2]! })
+      const mined = receipt?.status === 1 && ctx.pendingStepId ? ctx.pendingStepId : undefined
+      if (mined) {
+        landed.push(mined)
+        before.push({ id: mined, name: mined.split('/')[2]! })
       }
-      resume = { runId: ctx.runId, landedStepIds: landed }
+      recovered.push({
+        executed: ctx.executedSteps as Recovered['executed'],
+        ...(mined && { mined: { id: mined, txHash: ctx.txHash } }),
+      })
+      resume = {
+        runId: ctx.runId,
+        landedStepIds: landed,
+        ...(recover && recover(recovered)),
+      }
     }
   }
 }
+
+/**
+ * The stack planner's recovery: each deploy that landed goes back in `landedTxHashes` with its
+ * transaction, so the planner reads and checks the contract it created (E12 re-check N1, N7).
+ */
+export const stackRecovery = (all: Recovered[]) => ({
+  landedTxHashes: Object.fromEntries(
+    all.flatMap((r) => [
+      ...r.executed
+        .filter((st) => st.id.split('/')[2]!.startsWith('deploy') && st.hashes?.length)
+        .map((st) => [st.id, st.hashes![0]!]),
+      ...(r.mined && r.mined.id.split('/')[2]!.startsWith('deploy')
+        ? [[r.mined.id, r.mined.txHash]]
+        : []),
+    ]),
+  ),
+})
 
 /** The op of each step (from its id `<network>/<pool>/<op>/…`, so a resumed step counts too). */
 export const opsOf = (steps: { id: string }[]) => steps.map((st) => st.id.split('/')[2]!)
@@ -273,7 +309,7 @@ export async function freshStack(f: Fork, livePool: string) {
       ),
       1,
     )
-  return { cct, poolAddress, pcm, router: live.router, tar, operator, wallet }
+  return { cct, poolAddress, pcm, stores, router: live.router, tar, operator, wallet }
 }
 
 /** Disabled buckets, every one (the chain's shared rate limits). */

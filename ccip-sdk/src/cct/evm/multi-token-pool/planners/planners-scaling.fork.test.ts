@@ -231,7 +231,7 @@ describe(
             tokenAddress: sTokens[0]!,
             registryAddress: s.router,
             getChain,
-            evm: { tokenAddresses: sTokens.slice(1), confirmClosing },
+            evm: { tokenAddresses: sTokens.slice(1), confirmInFlightDrained: confirmClosing },
           }
           let removal: Row
           if (mode === 'EOA') {

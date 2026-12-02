@@ -21,7 +21,7 @@ import { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolSnapshotCheck } from '../../../multi-token-pool.ts'
 import { EVMTokenManager } from '../../index.ts'
-import { mined as minedOn } from './fork.test.helpers.ts'
+import { mined as minedOn, mttpForkOptions } from './fork.test.helpers.ts'
 
 /** A port the OS reports free right now (the fork binds it immediately after). */
 async function freePort(): Promise<number> {
@@ -69,9 +69,7 @@ describe(
           forkUrl: rpcEndpoint('RPC_SEPOLIA'),
           chainId: 11155111,
           port: await freePort(),
-          retries: 8,
-          timeout: 15_000,
-          forkRetryBackoff: 1_000,
+          ...mttpForkOptions('RPC_SEPOLIA'),
         },
         {},
       )
@@ -160,6 +158,46 @@ describe(
         cct.applyMultiTokenPoolFeePolicyConfigUpdates({ ...target, recordsToSet: [at(7)], wallet }),
       )
       staleOn(await check(proposal, CORE_CONFIG), /^policies\.fee\./)
+    })
+
+    it('a proposal whose write now reverts (its record is gone) is stale, never a throw (O-E1)', async (t) => {
+      if (!deployed) return t.skip('mttp-core not deployed')
+      const record = {
+        policyName: `recheck-gone-${Date.now()}`,
+        remoteChainSelector: FUJI,
+        feeConfig: {
+          finalityFeeUSDCents: 1,
+          fastFinalityFeeUSDCents: 1,
+          finalityTransferFeeBps: 5,
+          fastFinalityTransferFeeBps: 5,
+        },
+      }
+      const wallet = await signer(CORE_CONFIG)
+      await mined(
+        cct.applyMultiTokenPoolFeePolicyConfigUpdates({
+          ...target,
+          recordsToSet: [record],
+          wallet,
+        }),
+      )
+      const key = { policyName: record.policyName, remoteChainSelector: FUJI }
+      const proposal = await cct.generateUnsignedApplyMultiTokenPoolFeePolicyConfigUpdates({
+        ...target,
+        recordsToRemove: [key],
+        sender: CORE_CONFIG,
+      })
+      assert.deepEqual((await check(proposal, CORE_CONFIG)).changed, [])
+      // the same removal lands first: the proposal's write now reverts
+      await mined(
+        cct.applyMultiTokenPoolFeePolicyConfigUpdates({
+          ...target,
+          recordsToRemove: [key],
+          wallet,
+        }),
+      )
+      const result = await check(proposal, CORE_CONFIG)
+      assert.equal(result.ok, false)
+      assert.ok(result.changed.length > 0, 'a changed path names what moved')
     })
 
     it('a token with no lanes: a registration proposal goes stale when the token is registered', async (t) => {

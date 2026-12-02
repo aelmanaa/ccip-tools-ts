@@ -14,7 +14,8 @@
 // The versions file's hashes (`generated-wrapper-dependency-versions-do-not-edit.txt`) do not
 // reproduce from here: they hash the solc `.abi.json` and `.bin` build outputs, which are not
 // committed, not the Go binding's `Bin` string.
-// TODO: read `@chainlink/contracts-ccip/bytecode/<release>/security_policy_store.bin` once released
+// The pre-release, frozen: deploys default to the release (`../V2_1_0`); this pin stays for the
+// live `2.1.0-dev` stacks and their verification.
 export default // generate:
 // fetch('https://github.com/smartcontractkit/chainlink-ccip/raw/c950d9bcab28ec9f6d52c4e38919c81a45deb8ca/chains/evm/gobindings/generated/latest/security_policy_store/security_policy_store.go')
 //   .then((res) => res.arrayBuffer())

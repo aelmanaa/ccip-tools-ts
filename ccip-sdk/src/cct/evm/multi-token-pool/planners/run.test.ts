@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { getAddress } from 'ethers'
+import { getAddress, makeError } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
-import { CCTParamsInvalidError } from '../../../errors.ts'
+import { CCTParamsInvalidError, CCTTxNotConfirmedError } from '../../../errors.ts'
 import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-engine.ts'
+import { MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT } from '../write-operation.ts'
 import { type Expansion, type PlannerContext, type StepSpec, specOf, stepId } from './context.ts'
 import { executeFlow, generateFlow, planFlow } from './run.ts'
 import { toSafeTransactions } from './safe.ts'
@@ -18,7 +19,11 @@ const TARGET = getAddress('0x' + '7a'.repeat(20))
 function context(actor = SAFE): PlannerContext {
   return {
     operation: 'testFlow',
-    chain: { network: { name: 'ethereum-testnet-sepolia' } } as unknown as EVMChain,
+    chain: {
+      network: { name: 'ethereum-testnet-sepolia' },
+      // every call measures 4M gas from its actor
+      provider: { estimateGas: () => Promise.resolve(4_000_000n) },
+    } as unknown as EVMChain,
     pool: getAddress('0x' + '91'.repeat(20)),
     pcm: { address: PCM, version: '2.1.0-dev' as never },
     actor,
@@ -100,6 +105,44 @@ describe('EVM planners: the runner on the shared engine', () => {
     assert.deepEqual([one.ready.length, one.moreReady], [1, 1])
   })
 
+  it('P6-E1: each unsigned call carries max(step, fresh estimate) x the MTTP margin; a builder limit is kept; a failed estimate leaves it unset', async () => {
+    const ctx = context()
+    const fresh = writeStep(ctx, 'fresh', 'k1')
+    const prior = writeStep(ctx, 'prior', 'k2', { gas: 5_000_000n })
+    const fixed = writeStep(ctx, 'fixed', 'k3')
+    fixed.run = {
+      ...fixed.run!,
+      generate: async () => ({
+        transaction: {
+          family: 'EVM',
+          transactions: [{ to: TARGET, data: '0x01', gasLimit: 123n }],
+        },
+        findings: [],
+      }),
+    }
+    const built = await generateFlow(
+      ctx,
+      async () => ({ specs: [fresh, prior, fixed], findings: [], observedAt: 1n }),
+      {},
+    )
+    const limit = (name: string) =>
+      built.ready.find((r) => r.step.name === name)!.transaction.transactions[0]!.gasLimit
+    assert.equal(limit('fresh'), (4_000_000n * MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT) / 100n)
+    assert.equal(limit('prior'), (5_000_000n * MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT) / 100n)
+    assert.equal(limit('fixed'), 123n)
+    // the estimate reverts: no limit, so the wallet's send surfaces the revert
+    const reverting = context()
+    ;(reverting.chain.provider as unknown as { estimateGas: () => Promise<bigint> }).estimateGas =
+      () => Promise.reject(makeError('execution reverted', 'CALL_EXCEPTION'))
+    const step = writeStep(reverting, 'reverts', 'k4')
+    const r = await generateFlow(
+      reverting,
+      async () => ({ specs: [step], findings: [], observedAt: 1n }),
+      {},
+    )
+    assert.equal(r.ready[0]!.transaction.transactions[0]!.gasLimit, undefined)
+  })
+
   it('runs the signed loop for the wallet, holding another actor’s steps with an actor block', async () => {
     const ctx = context(EOA)
     const log: string[] = []
@@ -121,6 +164,43 @@ describe('EVM planners: the runner on the shared engine', () => {
     assert.equal(result.blockedBy?.actor?.address, SAFE)
     await assert.rejects(executeFlow(ctx, expand, {}, {}), /wallet/i)
   })
+
+  it('a step not confirmed in time ends the run with what to resume from; each step gets the confirm timeout', async () => {
+    const ctx = context(EOA)
+    const log: string[] = []
+    const seen: (number | undefined)[] = []
+    const H1 = '0x' + 'a1'.repeat(32)
+    const H2 = '0x' + 'b2'.repeat(32)
+    const a = writeStep(ctx, 'a', 'k1', {}, log)
+    const b = writeStep(ctx, 'b', 'k2', { dependsOn: [a.step.id] }, log)
+    a.run!.execute = async (_w, opts) => {
+      seen.push(opts?.confirmTimeoutMs)
+      log.push(a.step.id)
+      return { hashes: [H1], findings: [] }
+    }
+    b.run!.execute = async (_w, opts) => {
+      seen.push(opts?.confirmTimeoutMs)
+      throw new CCTTxNotConfirmedError('b', H2)
+    }
+    const expand = async (): Promise<Expansion<string>> => ({
+      specs: [a, b].filter((s) => !log.includes(s.step.id)),
+      findings: [],
+      observedAt: 1n,
+    })
+    const wallet = { getAddress: async () => EOA }
+    await assert.rejects(
+      executeFlow(ctx, expand, { confirmTimeoutMs: 300_000 }, wallet),
+      (e: unknown) => {
+        assert.ok(e instanceof CCTTxNotConfirmedError && e.isTransient)
+        assert.equal(e.context.runId, ctx.runId)
+        assert.deepEqual(e.context.landedTxHashes, { [a.step.id]: H1 })
+        assert.equal(e.context.pendingStepId, b.step.id)
+        assert.equal(e.context.pendingTxHash, H2)
+        return true
+      },
+    )
+    assert.deepEqual(seen, [300_000, 300_000])
+  })
 })
 
 describe('toSafeTransactions', () => {
@@ -138,9 +218,10 @@ describe('toSafeTransactions', () => {
     const { batches, otherActorSteps } = toSafeTransactions({ ready, safe: SAFE })
     assert.deepEqual(
       batches.map((b) => [b.stepIds.length, b.gas, b.calls[0]!.operation]),
+      // each batch: the calls (4M each), 5k MultiSend dispatch per call, 100k Safe execution
       [
-        [2, 8_000_000n, 0],
-        [1, 4_000_000n, 0],
+        [2, 8_110_000n, 0],
+        [1, 4_105_000n, 0],
       ],
     )
     assert.deepEqual(otherActorSteps, [{ address: EOA, stepIds: [stepId(ctx, 'd')] }])
@@ -154,5 +235,40 @@ describe('toSafeTransactions', () => {
       (e: unknown) =>
         e instanceof CCTParamsInvalidError && /deploys a contract/.test(String(e.context.reason)),
     )
+  })
+
+  it('packs by the gas each call measured from its actor at build time, and caps calldata bytes (M2)', async () => {
+    // the expansion guessed 1 gas each; the build measured 4M each: the measurement decides
+    const ready = await built([
+      writeStep(ctx, 'a', 'k1', { gas: 1n }),
+      writeStep(ctx, 'b', 'k2', { gas: 1n }),
+      writeStep(ctx, 'c', 'k3', { gas: 1n }),
+    ])
+    assert.deepEqual(
+      ready.map((r) => r.step.estimate?.gas),
+      [4_000_000n, 4_000_000n, 4_000_000n],
+    )
+    assert.deepEqual(
+      toSafeTransactions({ ready, safe: SAFE }).batches.map((b) => b.stepIds.length),
+      [2, 1],
+    )
+    // each call packs as 85 bytes + 1 byte of data: a cap of 100 bytes holds one per batch
+    assert.deepEqual(
+      toSafeTransactions({
+        ready,
+        safe: SAFE,
+        maxGasPerBatch: 10n ** 18n,
+        maxBytesPerBatch: 100,
+      }).batches.map((b) => b.stepIds.length),
+      [1, 1, 1],
+    )
+  })
+
+  it('signs a batch with 1.2x its estimate, never the estimate; the Safe overhead is a parameter', async () => {
+    const ready = await built([writeStep(ctx, 'a', 'k1')])
+    const [b] = toSafeTransactions({ ready, safe: SAFE }).batches
+    assert.equal(b!.gasLimit, (b!.gas * 120n) / 100n)
+    const [many] = toSafeTransactions({ ready, safe: SAFE, batchOverheadGas: 400_000n }).batches
+    assert.equal(many!.gas - b!.gas, 300_000n)
   })
 })

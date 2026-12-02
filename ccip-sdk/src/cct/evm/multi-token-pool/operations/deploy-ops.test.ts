@@ -14,7 +14,11 @@ import {
 import { CCIPBlockNotFoundError } from '../../../../errors/index.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
-import { CCTContractVersionUnsupportedError, CCTParamsInvalidError } from '../../../errors.ts'
+import {
+  CCTContractVersionUnsupportedError,
+  CCTParamsInvalidError,
+  CCTTxFailedError,
+} from '../../../errors.ts'
 import { latestBlock, noteMinedBlock } from '../../mined-block.ts'
 import {
   type DeployMultiTokenPoolHooksParams,
@@ -230,6 +234,32 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
   })
 })
 
+describe('deployMultiTokenPoolHooks: the allowlist (C3, chainlink-ccip fafa17ca)', () => {
+  it('takes exactly [ZeroAddress] as enabled with no member; refuses zero beside members', async () => {
+    const { chain } = stackChain(defaultStack())
+    const op = new DeployMultiTokenPoolHooks()
+    const base: DeployMultiTokenPoolHooksParams = {
+      type: 'MultiTokenPoolHooks',
+      allowlist: [ZeroAddress],
+      authorizedCallers: [OTHER],
+    }
+    const data = initCode(await op.generate(chain, base))
+    const { bytecode, iface } = getMultiTokenPoolArtifact('MultiTokenPoolHooks')
+    assert.equal(
+      data.slice(bytecode.length),
+      iface.encodeDeploy([[ZeroAddress], ZeroAddress, [OTHER]]).slice(2),
+    )
+    await assert.rejects(
+      op.generate(chain, { ...base, allowlist: [ZeroAddress, OTHER] }),
+      refusedAt('allowlist[0]', /./),
+    )
+    await assert.rejects(
+      op.generate(chain, { ...base, allowlist: [ZeroAddress, ZeroAddress] }),
+      refusedAt('allowlist[0]', /./),
+    )
+  })
+})
+
 const SENDER = getAddress('0x' + '5e'.repeat(20))
 const DEPLOYED = getCreateAddress({ from: SENDER, nonce: 0 })
 
@@ -305,6 +335,16 @@ function transportError<C extends EVMChain>(chain: C, address: string): C {
 
 function executingChain() {
   const { chain } = stackChain(defaultStack())
+  const provider = chain.provider as unknown as {
+    call: (tx: { to: string; data: string }) => Promise<string>
+  }
+  const call = provider.call.bind(provider)
+  const SELECTOR = id('getAllowListEnabled()').slice(0, 10)
+  provider.call = async (tx) =>
+    getAddress(tx.to) === DEPLOYED && tx.data.startsWith(SELECTOR)
+      ? // the hooks report the allowlist on, as the verification cases deploy with `[OWNER]`
+        zeroPadValue('0x01', 32)
+      : call(tx)
   return Object.assign(chain, { nextNonce: async () => 0, rollbackNonce: () => {} })
 }
 
@@ -641,6 +681,23 @@ describe('MTTP deploys: every guard refuses at its param (E9 review M5)', () => 
       }
       await build(chain)
       for (const a of at) assert.equal(tags.get(getAddress(a)), floor, `${a} read at the floor`)
+    }
+  })
+})
+
+describe('deployMultiTokenPoolHooks: the allowlist flag read back (C3)', () => {
+  it('refuses a deployment whose hooks report another allowlist flag', async () => {
+    // an empty allowlist expects the flag off; the stub's hooks report it on
+    {
+      await assert.rejects(
+        new DeployMultiTokenPoolHooks().execute(executingChain(), {
+          type: 'MultiTokenPoolHooks',
+          allowlist: [],
+          authorizedCallers: [OTHER],
+          wallet: fakeSigner(),
+        }),
+        (e: unknown) => e instanceof CCTTxFailedError && /allowlistEnabled true/.test(e.message),
+      )
     }
   })
 })

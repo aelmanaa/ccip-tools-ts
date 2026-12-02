@@ -5,7 +5,7 @@
  * deploys; its release-settings build is byte-identical to these gobindings). Kept unexported from
  * the package: an exported ABI literal is inlined into the published `.d.ts`.
  */
-// TODO: track a chainlink-ccip release tag and a `V2_1_0` folder once multi-token pools are released
+// The release `2.1.0` (chainlink-ccip `fafa17ca`, #2426) ships this ABI unchanged: both versions read it.
 export default [
   // generate:
   // fetch('https://github.com/smartcontractkit/chainlink-ccip/raw/c950d9bcab28ec9f6d52c4e38919c81a45deb8ca/chains/evm/gobindings/generated/latest/connection_policy_store/connection_policy_store.go')

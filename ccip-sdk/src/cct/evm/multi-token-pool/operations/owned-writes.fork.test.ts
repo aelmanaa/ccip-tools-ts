@@ -42,7 +42,10 @@ import {
 } from '../../multi-token-pool-hooks/operations/hooks-config-writes.ts'
 import { UpdateMultiTokenPoolHooksAuthorizedCallers } from '../../multi-token-pool-hooks/operations/update-multi-token-pool-hooks-authorized-callers.ts'
 import { UpdatePolicyStoreAuthorizedCallers } from '../../policy-store/operations/update-policy-store-authorized-callers.ts'
-import { mined as minedOn } from '../../pool-config-manager/operations/fork.test.helpers.ts'
+import {
+  mined as minedOn,
+  mttpForkOptions,
+} from '../../pool-config-manager/operations/fork.test.helpers.ts'
 import { readOwnership } from '../contracts.ts'
 import { GetMultiTokenPoolStack } from './get-multi-token-pool-stack.ts'
 import { GetMultiTokenPoolState } from './get-multi-token-pool-state.ts'
@@ -90,9 +93,7 @@ async function fork(rpc: RpcEnvName, chainId: number) {
       forkUrl: rpcEndpoint(rpc),
       chainId,
       port: await freePort(),
-      retries: 8,
-      timeout: 15_000,
-      forkRetryBackoff: 1_000,
+      ...mttpForkOptions(rpc),
     },
     {},
   )
@@ -434,6 +435,8 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
           poolAddress: pool,
           set: [security(hook)],
           getChain,
+          // a hook set or cleared on this live lane is a security change (D1): confirmed here
+          confirmSecurityChanges: lanes,
           wallet: configWallet,
         }),
       )
@@ -761,12 +764,12 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
     assert.ok(fujiLow instanceof CCTParamsInvalidError)
     assert.match(
       String(fujiLow.context.reason),
-      /DEST_GAS_OVERHEAD_TOO_LOW.*destGasOverhead 200000 is below the SDK minimum 300000 \(200,000, \+100,000 when a hook resolves; one resolves on the remote lane\) for a safety margin/,
+      /DEST_GAS_OVERHEAD_TOO_LOW.*destGasOverhead 200000 is below the SDK minimum 300000 \(200,000, \+100,000 when a hook resolves, \+30,000 when the token has a pool data provider; a hook resolves on the remote lane\): a backstop, not a measurement/,
     )
     await mined(fuji.provider, fujiGas(200_000, 200_000))
     assert.match(
       inboundGas((await hookedLane()).findings)[0]?.reason ?? '',
-      /remote lane back's destGasOverhead 200000 is below the SDK minimum 300000 .* for a safety margin/,
+      /remote lane back's destGasOverhead 200000 is below the SDK minimum 300000 .* runs in this chain's release/,
     )
     // the fix is on the Fuji side: its record carries the Sepolia hook
     await mined(fuji.provider, fujiGas(350_000))
