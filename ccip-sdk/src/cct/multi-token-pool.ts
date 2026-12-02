@@ -285,6 +285,9 @@ export type MultiTokenPoolLane = {
  *   OffRamp 2.0 among those it lists), an error: a pre-v2 ramp prices and verifies without the
  *   PoolConfigManager's fee and CCV records. A warning when the Router has no ramp for the chain in
  *   that direction (every transfer reverts until it does).
+ * - `DEST_BYTES_OVERHEAD_ABOVE_LEGACY`: a legacy lane toward a pool that reads no long pool data (a
+ *   non-MTTP) has `destBytesOverhead` above 32: the spec wants exactly 32, so the size check refuses
+ *   an accidental long-format send before the burn (a warning).
  * - `HOOK_CHANGED`: the write changes the hook a live lane resolves (its allowlist and policy checks),
  *   or moves it to a hook that shares the policy engine (whose policies are keyed by the old hook).
  *   On any connected lane, also when the new hook gates senders differently (spec:1502-1506: the
@@ -334,6 +337,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'SECURITY_CHANGED',
   'HOOK_CHANGED',
   'RAMP_NOT_V2',
+  'DEST_BYTES_OVERHEAD_ABOVE_LEGACY',
   'REMOTE_TOKEN_CHANGED',
   'PAUSE_UNSERVED',
   'DEFAULT_CCVS_DROPPED',
