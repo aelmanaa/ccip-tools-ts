@@ -1,13 +1,13 @@
 ---
 id: mttp-evm-planners
 title: 'Multi-token pool planners (EVM)'
-description: 'Onboard tokens, enable remote chains, remove tokens, close lanes, migrate from a single-token pool, and change a data provider, with plans that resume from chain state.'
-sidebar_label: EVM planners
+description: 'Enable remote chains, onboard and remove tokens, close lanes, migrate from a single-token pool, change a data provider and replace the PoolConfigManager on EVM.'
+sidebar_label: Planners
 ---
 
 # Multi-token pool planners (EVM)
 
-Most multi-token pool jobs take several writes in a fixed order: pause, write records, check the lanes, unpause. A planner computes that order from chain state, builds each step with the same single operation (and the same [guards](./reference/mttp-findings)) you would call by hand, and tells you what is still missing. You can run it to completion with one wallet, or hand its steps to other signers, a Safe or a browser wallet.
+This page lists each EVM planner with its parameters and defaults. How every planner works (the three forms, ready steps, resuming a run, `blockedBy`, attestations and confirmations) is on [How the planners work](./mttp-plan-model). For a full first run across two chains, follow the [quickstart](./mttp-quickstart).
 
 ```typescript
 import { EVMChain, type ChainGetter } from '@chainlink/ccip-sdk'
@@ -20,143 +20,39 @@ const cct = EVMTokenManager.fromChain(chain)
 const wallet = new Wallet(process.env.PRIVATE_KEY!, chain.provider)
 
 const POOL = process.env.MTTP_POOL! // the multi-token pool
-const ROUTER = process.env.ROUTER! // the CCIP Router (its TokenAdminRegistry is read from it)
+const ROUTER = process.env.ROUTER! // the CCIP Router; planners read its TokenAdminRegistry
 const TOKEN = process.env.TOKEN!
 const REMOTE_SELECTOR = remote.network.chainSelector
 
-// lane checks read the remote side of each lane: give the planners a way to reach it
+// the planners read the remote side of each lane: give them a way to reach it
 const getChain: ChainGetter = async (selector) => {
   if (BigInt(selector) === remote.network.chainSelector) return remote
   throw new Error(`no RPC for chain ${selector}`)
 }
 ```
 
-## The planners
-
 | Job | Plan | Unsigned | Signed |
 | --- | --- | --- | --- |
-| Onboard tokens | `getMultiTokenPoolTokenOnboardingPlan` | `generateUnsignedOnboardMultiTokenPoolTokens` | `onboardMultiTokenPoolTokens` |
+| Deploy a stack | `getMultiTokenPoolStackDeploymentPlan` | `generateUnsignedDeployMultiTokenPoolStack` | `deployMultiTokenPoolStack` |
 | Enable a remote chain | `getMultiTokenPoolChainEnablementPlan` | `generateUnsignedEnableMultiTokenPoolChain` | `enableMultiTokenPoolChain` |
+| Onboard tokens | `getMultiTokenPoolTokenOnboardingPlan` | `generateUnsignedOnboardMultiTokenPoolTokens` | `onboardMultiTokenPoolTokens` |
 | Remove a token | `getMultiTokenPoolTokenRemovalPlan` | `generateUnsignedRemoveMultiTokenPoolToken` | `removeMultiTokenPoolToken` |
 | Close a lane | `getMultiTokenPoolLaneClosurePlan` | `generateUnsignedCloseMultiTokenPoolLane` | `closeMultiTokenPoolLane` |
 | Migrate from a single-token pool | `getMultiTokenPoolMigrationPlan` | `generateUnsignedMigrateTokenPoolToMultiTokenPool` | `migrateTokenPoolToMultiTokenPool` |
 | Change a data provider | `getMultiTokenPoolDataProviderPlan` | `generateUnsignedSetMultiTokenPoolTokenDataProvider` | `setMultiTokenPoolTokenDataProvider` |
+| Replace the PoolConfigManager | `getPoolConfigManagerReplacementPlan` | `generateUnsignedReplacePoolConfigManager` | `replacePoolConfigManager` |
 
-The stack deployment planner is covered in [EVM stack](./mttp-evm-stack).
-
-## How a plan works
-
-A plan is the list of steps that remain, read from chain state at `observedAt`. Each step has an `id`, a `name`, the `operation` that builds it, its `inputs`, its `dependsOn` steps and the signer it needs. A step whose dependencies have landed, and that does not conflict with another ready step, is **ready**: ready steps can land in any order or in one batch with the same result.
-
-- **Plan** (`get…Plan`) returns `steps`, `blockedBy`, `findings` and the run's `runId`. It builds nothing.
-- **Unsigned** (`generateUnsigned…`) also builds the ready steps, at most `maxReadySteps` (default 20; `moreReady` counts the rest), each as `{ step, transaction }`. The transaction carries a `gasLimit` with the SDK's margin (see [Browser wallets](./mttp-browser-wallets)).
-- **Signed** (no prefix, with `wallet`) runs every step the wallet can sign, in order, and returns the landed `steps` and `blockedBy` when it stops for a step another account must sign, an `await`, or a refused lane.
-
-The signer of each step is `sender` unless you pass `actors` (who holds which role); a step for another actor stays in the plan for them.
-
-```typescript
-const params = {
-  poolAddress: POOL,
-  registryAddress: ROUTER,
-  tokens: [
-    {
-      tokenAddress: TOKEN,
-      policy: 'core',
-      remoteTokens: [
-        { remoteChainSelector: REMOTE_SELECTOR, remoteTokenAddress: process.env.REMOTE_TOKEN!, remoteTokenDecimals: 18 },
-      ],
-      evm: {
-        lockOrBurnFlavor: 'burn' as const,
-        allowedFinality: { finalityDepth: 0 },
-        lockOrBurnAddress: null,
-        additionalPoolDataProvider: null,
-      },
-    },
-  ],
-  unpause: true,
-  getChain,
-}
-
-const plan = await cct.getMultiTokenPoolTokenOnboardingPlan({ ...params, sender: wallet.address })
-for (const step of plan.steps) console.log(step.id, step.name, step.dependsOn)
-if (plan.blockedBy) console.log('blocked:', plan.blockedBy.reason)
-
-const run = await cct.onboardMultiTokenPoolTokens({ ...params, wallet })
-console.log(run.steps.map((s) => s.name), run.blockedBy?.reason)
-```
-
-### Resuming a run
-
-A run spans calls when its steps go to other signers. Each call plans again from chain state, so nothing is lost, but some facts are not on chain. Pass them with the run:
-
-| Option | What it carries |
-| --- | --- |
-| `runId` | The run's id, from the first plan. Every pause step id carries it, so a later call of another run never lifts this run's pause (an incident pause stays). |
-| `landedStepIds` | Ids of this run's steps that landed (from `onStep`, the signed result's `steps`, or the multisig's executed proposals). A planner lifts only a pause this run landed. |
-| `landedTxHashes` | The transaction that landed each step, by id. A planner that builds on what a step created (a stack deploy) reads it from the receipt and checks it. |
-| `pendingStepHashes` | Steps proposed but not executed yet: `step.id` → `step.inputsHash`. They are not built again. A plan lists them in `pendingSteps`, or in `stalePendingSteps` when chain state moved under them (re-propose those). |
-
-```typescript
-// a later call of the same unsigned run
-const first = await cct.generateUnsignedOnboardMultiTokenPoolTokens({ ...params, sender: wallet.address })
-const proposed = Object.fromEntries(first.ready.map(({ step }) => [step.id, step.inputsHash]))
-const next = await cct.generateUnsignedOnboardMultiTokenPoolTokens({
-  ...params,
-  sender: wallet.address,
-  runId: first.runId,
-  pendingStepHashes: proposed, // proposed to the multisig, not executed yet
-})
-console.log(next.pendingSteps, next.stalePendingSteps)
-```
-
-### `blockedBy`
-
-A plan that cannot continue says why in `blockedBy.reason`, and names the steps it holds in `blockedBy.steps`. The reason names its remedy: the account that must sign next, a remote side to configure first, a drain to wait for, or the option to pass. Act on it and call again.
-
-### Remote facts and attestations
-
-Lane checks read the remote side of a lane through `getChain`. Where the SDK cannot read a remote family yet, pass a signed-off fact in `remoteAttestations`:
-
-```typescript
-const attestations = [
-  {
-    remoteChainSelector: 1n << 63n, // a chain whose family the SDK cannot read
-    remoteToken: '0x01',
-    remotePoolAddress: '0x02',
-    acceptsLongPoolData: true,
-    attestedAt: BigInt(Math.floor(Date.now() / 1000)),
-    validUntil: BigInt(Math.floor(Date.now() / 1000) + 3600),
-    reason: 'checked by the remote operator',
-  },
-]
-console.log(attestations.length)
-```
-
-An attestation is accepted only for a family the SDK cannot read, never for EVM or Solana, and only while it is fresh. A finding that rests on one is reported as `REMOTE_ATTESTED`.
-
-### Confirmations
-
-Some writes are safe only once something off-chain is true: messages in flight have executed, or the caller accepts a change on a live lane. The guards refuse them until you confirm, per lane. Planners pass these options through to every step as given; they never confirm on your behalf.
-
-| Option (`evm.…`) | Confirms | Needed when |
-| --- | --- | --- |
-| `confirmSecurityChanges` | You accept a change of a live lane's CCVs, hook or remote token. | A write changes what a live lane resolves (`SECURITY_CHANGED`, `HOOK_CHANGED`, `REMOTE_TOKEN_CHANGED`). |
-| `confirmInboundDrained` | The remote side stopped sending toward this chain and its earlier messages executed here. | An inbound CCV or hook change. The SDK also reads the remote stop; a pause here only holds pending messages back, it does not protect them. |
-| `confirmClosing` | You accept closing a lane (removing its connection). | A write closes a lane with messages possibly in flight (`LANE_CLOSED`). |
-
-An outbound CCV or hook change is safe once this chain stops sending: a local outbound pause or stop waives it.
-
-## Onboard tokens
-
-`onboardMultiTokenPoolTokens` registers tokens on the pool: it grants the pool mint and burn on each token, registers the registry admin where needed (`registerAdmin` with `evm.registryModule`, then `acceptAdmin`), writes each token's profile, policy assignments, inline records from `evm.chains` and connections, and finally points the registry at the pool (`setPool`). A new token is paused first by a step of this run; with `unpause: true` the run lifts that pause after every lane passes the lane check. See the example in [How a plan works](#how-a-plan-works).
+The stack deployment planner has its own page: [Deploy a stack](./mttp-evm-stack). Every planner takes `getChain`, `remoteAttestations`, `runId`, `landedStepIds`, `pendingStepHashes`, `maxReadySteps`, and `minDestGasOverhead` and `maxTransferFeeBps` for its lane checks.
 
 ## Enable a remote chain
 
-`enableMultiTokenPoolChain` adds a remote chain to a policy: its remote pool, rate limit, fee, destination overhead and security records, the remote token address provider, then the connection, open to every token of the policy or to a listed subset. Only records that differ are written. A chain no token reaches yet is paused first and unpaused at the end.
+`enableMultiTokenPoolChain` adds a remote chain to a policy: its remote pool, rate limit, fee, destination overhead and security records, the remote token address provider, then the connection, open to every token of the policy (`tokenAddresses: 'all-policy-tokens'`) or to a listed subset. Only records that differ are written. The remote pools must read long pool data, so pass `getChain`.
+
+**Defaults.** `unpause: false`. A chain no token reaches yet is paused first, in both directions, by a step of this run; with `unpause: true` the run lifts that pause after every lane passes the lane check. The default leaves the chain paused so that you can review it, or finish the other side, before anything flows.
 
 ```typescript
 const closed = { enabled: false, capacity: 0n, rate: 0n }
-const enable = await cct.getMultiTokenPoolChainEnablementPlan({
+const enable = await cct.enableMultiTokenPoolChain({
   poolAddress: POOL,
   policy: 'core',
   tokenAddresses: 'all-policy-tokens',
@@ -166,6 +62,7 @@ const enable = await cct.getMultiTokenPoolChainEnablementPlan({
     rateLimits: { outbound: closed, inbound: closed, fastFinalityOutbound: closed, fastFinalityInbound: closed },
     tokenTransferFeeConfig: {
       isEnabled: true,
+      // a placeholder: measure the release on the destination (see the findings reference)
       destGasOverhead: 300_000,
       destBytesOverhead: 192,
       finalityFeeUSDCents: 0,
@@ -175,23 +72,62 @@ const enable = await cct.getMultiTokenPoolChainEnablementPlan({
     },
   },
   evm: { rateLimitDecimals: 18 },
+  unpause: true,
   getChain,
-  sender: wallet.address,
+  wallet,
 })
-console.log(enable.steps.map((s) => s.name))
+console.log(enable.steps.map((s) => s.name), enable.blockedBy?.reason)
 ```
 
-When other tokens already reach the chain under the policy and this run would change their resolved security or remote token, the plan is `blockedBy` before any step, naming the lanes and the remedies: the remote stop with `evm.confirmInboundDrained`, or `evm.confirmSecurityChanges`.
+`evm.rateLimitDecimals` is the decimals the policy's rate limits are counted in; every admitted token must have them. `evm.policies` names a different policy per record type, and `evm.securityConfig` sets the chain's CCVs and hook (default: the default CCVs, no hook).
+
+When other tokens already reach the chain under the policy and this run would change their resolved security or remote token, the plan is blocked before any step, naming the lanes and the [confirmations](./mttp-plan-model#confirmations) that apply.
+
+## Onboard tokens
+
+`onboardMultiTokenPoolTokens` registers tokens on the pool. For each token it grants the pool mint and burn on the token, registers the registry admin where needed (`registerAdmin` with `evm.registryModule`, then `acceptAdmin`), writes the token's profile, policy assignments, inline records from `evm.chains` and connections, and finally points the registry at the pool (`setPool`).
+
+**Defaults.** `unpause: false`. Each new token is paused first by a step of this run; with `unpause: true` the run lifts that pause after its lanes pass the lane check. A lane whose remote side is not configured yet stops the run there (`NO_REMOTE_POOL`): finish the other chain, then resume with the same `runId`.
+
+```typescript
+const onboard = await cct.onboardMultiTokenPoolTokens({
+  poolAddress: POOL,
+  registryAddress: ROUTER, // the Router, or the TokenAdminRegistry itself
+  tokens: [
+    {
+      tokenAddress: TOKEN,
+      policy: 'core', // every record type from this policy; evm.policies overrides per type
+      remoteTokens: [
+        { remoteChainSelector: REMOTE_SELECTOR, remoteTokenAddress: process.env.REMOTE_TOKEN!, remoteTokenDecimals: 18 },
+      ],
+      evm: {
+        lockOrBurnFlavor: 'burn',
+        allowedFinality: { finalityDepth: 0 },
+        lockOrBurnAddress: null,
+        additionalPoolDataProvider: null,
+        registryModule: process.env.REGISTRY_MODULE!, // only when the token has no registry admin yet
+      },
+    },
+  ],
+  unpause: true,
+  getChain,
+  wallet,
+})
+console.log(onboard.steps.map((s) => s.name), onboard.blockedBy?.reason)
+```
 
 ## Remove a token
 
-`removeMultiTokenPoolToken` takes a token off the pool. It stops the token's outbound (a pause and zero buckets), waits until each remote side stopped sending and the messages in flight drained, then removes its connections, policy assignments and inline records, deregisters its profile and clears its registry entry. List more tokens in `evm.tokenAddresses` to remove them in the same plan: each PCM write covers a chunk of tokens (`evm.chunkSize`), so the cost grows only by one `setPool` per token. The drain is yours to confirm (`evm.confirmInFlightDrained`), and the remote outbound stop is read, or attested where it cannot be read (`evm.confirmRemoteOutboundStopped`).
+`removeMultiTokenPoolToken` takes a token off the pool. It stops the token's outbound (a pause and zero buckets), waits until each remote side stopped sending and the messages in flight drained, then removes its connections, policy assignments and inline records, deregisters its profile and clears its registry entry. List more tokens in `evm.tokenAddresses` to remove them in the same plan: each PoolConfigManager write covers a chunk of tokens (`evm.chunkSize`, default 50), so the cost grows only by one `setPool` per token.
+
+**Confirmations.** `evm.confirmInFlightDrained` for each lane once its messages executed. The remote stop is read; where it cannot be, `evm.confirmRemoteOutboundStopped`. The planner turns the drain into the guard's closing confirmation for you.
 
 ```typescript
 const removal = await cct.getMultiTokenPoolTokenRemovalPlan({
   poolAddress: POOL,
   registryAddress: ROUTER,
   tokenAddress: TOKEN,
+  evm: { confirmInFlightDrained: [{ tokenAddress: TOKEN, remoteChainSelector: REMOTE_SELECTOR }] },
   getChain,
   sender: wallet.address,
 })
@@ -200,7 +136,7 @@ console.log(removal.blockedBy?.reason)
 
 ## Close a lane
 
-`closeMultiTokenPoolLane` closes one token's lane to one chain, with the same stop and drain as removal. When the token reaches its other chains through a policy connection, those lanes are first moved to inline connections, so closing this one leaves them open; the plan ends by verifying the lane is closed.
+`closeMultiTokenPoolLane` closes one token's lane to one chain, with the same stop, wait and confirmations as removal. When the token reaches its other chains through a policy connection, those lanes are first moved to inline connections, so closing this one leaves them open. The plan ends by verifying the lane is closed.
 
 ```typescript
 const closure = await cct.getMultiTokenPoolLaneClosurePlan({
@@ -218,7 +154,7 @@ console.log(closure.steps.map((s) => s.name))
 
 `migrateTokenPoolToMultiTokenPool` moves one burn-and-mint token from its single-token pool (1.5.1 or later) to a multi-token pool, in the specification's three phases:
 
-1. **Prepare** while the registry still names the legacy pool: onboard the token on the multi-token pool from the legacy pool's settings or from `records`, have the legacy pool trust the remote multi-token pools, and, with `foldLegacyThresholdCCVs`, make the threshold CCVs mandatory for every amount.
+1. **Prepare**, while the registry still names the legacy pool: onboard the token on the multi-token pool from the legacy pool's settings or from `records`, have the legacy pool trust the remote multi-token pools, and, with `foldLegacyThresholdCCVs`, make the threshold CCVs mandatory for every amount.
 2. **Switch** each chain in its `switchOrder`: pause outbound, `setPool`, check the lanes, unpause, and revoke the legacy pool's mint and burn.
 3. **Finish**: the first switcher stops sending legacy data, and once its legacy messages drained, the second switcher stops accepting them.
 
@@ -231,7 +167,7 @@ Each phase waits on the remote side: the plan reads it and blocks with the reaso
 | `confirmRemoteGasBudget` | The remote side's gas budget toward this chain covers the multi-token pool's release. |
 | `confirmLegacyDrained` | The remote side's legacy-format messages executed here. |
 | `confirmThresholdFoldDrained` | Messages sent before the remote side folded its threshold CCVs executed here. |
-| `confirmRemoteThresholdFolded` | The remote side requests the threshold CCVs for every amount, where the SDK cannot prove it. A legacy 2.0 remote usually needs it: its hooks refuse a base list that repeats a threshold CCV, so a folded side reads like one whose threshold was cleared. The SDK accepts a fold its hooks logged recently without it. |
+| `confirmRemoteThresholdFolded` | The remote side requests the threshold CCVs for every amount, where the SDK cannot prove it. A legacy 2.0 remote usually needs it: its hooks refuse a base list that repeats a threshold CCV, so a folded side reads like one whose threshold was cleared. The SDK accepts a fold its hooks logged, once that log is final, without it. |
 
 ```typescript
 const migration = await cct.getMultiTokenPoolMigrationPlan({
@@ -245,6 +181,7 @@ const migration = await cct.getMultiTokenPoolMigrationPlan({
     fee: {
       inline: { finalityFeeUSDCents: 0, fastFinalityFeeUSDCents: 0, finalityTransferFeeBps: 0, fastFinalityTransferFeeBps: 0 },
     },
+    // gas: a measured value; bytes: the legacy size, raised automatically once a lane sends long data
     destOverhead: { inline: { destGasOverhead: 300_000, destBytesOverhead: 32 } },
     security: 'copy-legacy',
   },
@@ -255,11 +192,15 @@ const migration = await cct.getMultiTokenPoolMigrationPlan({
 console.log(migration.steps.map((s) => s.name), migration.blockedBy?.reason)
 ```
 
-`destOverhead` is never copied from the legacy pool: measure the multi-token pool's release on the destination, as the specification's "Setting transfer budgets" section describes.
+`destOverhead` is never copied from the legacy pool: the legacy pool's gas does not cover the multi-token pool's release. Measure it on the destination, as the specification's "Setting transfer budgets" section describes.
 
 ## Change a data provider
 
-`setMultiTokenPoolTokenDataProvider` sets, replaces or removes a token's additional pool data provider (for example a token-UID provider). Both sides of each lane must agree on the data, so the change runs in an order: where the peer would refuse this side's new data, this side pauses outbound first; where the new provider would refuse the peer's data, the peer must stop sending first. In both cases the drain is yours to confirm (`evm.confirmInFlightDrained`). The remote side's gas budget must cover the provider's validation in the release here; an unreadable budget takes `evm.confirmRemoteGasBudget`.
+`setMultiTokenPoolTokenDataProvider` sets, replaces or removes a token's additional pool data provider (for example a token-UID provider). Both sides of each lane must agree on the data, so the change runs in an order: where the peer would refuse this side's new data, this side pauses outbound first; where the new provider would refuse the peer's data, the peer must stop sending first.
+
+**Defaults.** `unpause: true`: unlike the other planners, it lifts the outbound pause this run set as soon as every lane checks clean, since that pause exists only for the change.
+
+**Confirmations.** `evm.confirmInFlightDrained` for each lane the change affects. The remote side's gas budget must cover the provider's validation in the release here; an unreadable budget takes `evm.confirmRemoteGasBudget`.
 
 ```typescript
 const provider = await cct.getMultiTokenPoolDataProviderPlan({
@@ -274,3 +215,20 @@ console.log(provider.blockedBy?.reason)
 ```
 
 Run the same planner on the other chain of each lane with the matching provider; the pauses this run set lift once both sides match.
+
+## Replace the PoolConfigManager
+
+`replacePoolConfigManager` points a pool at another PoolConfigManager, for example to rotate away from a compromised role holder. Five steps: each store of the new PCM authorizes it (the store owner); the roles in `roles` are granted on it (its admin); the pool switches (the pool owner; every lane the new PCM resolves is checked); the plan waits until no other pool the registry names calls the old PCM; the old PCM leaves its stores.
+
+Nothing carries over by itself. List the grants, or copy the old holders with `{ copyFrom: 'old-pool-config-manager', excludeAccounts }`, which is refused unless the role scan is complete. After the switch, pass the replaced PCM as `previousPoolConfigManager`.
+
+```typescript
+const replacement = await cct.getPoolConfigManagerReplacementPlan({
+  poolAddress: POOL,
+  newPoolConfigManager: process.env.NEW_PCM!,
+  roles: { grants: [{ role: 'CONFIG_ROLE', account: process.env.SAFE! }] },
+  getChain,
+  sender: wallet.address,
+})
+console.log(replacement.steps.map((s) => s.name))
+```

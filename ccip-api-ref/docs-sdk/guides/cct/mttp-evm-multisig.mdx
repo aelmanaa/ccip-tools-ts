@@ -1,8 +1,8 @@
 ---
-id: mttp-multisig
-title: 'Multi-token pools with a Safe'
+id: mttp-evm-multisig
+title: 'Multi-token pools with a Safe (EVM)'
 description: 'Run the multi-token pool planners from a Safe: MultiSend batches with toSafeTransactions, batch gas, and how many approval rounds a job takes.'
-sidebar_label: Multisig
+sidebar_label: Multisig (Safe)
 ---
 
 # Multi-token pools with a Safe
@@ -42,6 +42,8 @@ const wave = await cct.generateUnsignedEnableMultiTokenPoolChain({
     },
   },
   evm: { rateLimitDecimals: 18 },
+  // the chain is paused first when no token reaches it yet; lift that pause at the end
+  unpause: true,
   sender: SAFE,
 })
 
@@ -55,12 +57,20 @@ Each batch's `calls` are MultiSend calls (`to`, `value`, `data`, `operation: 0`)
 ```typescript no-check
 import Safe from '@safe-global/protocol-kit'
 
-const kit = await Safe.init({ provider: RPC_URL, signer: OWNER_KEY, safeAddress: SAFE })
+// one kit per owner; two of them here for a 2-of-n Safe
+const owner1 = await Safe.init({ provider: RPC_URL, signer: OWNER1_KEY, safeAddress: SAFE })
+const owner2 = await Safe.init({ provider: RPC_URL, signer: OWNER2_KEY, safeAddress: SAFE })
 for (const batch of batches) {
-  const safeTx = await kit.createTransaction({ transactions: batch.calls })
-  // collect the owners' signatures, then execute with batch.gasLimit as the gas limit
+  let safeTx = await owner1.createTransaction({ transactions: batch.calls })
+  safeTx = await owner1.signTransaction(safeTx)
+  safeTx = await owner2.signTransaction(safeTx)
+  // the executor signs the outer transaction with the batch's gasLimit, never with its gas estimate
+  const executed = await owner2.executeTransaction(safeTx, { gasLimit: batch.gasLimit.toString() })
+  console.log(batch.stepIds, executed.hash)
 }
 ```
+
+This block uses `@safe-global/protocol-kit`, which the SDK does not depend on; install it in your project.
 
 `toSafeTransactions` only batches steps whose signer is the Safe. Steps for other accounts (another role holder, or the deployer of a stack) come back in `otherActorSteps`, and deploys are never batched: a deploy is a plain contract creation by an externally owned account.
 
@@ -85,19 +95,20 @@ Measured on Sepolia and Avalanche Fuji with a 2-of-3 Safe 1.4.1 and the default 
 
 | Job | Steps | Rounds (Sepolia / Fuji) |
 | --- | --- | --- |
-| Accept a stack (pool, three stores, hooks, PCM admin) | 6 | 1 / 1 |
+| Accept a hand-over (pool, three stores, the PCM admin, and a separately deployed hooks contract): six single operations | 6 | 1 / 1 |
 | Grant three roles | 3 | 1 / 1 |
-| Enable a remote chain (`enableMultiTokenPoolChain`) | 7 | 4 / 4 |
+| Enable a remote chain (`enableMultiTokenPoolChain`, `unpause: true`) | 7 | 4 / 4 |
 | Onboard 2 tokens | 19 | 8 / 8 |
 | Onboard 10 tokens | 51 | 8 / 8 |
 | Onboard 30 tokens | 131 | 13 / 8 |
 | Remove a token | 15 | 8 / 8 |
 
-The rounds follow the plan's waves, not its step count. Enabling a chain is four waves: the pause, the five policy records, the connection, the unpause. Onboarding is eight waves whatever the number of tokens (the pause with the mint and burn grants and admin registrations; the admin accepts and profiles; the policy assignments; the inline connections; the connection policy; the subset additions; `setPool`; the unpause), until a wave's estimated gas passes the batch cap. On Sepolia, 30 tokens passed the 10,000,000 cap in some waves, which split into more rounds.
+The rounds follow the plan's waves, not its step count. Enabling a chain is four waves: the pause, the five policy records, the connection, the unpause. Onboarding with `unpause: true` is eight waves whatever the number of tokens (the pause with the mint and burn grants and admin registrations; the admin accepts and profiles; the policy assignments; the inline connections; the connection policy; the subset additions; `setPool`; the unpause), until a wave's estimated gas passes the batch cap. On Sepolia, 30 tokens passed the 10,000,000 cap in some waves, which split into more rounds.
 
-For planning a large rollout, the same packing extrapolated to 100 tokens on 5 chains (each chain enabling 4 remotes and onboarding the 100 tokens) gives about 34 rounds per chain at typical gas prices (170 in all) and about 48 per chain at Sepolia's (240 in all). Two levers bring it down: a higher `maxGasPerBatch` where blocks allow it, and running the per-remote enablements of one chain in the same waves.
+For planning a large rollout, the same packing extrapolated to 100 tokens on 5 chains (each chain enabling 4 remotes and onboarding the 100 tokens) gives about 34 rounds per chain at typical per-call gas usage (measured on Fuji; 170 in all) and about 48 per chain at Sepolia's higher per-call gas usage (240 in all). Batches are packed by gas units, not price, so what moves the count is how much gas each call uses on the chain. Two levers bring it down: a higher `maxGasPerBatch` where blocks allow it, and running the per-remote enablements of one chain in the same waves.
 
 ## Related
 
-- [EVM planners](./mttp-evm-planners): the planners, resume and `blockedBy`.
+- [Plan model](./mttp-plan-model): ready steps, resume and `blockedBy`.
+- [EVM planners](./mttp-evm-planners): each planner's parameters.
 - [Roles](./mttp-roles): which roles to grant the Safe.

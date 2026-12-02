@@ -1,0 +1,100 @@
+---
+id: mttp-evm-sending
+title: 'Sending through a multi-token pool (EVM)'
+description: 'Quote, check and send a token transfer through an EVM multi-token pool, including faster-than-finality.'
+sidebar_label: Sending
+---
+
+# Sending through a multi-token pool (EVM)
+
+A token served by a multi-token pool is sent like any CCIP token: through the Router, with `getFee` and `sendMessage` (see [Sending messages](../sending-messages)). Three things are specific to multi-token pools: the pool may deduct a basis-point fee from the amount, the lane must be open for that token, and the token's profile decides which finality it may use.
+
+```typescript
+import { EVMChain, networkInfo } from '@chainlink/ccip-sdk'
+import { EVMTokenManager } from '@chainlink/ccip-sdk/cct/evm'
+import { Wallet } from 'ethers'
+
+const source = await EVMChain.fromUrl(process.env.RPC_URL!)
+const dest = await EVMChain.fromUrl(process.env.REMOTE_RPC_URL!)
+const cct = EVMTokenManager.fromChain(source)
+const wallet = new Wallet(process.env.PRIVATE_KEY!, source.provider)
+
+const ROUTER = process.env.ROUTER!
+const TOKEN = process.env.TOKEN!
+const destSelector = networkInfo(dest.network.name).chainSelector
+const amount = 10n ** 18n
+```
+
+## Quote what arrives
+
+The Router's fee quote covers the message fee. A multi-token pool can also take a basis-point fee from the transferred amount, which the Router's quote leaves out. `getMultiTokenPoolTransferQuote` reads both from the pool's records:
+
+```typescript
+const quote = await cct.getMultiTokenPoolTransferQuote({
+  registryAddress: ROUTER, // finds the pool the registry names for the token
+  tokenAddress: TOKEN,
+  remoteChainSelector: destSelector,
+  amount,
+})
+console.log(quote.feeUSDCents, quote.tokenFeeBps, quote.feeDeducted, quote.netAmount)
+```
+
+`netAmount` is what the receiver gets. Pass `finality` to quote a faster-than-finality transfer, which can have its own fee tier, and `poolAddress` instead of `registryAddress` to quote a given pool. A lane with no fee record is refused here, as the send would revert.
+
+## Check the lane before sending
+
+`checkMultiTokenPoolLane` runs every lane rule on the token's lane, both sides included: is it connected, is the remote pool there and does it trust this one, is it paused or stopped, do the budgets carry the release. Run it before a large transfer, or when a send fails:
+
+```typescript
+const check = await cct.checkMultiTokenPoolLane({
+  poolAddress: process.env.MTTP_POOL!,
+  tokenAddress: TOKEN,
+  remoteChainSelector: destSelector,
+  getChain: async () => dest,
+})
+if (!check.ok) for (const f of check.findings) console.log(f.severity, f.check, f.reason)
+```
+
+The [findings reference](./reference/mttp-findings) explains each code. `sendMessage` also checks the source pool and simulates the burn with your address, so a paused or stopped lane is refused before you pay.
+
+## Send
+
+```typescript
+const message = {
+  receiver: await wallet.getAddress(),
+  tokenAmounts: [{ token: TOKEN, amount }],
+}
+const fee = await source.getFee({ router: ROUTER, destChainSelector: destSelector, message })
+const request = await source.sendMessage({
+  router: ROUTER,
+  destChainSelector: destSelector,
+  message: { ...message, fee },
+  wallet,
+})
+console.log(request.message.messageId, request.tx.hash)
+```
+
+`sendMessage` approves the Router for the token when the allowance is short. Track the message with its `messageId` (see [Tracking messages](../tracking-messages)).
+
+## Faster than finality
+
+A token's profile sets the finality its transfers may request (`allowedFinality`): `finalityDepth` is the smallest number of block confirmations a fast transfer may ask for (`0` means finalized only), and `finalitySafe` allows the chain's "safe" finality. A request the profile does not allow is refused before the send. The lane's fast-finality bucket and fee tier, when enabled, apply to fast transfers.
+
+```typescript
+const features = await source.getLaneFeatures({ router: ROUTER, destChainSelector: destSelector, token: TOKEN })
+const depth = features.FINALITY_FAST
+if (depth != null && depth > 0) {
+  const fast = { ...message, extraArgs: { finality: depth } }
+  const fastQuote = await cct.getMultiTokenPoolTransferQuote({
+    registryAddress: ROUTER,
+    tokenAddress: TOKEN,
+    remoteChainSelector: destSelector,
+    amount,
+    finality: depth,
+  })
+  const fastFee = await source.getFee({ router: ROUTER, destChainSelector: destSelector, message: fast })
+  console.log(fastQuote.netAmount, fastFee)
+}
+```
+
+See [Faster-than-finality](../ftf) for choosing the depth and its latency.

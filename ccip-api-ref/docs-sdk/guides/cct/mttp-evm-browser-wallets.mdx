@@ -1,6 +1,6 @@
 ---
-id: mttp-browser-wallets
-title: 'Multi-token pools with a browser wallet'
+id: mttp-evm-browser-wallets
+title: 'Multi-token pools with a browser wallet (EVM)'
 description: 'Sign multi-token pool planner steps with MetaMask or another injected wallet: the unsigned loop, the gas limit the SDK sets, and what to show the signer.'
 sidebar_label: Browser wallets
 ---
@@ -19,10 +19,13 @@ const injected = (globalThis as { ethereum?: Eip1193Provider }).ethereum!
 const signer = await new BrowserProvider(injected).getSigner()
 const account = await signer.getAddress()
 
+// your app's configuration (with Vite, for example, from import.meta.env)
+declare const config: { rpcUrl: string; pool: string; token: string }
+
 // reads go through your own RPC; the wallet only signs and sends
-const chain = await EVMChain.fromUrl(process.env.RPC_URL!)
+const chain = await EVMChain.fromUrl(config.rpcUrl)
 const cct = EVMTokenManager.fromChain(chain)
-const POOL = process.env.MTTP_POOL!
+const POOL = config.pool
 ```
 
 ## One operation
@@ -32,7 +35,7 @@ Every single operation has an unsigned form: build it with `sender` set to the c
 ```typescript
 const pause = await cct.generateUnsignedPauseMultiTokenPoolTokens({
   poolAddress: POOL,
-  tokenAddresses: [process.env.TOKEN!],
+  tokenAddresses: [config.token],
   direction: 'both',
   sender: account,
 })
@@ -60,7 +63,11 @@ async function runInWallet(onboarding: OnboardMultiTokenPoolTokensParams) {
       landedStepIds,
     })
     runId = plan.runId
-    if (!plan.ready.length) return plan // done, or plan.blockedBy says what is missing
+    if (!plan.ready.length) {
+      // another signer's turn: hand the run (runId, landedStepIds) to that account
+      if (plan.blockedBy?.actor) return { handOff: plan.blockedBy.actor, runId, landedStepIds }
+      return { done: !plan.blockedBy, blockedBy: plan.blockedBy, runId, landedStepIds }
+    }
     for (const { step, transaction } of plan.ready) {
       // show the signer what this step does: wallets display MTTP calls without a method name
       console.log(`Step ${step.name}:`, step.summary)
@@ -73,7 +80,6 @@ async function runInWallet(onboarding: OnboardMultiTokenPoolTokensParams) {
     }
   }
 }
-console.log(typeof runInWallet)
 ```
 
 `maxReadySteps` bounds how many approvals one wave asks for. A step that reverts, or a wallet that drops a request, costs nothing: plan again and the step comes back, built on the current state.
@@ -84,11 +90,10 @@ Each transaction from an unsigned planner carries a `gasLimit`: the larger of th
 
 ## What the signer sees
 
-Wallets decode common methods (an ERC-20 approval, a transfer), but not PoolConfigManager or policy store calls. MetaMask shows a generic "Transaction request" with the contract address and the network fee, and no method name. Show each step's `name`, `summary` and decoded `inputs` next to the approval, so the signer knows what they confirm. The first approval of a browser session also asks for the wallet password.
-
-In live runs on Sepolia with MetaMask, a full set of journeys (taking over a stack, granting roles, enabling a chain, onboarding 2 and 10 tokens, a fee change, a send, a pause and an unpause, removing a token) needed 103 transactions. The wallet showed 108 approval pages: the extra ones were requests its own RPC dropped and two transactions that reverted and were planned and signed again. Signing took about 12 seconds per approval at the median, most of it the wallet's own simulation and fee estimate.
+Wallets decode common methods (an ERC-20 approval, a transfer), but not PoolConfigManager or policy store calls. MetaMask shows a generic "Transaction request" with the contract address and the network fee, and no method name. Show each step's `name`, `summary` and decoded `inputs` next to the approval, so the signer knows what they confirm. 
+In live runs on Sepolia with MetaMask, a full set of journeys (taking over a stack, granting roles, enabling a chain, onboarding 2 and 10 tokens, a fee change, a send, a pause and an unpause, removing a token) needed 103 approvals: 102 transactions and the connect request. The wallet showed 108 approval pages: the extra ones were requests its own RPC dropped and two transactions that reverted and were planned and signed again. Signing took about 12 seconds per approval at the median, most of it the wallet's own simulation and fee estimate.
 
 ## Related
 
-- [EVM planners](./mttp-evm-planners): the planners, resume and `blockedBy`.
-- [Multisig](./mttp-multisig): the same steps batched for a Safe.
+- [Plan model](./mttp-plan-model): ready steps, resume and `blockedBy`.
+- [Multisig](./mttp-evm-multisig): the same steps batched for a Safe.

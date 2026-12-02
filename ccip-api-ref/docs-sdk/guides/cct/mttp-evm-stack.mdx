@@ -2,7 +2,7 @@
 id: mttp-evm-stack
 title: 'Deploy a multi-token pool stack (EVM)'
 description: 'Deploy the pool, PoolConfigManager, policy stores and providers with deployMultiTokenPoolStack, hand it over, and read it back.'
-sidebar_label: EVM stack
+sidebar_label: Deploy a stack
 ---
 
 # Deploy a multi-token pool stack (EVM)
@@ -111,6 +111,7 @@ for (const f of stack.findings) console.log(f.severity, f.check, f.reason)
 
 ## Next
 
-- [EVM planners](./mttp-evm-planners): onboard tokens and enable remote chains on the new stack.
+- [Quickstart](./mttp-quickstart): a stack on two chains, from deploy to send.
+- [EVM planners](./mttp-evm-planners): enable remote chains and onboard tokens on the new stack.
 - [Roles](./mttp-roles): which role each planner step needs.
-- [Multisig](./mttp-multisig): run the accept and configuration steps from a Safe. Deploys are always signed by the deployer, never batched into a Safe.
+- [Multisig](./mttp-evm-multisig): run the accept and configuration steps from a Safe. Deploys are always signed by the deployer, never batched into a Safe.

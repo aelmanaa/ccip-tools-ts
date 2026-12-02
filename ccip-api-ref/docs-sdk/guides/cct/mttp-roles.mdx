@@ -1,39 +1,51 @@
 ---
 id: mttp-roles
 title: 'Multi-token pool roles'
-description: 'The PoolConfigManager roles, what each one can write, and how to grant, read and hand them over.'
+description: 'The roles of a multi-token pool on EVM and Solana, what each one can write, the differences between the families, and how to grant and hand them over.'
 sidebar_label: Roles
 ---
 
 # Multi-token pool roles
 
-Every multi-token pool write goes through the PoolConfigManager (PCM), and each one needs a role. The default admin manages the roles; twelve named roles split the configuration work, so an operator can hold exactly what a job needs. The role names are the same on EVM and Solana: a holder of a role on one family holds the same-named role, with the same powers, on the other.
+Every multi-token pool write needs a role. The default admin (on Solana, the pool group's owner) manages the roles, and twelve named roles split the configuration work, so an operator can hold exactly what a job needs.
+
+The role names, and the gates they pass, are the same on EVM and Solana. Each deployment grants its roles separately: a role on one PoolConfigManager or pool group gives nothing on another, and an EVM account and a Solana key are different holders.
 
 ## The roles
 
 "Token records" are a token's own (inline) records and its policy assignments; "policy records" are a policy's records, shared by every token assigned to it.
 
-| Role (EVM and Solana) | What it can write |
-| --- | --- |
-| `DEFAULT_ADMIN_ROLE` | Grants and revokes every role; transfers the default admin (with the admin delay); pauses and unpauses in an emergency without holding the pause roles. On Solana, the pool group's owner. |
-| `CONFIG_ROLE` | All configuration: token profiles, every token record and policy record of every type. |
-| `TOKEN_MANAGER_ROLE` | Token profiles, and every type of token record (inline records and policy assignments). |
-| `POLICY_ROLE` | Every type of policy record, connection subsets, and remote token address providers. |
-| `CONNECTION_ROLE` | Connections: inline connections, connection policy records, subset membership and remote token address providers. |
-| `REMOTE_POOL_ROLE` | Trusted remote pools, inline and in policies. |
-| `RATE_LIMIT_ROLE` | Rate limit records and their buckets, inline and in policies (including stopping and lifting a lane). |
-| `FEE_ROLE` | Transfer fee records, inline and in policies. |
-| `DEST_OVERHEAD_ROLE` | Destination gas and bytes budgets, inline and in policies. |
-| `SECURITY_ROLE` | CCVs and hooks, inline and in policies. |
-| `PAUSER_ROLE` | Pauses: global, per token and per chain. |
-| `UNPAUSER_ROLE` | Unpauses: global, per token and per chain. |
-| `FEE_COLLECTOR_ROLE` | Withdraws the fees the pool collected to a recipient. |
+| Role | On EVM (PoolConfigManager) | On Solana (pool group) |
+| --- | --- | --- |
+| `DEFAULT_ADMIN_ROLE` | Grants and revokes every role; transfers the default admin (with the admin delay); pauses and unpauses without holding the pause roles. | The group's owner: grants and revokes roles, transfers ownership, sets the group settings, pauses and unpauses. |
+| `CONFIG_ROLE` | All configuration: token profiles, every token record and policy record of every type. | Every policy and token write, allowed finality included. |
+| `TOKEN_MANAGER_ROLE` | Token profiles, and every type of token record. | Approves joins and links, removes members, assigns lanes to policies, writes a linked lane's inline records. |
+| `POLICY_ROLE` | Every type of policy record, connection subsets, and remote token address providers. | Every shared policy write except allowed finality: chain and policy records, policies, subsets and lane modes, bucket resets, the CCV schedule, hooks. |
+| `CONNECTION_ROLE` | Connections: inline and policy, subset membership, and remote token address providers. | Lane modes and subsets, member remote tokens, a linked lane's remote token. |
+| `REMOTE_POOL_ROLE` | Trusted remote pools, inline and in policies. | Trusted remote pools, their legacy flag, and the pool data format. |
+| `RATE_LIMIT_ROLE` | Rate limits and their buckets, inline and in policies, including stopping and lifting a lane. | Rate limits and bucket resets. |
+| `FEE_ROLE` | Transfer fees, inline and in policies. | USD and BPS fees, under the group's maximum BPS fee. |
+| `DEST_OVERHEAD_ROLE` | Destination gas and bytes budgets, inline and in policies. | The destination gas and bytes overheads. |
+| `SECURITY_ROLE` | CCVs and hooks, inline and in policies. | Schedules and activates CCV changes, opts out of the default CCVs, changes hooks. |
+| `PAUSER_ROLE` | Pauses: global, per token and per chain. | Sets the group, chain and lane pauses. |
+| `UNPAUSER_ROLE` | Unpauses: global, per token and per chain. | Clears them. |
+| `FEE_COLLECTOR_ROLE` | Withdraws the fees the pool collected, to a recipient. | Withdraws member fees, and sets the group's fee recipient. |
 
-A type role (connection, remote pool, rate limit, fee, destination overhead, security) writes its type at both levels: a token's inline record and a policy's record. `CONFIG_ROLE` covers them all; `TOKEN_MANAGER_ROLE` covers the token level and `POLICY_ROLE` the policy level of every type.
+On both families the gates work the same way. A **token gate** passes `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or the type role of the change; a **policy gate** passes `CONFIG_ROLE`, `POLICY_ROLE` or the type role of the change. A type role (connection, remote pool, rate limit, fee, destination overhead, security) therefore writes its type at both levels: a token's inline record, a token's assignment to a policy of that type, and a policy's own record.
 
 Pausing and unpausing are split on purpose: give `PAUSER_ROLE` to your incident responders and keep `UNPAUSER_ROLE` with the accounts that decide a lane is safe again. The planners lift only a pause their own run set.
 
-## Grant, read and revoke
+### Differences between the families
+
+- **Fee recipient.** On Solana, `FEE_COLLECTOR_ROLE` alone sets the group's fee recipient, and not even the owner can. On EVM the recipient is an argument of each withdrawal.
+- **Owner-only settings.** On Solana, the owner keeps the group settings and the hooks-owner powers.
+- **Allowed finality.** On Solana it lives on the records and only `CONFIG_ROLE` (or `TOKEN_MANAGER_ROLE` on a linked lane) writes it. On EVM it is part of a token's profile, written with the profile.
+- **Detaching a record.** On Solana, a write that detaches a record from its default, or creates or closes one, needs every type role of the record's classes in one signer (or `CONFIG_ROLE` or `POLICY_ROLE`).
+- **Remote token address providers** exist on EVM only, written with `CONNECTION_ROLE` or `POLICY_ROLE`.
+
+See [Roles on Solana](./mttp-solana-roles) for the instruction-by-instruction gates of a pool group.
+
+## Grant, read and revoke (EVM)
 
 ```typescript
 import { EVMChain } from '@chainlink/ccip-sdk'
@@ -59,11 +71,11 @@ console.log(holders)
 await cct.revokeMultiTokenPoolRole({ poolAddress: POOL, role: 'RATE_LIMIT_ROLE', account: OPERATOR, wallet: admin })
 ```
 
-Every operation checks the gate before it builds anything: a signed call refuses when its wallet lacks the role, and an unsigned call refuses when its `sender` lacks it. The planners pick the signer of each step from `sender`, or from `actors` when different accounts hold different roles.
+Every operation checks the gate before it builds anything: a signed call refuses when its wallet lacks the role, and an unsigned call refuses when its `sender` lacks it.
 
-## Handing over the default admin
+## Handing over the default admin (EVM)
 
-The default admin moves in two steps: the current admin begins the transfer, and the new admin accepts it after the admin delay. Set a delay on a production PCM: with none, governance changes take effect at once, and the stack audit reports `ZERO_ADMIN_DELAY`.
+The default admin moves in two steps: the current admin begins the transfer, and the new admin accepts it after the admin delay. Set a delay on a production PoolConfigManager: with none, governance changes take effect at once, and the stack audit reports `ZERO_ADMIN_DELAY`.
 
 ```typescript
 const SAFE = process.env.SAFE!
@@ -72,4 +84,4 @@ await cct.beginMultiTokenPoolDefaultAdminTransfer({ poolAddress: POOL, newAdmin:
 // once the delay has passed, SAFE signs acceptMultiTokenPoolDefaultAdminTransfer
 ```
 
-`deployMultiTokenPoolStack` with `newOwner` does this hand-over for you, together with the ownership of the pool and stores. See [EVM stack](./mttp-evm-stack).
+`deployMultiTokenPoolStack` with `newOwner` does this hand-over for you, together with the ownership of the pool and stores. See [Deploy a stack](./mttp-evm-stack).
