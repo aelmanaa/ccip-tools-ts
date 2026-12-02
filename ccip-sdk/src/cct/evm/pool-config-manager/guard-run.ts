@@ -1043,8 +1043,8 @@ export function bucketTokensOf(
   )
 }
 
-/** A change that sets a pause flag (an unpause, or a flag cleared, is not one). */
-function isPauseOn(c: MultiTokenPoolRecordChange): boolean {
+/** A change that sets a pause flag (an unpause, or a flag cleared, is not one). @internal */
+export function isPauseOn(c: MultiTokenPoolRecordChange): boolean {
   if (c.kind === 'setGlobalPause') return c.paused
   if (c.kind === 'setTokenPause' || c.kind === 'setChainPause') return !!(c.outbound || c.inbound)
   return false
