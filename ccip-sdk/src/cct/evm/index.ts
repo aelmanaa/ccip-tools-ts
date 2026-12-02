@@ -184,6 +184,8 @@ import {
   type ChangeMultiTokenPoolDefaultAdminDelayParams,
   type CheckMultiTokenPoolSnapshotParams,
   type DeployPoolConfigManagerParams,
+  type FindMultiTokenPoolRemotePoolTrustParams,
+  type FindMultiTokenPoolRemotePoolTrustResult,
   type GetMultiTokenPoolChainPausesParams,
   type GetMultiTokenPoolChainPausesResult,
   type GetMultiTokenPoolConfiguredTokensParams,
@@ -257,6 +259,7 @@ import {
   CheckMultiTokenPoolLane,
   CheckMultiTokenPoolSnapshot,
   DeployPoolConfigManager,
+  FindMultiTokenPoolRemotePoolTrust,
   GetMultiTokenPoolChainPauses,
   GetMultiTokenPoolConfiguredTokens,
   GetMultiTokenPoolConnectionPolicy,
@@ -619,6 +622,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   readonly #getMultiTokenPoolConfiguredTokens = new GetMultiTokenPoolConfiguredTokens()
   readonly #getMultiTokenPoolTokenProfiles = new GetMultiTokenPoolTokenProfiles()
   readonly #getMultiTokenPoolLaneConnections = new GetMultiTokenPoolLaneConnections()
+  readonly #findMultiTokenPoolRemotePoolTrust = new FindMultiTokenPoolRemotePoolTrust()
   readonly #getMultiTokenPoolLaneRecordLevels = new GetMultiTokenPoolLaneRecordLevels()
   readonly #getMultiTokenPoolLaneFees = new GetMultiTokenPoolLaneFees()
   readonly #getMultiTokenPoolLaneTokenTransferFeeConfigs =
@@ -5364,6 +5368,30 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
   }
 
   /**
+   * Incident containment's scans for a compromised remote pool P on chain X (spec "Remote pool
+   * compromise", step 5): every remote pool policy record, inline remote pool record, issuer legacy
+   * pool and resolved lane that still trusts P. P must appear nowhere (`clear`) before X's inbound is
+   * unpaused.
+   * @remarks The PoolConfigManager and registry reads are at one block (`blockNumber`); a reverted
+   * read fails the scan. `administrator` adds the issuer's legacy (non-MTTP) pools (one read per
+   * token in this chain's registry: thousands on a busy chain, so expect minutes); `getChain` adds
+   * this pool's tokens whose registry pool on X is P (they must not send there). P itself is never
+   * read: X's registry is `remoteTokenAdminRegistry`, or found from another pool the lanes trust.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @throws {@link CCTContractTypeInvalidError} if `poolAddress` is not a multi-token pool
+   * @example
+   * ```typescript
+   * const scan = await cct.findMultiTokenPoolRemotePoolTrust({ poolAddress: '0xMultiTokenPool...', remoteChainSelector: 14767482510784806043n, remotePool: '0xCompromisedPool...', administrator: '0xIssuer...' })
+   * if (!scan.clear) console.log(scan.policyRecords, scan.inlineRecords, scan.resolvedLanes, scan.legacyPools)
+   * ```
+   */
+  findMultiTokenPoolRemotePoolTrust(
+    opts: FindMultiTokenPoolRemotePoolTrustParams,
+  ): Promise<FindMultiTokenPoolRemotePoolTrustResult> {
+    return this.#findMultiTokenPoolRemotePoolTrust.query(this.chain, opts)
+  }
+
+  /**
    * Reads `getLaneRecordLevelBatch`: where each record type resolves from; works before a lane
    * exists.
    * @remarks Chunked by 100 lanes.
@@ -9017,6 +9045,11 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * every subset of the policy drops it. The last step verifies the lane resolves no connection.
    * Each step is an existing op with its guards. To take the token out of the pool, use
    * {@link getMultiTokenPoolTokenRemovalPlan}.
+   * Reopening: a close keeps no stop snapshot (its stop is never lifted by the run). Restore the
+   * connection first, then any subset (a subset before the connection is refused `NO_CONNECTION`),
+   * then lift the stop with {@link liftMultiTokenPoolLaneStops} without `restore` (a token on a rate
+   * limit policy goes back to it; otherwise pass `rateLimits`), then unpause; the lane check
+   * confirms the lane is live.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
    * @example
    * ```typescript

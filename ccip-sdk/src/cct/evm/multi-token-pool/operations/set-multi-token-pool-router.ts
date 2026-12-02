@@ -20,12 +20,9 @@
  * @packageDocumentation
  */
 
-import { type Result, Contract, ZeroAddress, getAddress } from 'ethers'
-import type { TypedContract } from 'ethers-abitype'
+import { type Result, ZeroAddress, getAddress } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
-import type Router_ABI from '../../../../evm/abi/Router.ts'
-import { interfaces } from '../../../../evm/const.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import { resultToObject } from '../../../../evm/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
@@ -55,6 +52,7 @@ import {
   MultiTokenPoolOwnedWriteOperation,
   ownedTargetInterface,
 } from '../owned-write-operation.ts'
+import { readRouterRamps } from '../router-ramps.ts'
 import type { MultiTokenPoolUnsignedTx } from '../write-operation.ts'
 
 /** `setMultiTokenPoolRouter`. Pool owner. */
@@ -154,8 +152,8 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
     )
     const [holds, before, after] = await Promise.all([
       multiTokenPoolLaneHolds(chain, state, served, blockTag),
-      this.#ramps(chain, current, chains, blockTag),
-      this.#ramps(chain, router, chains, blockTag),
+      readRouterRamps(chain, current, chains, blockTag),
+      readRouterRamps(chain, router, chains, blockTag),
     ])
     return {
       [PATHS.router]: current,
@@ -195,31 +193,6 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
         'router',
         `${router} is not a Router: it reports ${type}`,
       )
-  }
-
-  /** A Router's OnRamp and sorted OffRamps per chain, at `blockTag`: one `getOffRamps` per Router. */
-  async #ramps(
-    chain: EVMChain,
-    router: string,
-    chains: readonly bigint[],
-    blockTag: number,
-  ): Promise<{ onRamp: string; offRamps: string[] }[]> {
-    const contract = new Contract(
-      router,
-      interfaces.Router,
-      chain.provider,
-    ) as unknown as TypedContract<typeof Router_ABI>
-    const [offRamps, onRamps] = await Promise.all([
-      chains.length ? contract.getOffRamps({ blockTag }) : [],
-      Promise.all(chains.map((c) => contract.getOnRamp(c, { blockTag }))),
-    ])
-    return chains.map((c, i) => ({
-      onRamp: getAddress(onRamps[i] as string),
-      offRamps: offRamps
-        .filter((o) => o.sourceChainSelector === c)
-        .map((o) => getAddress(o.offRamp as string))
-        .sort(),
-    }))
   }
 
   /**

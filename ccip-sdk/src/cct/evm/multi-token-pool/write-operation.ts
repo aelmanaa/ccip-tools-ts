@@ -143,6 +143,17 @@ export abstract class MultiTokenPoolWriteOperation<
   }
 
   /**
+   * Builds as the base does; with `sender`, each call also carries a `gasLimit`: the estimate from
+   * `sender` on current state plus {@link MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT} (PX-E1, as the
+   * planners and the signed path). Without `sender`, or when the estimate fails (the call would
+   * revert), no `gasLimit` is set: a guessed limit is worse than none.
+   */
+  override async generate(chain: EVMChain, params: P): Promise<Tx> {
+    const built = await super.generate(chain, params)
+    return params.sender ? withGasMargin(chain, params.sender, built) : built
+  }
+
+  /**
    * Builds, then (for a build that seals a snapshot) rebuilds with the first build's snapshot right
    * before sending: any movement in between throws `CCTStateChangedError`. Then signs and submits.
    */
@@ -294,9 +305,9 @@ export async function withGasMargin<Tx extends UnsignedEVMTx>(
 ): Promise<Tx> {
   const transactions = await Promise.all(
     unsigned.transactions.map(async (tx) => {
-      if (tx.gasLimit != null || !tx.to) return tx
-      const estimate = await chain.provider
-        .estimateGas({ ...tx, from: sender })
+      if (tx.gasLimit != null) return tx
+      const estimate = await Promise.resolve()
+        .then(() => chain.provider.estimateGas({ ...tx, from: sender }))
         .catch(() => undefined)
       return estimate === undefined
         ? tx

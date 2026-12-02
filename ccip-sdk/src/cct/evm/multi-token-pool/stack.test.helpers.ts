@@ -112,6 +112,13 @@ export const WRITE_IFACE = new Interface([
 /** `typeAndVersion()` calldata. */
 const TYPE_AND_VERSION_DATA = id('typeAndVersion()').slice(0, 10)
 
+/** The Router's one lane (chain 1): a v2 OnRamp and a v2 OffRamp (C-7). */
+export const ROUTER_ON_RAMP = getAddress('0x' + '7e'.repeat(20))
+export const ROUTER_OFF_RAMP = getAddress('0x' + '7f'.repeat(20))
+const ROUTER_IFACE = new Interface([
+  'function getOffRamps() view returns ((uint64 sourceChainSelector, address offRamp)[])',
+  'function getOnRamp(uint64) view returns (address)',
+])
 export const TAR_IFACE = new Interface([
   'function getTokenConfig(address token) view returns ((address administrator, address pendingAdministrator, address tokenPool))',
 ])
@@ -286,7 +293,11 @@ export function stackChain(state: StackState = defaultStack()) {
       ? state.pool.typeAndVersion
       : to === PCM
         ? state.pcm.typeAndVersion
-        : (state.stores[to]?.typeAndVersion ?? state.others[to])
+        : to === ROUTER_ON_RAMP
+          ? 'EVM2EVMOnRamp 2.0.0'
+          : to === ROUTER_OFF_RAMP
+            ? 'EVM2EVMOffRamp 2.0.0'
+            : (state.stores[to]?.typeAndVersion ?? state.others[to])
   const provider = {
     call: async ({
       to,
@@ -391,6 +402,11 @@ export function stackChain(state: StackState = defaultStack()) {
               throw callException()
           }
         })
+      // the Router: one lane, through v2 ramps
+      if (addr === ROUTER)
+        return answer(ROUTER_IFACE, data, (name) =>
+          name === 'getOffRamps' ? [[[1n, ROUTER_OFF_RAMP]]] : [ROUTER_ON_RAMP],
+        )
       // the TokenAdminRegistry: `tarPools`, administered by OWNER
       if (addr === TAR)
         return answer(TAR_IFACE, data, (name, args) => {

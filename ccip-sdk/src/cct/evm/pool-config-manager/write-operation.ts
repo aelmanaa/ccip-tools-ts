@@ -381,6 +381,7 @@ const WRITE_GUARD_KEYS: Record<keyof MultiTokenPoolWriteGuards, true> = {
   confirmClosing: true,
   confirmSecurityChanges: true,
   confirmInboundDrained: true,
+  confirmAllowListChanges: true,
   confirmOpening: true,
   confirmDropped: true,
   migrationWindowChains: true,

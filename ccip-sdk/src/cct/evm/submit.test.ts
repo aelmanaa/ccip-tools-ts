@@ -35,11 +35,20 @@ function spy(): Spy {
   return { nonces: 0, rollbacks: 0, signed: 0, sent: 0 }
 }
 
-function stubChain(s: Spy = spy(), late?: { status: number } | null): EVMChain {
+type Late = { status: number } | null
+/** `late`: the receipt each late read answers (an array: one per read, the last repeated). */
+function stubChain(s: Spy = spy(), late?: Late | readonly Late[], reads: Late[] = []): EVMChain {
+  const answers = Array.isArray(late) ? late : [late as Late]
   return {
     provider: (late === undefined
       ? {}
-      : { getTransactionReceipt: () => Promise.resolve(late) }) as never,
+      : {
+          getTransactionReceipt: () => {
+            const r = answers[Math.min(reads.length, answers.length - 1)]!
+            reads.push(r)
+            return Promise.resolve(r)
+          },
+        }) as never,
     logger: { debug() {}, info() {}, warn() {}, error() {} },
     network: { chainId: CHAIN_ID, name: 'base-sepolia' },
     nextNonce: async () => {
@@ -202,26 +211,40 @@ describe('submit (sign-and-confirm pipeline)', () => {
       assert.equal(s.signed + s.sent, 0)
     })
 
-    it('a receipt that arrives after the wait gave up is the result, not an error', async () => {
+    it('a receipt that arrives after the wait gave up is the result, not an error; its nonce is kept', async () => {
+      const s = spy()
       const r = await submit(
-        stubChain(spy(), { status: 1 }),
+        stubChain(s, { status: 1 }),
         fakeSigner({ waitError: timeout() }),
         UNSIGNED,
         'op',
       )
       assert.equal(r.receipt.status, 1)
+      // mined: the nonce is used, releasing it would reuse it
+      assert.equal(s.rollbacks, 0)
     })
 
-    it('a late receipt that reverted is the revert', async () => {
+    it("m4: a first late read of null (ethers' ~250 ms cached reply) is read once more past the cache", async () => {
+      const s = spy()
+      const reads: Late[] = []
+      const r = await submit(
+        stubChain(s, [null, { status: 1 }], reads),
+        fakeSigner({ waitError: timeout() }),
+        UNSIGNED,
+        'op',
+      )
+      assert.equal(r.receipt.status, 1)
+      assert.equal(reads.length, 2)
+      assert.equal(s.rollbacks, 0)
+    })
+
+    it('a late receipt that reverted is the revert; its nonce is kept', async () => {
+      const s = spy()
       await assert.rejects(
-        submit(
-          stubChain(spy(), { status: 0 }),
-          fakeSigner({ waitError: timeout() }),
-          UNSIGNED,
-          'op',
-        ),
+        submit(stubChain(s, { status: 0 }), fakeSigner({ waitError: timeout() }), UNSIGNED, 'op'),
         (e: unknown) => e instanceof CCIPExecTxRevertedError && e.context.txHash === HASH,
       )
+      assert.equal(s.rollbacks, 0)
     })
 
     it('still pending: a retryable error with the hash, the sender, the nonce and the limit', async () => {

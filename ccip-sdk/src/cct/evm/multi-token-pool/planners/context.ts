@@ -6,7 +6,7 @@
  * @packageDocumentation
  */
 
-import { Wallet, ZeroAddress, getAddress, isError } from 'ethers'
+import { Wallet, ZeroAddress, getAddress } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
@@ -27,6 +27,7 @@ import type {
   MultiTokenPoolStepSigner,
 } from '../../../multi-token-pool.ts'
 import { latestBlock } from '../../mined-block.ts'
+import { readHooksAllowlist } from '../../multi-token-pool-hooks/allowlist.ts'
 import { GetMultiTokenPoolHooksState } from '../../multi-token-pool-hooks/operations/get-multi-token-pool-hooks-state.ts'
 import type { DeployResult, EVMExecuteParams, ExplorerVerificationInput } from '../../operation.ts'
 import { isDataValid, readPeerProviderSide } from '../../pool-config-manager/guard-facts.ts'
@@ -44,7 +45,6 @@ import { readTokenAdminRegistryConfig } from '../../token-admin-registry/contrac
 import { IsBurner, IsMinter } from '../../token/operations/index.ts'
 import {
   type MultiTokenPoolVersion,
-  multiTokenPoolHooksContract,
   readProviderPoolData,
   uidProviderContract,
 } from '../contracts.ts'
@@ -84,6 +84,8 @@ export type PlannerContext = {
   confirmSecurityChanges?: MultiTokenPoolLaneKey[]
   /** The caller's `evm.confirmInboundDrained`, passed to every step's op. */
   confirmInboundDrained?: MultiTokenPoolLaneKey[]
+  /** The caller's `evm.confirmAllowListChanges`, passed to every step's op. */
+  confirmAllowListChanges?: MultiTokenPoolLaneKey[]
   /** This run's landed step ids (`landedStepIds`, plus what the signed run landed). */
   landed: Set<string>
   /** The transaction that landed each step the caller names (`landedTxHashes`): id → hash. */
@@ -206,21 +208,9 @@ export const PLANNER_READS: PlannerReads = {
     }
   },
   hooksAllowlist: async (chain, hooks) => {
-    const state = await new GetMultiTokenPoolHooksState().query(chain, { hooks })
-    const refusesStranger = await multiTokenPoolHooksContract(chain, hooks)
-      .checkAllowList(Wallet.createRandom().address)
-      .then(
-        () => false,
-        (err: unknown) => {
-          if (isError(err, 'CALL_EXCEPTION')) return true
-          throw err
-        },
-      )
-    return {
-      enabled: state.allowlistEnabled,
-      members: state.allowlist.map((a) => getAddress(a)),
-      refusesStranger,
-    }
+    // the type check of the hooks-state read, then the shared allowlist read
+    await new GetMultiTokenPoolHooksState().query(chain, { hooks })
+    return readHooksAllowlist(chain, hooks, Wallet.createRandom().address)
   },
   laneVerifications: (chain, poolAddress, lanes) =>
     new GetMultiTokenPoolLaneVerifications().query(chain, { poolAddress, lanes }),
