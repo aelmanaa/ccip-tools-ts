@@ -188,12 +188,15 @@ describe('EVM planners: the runner on the shared engine', () => {
       observedAt: 1n,
     })
     const wallet = { getAddress: async () => EOA }
+    // an earlier call of this run landed another step: its hash stays in the map (M1)
+    const H0 = '0x' + 'c3'.repeat(32)
+    ctx.landedTx = new Map([['earlier/step', H0]])
     await assert.rejects(
       executeFlow(ctx, expand, { confirmTimeoutMs: 300_000 }, wallet),
       (e: unknown) => {
         assert.ok(e instanceof CCTTxNotConfirmedError && e.isTransient)
         assert.equal(e.context.runId, ctx.runId)
-        assert.deepEqual(e.context.landedTxHashes, { [a.step.id]: H1 })
+        assert.deepEqual(e.context.landedTxHashes, { 'earlier/step': H0, [a.step.id]: H1 })
         assert.equal(e.context.pendingStepId, b.step.id)
         assert.equal(e.context.pendingTxHash, H2)
         return true

@@ -200,9 +200,13 @@ export async function executeFlow<Name extends string>(
           : undefined
       Object.assign(err.context, {
         runId: ctx.runId,
-        landedTxHashes: Object.fromEntries(
-          executed.flatMap((st) => (st.hashes?.[0] ? [[st.id, st.hashes[0]]] : [])),
-        ),
+        // the caller's own (an earlier call of this run) with this call's: the whole run so far
+        landedTxHashes: {
+          ...Object.fromEntries(ctx.landedTx ?? []),
+          ...Object.fromEntries(
+            executed.flatMap((st) => (st.hashes?.[0] ? [[st.id, st.hashes[0]]] : [])),
+          ),
+        },
         ...(pendingTxHash && { pendingTxHash }),
       })
     }
