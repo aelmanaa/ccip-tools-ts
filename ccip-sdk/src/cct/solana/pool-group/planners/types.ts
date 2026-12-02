@@ -96,9 +96,9 @@ export type PoolGroupChainEnablementStepName = (typeof POOL_GROUP_CHAIN_ENABLEME
  * Token removal steps (the token leaves the pool group), in order. The two await steps never build a
  * transaction: they return `blockedBy` until their condition holds. `withdrawMemberFeeTokens` comes
  * first and is best-effort: a `FEE_COLLECTOR_ROLE` holder sweeps each fee token the pool's Router
- * bills in from the vault's ATA to the group's fee recipient, and no step depends on it (D11: no
- * fee collector holds a leave hostage); other vault accounts are reported, never swept (review S7
- * M2). A linked lane's own fee is the unlinked token owner's (2g D2), so `raiseOwnFee` follows the
+ * bills in from the vault's ATA to the group's fee recipient, and no step depends on it (no
+ * fee collector holds a leave hostage); other vault accounts are reported, never swept. A linked
+ * lane's own fee is the unlinked token owner's, so `raiseOwnFee` follows the
  * unlink. The close sweeps the in-token vault on chain.
  */
 export const POOL_GROUP_LEAVE_STEPS = [
@@ -418,7 +418,7 @@ export type SolanaRemoveMultiTokenPoolTokenParams = MultiTokenPoolPlanOptions &
       remoteChainSelectors?: bigint[]
       /**
        * Lanes whose remote side the caller confirms no longer sends toward this chain: paused, stopped
-       * (A17: its outbound rate limit 0/0) or delisted. Accepted only where the SDK cannot read it: a
+       * (its outbound rate limit 0/0) or delisted. Accepted only where the SDK cannot read it: a
        * remote family it does not read, a remote pool that answers no CCIP read, or a `getChain` that
        * was given and could not serve the chain. An EVM remote side without `getChain` gives
        * `blockedBy` (pass `getChain`); a readable one (a multi-token pool or a standard pool) is
