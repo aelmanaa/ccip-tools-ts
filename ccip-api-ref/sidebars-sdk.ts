@@ -68,28 +68,15 @@ const sidebars: SidebarsConfig = {
                   ],
                 },
                 {
-                  // the Solana pool-group guides; doc ids once they are on this branch
                   type: 'category',
                   label: 'Solana',
                   collapsed: false,
                   items: [
-                    {
-                      type: 'link',
-                      label: 'Pool groups',
-                      href: '/sdk/guides/cct/mttp-solana-pool-groups',
-                    },
-                    {
-                      type: 'link',
-                      label: 'Planners',
-                      href: '/sdk/guides/cct/mttp-solana-planners',
-                    },
-                    { type: 'link', label: 'Roles', href: '/sdk/guides/cct/mttp-solana-roles' },
-                    {
-                      type: 'link',
-                      label: 'Wallets and multisig',
-                      href: '/sdk/guides/cct/mttp-solana-wallets-multisig',
-                    },
-                    { type: 'link', label: 'Sending', href: '/sdk/guides/cct/mttp-solana-sending' },
+                    'guides/cct/mttp-solana-pool-groups',
+                    'guides/cct/mttp-solana-planners',
+                    'guides/cct/mttp-solana-roles',
+                    'guides/cct/mttp-solana-wallets-multisig',
+                    'guides/cct/mttp-solana-sending',
                   ],
                 },
                 {
