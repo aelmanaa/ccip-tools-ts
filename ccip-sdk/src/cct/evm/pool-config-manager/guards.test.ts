@@ -191,6 +191,172 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.equal(gasFindings(judge(inlineLane(T1, { gas: 250_000 })))[0]?.severity, 'warning')
   })
 
+  it('D1/D8: a CCV or hook change on a live lane is refused unless paused, stopped or confirmed; a shared engine is warned', () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const X = getAddress('0x' + '7c'.repeat(20))
+    const H2 = getAddress('0x' + 'ce'.repeat(20))
+    const engine = getAddress('0x' + 'ee'.repeat(20))
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1, { hook: HOOK }))
+    const security = (ccvs: string[], hook: string | null): MultiTokenPoolRecordChange =>
+      inlineLane(T1, { ccvs, hook }).find((c) => c.kind === 'setInline' && c.type === 'security')!
+    const callers = new Map([
+      [HOOK, [POOL, OTHER_POOL]],
+      [H2, [POOL, OTHER_POOL]],
+    ])
+    const run = (
+      changes: MultiTokenPoolRecordChange[],
+      o: { confirmed?: boolean; facts?: object } = {},
+    ) =>
+      judge(changes, {
+        base,
+        facts: goodFacts({ hookCallers: callers, ...o.facts }),
+        ...(o.confirmed && { options: { confirmSecurityChanges: [lane] } }),
+      })
+    // the CCVs change on a live lane: refused; confirmed: a warning
+    const ccvs = security([ZeroAddress, X], HOOK)
+    assert.ok(run([ccvs]).errors.includes('SECURITY_CHANGED'))
+    const confirmed = run([ccvs], { confirmed: true })
+    assert.ok(!confirmed.errors.includes('SECURITY_CHANGED'))
+    assert.ok(
+      confirmed.findings.some((f) => f.check === 'SECURITY_CHANGED' && f.severity === 'warning'),
+    )
+    // the hook changes: refused; both hooks on one engine: also warned (policies keyed by hook)
+    const swapped = run([security([ZeroAddress], H2)], {
+      facts: {
+        hookEngines: new Map([
+          [getAddress(HOOK), engine],
+          [H2, engine],
+        ]),
+      },
+    })
+    assert.ok(swapped.errors.includes('HOOK_CHANGED'))
+    assert.ok(
+      swapped.findings.some(
+        (f) =>
+          f.check === 'HOOK_CHANGED' &&
+          f.severity === 'warning' &&
+          /share policy engine/.test(f.reason),
+      ),
+    )
+    // a paused lane: nothing is in flight to judge
+    const paused: MultiTokenPoolRecordChange = {
+      kind: 'setTokenPause',
+      tokenAddress: T1,
+      outbound: true,
+      inbound: true,
+    }
+    assert.ok(!run([ccvs, paused]).errors.includes('SECURITY_CHANGED'))
+  })
+
+  it('D2: a connected lane whose remote token changes is refused unless confirmed, paused or not', () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const moved = inlineLane(T1, { remoteToken: REMOTE_B }).find(
+      (c) => c.kind === 'setInline' && c.type === 'connection',
+    )!
+    const paused: MultiTokenPoolRecordChange = {
+      kind: 'setTokenPause',
+      tokenAddress: T1,
+      outbound: true,
+      inbound: true,
+    }
+    const run = (changes: MultiTokenPoolRecordChange[], confirmed = false) =>
+      judge(changes, {
+        base,
+        facts: goodFacts(),
+        ...(confirmed && { options: { confirmSecurityChanges: [lane] } }),
+      }).findings.filter((f) => f.check === 'REMOTE_TOKEN_CHANGED')
+    assert.equal(run([moved])[0]?.severity, 'error')
+    // a pause leaves the old remote token's pending messages failing: still refused
+    assert.equal(run([moved, paused])[0]?.severity, 'error')
+    assert.equal(run([moved], true)[0]?.severity, 'warning')
+    // the same remote token rewritten: nothing to report
+    const same = inlineLane(T1).find((c) => c.kind === 'setInline' && c.type === 'connection')!
+    assert.deepEqual(run([same]), [])
+  })
+
+  it('C7: a changed bucket config refills it; reported when it ends above what the bucket holds', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    // capacity 100 → 50: lowered, yet the bucket refills to 50
+    const lowered: MultiTokenPoolRecordChange = {
+      kind: 'setInline',
+      type: 'rateLimit',
+      record: {
+        tokenAddress: T1,
+        remoteChainSelector: C1,
+        rateLimits: {
+          outbound: { enabled: true, capacity: 50n, rate: 1n },
+          inbound: { enabled: true, capacity: 100n, rate: 1n },
+          fastFinalityOutbound: { enabled: false, capacity: 0n, rate: 0n },
+          fastFinalityInbound: { enabled: false, capacity: 0n, rate: 0n },
+        },
+      },
+    }
+    const refills = (held: bigint) =>
+      judge([lowered], {
+        base,
+        facts: goodFacts({ bucketTokens: new Map([[lane, { outbound: held }]]) }),
+      }).findings.filter((f) => f.check === 'RATE_LIMIT_REFILL')
+    const r = refills(10n)
+    assert.equal(r.length, 1)
+    assert.equal(r[0]!.severity, 'warning')
+    assert.match(r[0]!.reason, /outbound bucket holds 10 now and 50 after this write/)
+    // it already holds more than the new capacity: no refill to report
+    assert.deepEqual(refills(80n), [])
+  })
+
+  it('C5: a pool data provider raises the floor on the side that validates, both ways', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const UID = '0x' + 'ab'.repeat(32)
+    // forward: the remote token's provider validates in the remote release (this lane's gas)
+    const forward = (gas: number) =>
+      judge(inlineLane(T1, { gas }), {
+        facts: goodFacts({
+          remoteLanes: new Map([
+            [
+              lane,
+              {
+                ...knownRemote(),
+                remoteAcceptsOutbound: true,
+                remoteSendsData: '0x',
+              } as MultiTokenPoolRemoteLaneFacts,
+            ],
+          ]),
+        }),
+      }).errors
+    assert.ok(forward(200_000).includes('DEST_GAS_OVERHEAD_TOO_LOW'))
+    assert.ok(!forward(230_000).includes('DEST_GAS_OVERHEAD_TOO_LOW'))
+    // reverse: this token's provider validates in this chain's release (the remote lane back's gas)
+    const reverse = (remoteGas: number) =>
+      judge(inlineLane(T1, { gas: 230_000 }), {
+        facts: goodFacts({
+          remoteLanes: new Map([
+            [
+              lane,
+              {
+                ...knownRemote(),
+                remoteSendsData: UID,
+                remoteAcceptsOutbound: true,
+                remoteDestGasOverhead: remoteGas,
+              } as MultiTokenPoolRemoteLaneFacts,
+            ],
+          ]),
+          additionalPoolData: new Map([[lane, UID]]),
+          additionalPoolDataBytes: new Map([[lane, 32]]),
+          localAcceptsInbound: new Map([[lane, true]]),
+        }),
+      }).findings.filter(
+        (f) => f.check === 'DEST_GAS_OVERHEAD_TOO_LOW' && /lane back/.test(f.reason),
+      )
+    assert.equal(reverse(200_000).length, 1)
+    assert.match(
+      reverse(200_000)[0]!.reason,
+      /pool data provider runs in this chain's release.*Setting transfer budgets/,
+    )
+    assert.equal(reverse(230_000).length, 0)
+  })
+
   it('refuses gas below the minimum, raised when a hook resolves on the releasing side (G1, A26)', () => {
     const remote = (o: { remoteHasHook?: boolean; remoteDestGasOverhead?: number }) =>
       goodFacts({
@@ -216,7 +382,7 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.deepEqual(back.errors, ['DEST_GAS_OVERHEAD_TOO_LOW'])
     assert.match(
       back.findings[0]!.reason,
-      /remote lane back's destGasOverhead 200000 is below the SDK minimum 300000 .* for a safety margin/,
+      /remote lane back's destGasOverhead 200000 is below the SDK minimum 300000 .* runs in this chain's release/,
     )
     assert.deepEqual(judge(inlineLane(T1, { gas: 200_000 }), { facts: lowBack }).errors, [])
     assert.deepEqual(
@@ -902,6 +1068,17 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
         },
       ).errors,
       ['UID_MISMATCH'],
+    )
+    // the remedy keeps allowLegacyPoolData, as the spec does (C9)
+    assert.match(
+      run(
+        { remoteSendsData: UID },
+        {
+          localAcceptsLegacy: new Map([[lane, false]]),
+          localAcceptsInbound: new Map([[lane, true]]),
+        },
+      ).findings.find((f) => f.check === 'UID_MISMATCH')!.reason,
+      /use no provider, or one that accepts empty data/,
     )
     // the provider refuses to produce data for its own token: every send reverts
     assert.deepEqual(

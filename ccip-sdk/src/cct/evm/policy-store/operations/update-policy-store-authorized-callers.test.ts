@@ -6,10 +6,12 @@ import { getAddress } from 'ethers'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
   CPS,
+  FPS,
   OTHER,
   OWNER,
   PCM,
   POOL,
+  SPS,
   WRITE_IFACE,
   defaultStack,
   stackChain,
@@ -64,6 +66,19 @@ describe('updatePolicyStoreAuthorizedCallers', () => {
     assert.equal(decoded.name, 'applyAuthorizedCallerUpdates')
     assert.deepEqual([...decoded.args[0].addedCallers], [PCM])
     assert.deepEqual(tx.snapshot.expected['store.authorizedCallers'], [PCM])
+  })
+
+  it('C10: the removal refusal says what each store type breaks', async () => {
+    const { chain } = serving()
+    for (const [store, effect] of [
+      [CPS, /ConnectionPolicyStore leaves transfers running, but every pause/],
+      [FPS, /FeePolicyStore leaves transfers running, but every fee and gas write/],
+      [SPS, /SecurityPolicyStore stops every transfer of those pools/],
+    ] as const)
+      await assert.rejects(
+        op.generate(chain, { policyStore: store, removedCallers: [PCM] }),
+        refusedAt('removedCallers[0]', effect),
+      )
   })
 
   it('refuses removing a PCM a pool still names, unless confirmed; the check re-reads the pools', async () => {
