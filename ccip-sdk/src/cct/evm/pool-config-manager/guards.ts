@@ -95,6 +95,8 @@ export type MultiTokenPoolGuardOptions = {
   /**
    * Live lanes whose resolved CCVs or hook the caller agrees this write changes (D1, the EVM side of
    * A23): without it such a change is refused unless the lane is paused or stopped in that direction.
+   * Also the connected lanes whose remote token the caller agrees this write changes, once their
+   * inbound messages from the old remote token have drained (D2): a pause does not clear those.
    */
   confirmSecurityChanges?: MultiTokenPoolLaneKey[]
   /**
@@ -505,6 +507,22 @@ export function evaluateMultiTokenPoolGuards({
             'security',
           )
       }
+    }
+
+    // the remote token of a connected lane (D2): inbound long-format messages name their source
+    // token, so those the old one sent revert until the mapping is restored; a pause does not help
+    if (
+      before.connection.hasConnection &&
+      c.hasConnection &&
+      before.connection.remoteToken !== c.remoteToken
+    ) {
+      const ok = securityConfirmed.has(guardLaneKey(key))
+      add(
+        'REMOTE_TOKEN_CHANGED',
+        ok ? 'warning' : 'error',
+        `the write changes this lane's remote token ${before.connection.remoteToken} → ${c.remoteToken}: inbound messages the old remote token sent revert (SourceTokenMismatch) until the mapping is restored${ok ? ' (confirmed in confirmSecurityChanges)' : '; pause the lane inbound on both sides, wait until nothing the old remote token sent is pending, then list the lane in confirmSecurityChanges'}`,
+        'connection',
+      )
     }
 
     // a changed bucket config starts full (chainlink-ccip spec, rate limits: "a changed config

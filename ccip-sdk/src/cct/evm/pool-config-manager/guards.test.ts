@@ -248,6 +248,33 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.ok(!run([ccvs, paused]).errors.includes('SECURITY_CHANGED'))
   })
 
+  it('D2: a connected lane whose remote token changes is refused unless confirmed, paused or not', () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const moved = inlineLane(T1, { remoteToken: REMOTE_B }).find(
+      (c) => c.kind === 'setInline' && c.type === 'connection',
+    )!
+    const paused: MultiTokenPoolRecordChange = {
+      kind: 'setTokenPause',
+      tokenAddress: T1,
+      outbound: true,
+      inbound: true,
+    }
+    const run = (changes: MultiTokenPoolRecordChange[], confirmed = false) =>
+      judge(changes, {
+        base,
+        facts: goodFacts(),
+        ...(confirmed && { options: { confirmSecurityChanges: [lane] } }),
+      }).findings.filter((f) => f.check === 'REMOTE_TOKEN_CHANGED')
+    assert.equal(run([moved])[0]?.severity, 'error')
+    // a pause leaves the old remote token's pending messages failing: still refused
+    assert.equal(run([moved, paused])[0]?.severity, 'error')
+    assert.equal(run([moved], true)[0]?.severity, 'warning')
+    // the same remote token rewritten: nothing to report
+    const same = inlineLane(T1).find((c) => c.kind === 'setInline' && c.type === 'connection')!
+    assert.deepEqual(run([same]), [])
+  })
+
   it('C7: a changed bucket config refills it; reported when it ends above what the bucket holds', () => {
     const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
     const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
