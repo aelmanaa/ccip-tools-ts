@@ -401,6 +401,15 @@ export async function expandMigration(
         'remotes',
         `the legacy pool has no lane to ${r.chain}: a multi-token pool migration keeps the legacy lane set`,
       )
+  // the fold attestations name legacy lanes only (E11 re-check N-m2)
+  for (const name of ['confirmThresholdFoldDrained', 'confirmRemoteThresholdFolded'] as const)
+    for (const [i, c] of [...parsed[name]].entries())
+      if (!(String(c) in legacyRemotes))
+        throw new CCTParamsInvalidError(
+          op,
+          `evm.${name}[${i}]`,
+          `the legacy pool has no lane to ${c}: nothing there to fold`,
+        )
   const isV2 = version === TokenPoolVersion.V2_0_0
   const feeByChain = new Map(L.fees.map((f) => [f.remoteChainSelector, f]))
   const legacyHooks = L.hooks

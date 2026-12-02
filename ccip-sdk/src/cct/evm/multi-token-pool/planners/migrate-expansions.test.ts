@@ -9,6 +9,7 @@ import { describe, it } from 'node:test'
 import { ZeroAddress, getAddress } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
 import { empty } from '../../pool-config-manager/projection.test.helpers.ts'
 import {
   type MultiTokenPoolRecordState,
@@ -663,6 +664,19 @@ describe('migration expansion goldens (E11 review)', () => {
       (await readyOf(await plan(250_000)))?.reason ?? '',
       /destGasOverhead 250000 \(pool\), below the multi-token pool's 300000/,
     )
+  })
+
+  it('N-m2: a fold attestation naming a chain with no legacy lane is refused', async () => {
+    for (const name of ['confirmThresholdFoldDrained', 'confirmRemoteThresholdFolded'] as const)
+      await assert.rejects(
+        migrate(migrationCtx(), migrationParams({ evm: { [name]: [FUJI, 999n] } })),
+        (e: unknown) =>
+          e instanceof CCTParamsInvalidError &&
+          e.context.param === `evm.${name}[1]` &&
+          /no lane to 999/.test(e.message),
+      )
+    // a legacy lane is fine
+    await migrate(migrationCtx(), migrationParams({ evm: { confirmThresholdFoldDrained: [FUJI] } }))
   })
 
   it('S11: the inbound fold waits for the remote outbound fold, read from the chain; the attestation only where unreadable', async () => {
