@@ -13,6 +13,7 @@ import type { TypedContract } from 'ethers-abitype'
 import type Router_ABI from '../../../evm/abi/Router.ts'
 import { interfaces } from '../../../evm/const.ts'
 import type { EVMChain } from '../../../evm/index.ts'
+import { CCTParamsInvalidError } from '../../errors.ts'
 import { type RampVersion, type RouterRampVersions, readRampVersions } from './router-ramps.ts'
 
 /** Compares two `x.y.z` versions numerically (a missing version sorts first). @internal */
@@ -75,4 +76,31 @@ export async function routerRegistryMismatches(
       out.push({ ramp: r.address, version: r.version, registry: reported })
   }
   return out
+}
+
+/**
+ * Refuses a registry some ramp `router` uses does not report (C-7): it is immutable on the PCM, and
+ * the PCM accepts validation only from its registry's pool.
+ * @throws {@link CCTParamsInvalidError} on `param` naming the ramps and the registry each reports
+ * @internal
+ */
+export async function assertRouterRegistry(
+  chain: EVMChain,
+  operation: string,
+  param: string,
+  router: string,
+  registry: string,
+  blockTag: number,
+): Promise<void> {
+  const off = await routerRegistryMismatches(chain, router, registry, blockTag)
+  if (!off.length) return
+  const shown = off
+    .slice(0, 5)
+    .map((m) => `${m.ramp} (${m.version ? `v${m.version}` : 'no version'}) reports ${m.registry}`)
+    .join('; ')
+  throw new CCTParamsInvalidError(
+    operation,
+    param,
+    `${registry} is not the registry every ramp of Router ${router} uses: ${shown}${off.length > 5 ? `; and ${off.length - 5} more` : ''}. The PCM accepts validation only from its registry's pool, so transfers through those ramps would fail; deploy against the registry the Router's ramps share`,
+  )
 }
