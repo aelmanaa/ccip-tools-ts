@@ -323,8 +323,12 @@ describe(
         },
         wallet,
       })
+      // a bucket comes out below its new capacity (which one depends on the record's rates: under
+      // a fast old config the outbound refills within a second, the inbound does not)
       assert.ok(
-        warnings.some((w) => /outbound bucket holds \d+ of 1000000/.test(w)),
+        warnings.some((w) =>
+          /bucket holds \d+ of \d+ \(a RATE_LIMIT source switch never refills\)/.test(w),
+        ),
         warnings.join('\n'),
       )
       // the inline limits the operator wants equal the stored ones: built anyway (the bucket is low)
