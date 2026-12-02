@@ -1,4 +1,5 @@
 node_modules/
+.guide-snippets/
 dist/
 *.tsbuildinfo
 .direnv/
