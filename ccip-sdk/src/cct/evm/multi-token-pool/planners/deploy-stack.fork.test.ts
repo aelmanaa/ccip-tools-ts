@@ -24,6 +24,7 @@ import {
   opsOf,
   settled,
   skip,
+  stackRecovery,
 } from './__tests__/fork-harness.ts'
 import { vendoredCodeMismatch } from './stack-reads.ts'
 
@@ -80,8 +81,11 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       assert.ok(names0.has(n), n)
 
     // 1. the deployer: contracts, wiring, transfers and the admin schedule; then newOwner's accepts
-    const r1 = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({ ...params, ...r, wallet: dWallet }),
+    const r1 = await settled(
+      F.provider,
+      (r) => cct.deployMultiTokenPoolStack({ ...params, ...r, wallet: dWallet }),
+      {},
+      stackRecovery,
     )
     assert.match(r1.blockedBy?.reason ?? '', new RegExp(newOwner, 'i'))
     const d = r1.deployed
@@ -155,8 +159,12 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       notBefore !== undefined || delayed !== undefined,
       'the admin accept carries its delay',
     )
-    const r2 = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({ ...params, deployed: d, deployer, ...r, wallet: oWallet }),
+    const r2 = await settled(
+      F.provider,
+      (r) =>
+        cct.deployMultiTokenPoolStack({ ...params, deployed: d, deployer, ...r, wallet: oWallet }),
+      {},
+      stackRecovery,
     )
     assert.equal(r2.blockedBy, undefined, r2.blockedBy?.reason ?? '')
     const ops2 = opsOf(r2.steps)
@@ -164,8 +172,11 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     assert.ok(ops2.includes('acceptMultiTokenPoolDefaultAdminTransfer'))
 
     // 4. the deployer renounces what it still holds; then nothing is left
-    const r3 = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({ ...params, deployed: d, ...r, wallet: dWallet }),
+    const r3 = await settled(
+      F.provider,
+      (r) => cct.deployMultiTokenPoolStack({ ...params, deployed: d, ...r, wallet: dWallet }),
+      {},
+      stackRecovery,
     )
     assert.equal(r3.blockedBy, undefined, r3.blockedBy?.reason ?? '')
     const done = await cct.getMultiTokenPoolStackDeploymentPlan({
@@ -203,13 +214,17 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     const FACTORY_B = '0x0b80d132603D11DF2Ff5c63C18C0c22E7be7D1A8'
     const base = { router: live.router }
     // stack A, no hand-over
-    const a = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({
-        ...base,
-        providers: [{ type: 'FactoryTokenWithUIDPoolDataProvider', tokenFactory: FACTORY_A }],
-        ...r,
-        wallet: dWallet,
-      }),
+    const a = await settled(
+      F.provider,
+      (r) =>
+        cct.deployMultiTokenPoolStack({
+          ...base,
+          providers: [{ type: 'FactoryTokenWithUIDPoolDataProvider', tokenFactory: FACTORY_A }],
+          ...r,
+          wallet: dWallet,
+        }),
+      {},
+      stackRecovery,
     )
     assert.equal(a.blockedBy, undefined, a.blockedBy?.reason ?? '')
     // stack B, another factory, handed to a new owner: a new stack, A untouched
@@ -221,8 +236,11 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       ],
       newOwner,
     }
-    const b = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({ ...bParams, ...r, wallet: dWallet }),
+    const b = await settled(
+      F.provider,
+      (r) => cct.deployMultiTokenPoolStack({ ...bParams, ...r, wallet: dWallet }),
+      {},
+      stackRecovery,
     )
     assert.notEqual(b.deployed.pool, a.deployed.pool)
     assert.notEqual(b.deployed.providers?.[0]?.address, a.deployed.providers?.[0]?.address)
@@ -281,9 +299,14 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     // N3 (mutants C1, C3): a store anchor whose code has the vendored type and length but other
     //   bytes (one byte of its metadata hash flipped) is refused as not vendored
     const real = await F.provider.getCode(a.deployed.connectionPolicyStore!)
-    const meta = real.lastIndexOf('a264697066735822') // CBOR "ipfs": 34-byte multihash follows
-    assert.ok(meta > 0, 'the store code carries an ipfs metadata hash')
-    const flip = meta + 16 + 10
+    // solc ends the runtime code with its CBOR metadata and that metadata's 2-byte length; a byte
+    // inside it is never executed
+    const metaLength = parseInt(real.slice(-4), 16)
+    assert.ok(
+      metaLength > 4 && (metaLength + 2) * 2 < real.length - 2,
+      'the store code ends in metadata',
+    )
+    const flip = real.length - 4 - metaLength * 2 + 4
     const byte = real.slice(flip, flip + 2)
     const tampered = real.slice(0, flip) + (byte === 'ff' ? '00' : 'ff') + real.slice(flip + 2)
     assert.equal(tampered.length, real.length)
@@ -292,7 +315,7 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     await assert.rejects(
       cct.getMultiTokenPoolStackDeploymentPlan({
         ...base,
-        deployed: { ...a.deployed, connectionPolicyStore: fake },
+        deployed: { connectionPolicyStore: fake },
         sender: deployer,
       }),
       (e: unknown) =>
@@ -396,8 +419,11 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       )
     }
     // the stack, no hand-over yet
-    const s1 = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({ ...base, ...r, wallet: dWallet }),
+    const s1 = await settled(
+      F.provider,
+      (r) => cct.deployMultiTokenPoolStack({ ...base, ...r, wallet: dWallet }),
+      {},
+      stackRecovery,
     )
     const d = s1.deployed
     const sameAddress = d.providers![0]!.address
@@ -433,13 +459,19 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     }
     await warp(3601) // the delay change applies
     const handOver = { ...base, newOwner, deployed: d }
-    const h1 = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({ ...handOver, ...r, wallet: dWallet }),
+    const h1 = await settled(
+      F.provider,
+      (r) => cct.deployMultiTokenPoolStack({ ...handOver, ...r, wallet: dWallet }),
+      {},
+      stackRecovery,
     )
     assert.ok(opsOf(h1.steps).includes('beginMultiTokenPoolDefaultAdminTransfer'))
     // newOwner accepts the ownerships; the admin accept waits for the delay, and nothing renounces yet
-    const o1 = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({ ...handOver, deployer, ...r, wallet: oWallet }),
+    const o1 = await settled(
+      F.provider,
+      (r) => cct.deployMultiTokenPoolStack({ ...handOver, deployer, ...r, wallet: oWallet }),
+      {},
+      stackRecovery,
     )
     assert.match(o1.blockedBy?.reason ?? '', /can be accepted from unix/)
     const early = await cct.getMultiTokenPoolStackDeploymentPlan({
@@ -452,13 +484,19 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     const renounce = early.steps.find((st) => st.name === 'renounceDeployerRoles')
     assert.ok(renounce?.dependsOn.includes(accept.id))
     await warp(3601)
-    const o2 = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({ ...handOver, deployer, ...r, wallet: oWallet }),
+    const o2 = await settled(
+      F.provider,
+      (r) => cct.deployMultiTokenPoolStack({ ...handOver, deployer, ...r, wallet: oWallet }),
+      {},
+      stackRecovery,
     )
     assert.ok(opsOf(o2.steps).includes('acceptMultiTokenPoolDefaultAdminTransfer'))
     // the deployer renounces CONFIG_ROLE, after the accept: then nothing is left
-    const r3 = await settled(F.provider, (r) =>
-      cct.deployMultiTokenPoolStack({ ...handOver, ...r, wallet: dWallet }),
+    const r3 = await settled(
+      F.provider,
+      (r) => cct.deployMultiTokenPoolStack({ ...handOver, ...r, wallet: dWallet }),
+      {},
+      stackRecovery,
     )
     assert.deepEqual(opsOf(r3.steps), ['renounceMultiTokenPoolRole'])
     const done = await cct.getMultiTokenPoolStackDeploymentPlan({ ...handOver, sender: deployer })
