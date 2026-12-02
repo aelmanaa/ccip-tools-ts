@@ -192,6 +192,12 @@ export type MultiTokenPoolRemoteLaneFacts = MultiTokenPoolRemoteFact<{
   remoteTokenHasCode?: boolean
   /** The remote pool's outbound bucket toward this chain (read for the lane check), `null` when disabled. */
   remoteOutbound?: RateLimiterState
+  /**
+   * The remote pool's fast-finality outbound bucket toward this chain (read with `remoteOutbound`, EVM
+   * v2 pools): `null` when disabled, absent when the pool has none; fast transfers then use
+   * `remoteOutbound`.
+   */
+  remoteFastOutbound?: RateLimiterState
   /** Decimals of the remote token (read with `remoteOutbound`), to compare the limits in one unit. */
   remoteDecimals?: number
   /** Why the remote outbound bucket could not be read, when it was asked for and the lane back exists. */

@@ -540,6 +540,9 @@ async function readRemoteLane(
     ...(input.readRemoteRateLimits &&
       back && {
         remoteOutbound: back.outboundRateLimiterState,
+        ...('fastOutboundRateLimiterState' in back && {
+          remoteFastOutbound: back.fastOutboundRateLimiterState,
+        }),
         remoteDecimals: (await remote.getTokenInfo(remoteToken)).decimals,
       }),
   }
