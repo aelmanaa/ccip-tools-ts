@@ -39,7 +39,7 @@ describe('mined-block floor (cct/evm)', () => {
     assert.equal(await latestBlock(chain), 105)
   })
 
-  it('keys the floor by chain selector: another EVMChain on the same network gets it', async () => {
+  it('another provider on the same network waits for the write and returns the caught-up head', async () => {
     const a = { provider: provider(() => 200).provider, network: { chainSelector: 2n } } as never
     noteMinedBlock(a, 210)
     // a second chain object, another provider (another URL) on the same network
@@ -54,6 +54,34 @@ describe('mined-block floor (cct/evm)', () => {
     // another network has its own floor
     const c = { provider: provider(() => 50).provider, network: { chainSelector: 3n } } as never
     assert.equal(await latestBlock(c), 50)
+  })
+
+  it('another provider on the same network, head permanently behind (a fork, a reorg): proceeds and warns', async () => {
+    const forked = {
+      provider: provider(() => 500).provider,
+      network: { chainSelector: 5n },
+    } as never
+    noteMinedBlock(forked, 900)
+    const warnings: unknown[][] = []
+    const live = {
+      provider: provider(() => 600).provider,
+      network: { chainSelector: 5n },
+      logger: { warn: (...args: unknown[]) => warnings.push(args) },
+    }
+    assert.equal(await latestBlock(live as never), 600)
+    assert.equal(warnings.length, 1)
+    assert.match(String(warnings[0]![0]), /behind block 900/)
+    // the provider that saw the write keeps its hard floor
+    await assert.rejects(latestBlock(forked), CCIPBlockNotFoundError)
+  })
+
+  it('keeps the hard floor for another chain object sharing the provider', async () => {
+    const p = provider(() => 700).provider
+    noteMinedBlock({ provider: p, network: { chainSelector: 6n } } as never, 705)
+    await assert.rejects(
+      latestBlock({ provider: p, network: { chainSelector: 6n } } as never),
+      CCIPBlockNotFoundError,
+    )
   })
 
   it('fails with a documented, transient error when the node stays behind (lag or reorg)', async () => {
