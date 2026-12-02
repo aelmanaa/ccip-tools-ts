@@ -1,0 +1,103 @@
+---
+id: mttp-findings
+title: 'Multi-token pool guards and findings'
+description: 'Every finding code the multi-token pool lane check and write guards report: what it means and how to clear it.'
+sidebar_label: MTTP findings
+---
+
+# Multi-token pool guards and findings
+
+Every multi-token pool write is judged before it is built. The SDK projects the write onto the current records, resolves each lane it affects (a token on one remote chain), reads the remote side where the rule needs it, and reports **findings**. An `error` finding refuses the write; a `warning` is returned with the built transaction.
+
+- A refused write throws `CCTParamsInvalidError` with `context.param` `'guards'` and the errors in `context.findings`.
+- A built write returns its warnings in `warnings`, and the lanes it judged in `affectedLanes`.
+- `checkMultiTokenPoolLane` runs the same rules on one lane without writing anything.
+
+```typescript
+import { EVMChain, type ChainGetter } from '@chainlink/ccip-sdk'
+import { EVMTokenManager, MULTI_TOKEN_POOL_LANE_CHECKS } from '@chainlink/ccip-sdk/cct/evm'
+
+const chain = await EVMChain.fromUrl(process.env.RPC_URL!)
+const remote = await EVMChain.fromUrl(process.env.REMOTE_RPC_URL!)
+const cct = EVMTokenManager.fromChain(chain)
+const getChain: ChainGetter = async () => remote
+
+const { ok, findings } = await cct.checkMultiTokenPoolLane({
+  poolAddress: process.env.MTTP_POOL!,
+  tokenAddress: process.env.TOKEN!,
+  remoteChainSelector: remote.network.chainSelector,
+  getChain,
+})
+for (const f of findings) console.log(f.severity, f.check, f.reason)
+console.log(ok, MULTI_TOKEN_POOL_LANE_CHECKS.length)
+```
+
+Each finding names its `check` code, its `severity`, the lane (`tokenAddress`, `remoteChainSelector`; `0n` when it is about the token), the `recordType` involved where there is one, and a `reason` that states the remedy. The rules refuse what would lose funds or strand messages, and warn about what changes behaviour but stays recoverable. A fact the SDK cannot read never passes: the check fails closed.
+
+## Lane and write findings
+
+### Connection and registration
+
+| Code | Meaning | How to clear it |
+| --- | --- | --- |
+| `TOKEN_NOT_REGISTERED` | The pool's PoolConfigManager does not register the token. | Onboard the token (`onboardMultiTokenPoolTokens`). |
+| `RECORD_MISSING` | A connected lane lacks a record a transfer reads (rate limit, fee, destination overhead or security); transfers revert. | Write the record, inline or through the token's policy. |
+| `NO_CONNECTION` | No usable connection resolves: none for this token and chain, or a policy provider with no answer for the token. | Set an inline connection, add the token to a connection policy, or fix the provider's answer. |
+| `LANE_CLOSED` | The write removes the connection of a lane that has one; in-flight inbound messages can no longer execute. | Wait for the lane to drain, then list it in `confirmClosing`. The closing planners (remove a token, close a lane) build this confirmation from the drain you confirm in `evm.confirmInFlightDrained`; they never confirm a drain for you. |
+| `REMOTE_TOKEN_ENCODING` | The remote token is not a valid address of the remote chain's family. | Correct the remote token address. |
+| `REMOTE_TOKEN_SHARED` | Another local token resolves the same remote token on that chain. | Give each local token its own remote token. |
+| `REMOTE_TOKEN_CHANGED` | The write changes a connected lane's remote token; inbound messages the old remote token sent revert until the mapping is restored. Setting a remote token where there was none is not a change. | Have the remote side stop sending, wait until its messages executed here, then list the lane in `confirmSecurityChanges`. |
+| `UID_MIGRATION_UNCHECKED` | A factory UID provider is set on a token whose registry shows a pool history the SDK cannot check (another pool serves it, or an admin transfer is pending). | Settle the registry first (the token served by this pool, no pending admin transfer). |
+
+### Remote side
+
+| Code | Meaning | How to clear it |
+| --- | --- | --- |
+| `NO_REMOTE_POOL` | The remote registry names no pool for the remote token, or the lane trusts no remote pool: a send burns here and nothing releases it there. | Configure the remote side first, or keep the lane paused until it is. |
+| `REMOTE_LANE_MISMATCH` | The remote side does not point back at this lane, or its registry's pool is not among the pools this lane trusts. | Align both sides: each lane trusts the other's registry pool and names the other's token. |
+| `POOL_DATA_FORMAT_MISMATCH` | This lane sends long pool data to a remote pool that reads only the legacy format, or a remote pool sends legacy data this lane does not accept from it. | Match the formats: send legacy data toward a legacy-only pool, or set `allowLegacyPoolData` on the trusted remote pool that sends it. |
+| `LEGACY_RECEIVE_FROM_MULTI_TOKEN_POOL` | The lane accepts legacy pool data, which names no source token, from a remote multi-token pool. | Turn off `allowLegacyPoolData` for that remote pool. |
+| `UID_MISMATCH` | The additional pool data does not pair: one side's provider refuses what the other sends (legacy receive sends none), or a provider refuses to produce data for its token. | Pair the providers on both sides (see [changing a data provider](../mttp-evm-planners#change-a-data-provider)); toward a pool that may still send legacy data, use no provider or one that accepts empty data. |
+| `INBOUND_BELOW_REMOTE_OUTBOUND` | This lane's inbound rate limit is below the remote side's outbound one, so a transfer the remote side allows can be held here. | Raise the inbound limit, or lower the remote outbound limit. |
+| `REMOTE_UNREADABLE` | A remote fact the rule needs could not be read: no `getChain` for the chain, or a family the SDK cannot read yet. | Pass `getChain`, or, where it applies, a `remoteAttestations` entry. |
+| `REMOTE_ATTESTED` | A remote fact came from an attestation, not a read. A warning. | None: it records what the decision rested on. |
+
+### Budgets, fees and rate limits
+
+| Code | Meaning | How to clear it |
+| --- | --- | --- |
+| `DEST_BYTES_OVERHEAD_TOO_LOW` | `destBytesOverhead` is below the pool data this lane sends: every send reverts. | Raise it to the size the reason names. |
+| `DEST_GAS_OVERHEAD_TOO_LOW` | `destGasOverhead` is below the SDK's minimum for the release on an EVM destination: 200,000, plus 100,000 when a hook resolves there, plus 30,000 when the token has a pool data provider there. A backstop, not a measurement; toward other families `destGasOverhead` is not EVM gas and no floor applies. It is an error when the write sets the lane's gas, takes the lane live, or raises the floor (a hook or provider it sets); a warning on a lane that already missed it, under a write that leaves its gas alone. When the remote side's hook cannot be read, a lane between the base and the hook floor gets a warning. | Measure the release as the specification's "Setting transfer budgets" section describes and raise `destGasOverhead`, or pass `minDestGasOverhead`. Both sides judge both directions: the side whose record is too low raises it first. |
+| `NO_FEE_RECORD` | No fee record resolves; a send reverts. | Write a fee record, inline or in the token's policy. |
+| `TRANSFER_FEE_ABOVE_CAP` | The resolved basis-point fee is above the caller's cap (`maxTransferFeeBps`, default 1,000). | Lower the fee, or raise the cap deliberately. |
+| `RATE_LIMIT_REFILL` | The write starts a bucket afresh above what it holds now: a changed config (a lowered capacity or a new rate included), a policy switch, an inline record removed for a policy's, a stop lifted, or a fast-finality bucket switched on. A warning. | None needed: it reports that more can move at once than before. |
+
+### Security and hooks
+
+| Code | Meaning | How to clear it |
+| --- | --- | --- |
+| `SECURITY_CHANGED` | The write changes the CCVs a lane resolves (`[]` and `[address(0)]` are the same list). Outbound, while the lane sends here; inbound, while it is connected, since pending messages are verified against the CCVs that hold when they execute. | Outbound: pause or stop the lane outbound first. Inbound: have the remote side stop sending and list the lane in `confirmInboundDrained` once its messages executed here. Or accept the change in `confirmSecurityChanges`. |
+| `HOOK_CHANGED` | The write changes the hook a lane resolves (its allowlist and policy checks), under the same rule as `SECURITY_CHANGED`; or swaps to a hook that shares the policy engine, whose policies are keyed by the old hook (a warning). | As for `SECURITY_CHANGED`. For a shared engine, copy the old hook's policies to the new one before the swap. The SDK does not compare the hooks' allowlists. |
+| `DEFAULT_CCVS_DROPPED` | A CCV list without the default placeholder (`address(0)`) drops the ramps' default CCVs. | Keep `address(0)` in the list, or pass `allowDroppingDefaultCCVs` deliberately. |
+| `HOOK_CALLER_MISSING` | The lane's hook does not authorize a pool that serves this PCM; its calls revert. | Add the pool to the hook's authorized callers. |
+| `POOL_CANNOT_MINT_BURN` | The pool lacks mint or burn on the token. | Grant the pool mint and burn on the token (onboarding does). |
+
+### Lane state
+
+| Code | Meaning | How to clear it |
+| --- | --- | --- |
+| `LANE_PAUSED` | A global, chain or token pause holds the lane in a direction. | Lift it with the matching unpause. |
+| `LANE_STOPPED` | A lane stop holds a direction: its rate limit bucket is enabled with no capacity and no rate. | Lift it with `liftMultiTokenPoolLaneStops`. |
+| `PAUSE_UNSERVED` | A pause names a token whose registry pool does not call this PCM (another PCM, another pool type, or none), or the PCM stores no token: the pause stops nothing. A warning. | Pause the PCM the token's pool actually calls. |
+| `LANE_UNREADABLE` | A local fact of the lane could not be read (a hook's authorized callers, say), so the check fails closed. | Retry; check the contracts the reason names. |
+| `RAMP_CHANGED` | A Router change swaps a live lane's OnRamp for another one. A warning: the lane stays open through the new ramp. | None needed. |
+| `CCVS_NOT_SYNCED`, `LANE_NOT_ADMITTED`, `ACCOUNT_LOCKS_EXCEEDED` | Solana pool-group lane states. | See the Solana guides. |
+
+## Stack findings
+
+`getMultiTokenPoolStack` audits a whole stack; the stack deployment planner returns the same audit in `stackFindings`. The codes are listed in [EVM stack](../mttp-evm-stack#reading-a-stack-back).
+
+## Related
+
+- [How the planners work](../mttp-plan-model): the confirmations and attestations the rules take.
+- [Multi-token pools overview](../mttp-overview)

@@ -1,0 +1,115 @@
+---
+id: mttp-evm-operations
+title: 'Single operations on a multi-token pool (EVM)'
+description: 'Record writes, pauses, lane stops, hooks and fee withdrawal on an EVM multi-token pool, each a guarded single operation.'
+sidebar_label: Single operations
+---
+
+# Single operations on a multi-token pool (EVM)
+
+The planners cover the multi-step jobs. Everything else is a single operation: one write to the PoolConfigManager, a policy store, the pool, the hooks or a provider. Each one has a signed form (with `wallet`) and an unsigned form (`generateUnsigned…`, with `sender`), checks the signer's [role](./mttp-roles), simulates the write, and runs the [guards](./reference/mttp-findings) on every lane it affects before it is built. A refused write throws `CCTParamsInvalidError` naming the reason; a built one returns its `warnings` and the `affectedLanes` it judged.
+
+```typescript
+import { EVMChain, type ChainGetter } from '@chainlink/ccip-sdk'
+import { EVMTokenManager } from '@chainlink/ccip-sdk/cct/evm'
+import { Wallet } from 'ethers'
+
+const chain = await EVMChain.fromUrl(process.env.RPC_URL!)
+const remote = await EVMChain.fromUrl(process.env.REMOTE_RPC_URL!)
+const cct = EVMTokenManager.fromChain(chain)
+const wallet = new Wallet(process.env.PRIVATE_KEY!, chain.provider)
+const getChain: ChainGetter = async () => remote
+
+const POOL = process.env.MTTP_POOL!
+const lane = { tokenAddress: process.env.TOKEN!, remoteChainSelector: remote.network.chainSelector }
+```
+
+## Records
+
+Each record type has an inline write (one token's lane) and a policy write (shared by the policy's tokens), plus policy assignments. For example, an inline rate limit:
+
+```typescript
+const limited = { enabled: true, capacity: 1_000n * 10n ** 18n, rate: 10n ** 18n }
+const write = await cct.applyMultiTokenPoolInlineRateLimitConfigUpdates({
+  poolAddress: POOL,
+  set: [{ ...lane, rateLimits: { outbound: limited, inbound: limited, fastFinalityOutbound: { enabled: false }, fastFinalityInbound: { enabled: false } } }],
+  getChain,
+  wallet,
+})
+console.log(write.hash, write.warnings)
+```
+
+A rate-limit write judges only the lanes it loosens (a stop lifted, a bucket disabled, more capacity or rate), so a broken lane can always be tightened. It still warns `RATE_LIMIT_REFILL` when a bucket starts afresh with more than it holds now.
+
+## Pause and unpause
+
+Pauses are the emergency action: they are gated (`DEFAULT_ADMIN_ROLE` or `PAUSER_ROLE`) and simulated, but no lane rule ever refuses one, and they read nothing remote. An unpause (`DEFAULT_ADMIN_ROLE` or `UNPAUSER_ROLE`) is judged on the lanes it takes live.
+
+```typescript
+await cct.pauseMultiTokenPoolTokens({ poolAddress: POOL, tokenAddresses: [lane.tokenAddress], direction: 'both', wallet })
+await cct.pauseMultiTokenPoolChains({ poolAddress: POOL, remoteChainSelectors: [lane.remoteChainSelector], direction: 'outbound', wallet })
+await cct.unpauseMultiTokenPoolTokens({ poolAddress: POOL, tokenAddresses: [lane.tokenAddress], direction: 'both', getChain, wallet })
+```
+
+`pauseMultiTokenPoolGlobally` and its unpause stop every token on every chain. A pause aimed at a PoolConfigManager no registered pool calls stops nothing, and warns `PAUSE_UNSERVED`.
+
+## Stop and lift a lane
+
+A **stop** holds one lane in a direction by setting its rate limit bucket to zero capacity and zero rate. Unlike a pause it is per lane and needs only `RATE_LIMIT_ROLE`, so a rate-limit operator can contain an incident on one lane. Keep the stop's snapshot: the lift restores the lane exactly from it.
+
+```typescript
+const stop = await cct.generateUnsignedStopMultiTokenPoolLanes({
+  poolAddress: POOL,
+  lanes: [lane],
+  direction: 'outbound',
+  sender: wallet.address,
+})
+for (const tx of stop.transactions) await (await wallet.sendTransaction(tx)).wait()
+
+// later: restore the lane from the stop's snapshot
+await cct.liftMultiTokenPoolLaneStops({ poolAddress: POOL, lanes: [lane], direction: 'outbound', restore: stop.snapshot, getChain, wallet })
+```
+
+A lane whose stop lifts refills its bucket, which the lift reports as `RATE_LIMIT_REFILL`.
+
+## Hooks
+
+A lane's security record can name a `MultiTokenPoolHooks` contract, which checks an allowlist and, optionally, a policy engine on each transfer. Deploy it with the pools that call it as authorized callers, then name it in a security record:
+
+```typescript
+const hooks = await cct.deployMultiTokenPoolHooks({
+  type: 'MultiTokenPoolHooks',
+  allowlist: [], // empty: the allowlist is off for the contract's life
+  authorizedCallers: [POOL],
+  wallet,
+})
+console.log(hooks.contractAddress)
+
+// another pool that resolves the same hook must be an authorized caller too
+await cct.updateMultiTokenPoolHooksAuthorizedCallers({ hooks: hooks.contractAddress, addedCallers: [process.env.OTHER_POOL!], wallet })
+```
+
+A hook that does not authorize a pool which resolves it reverts that pool's transfers; the guards refuse such a write with `HOOK_CALLER_MISSING`. Changing a live lane's hook needs a [confirmation](./mttp-plan-model#confirmations) (`HOOK_CHANGED`).
+
+## Withdraw fees
+
+The pool collects transfer fees: the basis-point fee in the transferred token itself, and the USD fee in the message's fee token (LINK, for example). A `FEE_COLLECTOR_ROLE` holder withdraws the pool's whole balance of each fee token to a recipient:
+
+```typescript
+const { withdrawn } = await cct.withdrawMultiTokenPoolFeeTokens({
+  poolAddress: POOL,
+  feeTokens: [lane.tokenAddress, process.env.LINK!],
+  recipient: process.env.TREASURY!,
+  wallet,
+})
+console.log(withdrawn)
+```
+
+## Reading lanes
+
+The lane reads take a list of lanes and return one entry per lane, in order: `getMultiTokenPoolLaneConnections` (remote token, remote pools, pauses), `getMultiTokenPoolLaneRecordLevels` (where each record resolves from), `getMultiTokenPoolLaneTokenTransferFeeConfigs`, `getMultiTokenPoolLaneRateLimiterStates` (the buckets now) and `getMultiTokenPoolLaneVerifications` (CCVs and hook). `checkMultiTokenPoolLane` runs every lane rule on one lane without writing.
+
+```typescript
+const [connection] = await cct.getMultiTokenPoolLaneConnections({ poolAddress: POOL, lanes: [lane] })
+console.log(connection?.remoteToken, connection?.isOutboundPaused)
+```
