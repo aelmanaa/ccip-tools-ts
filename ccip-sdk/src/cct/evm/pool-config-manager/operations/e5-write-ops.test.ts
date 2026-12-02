@@ -341,3 +341,50 @@ describe('record-write state checks (cct/evm pool-config-manager)', () => {
     assert.deepEqual(await sameAddressProviderConflicts({} as EVMChain, s, word, {}), [])
   })
 })
+
+describe('trustPolicyRemotePools needs a policy record for the chain (C-6, spec:2082)', () => {
+  class Probe extends ApplyMultiTokenPoolInlineRemotePoolConfigUpdates {
+    check(set: Record<string, unknown>[], s: MultiTokenPoolRecordState) {
+      return this.checkState({} as EVMChain, { set } as never, ctx(s, []) as never)
+    }
+  }
+  const op = new Probe()
+  const turnOn = {
+    tokenAddress: T,
+    remoteChainSelector: FUJI,
+    trustPolicyRemotePools: true,
+    poolDataFormat: 'long',
+    remotePools: [],
+  }
+  const refused = (pattern: RegExp) => (e: unknown) =>
+    e instanceof CCTParamsInvalidError &&
+    e.context.param === 'set[0].trustPolicyRemotePools' &&
+    pattern.test(e.message)
+  const withPolicy = (chain?: bigint) => {
+    const s = state()
+    s.tokens[0]!.policies.remotePool = 'rp'
+    if (chain !== undefined)
+      s.policies.remotePool = [
+        { policyName: 'rp', remoteChainSelector: chain, remotePoolAddresses: [REMOTE] },
+      ]
+    return s
+  }
+
+  it('refuses turning it on without a remote pool policy, or with one that has no record for the chain', async () => {
+    await assert.rejects(op.check([turnOn], state()), refused(/no remote pool policy assigned/))
+    await assert.rejects(
+      op.check([turnOn], withPolicy()),
+      refused(/rp of .* has no record for chain/),
+    )
+    await assert.rejects(op.check([turnOn], withPolicy(1n)), refused(/has no record for chain/))
+  })
+
+  it('allows it with a record for the chain or a default one, when already on, or when kept off', async () => {
+    await op.check([turnOn], withPolicy(FUJI))
+    await op.check([turnOn], withPolicy(0n))
+    const on = state()
+    on.tokens[0]!.inline.remotePool[0]!.trustPolicyRemotePools = true
+    await op.check([turnOn], on)
+    await op.check([{ ...turnOn, trustPolicyRemotePools: false }], state())
+  })
+})
