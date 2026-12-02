@@ -1,0 +1,122 @@
+---
+id: mttp-solana-sending
+title: 'Sending through a pool group'
+description: 'Send a token whose Solana lane belongs to a pool group: quoting the transfer, what the send pre-flight checks, and allowing faster-than-finality transfers on chain records.'
+sidebar_label: Solana pool group sends
+---
+
+# Sending through a pool group
+
+A token in a pool group sends like any other CCIP token: `sendMessage` on its `SolanaChain`, through the Router. This page covers what differs for a lane in a group: its limits, fees and allowed finality come from the records the group resolves, not from the lane's own fields. See [Pool groups on Solana](./mttp-solana-pool-groups) for the model.
+
+## Setup
+
+```typescript
+import { readFileSync } from 'node:fs'
+
+import { type ChainGetter, EVMChain, SolanaChain, networkInfo } from '@chainlink/ccip-sdk'
+import { SolanaTokenManager } from '@chainlink/ccip-sdk/cct/solana'
+import { Wallet } from '@coral-xyz/anchor'
+import { Keypair } from '@solana/web3.js'
+
+const chain = await SolanaChain.fromUrl(process.env.SOLANA_RPC!)
+const sol = SolanaTokenManager.fromChain(chain)
+const sepoliaChain = await EVMChain.fromUrl(process.env.SEPOLIA_RPC!)
+const sepolia = networkInfo('ethereum-testnet-sepolia').chainSelector
+const getChain: ChainGetter = async (id) => {
+  if (BigInt(networkInfo(id).chainSelector) !== sepolia) throw new Error(`no RPC for ${id}`)
+  return sepoliaChain
+}
+const wallet = (file: string) =>
+  new Wallet(Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(file, 'utf8')))))
+
+// a burn-mint pool program with pool-group support (see Requirements in Pool groups on Solana)
+const poolProgramAddress = process.env.POOL_GROUP_PROGRAM!
+const poolGroupId = process.env.POOL_GROUP_ID!
+const mint = process.env.MINT!
+const amount = 1_000_000_000n
+```
+
+## Quote the transfer
+
+`getMultiTokenPoolTransferQuote` simulates the pool's fee with the lane's resolved records, and returns the token fee and the net amount the receiver gets:
+
+```typescript
+const quote = await sol.getMultiTokenPoolTransferQuote({
+  poolAddress: poolProgramAddress,
+  tokenAddress: mint,
+  remoteChainSelector: sepolia,
+  amount,
+  finality: 5, // the FTF fee tier; omit for full finality
+})
+console.log(quote)
+```
+
+On a public testnet, a lane at a 20 BPS fee quoted a net of 998,000,000 for 1,000,000,000 sent, and the delivered message carried exactly 998,000,000.
+
+## What the send pre-flight checks
+
+Before it builds the transaction, `sendMessage` checks each token against its source pool, so a send the pool would refuse fails before you sign. For a lane in a group, it resolves each class as a transfer does:
+
+1. **Pauses.** A group, chain, driven-lanes or lane pause on the outbound side refuses with `CCIPTokenTransferPausedError`.
+2. **Allowed finality**, from the CONNECTION class of the chain record or named policy the lane reads. A requested depth the record does not allow refuses with `CCIPFinalityNotAllowedError`, before any simulation.
+3. **The rate limit.** A full-finality send is checked against the outbound bucket; an FTF send against the outbound FTF bucket, or the outbound bucket when the lane has no FTF bucket. A lane whose RATE_LIMIT comes from a record keeps its buckets on the lane, but consumes them under the record's configs: the record's capacity caps the stored tokens, without a refill. The pre-flight reads the buckets that way, and checks the amount net of the BPS fee of the lane's FEE source. An amount over the bucket refuses with `CCIPRateLimitExceededError`.
+4. **The pool's own checks.** It simulates the pool's `lockOrBurn` with your address. What the program checks on the send path, such as admission of a driven lane (`GroupLaneNotEnabled`), the BPS fee cap and the hooks of the lane's SECURITY source, then refuses before signing as `CCIPSourcePoolRevertError`.
+
+A lane whose accounts were closed has no remote config anymore: the send fails because the token's remote chain is not configured.
+
+## Faster-than-finality depth
+
+A transfer may request fewer block confirmations than full finality (faster-than-finality, FTF) only if the lane's CONNECTION class allows it. For a lane in a group, CONNECTION comes from the chain record or a named policy's record, not from the lane: set the depth there, once, for every lane that reads the record.
+
+- `enableMultiTokenPoolChain` writes it with `solana.allowedFinality`. A chain record the planner creates without it allows full finality only, and the planner warns when it also configures FTF buckets or fees.
+- `setPoolGroupChainPolicy` changes it on an existing record, with a CONNECTION section. Only `CONFIG_ROLE` may change allowed finality on a record.
+
+```typescript
+await sol.setPoolGroupChainPolicy({
+  poolProgramAddress,
+  poolGroupId,
+  remoteChainSelector: sepolia,
+  // merged over the record's CONNECTION: only the allowed finality changes
+  section: { policyClass: 'connection', connection: { allowedFinality: { finalityDepth: 5 } } },
+  // needed while the record still takes CONNECTION from the group default
+  detachFromPoolGroupDefault: true,
+  wallet: wallet('config.json'), // CONFIG_ROLE
+})
+```
+
+Then send with `finality` in the extra args. The requested depth must be at least the allowed one:
+
+```typescript
+const request = await chain.sendMessage({
+  router: process.env.SOLANA_ROUTER!,
+  destChainSelector: sepolia,
+  message: {
+    receiver: process.env.SEPOLIA_RECEIVER!,
+    tokenAmounts: [{ token: mint, amount }],
+    extraArgs: { finality: 5 },
+  },
+  wallet: wallet('sender.json'),
+})
+console.log(request.message.messageId)
+```
+
+## Check a lane before sending
+
+`checkMultiTokenPoolLane` runs the checks the Router does not, on both sides of the lane: admission and pauses, CCV sync, the pool-data format both ways, the fee floor of long pool data, the 32-byte form of an EVM remote token, the account-lock budget, and the mint authority. Run it after configuration changes, and before you open a lane to users.
+
+```typescript
+const { ok, findings } = await sol.checkMultiTokenPoolLane({
+  poolAddress: poolProgramAddress,
+  tokenAddress: mint,
+  remoteChainSelector: sepolia,
+  getChain, // the remote side is read too
+})
+if (!ok) for (const f of findings) console.log(f.check, f.severity, f.reason)
+```
+
+## Related
+
+- [Faster-Than-Finality (FTF)](../ftf)
+- [Pool groups on Solana](./mttp-solana-pool-groups)
+- [Planners on Solana](./mttp-solana-planners)

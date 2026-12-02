@@ -29,6 +29,7 @@ import {
   SET_COMPUTE_UNIT_LIMIT_TAG,
   SET_COMPUTE_UNIT_PRICE_TAG,
   isComputeBudgetInstruction,
+  replaceComputeUnitLimit,
 } from '../../../solana/compute-budget.ts'
 import type { Wallet } from '../../../solana/types.ts'
 import {
@@ -43,6 +44,7 @@ import type { WithLogger } from '../../../types.ts'
 import { CCTParamsInvalidError, CCTTxFailedError, CCTTxNotConfirmedError } from '../../errors.ts'
 import type { SolanaDurableNonce } from '../serialize.ts'
 import { createCCTSubmitError } from '../submit.ts'
+import { parsePublicKey } from '../validate.ts'
 import type {
   PoolGroupExecuteResult,
   PoolGroupRequiredSigner,
@@ -202,6 +204,18 @@ async function resolveLimits(input: PackPoolGroupInput): Promise<Limits> {
       'durableNonces',
       'a Squads vault message cannot carry a nonce: AdvanceNonceAccount would not run as an inner instruction',
     )
+  if (squads && budget.reserveDurableNonce)
+    throw new CCTParamsInvalidError(
+      operation,
+      'budget.reserveDurableNonce',
+      'a Squads vault message cannot carry a nonce: AdvanceNonceAccount would not run as an inner instruction',
+    )
+  if (budget.walletMayAddComputeBudget && budget.reserveDurableNonce)
+    throw new CCTParamsInvalidError(
+      operation,
+      'budget.walletMayAddComputeBudget',
+      'cannot go with reserveDurableNonce: a wallet that prepends its own compute budget moves AdvanceNonceAccount off instruction 0',
+    )
   if (budget.walletMayAddComputeBudget && input.durableNonces?.length)
     throw new CCTParamsInvalidError(
       operation,
@@ -228,17 +242,24 @@ async function resolveLimits(input: PackPoolGroupInput): Promise<Limits> {
 }
 
 /** The compute-budget and nonce instructions a wallet transaction carries ahead of the items. */
+/** `AdvanceNonceAccount` for a durable nonce (instruction 0 of its transaction). */
+function nonceAdvance(nonce: SolanaDurableNonce) {
+  return SystemProgram.nonceAdvance({
+    noncePubkey: new PublicKey(nonce.nonceAccount),
+    authorizedPubkey: new PublicKey(nonce.nonceAuthority),
+  })
+}
+
+/**
+ * The compute units `AdvanceNonceAccount` adds when a nonce is placed after the build (the System
+ * program's builtin cost, 150 CU, with margin): the build simulated without it.
+ */
+const NONCE_ADVANCE_UNITS = 300
+
 function prefix(limits: Limits, limit: number, price: number, nonce?: SolanaDurableNonce) {
   if (limits.squads) return []
   return [
-    ...(nonce
-      ? [
-          SystemProgram.nonceAdvance({
-            noncePubkey: new PublicKey(nonce.nonceAccount),
-            authorizedPubkey: new PublicKey(nonce.nonceAuthority),
-          }),
-        ]
-      : []),
+    ...(nonce ? [nonceAdvance(nonce)] : []),
     ComputeBudgetProgram.setComputeUnitLimit({ units: limit }),
     ...(price > 0 ? [ComputeBudgetProgram.setComputeUnitPrice({ microLamports: price })] : []),
   ]
@@ -361,7 +382,7 @@ function misfit(
     limits,
     MAX_COMPUTE_UNIT_LIMIT,
     1,
-    input.durableNonces?.length ? WORST_NONCE : undefined,
+    input.durableNonces?.length || input.budget?.reserveDurableNonce ? WORST_NONCE : undefined,
   )
   const size = sizeMisfit(input.payer, limits, [...head, ...items.flatMap((i) => i.instructions)])
   if (size) return size
@@ -895,4 +916,72 @@ export async function executePoolGroupTransactions<R extends PoolGroupUnsignedRe
     `transactions kept expiring without landing (${lastReason}) after ${maxRebuilds} rebuilds`,
     { isTransient: true, context: { committedHashes: hashes() } },
   )
+}
+
+/**
+ * Puts a durable nonce on a pool-group transaction built with `budget.reserveDurableNonce` (or
+ * without a nonce): `AdvanceNonceAccount` as instruction 0, as Solana requires, and `durableNonce`
+ * set, for `serializeUnsignedTx` with the nonce value. The packer counted this instruction, so the
+ * transaction still fits.
+ * @param tx - A transaction a pool-group op or planner built, with no nonce yet.
+ * @param durableNonce - The nonce account and its authority (who must sign).
+ * @returns The transaction with the nonce.
+ * @throws {@link CCTParamsInvalidError} if it already carries a nonce, was built for Squads, or no
+ *   longer fits a packet with the nonce (built without the reserve)
+ */
+export function withPoolGroupDurableNonce(
+  tx: PoolGroupUnsignedTx,
+  durableNonce: SolanaDurableNonce,
+): PoolGroupUnsignedTx {
+  const operation = 'withPoolGroupDurableNonce'
+  if (tx.durableNonce)
+    throw new CCTParamsInvalidError(operation, 'tx', 'already carries a durable nonce')
+  if (tx.outerInstructions)
+    throw new CCTParamsInvalidError(
+      operation,
+      'tx',
+      'was built for a Squads vault, whose message cannot carry a nonce',
+    )
+  parsePublicKey(operation, 'durableNonce.nonceAccount', durableNonce.nonceAccount)
+  parsePublicKey(operation, 'durableNonce.nonceAuthority', durableNonce.nonceAuthority)
+  // the build simulated without the advance: its limit grows by the advance's units (review minor 5)
+  const computeUnitLimit = Math.min(
+    tx.computeUnitLimit + NONCE_ADVANCE_UNITS,
+    MAX_COMPUTE_UNIT_LIMIT,
+  )
+  const instructions = [
+    nonceAdvance(durableNonce),
+    ...(replaceComputeUnitLimit(tx.instructions, computeUnitLimit) ?? tx.instructions),
+  ]
+  const payer = (tx.requiredSigners.find((s) => s.role === 'payer') ?? tx.requiredSigners[0])
+    ?.address
+  if (payer) {
+    // web3.js throws past a packet rather than returning its size
+    let measured = { bytes: Number.POSITIVE_INFINITY, locks: 0 }
+    try {
+      measured = measureTransaction(new PublicKey(payer), instructions, tx.lookupTables ?? [])
+    } catch {
+      // stays over the packet
+    }
+    if (measured.bytes > PACKET_DATA_SIZE || measured.locks > SOLANA_MAX_ACCOUNT_LOCKS)
+      throw new CCTParamsInvalidError(
+        operation,
+        'tx',
+        `does not fit one transaction (${PACKET_DATA_SIZE} B, ${SOLANA_MAX_ACCOUNT_LOCKS} locks) with the nonce: build it with budget.reserveDurableNonce`,
+      )
+  }
+  return {
+    ...tx,
+    instructions,
+    // every index moves by the prepended advance (review minor 4)
+    ...(tx.mainIndex !== undefined && { mainIndex: tx.mainIndex + 1 }),
+    computeUnitLimit,
+    durableNonce,
+    requiredSigners: [
+      ...tx.requiredSigners,
+      ...(tx.requiredSigners.some((s) => s.address === durableNonce.nonceAuthority)
+        ? []
+        : [{ address: durableNonce.nonceAuthority, role: 'nonce-authority' as const }]),
+    ],
+  }
 }

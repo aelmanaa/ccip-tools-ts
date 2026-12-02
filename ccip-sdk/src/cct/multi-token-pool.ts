@@ -134,7 +134,7 @@ export type MultiTokenPoolLaneParams = {
   remoteChainSelector: bigint
   /**
    * EVM: the multi-token pool; when omitted, resolved as `TAR.getPool(token)` through
-   * `registryAddress`. Solana: the pool program; defaults to the canonical burn-mint program.
+   * `registryAddress`. Solana: the pool program; when omitted, the program that owns the mint's pool.
    */
   poolAddress?: string
   /** EVM only: TAR, or a Router/OnRamp/OffRamp to resolve it from, when `poolAddress` is omitted. */

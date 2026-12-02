@@ -9,9 +9,10 @@
  * @packageDocumentation
  */
 
-import { PublicKey } from '@solana/web3.js'
+import { ComputeBudgetProgram, PublicKey } from '@solana/web3.js'
 
 import type { FinalityAllowed } from '../../../../extra-args.ts'
+import type { UnsignedSolanaTx } from '../../../../solana/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
   mergeBlocks,
@@ -44,12 +45,17 @@ import { POOL_GROUP_LANE_OPERATIONS } from '../operations/lanes.ts'
 import { POOL_GROUP_LIFECYCLE_OPERATIONS } from '../operations/lifecycle.ts'
 import { parseMemberChains } from '../operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
+import { packPoolGroupTransactions } from '../packer.ts'
 import type {
   GetPoolGroupChainResult,
   PoolGroupMemberRemoteToken,
   PoolGroupPolicyClass,
 } from '../types.ts'
-import type { PoolGroupMemberEntry, PoolGroupSectionUpdate } from '../write-types.ts'
+import type {
+  PoolGroupMemberEntry,
+  PoolGroupSectionUpdate,
+  PoolGroupUnsignedTx,
+} from '../write-types.ts'
 import {
   type Expansion,
   type PlannerContext,
@@ -74,9 +80,11 @@ import {
   laneUnpauseStep,
   materializeSteps,
   memberRemoteTokensGate,
+  membershipApproverOf,
+  membershipStepSigner,
   opBase,
   opStep,
-  poolOwnerSigner,
+  orderSections,
   readPlanState,
   recordAdmits,
   recordRuns,
@@ -501,9 +509,17 @@ function tokenSpecs(
                   ...(ctx.lookupTablePayer && { lookupTablePayer: ctx.lookupTablePayer }),
                 })
                 return {
-                  transactions: r.transactions.map((tx) =>
-                    toPlannerTx(tx, r.payer, [token.mint], 'token-admin'),
-                  ),
+                  // onboardToken builds for a wallet: under Squads, each transaction is rebuilt
+                  // for the vault message, so the batcher takes it (docs review 2)
+                  transactions: ctx.squads
+                    ? (
+                        await Promise.all(
+                          r.transactions.map((tx) => squadsTokenTx(ctx, tx, r.payer, token.mint)),
+                        )
+                      ).flat()
+                    : r.transactions.map((tx) =>
+                        toPlannerTx(tx, r.payer, [token.mint], 'token-admin'),
+                      ),
                   findings: [],
                   ...(r.lookupTableAddress && {
                     created: { lookupTableAddress: r.lookupTableAddress },
@@ -532,6 +548,52 @@ function tokenSpecs(
     previous = [id]
     return spec
   })
+}
+
+/**
+ * A wallet-built `onboardToken` transaction rebuilt for a Squads vault message: its compute-budget
+ * instructions dropped (the execute carries its own), its instructions packed as one item under the
+ * run's `'squads-v4'` budget (vault payer, the Squads byte and lock margins, the execute's CU
+ * overhead). A transaction another key must also sign keeps that signer, so the batcher hands its
+ * step to that signer (`otherActorSteps`).
+ */
+async function squadsTokenTx(
+  ctx: PlannerContext,
+  tx: UnsignedSolanaTx,
+  payer: string,
+  mint: string,
+): Promise<PoolGroupUnsignedTx[]> {
+  const instructions = tx.instructions.filter(
+    (ix) => !ix.programId.equals(ComputeBudgetProgram.programId),
+  )
+  const signerRoles: Record<string, 'token-admin'> = {}
+  for (const ix of instructions)
+    for (const k of ix.keys)
+      if (k.isSigner && k.pubkey.toBase58() !== payer)
+        signerRoles[k.pubkey.toBase58()] = 'token-admin'
+  const { transactions } = await packPoolGroupTransactions({
+    operation: NAME,
+    chain: ctx.chain,
+    payer: new PublicKey(payer),
+    items: [{ tokenAddresses: [mint], instructions, signerRoles }],
+    budget: {
+      ...ctx.budget,
+      lookupTableAddresses: [
+        ...(ctx.budget?.lookupTableAddresses ?? []),
+        ...(tx.lookupTables ?? []).map((t) => t.key.toBase58()),
+      ],
+    },
+  })
+  return transactions
+}
+
+/**
+ * Why a Squads onboarding waits for the pool's lookup table (review R3-M1): the table must exist
+ * before the vault batch that sets the pool, and is created outside it.
+ * @internal
+ */
+export function squadsLookupTableReason(mint: string): string {
+  return `${mint}'s pool needs its lookup table before setPool, and a Squads vault batch cannot create it: create_lookup_table takes a recent slot, valid for about 3 minutes, and the batch executes only after the multisig approves. Create it first from any fee payer, outside the vault (createLookupTable({ tokenAddress: '${mint}', wallet }) creates and fills it, and freezeLookupTable then removes its authority, which could otherwise deactivate and close it; or create it empty with mode 'createEmpty' and authority: the vault, and fill it from the vault with generateUnsignedAppendToLookupTable, which takes no recent slot), and pass its address as tokens[i].poolLookupTableAddress`
 }
 
 /** The chains a create adds and the sections per chain. */
@@ -621,6 +683,17 @@ export function expandOnboardingFrom(
   { state, tokenSteps, policies }: OnboardingInputs,
 ): Expansion<Name> {
   const created = createChains(parsed.create)
+  // the initial roles the create step passes (one source for the step and the approver): the
+  // caller's, or CONFIG_ROLE for the creator of a NEW group, which a new group's owner lacks (2g)
+  const creatorRoles: Partial<Record<string, string[]>> | undefined = parsed.create?.initialRoles
+    ? parsed.create.initialRoles
+    : created.size > 0 && !state.group
+      ? {
+          CONFIG_ROLE: [
+            resolvedAddress(ctx, { kind: 'pool-group-owner', on: ctx.ref.group.toBase58() }),
+          ],
+        }
+      : undefined
   const selectors = onboardingSelectors(parsed)
   const g = ctx.ref.group
   const specs: StepSpec<Name>[] = []
@@ -674,16 +747,7 @@ export function expandOnboardingFrom(
           // a new group's owner holds no role (2g): the chains it adds need CONFIG_ROLE, which the
           // run grants the creator of a NEW group unless the caller passes initialRoles; an existing
           // group's owner may have revoked it on purpose, so a resume grants nothing (review S7 m6)
-          ...(c.initialRoles
-            ? { initialRoles: c.initialRoles }
-            : created.size > 0 &&
-              !state.group && {
-                initialRoles: {
-                  CONFIG_ROLE: [
-                    resolvedAddress(ctx, { kind: 'pool-group-owner', on: g.toBase58() }),
-                  ],
-                },
-              }),
+          ...(creatorRoles && { initialRoles: creatorRoles }),
           ...(created.size && { initialChains: [...created.keys()] }),
           ...(ctx.budget && { budget: ctx.budget }),
         },
@@ -705,7 +769,8 @@ export function expandOnboardingFrom(
   // ── chain record sections of the chains create adds ──
   const sectionIds = new Map<bigint, string[]>()
   for (const [selector, chainInput] of created)
-    for (const section of chainInput.sections ?? []) {
+    // written dependencies first, whatever the input order (FEE before a long CONNECTION)
+    for (const section of orderSections(chainInput.sections ?? [])) {
       const record = state.records.get(selector)
       if (record && sectionHolds(record.policy, section)) continue
       const id = stepId(ctx, 'setPoolGroupChainPolicy', selector, section.policyClass)
@@ -734,6 +799,20 @@ export function expandOnboardingFrom(
     const ts = tokenSpecs(ctx, token, names, [])
     specs.push(...ts)
     lastTokenStep.set(token.mint, ts.at(-1)!.step.id)
+    // review R3-M1: under Squads the pool's lookup table is never created in the vault batch:
+    // create_lookup_table takes a recent slot, valid for about 3 minutes, and a multisig approval
+    // can take longer (the execute then fails, and the planned table address goes stale)
+    if (ctx.squads && names.includes('setPool') && !token.poolLookupTableAddress)
+      blocks.push({
+        reason: squadsLookupTableReason(token.mint),
+        steps: [
+          stepId(
+            ctx,
+            names.includes('createLookupTable') ? 'createLookupTable' : 'setPool',
+            token.mint,
+          ),
+        ],
+      })
   }
   const afterToken = (mint: string) => [
     ...afterCreate,
@@ -820,6 +899,23 @@ export function expandOnboardingFrom(
       (x) => x.mint,
     ).chunkKeyOf)
       admitIdOf.set(t.mint, runScopedId(ctx, 'admitPausedLanes', key))
+  // live P4-S1: a closed group's membership writes are co-signed by a CONFIG/TOKEN_MANAGER holder
+  const approverOrNone = membershipApproverOf(
+    ctx,
+    state.group ??
+      (parsed.create
+        ? {
+            created: {
+              ...(parsed.create.openMembership !== undefined && {
+                openMembership: parsed.create.openMembership,
+              }),
+              // the roles the create step grants: the caller's, or CONFIG_ROLE for the creator
+              ...(creatorRoles && { initialRoles: creatorRoles }),
+            },
+          }
+        : null),
+  )
+  const approver = approverOrNone ?? undefined
   if (parsed.laneKind === 'driven') {
     const joinIdOf = new Map<string, string>()
     for (const [i, token] of parsed.tokens.entries()) {
@@ -849,6 +945,7 @@ export function expandOnboardingFrom(
       ).chunks) {
         const id = stepId(ctx, 'joinPoolGroup', key)
         for (const t of chunk) joinIdOf.set(t.mint, id)
+        const joinSigner = membershipStepSigner(ctx, owner, approver)
         // a live chain is listed later, in the transaction that creates its lane paused (M6)
         const members: PoolGroupMemberEntry[] = chunk.map((t) => {
           const live = new Set(liveOf(t).map((r) => r.selector))
@@ -870,11 +967,16 @@ export function expandOnboardingFrom(
               guardReads: [
                 ...new Set(chunk.flatMap((t) => t.remotes.map((r) => keys.chain(g, r.selector)))),
               ],
-              signer: poolOwnerSigner(ctx, owner),
+              signer: joinSigner.signer,
               progress: chunk.length,
             },
             POOL_GROUP_MEMBERSHIP_OPERATIONS.joinPoolGroup,
-            { ...opBase(ctx), poolGroupMembers: members },
+            {
+              ...opBase(ctx),
+              poolGroupMembers: members,
+              ...(approver && { groupApprover: approver }),
+            },
+            { authority: joinSigner.authority },
           ),
         )
       }
@@ -993,6 +1095,7 @@ export function expandOnboardingFrom(
         ).chunks) {
           const id = stepId(ctx, 'initPoolGroupLanes', selector, key)
           for (const t of chunk) laneStepOf.set(keys.lane(t.mint, selector), id)
+          const initSigner = membershipStepSigner(ctx, owner, approver)
           specs.push(
             opStep(
               ctx,
@@ -1004,12 +1107,13 @@ export function expandOnboardingFrom(
                 summary: `create ${chunk.length} linked lane(s) toward ${selector}`,
                 writeSet: chunk.map((t) => keys.lane(t.mint, selector)),
                 guardReads: [keys.chain(g, selector)],
-                signer: poolOwnerSigner(ctx, owner),
+                signer: initSigner.signer,
                 progress: chunk.length,
               },
               POOL_GROUP_LANE_OPERATIONS.initPoolGroupLanes,
               {
                 ...opBase(ctx),
+                ...(approver && { groupApprover: approver }),
                 remoteChainSelector: selector,
                 lanes: chunk.map((t) => {
                   const r = t.remotes.find((x) => x.selector === selector)!
@@ -1027,6 +1131,7 @@ export function expandOnboardingFrom(
                   security: 'default',
                 },
               },
+              { authority: initSigner.authority },
             ),
           )
         }
@@ -1166,6 +1271,17 @@ export function expandOnboardingFrom(
       }
   }
 
+  // review minor 3: a closed group no one can approve for blocks its membership writes
+  const membership = specs
+    .filter((sp) => ['joinPoolGroup', 'initPoolGroupLanes'].includes(sp.step.name))
+    .map((sp) => sp.step.id)
+  if (approverOrNone === null && membership.length)
+    blocks.push({
+      reason:
+        'the pool group is closed and no one holds CONFIG_ROLE or TOKEN_MANAGER_ROLE, so no one can co-sign its membership writes (group_approver): grant one of them (grantPoolGroupRole), or open membership',
+      actor: groupSigner(ctx, { kind: 'role', role: 'CONFIG_ROLE' }),
+      steps: membership,
+    })
   const blockedBy = mergeBlocks(blocks)
   return {
     specs,

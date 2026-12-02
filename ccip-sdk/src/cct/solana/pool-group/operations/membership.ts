@@ -62,6 +62,7 @@ import {
   type MemberChains,
   CLOSE_MEMBER_ACCOUNTS,
   admitsLive,
+  chainRunsDriven,
   closeLaneEntry,
   feeVaultBalances,
   memberChainsOf,
@@ -296,6 +297,10 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       }),
     )
     requireAdmissionAcknowledged(this.name, admitted, parsed.acknowledged)
+    const indexSensitive = joinIndexSensitive(
+      entries.map((e) => [...e.chains.keys()]),
+      records,
+    )
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
     const lanes = entries.map((e, i) => {
       const pool = pools[i]!
@@ -352,7 +357,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       expected: {
         'group.owner': group.owner.toBase58(),
         'group.openMembership': group.openMembership,
-        'registry.nextMemberIndex': next,
+        ...(indexSensitive && { 'registry.nextMemberIndex': next }),
         'group.feeRecipient': group.admin.feeRecipient.toBase58(),
         'chains.admission': admissionExpected(records),
         ...sealLanes('acknowledgeLiveAdmission', parsed.acknowledged),
@@ -1057,6 +1062,9 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
       group: ref.group,
       items,
       judge: { failsClosedSeverity: 'error' },
+      // each item fits one transaction; all together do not (10 members overflow a packet, live
+      // P7-S1): judge each as its own simulated transaction, as the other batched member ops do
+      judgeEach: true,
       expected: {
         'members.laneCount': members.map((m) => [m.mint, m.laneCount]),
         'group.feeRecipient': group.admin.feeRecipient.toBase58(),
@@ -1085,3 +1093,27 @@ export const POOL_GROUP_MEMBERSHIP_OPERATIONS = {
   setPoolGroupMemberRemoteTokens: new SetPoolGroupMemberRemoteTokens(),
   closePoolGroupMembers: new ClosePoolGroupMembers(),
 } as const
+
+/** The chain-record fields {@link joinIndexSensitive} reads. @internal */
+export type JoinChainRecord = Parameters<typeof chainRunsDriven>[0] &
+  Pick<GroupChainPolicyAccount, 'laneMode'>
+
+/**
+ * Whether a join's member indices decide what it admits: a listed chain whose record runs its
+ * driven lanes over a subset admits by index (`admitsLive`; `'all-members'` admits every index and
+ * `'off'` none). Only then does the snapshot seal the registry's next index; otherwise the program
+ * assigns indices at execution in landing order, and joins of one wave commute, e.g. in
+ * independent Squads batches (review M2).
+ * @internal
+ */
+export function joinIndexSensitive(
+  listed: readonly (readonly bigint[])[],
+  records: ReadonlyMap<bigint, { record: JoinChainRecord }>,
+): boolean {
+  return listed.some((chains) =>
+    chains.some((s) => {
+      const r = records.get(s)
+      return !!r && 'subset' in r.record.laneMode && chainRunsDriven(r.record)
+    }),
+  )
+}

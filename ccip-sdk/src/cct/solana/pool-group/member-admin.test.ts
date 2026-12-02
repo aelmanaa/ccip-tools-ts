@@ -11,8 +11,17 @@ import { describe, it } from 'node:test'
 import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 
 import '../../../index.ts'
+import {
+  decodeTokenPoolChainConfig,
+  deriveTokenPoolChainConfigOverridePda,
+} from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
-import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER, poolGroupPdas } from './accounts.ts'
+import {
+  LANE_DRIVEN_MARKER,
+  LANE_LINKED_MARKER,
+  poolGroupPdas,
+  poolGroupsCoder,
+} from './accounts.ts'
 import {
   type Accounts,
   EVM_POOL,
@@ -41,6 +50,7 @@ import {
 } from './operations/member-admin.ts'
 import { requireJoinFees, tokenAccountAmount } from './operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './operations/membership.ts'
+import { POOL_GROUP_POLICY_OPERATIONS } from './operations/policies.ts'
 import { type RoleHolders, roleTable } from './roles.test.helpers.ts'
 import { type PoolGroupRole, POOL_GROUP_ROLES } from './types.ts'
 
@@ -70,19 +80,63 @@ const groupAccount = (patch: (v: Record<string, unknown>) => void = () => {}) =>
   )
 
 /** A linked lane of GROUP toward Sepolia (class sources as given), with the group and its record. */
-function linkedChain(opts: { sources?: [number, number, number, number]; driven?: boolean } = {}) {
+function linkedChain(
+  opts: {
+    sources?: [number, number, number, number]
+    driven?: boolean
+    /** The lane's inline allowed-finality flags (`ChainConfigV2` byte 50). */
+    finalityFlags?: number
+    /** Extra holders of the group's roles. */
+    extraHolders?: RoleHolders
+    /** The lane's FTF override account data. */
+    override?: Buffer
+  } = {},
+) {
+  const v2 = chainConfigV2Data({
+    group: GROUP,
+    sources: opts.sources ?? [0, 0, 0, 0],
+    ...(opts.driven && { driven: true }),
+  })
+  if (opts.finalityFlags !== undefined) v2.writeUInt16LE(opts.finalityFlags, 50)
   const accounts: Accounts = lane({
     cc: chainConfigData(opts.driven ? LANE_DRIVEN_MARKER : LANE_LINKED_MARKER),
-    v2: chainConfigV2Data({
-      group: GROUP,
-      sources: opts.sources ?? [0, 0, 0, 0],
-      ...(opts.driven && { driven: true }),
-    }),
+    v2,
     extra: [[GCP, groupChainData()]],
   })
-  accounts.set(GROUP.toBase58(), { data: groupAccount(), owner: PROGRAM })
+  const roles = Object.fromEntries(
+    POOL_GROUP_ROLES.map((r) => [r, [...(holders[r] ?? []), ...(opts.extraHolders?.[r] ?? [])]]),
+  )
+  accounts.set(GROUP.toBase58(), {
+    data: groupAccount((v) => Object.assign(v, { roles: roleTable(roles) })),
+    owner: PROGRAM,
+  })
   accounts.set(SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER })
+  if (opts.override)
+    accounts.set(deriveTokenPoolChainConfigOverridePda(PROGRAM, SEPOLIA, MINT).toBase58(), {
+      data: opts.override,
+      owner: PROGRAM,
+    })
   return chainWith(accounts, { getProgramAccounts: async () => [] })
+}
+
+/** An FTF override (not group-governed) whose two buckets carry these configs. */
+const overrideData = (cfgs: typeof limits) => {
+  const bucket = (c: (typeof limits)['inbound']) => ({
+    tokens: bn(c.capacity),
+    lastUpdated: bn(0n),
+    cfg: { enabled: c.enabled, capacity: bn(c.capacity), rate: bn(c.rate) },
+  })
+  return poolGroupsCoder.accounts.encode('chainConfigOverride', {
+    bump: 255,
+    version: 1,
+    base: {
+      remoteChainSelector: bn(SEPOLIA),
+      mint: MINT,
+      inboundRateLimit: bucket(cfgs.inbound),
+      outboundRateLimit: bucket(cfgs.outbound),
+      overrideType: { ftf: {} },
+    },
+  })
 }
 
 const ref = { poolProgramAddress: PROGRAM.toBase58(), poolGroupAddress: GROUP.toBase58() }
@@ -246,6 +300,35 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     )
   })
 
+  it('review S7 O6: an assignment that changes the effective finality is CONFIG or TOKEN_MANAGER only', async () => {
+    const COMBO = Keypair.generate().publicKey
+    const extraHolders = { CONNECTION_ROLE: [COMBO], REMOTE_POOL_ROLE: [COMBO] }
+    const assign = POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies
+    const classSource = {
+      connection: { kind: 'default' },
+      fee: { kind: 'inline' },
+      rateLimit: { kind: 'inline' },
+      security: { kind: 'inline' },
+    } as const
+    const run = (chain: ReturnType<typeof linkedChain>, k: PublicKey) =>
+      assign.generate(chain, {
+        ...asAuthority(k),
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: [MINT.toBase58()],
+        classSource,
+      })
+    // the lane's inline finality (flags 1) differs from the record's (0): a finality change
+    const changes = linkedChain({ finalityFlags: 1, extraHolders })
+    await assert.rejects(
+      run(changes, COMBO),
+      isParam('authority', /CONFIG_ROLE or TOKEN_MANAGER_ROLE/),
+    )
+    assert.deepEqual(await preflight((k) => run(changes, k)), ['CONFIG_ROLE', 'TOKEN_MANAGER_ROLE'])
+    // the same finality: the CONNECTION class roles suffice
+    const same = linkedChain({ finalityFlags: 0, extraHolders })
+    assert.equal(await passes(() => run(same, COMBO)), true)
+  })
+
   it('review S7 M5 (O3): CCVs of a lane with SECURITY from a policy are ignored, so need no SECURITY_ROLE', async () => {
     const chain = linkedChain({ sources: [0, 0, 0, 1] })
     assert.deepEqual(
@@ -271,6 +354,78 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
         'TOKEN_MANAGER_ROLE',
       ],
     )
+  })
+
+  it("live P5-S1: rate limits equal to the lane's are skipped (the program would refill the bucket)", async () => {
+    const chain = linkedChain()
+    const { inboundRateLimit, outboundRateLimit } = decodeTokenPoolChainConfig(
+      chainConfigData(LANE_LINKED_MARKER),
+    )
+    const cfg = (b: typeof inboundRateLimit) => ({
+      enabled: b.cfg.enabled,
+      capacity: BigInt(b.cfg.capacity.toString()),
+      rate: BigInt(b.cfg.rate.toString()),
+    })
+    const r = await inline.generate(chain, {
+      ...asAuthority(holder('RATE_LIMIT_ROLE')),
+      ...lanePart,
+      update: {
+        kind: 'rateLimits',
+        inbound: cfg(inboundRateLimit),
+        outbound: cfg(outboundRateLimit),
+      },
+    })
+    assert.deepEqual(r.transactions, [])
+  })
+
+  it('review X3, X4: only a write equal in both directions is skipped, and it warns', async () => {
+    const { inboundRateLimit, outboundRateLimit } = decodeTokenPoolChainConfig(
+      chainConfigData(LANE_LINKED_MARKER),
+    )
+    const cfg = (b: typeof inboundRateLimit) => ({
+      enabled: b.cfg.enabled,
+      capacity: BigInt(b.cfg.capacity.toString()),
+      rate: BigInt(b.cfg.rate.toString()),
+    })
+    const other = { enabled: true, capacity: 12_345n, rate: 7n }
+    type Update = Parameters<typeof inline.generate>[1]['update']
+    const run = async (chain: ReturnType<typeof linkedChain>, update: Update) => {
+      const warnings: string[] = []
+      Object.assign(chain, {
+        logger: { ...chain.logger, warn: (m: unknown) => void warnings.push(String(m)) },
+      })
+      // a write goes on to the write guard's simulation, which this mock chain has none of
+      const count = await inline
+        .generate(chain, { ...asAuthority(holder('RATE_LIMIT_ROLE')), ...lanePart, update })
+        .then(
+          (r) => r.transactions.length,
+          (e: unknown) => {
+            if (e instanceof TypeError && /simulateTransaction/.test(e.message)) return 1
+            throw e
+          },
+        )
+      return { count, warnings }
+    }
+    // default buckets: one direction differs (either one) -> written
+    for (const update of [
+      { kind: 'rateLimits', inbound: other, outbound: cfg(outboundRateLimit) },
+      { kind: 'rateLimits', inbound: cfg(inboundRateLimit), outbound: other },
+    ] satisfies Update[])
+      assert.equal((await run(linkedChain(), update)).count, 1)
+    const equal = await run(linkedChain(), {
+      kind: 'rateLimits',
+      inbound: cfg(inboundRateLimit),
+      outbound: cfg(outboundRateLimit),
+    })
+    assert.equal(equal.count, 0)
+    assert.match(equal.warnings.join('\n'), /no transaction built/)
+    // the FTF pair: equal in both directions skipped; one direction differing (either) written
+    const override = await overrideData(limits)
+    const ftf = (inbound: (typeof limits)['inbound'], outbound: (typeof limits)['inbound']) =>
+      run(linkedChain({ override }), { kind: 'fastFinalityRateLimits', inbound, outbound })
+    assert.equal((await ftf(limits.inbound, limits.outbound)).count, 0)
+    assert.equal((await ftf(other, limits.outbound)).count, 1)
+    assert.equal((await ftf(limits.inbound, other)).count, 1)
   })
 
   it('refuses rate limits from a policy, a remote write on a driven lane and an unlinked lane', async () => {
@@ -453,7 +608,8 @@ describe('the token owner on a member mint, and the join fee rules', () => {
 // ─── membership and pool-data gates ──────────────────────────────────────────────────────────
 
 const POOL_OWNER = Keypair.generate().publicKey
-const REMOTE_TOKEN = Buffer.from('6666666666666666666666666666666666666666', 'hex')
+/** The member's remote token as `set_member_remote_tokens` stores it (32-byte abi word). */
+const REMOTE_TOKEN = Buffer.from(`${'00'.repeat(12)}${'66'.repeat(20)}`, 'hex')
 const u64 = (n: bigint) => {
   const b = Buffer.alloc(8)
   b.writeBigUInt64LE(n)
@@ -570,14 +726,18 @@ describe('2g membership gates', () => {
             remoteTokens: [
               {
                 remoteChainSelectors: [SEPOLIA],
-                token: `0x${REMOTE_TOKEN.toString('hex')}`,
+                token: `0x${'66'.repeat(20)}`,
                 decimals: 6,
               },
             ],
           },
         ],
       })
-    assert.equal(await passes(() => redecimal(POOL_OWNER)), false)
+    // refused as more than a drop (the decimals differ), not for any other reason
+    await assert.rejects(
+      redecimal(POOL_OWNER),
+      isParam('authority', /set_member_remote_tokens beyond dropping chains/),
+    )
     assert.equal(await passes(() => redecimal(holder('CONNECTION_ROLE'))), true)
   })
 
@@ -620,6 +780,26 @@ describe('2g setPoolGroupLanePoolData on a linked lane: the token roles', () => 
         }),
       ),
       ['CONFIG_ROLE', 'REMOTE_POOL_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+  })
+
+  it('live P5-S3: a format the CONNECTION record overrides is refused with where it lives', async () => {
+    // CONNECTION from the group chain record, which sends legacy
+    const chain = linkedChain({ sources: [1, 0, 0, 0] })
+    const payer = holder('CONFIG_ROLE').toBase58()
+    await assert.rejects(
+      poolData.generate(chain, { ...base, payer, poolDataFormat: 'long', uid: null }),
+      isParam(
+        'poolDataFormat',
+        /takes CONNECTION from its group chain record, which sends 'legacy'/,
+      ),
+    )
+    // the record's own format: no refusal for this reason
+    assert.equal(
+      await passes(() =>
+        poolData.generate(chain, { ...base, payer, poolDataFormat: 'legacy', uid: null }),
+      ),
+      true,
     )
   })
 

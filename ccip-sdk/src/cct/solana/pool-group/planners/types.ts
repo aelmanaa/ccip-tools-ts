@@ -96,9 +96,9 @@ export type PoolGroupChainEnablementStepName = (typeof POOL_GROUP_CHAIN_ENABLEME
  * Token removal steps (the token leaves the pool group), in order. The two await steps never build a
  * transaction: they return `blockedBy` until their condition holds. `withdrawMemberFeeTokens` comes
  * first and is best-effort: a `FEE_COLLECTOR_ROLE` holder sweeps each fee token the pool's Router
- * bills in from the vault's ATA to the group's fee recipient, and no step depends on it (D11: no
- * fee collector holds a leave hostage); other vault accounts are reported, never swept (review S7
- * M2). A linked lane's own fee is the unlinked token owner's (2g D2), so `raiseOwnFee` follows the
+ * bills in from the vault's ATA to the group's fee recipient, and no step depends on it (no
+ * fee collector holds a leave hostage); other vault accounts are reported, never swept. A linked
+ * lane's own fee is the unlinked token owner's, so `raiseOwnFee` follows the
  * unlink. The close sweeps the in-token vault on chain.
  */
 export const POOL_GROUP_LEAVE_STEPS = [
@@ -217,7 +217,8 @@ export type PoolGroupOnboardingCreateChain = {
   /**
    * Sections written into the chain record (`set_group_chain_policy`, detached from the group
    * default) in the `setPoolGroupDefaults` step. CONNECTION needs remote pools before the record can
-   * leave `'off'`.
+   * leave `'off'`. Any order: the planner writes FEE first, then RATE_LIMIT, then CONNECTION (a long
+   * pool-data format needs FEE's dest bytes overhead).
    */
   sections?: PoolGroupSectionUpdate[]
   /**
@@ -237,9 +238,10 @@ export type PoolGroupOnboardingCreate = {
   /** Minimum notice of a scheduled CCV change, in seconds; defaults to 86,400. */
   minCCVActivationDelay?: number | bigint
   /**
-   * Roles to grant at creation (at most 4 holders each). Defaults to `CONFIG_ROLE` for the actor when
-   * a new group is created with chains (a new group's owner holds no role, and adding chains needs
-   * one); none otherwise, so a resume never re-grants a role the owner revoked.
+   * Roles to grant at creation (at most 4 holders each): every initial holder, the creator included
+   * only where listed. Omitted: `CONFIG_ROLE` for the actor when a new group is created with
+   * chains (a new group's owner holds no role, and adding chains needs one); none otherwise, so a
+   * resume never re-grants a role the owner revoked.
    */
   initialRoles?: Partial<Record<PoolGroupRole, string[]>>
   /** Chains to add; at most 24. */
@@ -417,7 +419,7 @@ export type SolanaRemoveMultiTokenPoolTokenParams = MultiTokenPoolPlanOptions &
       remoteChainSelectors?: bigint[]
       /**
        * Lanes whose remote side the caller confirms no longer sends toward this chain: paused, stopped
-       * (A17: its outbound rate limit 0/0) or delisted. Accepted only where the SDK cannot read it: a
+       * (its outbound rate limit 0/0) or delisted. Accepted only where the SDK cannot read it: a
        * remote family it does not read, a remote pool that answers no CCIP read, or a `getChain` that
        * was given and could not serve the chain. An EVM remote side without `getChain` gives
        * `blockedBy` (pass `getChain`); a readable one (a multi-token pool or a standard pool) is

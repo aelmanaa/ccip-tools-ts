@@ -334,7 +334,7 @@ export async function readRegistry(
  * The remote pools a lane trusts for inbound transfers, as `validate_source_pool_data` reads them:
  * its own list, then its CONNECTION policy record's, each with its stored bytes and whether legacy
  * data from it is accepted (never on a long or UID lane; from a policy pool only with the record's
- * `allow_legacy_pool_data`).
+ * `allow_legacy_pool_data`). A pool on both lists, by canonical address, is listed once.
  * @internal
  */
 export function laneRemotePools(
@@ -357,6 +357,15 @@ export function laneRemotePools(
       decodeRemoteAddress(bytes, state.selector),
     )
     if (isUnread(address)) return address
+    // a pool listed on the lane and on its record (or stored as 20 and as 32 bytes) is one pool:
+    // the canonical spelling is the key, and legacy data from it is accepted when either entry
+    // accepts it, as `validate_source_pool_data` does (an own pool, or a policy pool with its flag;
+    // campaign F3)
+    const seen = remotePools.find((p) => p.address === address)
+    if (seen) {
+      seen.allowLegacyPoolData ||= legacyOk && allow
+      continue
+    }
     remotePools.push({
       address,
       raw: `0x${bytes.toString('hex')}`,

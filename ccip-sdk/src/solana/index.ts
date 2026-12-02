@@ -38,6 +38,7 @@ import {
   type TokenPoolRemote,
   type TokenPoolRemotesOpts,
   type TokenPrice,
+  type TokenTransferFeeConfig,
   type TotalFeesEstimate,
   Chain,
 } from '../chain.ts'
@@ -2242,9 +2243,18 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
     if (opts?.destChainSelector == null || (version != null && version < CCIPVersion.V2_0))
       return poolConfig
 
-    const chainConfigV2 = await this.connection.getAccountInfo(
+    // the lane's ChainConfig too, in the same call: its marker tells a pool-group lane apart
+    const [chainConfigV2, chainConfig] = await this.connection.getMultipleAccountsInfo([
       deriveTokenPoolChainConfigV2Pda(tokenPoolProgram, opts.destChainSelector, config.mint),
-    )
+      PublicKey.findProgramAddressSync(
+        [
+          Buffer.from('ccip_tokenpool_chainconfig'),
+          toLeArray(opts.destChainSelector, 8),
+          config.mint.toBuffer(),
+        ],
+        tokenPoolProgram,
+      )[0],
+    ])
     // a pool of unknown version without a 2.0 config may not be a 2.0 pool
     if (!chainConfigV2 && version == null) return poolConfig
     let allowedFinalityConfig = { flags: 0, blockDepth: 0 }
@@ -2267,18 +2277,33 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
         return poolConfig
       }
     }
+    let fee: TokenTransferFeeConfig = {
+      destGasOverhead: tokenTransferFeeConfig.destGasOverhead,
+      destBytesOverhead: tokenTransferFeeConfig.destBytesOverhead,
+      finalityFeeUSDCents: tokenTransferFeeConfig.finalityFee,
+      fastFinalityFeeUSDCents: tokenTransferFeeConfig.fastFinalityFee,
+      finalityTransferFeeBps: tokenTransferFeeConfig.finalityBpsFee,
+      fastFinalityTransferFeeBps: tokenTransferFeeConfig.fastFinalityBpsFee,
+      isEnabled: tokenTransferFeeConfig.isEnabled,
+    }
+    // a pool-group lane takes CONNECTION's finality and FEE from the record each class comes
+    // from, as transfers do (resolve_lane_policy_with); only a group-linked v2 lane has one
+    if (chainConfigV2 && chainConfig) {
+      const { poolGroupLaneConfig } = await import('../cct/solana/pool-group/lane.ts')
+      const group = await poolGroupLaneConfig(
+        this.connection,
+        tokenPoolProgram,
+        config.mint,
+        opts.destChainSelector,
+        chainConfig.data,
+      )
+      if (group?.allowedFinalityConfig) allowedFinalityConfig = group.allowedFinalityConfig
+      if (group?.tokenTransferFeeConfig) fee = group.tokenTransferFeeConfig
+    }
     return {
       ...poolConfig,
       ...decodeTokenPoolFinality(allowedFinalityConfig),
-      tokenTransferFeeConfig: {
-        destGasOverhead: tokenTransferFeeConfig.destGasOverhead,
-        destBytesOverhead: tokenTransferFeeConfig.destBytesOverhead,
-        finalityFeeUSDCents: tokenTransferFeeConfig.finalityFee,
-        fastFinalityFeeUSDCents: tokenTransferFeeConfig.fastFinalityFee,
-        finalityTransferFeeBps: tokenTransferFeeConfig.finalityBpsFee,
-        fastFinalityTransferFeeBps: tokenTransferFeeConfig.fastFinalityBpsFee,
-        isEnabled: tokenTransferFeeConfig.isEnabled,
-      },
+      tokenTransferFeeConfig: fee,
     }
   }
 
@@ -2435,6 +2460,7 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
       ]
     })
     const pdaAccounts = await this._getMultipleAccountsInfo(pdas)
+    const overrides = new Map<string, Buffer | null>()
     for (const [i, name] of names.entries()) {
       const [override, chainConfigV2] = pdaAccounts.slice(2 * i, 2 * i + 2)
       laneAccounts[name]!.chainConfigV2 = chainConfigV2 ?? null
@@ -2456,6 +2482,39 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
         fastOutboundRateLimiterState: fast ? convertRateLimiter(fast.outboundRateLimit) : null,
         fastInboundRateLimiterState: fast ? convertRateLimiter(fast.inboundRateLimit) : null,
         ...decodeTokenPoolFinality(finality),
+      }
+      overrides.set(name, override?.data ?? null)
+    }
+
+    // a pool-group lane whose RATE_LIMIT comes from a policy record consumes its buckets under the
+    // record's configs, not its own (live P5-S2): the buckets the send pre-flight checks
+    if (overrides.size) {
+      const { poolGroupRemoteBuckets } = await import('../cct/solana/pool-group/lane.ts')
+      const resolved = await poolGroupRemoteBuckets(
+        this.connection,
+        tokenPoolProgram,
+        config.mint,
+        [...overrides].map(([name, override]) => ({
+          selector: networkInfo(name).chainSelector,
+          chainConfig: laneAccounts[name]!.chainConfig.data,
+          override,
+        })),
+      )
+      for (const [name] of overrides) {
+        const r = resolved.get(networkInfo(name).chainSelector)
+        if (!r) continue
+        remotes[name] = {
+          ...remotes[name]!,
+          // a status makes the send pre-flight check the requested finality and the FTF bucket
+          outboundStatus: r.outboundStatus,
+          inboundStatus: r.inboundStatus,
+          ...(r.buckets && {
+            outboundRateLimiterState: r.buckets.outbound,
+            inboundRateLimiterState: r.buckets.inbound,
+            fastOutboundRateLimiterState: r.buckets.fastOutbound,
+            fastInboundRateLimiterState: r.buckets.fastInbound,
+          }),
+        }
       }
     }
 

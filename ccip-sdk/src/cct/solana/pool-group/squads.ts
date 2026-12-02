@@ -96,15 +96,30 @@ export function toPoolGroupSquadsTransaction(
 /**
  * Groups the vault-signed ready steps into Squads v4 batches, so a vault-owned onboarding needs one
  * approval round per batch, not one per transaction. A step's transactions stay together and in
- * order; ready steps commute, so their order within a batch does not matter. Steps that need any
- * other signer come back in `otherActorSteps`, grouped by that signer.
+ * order (a step is never split: its transactions may depend on each other, and Squads may execute
+ * two batches in either order). Ready steps commute: the planners' `selectReady` never puts two
+ * steps that write the same account in one wave, except joins, which all append to the group
+ * registry. A join's snapshot seals the registry's next index only when a listed chain runs its
+ * driven lanes over a subset (admission by index), and the onboarding planner never lists a running
+ * chain in a join (a live chain's lanes come from the paused-creation step), so its joins land in
+ * any order without a stale re-check. Steps are packed first fit, largest first, and
+ * the batches of one wave are independent: propose and approve them in the same round, so rounds =
+ * waves. A wave
+ * of T vault transactions in steps of at most `max` takes at least ceil(T / max) batches (30
+ * joins pack into 25 transactions, so 2 batches whatever the split). Steps
+ * that need any other signer come back in `otherActorSteps`, grouped by that signer.
  * @param params - The ready steps, the vault, the batch size and the steps' snapshots.
  * @returns The batches and the steps for other actors.
  * @throws {@link CCTParamsInvalidError} if the vault or batch size is invalid, a step was not built for
  *   `'squads-v4'`, or a step alone has more transactions than a batch takes
  * @example
  * ```ts
- * const { batches, otherActorSteps } = toPoolGroupSquadsBatch({ ready, vault })
+ * // `ready` from a planner's generateUnsigned form, built with payer: vault and
+ * // solana: { budget: { executor: 'squads-v4' } }
+ * const { batches, otherActorSteps } = toPoolGroupSquadsBatch({
+ *   ready: ready.map(({ step, transactions }) => ({ id: step.id, transactions })),
+ *   vault,
+ * })
  * for (const b of batches) await proposeSquadsBatch(b.transactions)
  * ```
  */
@@ -125,9 +140,8 @@ export function toPoolGroupSquadsBatch(
   } catch {
     throw new CCTParamsInvalidError(operation, 'vault', 'must be a Solana address')
   }
-  const batches: ToPoolGroupSquadsBatchResult['batches'] = []
   const others = new Map<string | undefined, string[]>()
-  let current: ToPoolGroupSquadsBatchResult['batches'][number] | undefined
+  const vaultSteps: { index: number; step: (typeof params.ready)[number] }[] = []
   for (const [i, step] of params.ready.entries()) {
     const other = step.transactions.map((tx) => otherSigner(tx, vault)).find((s) => s !== undefined)
     if (other !== undefined) {
@@ -145,16 +159,32 @@ export function toPoolGroupSquadsBatch(
         `ready[${i}]`,
         `step ${step.id} has ${step.transactions.length} transactions, more than a batch of ${max} takes`,
       )
-    if (!current || current.transactions.length + step.transactions.length > max) {
-      current = { stepIds: [], transactions: [] }
-      batches.push(current)
-    }
-    const snapshot = params.snapshots?.[step.id]
-    current.stepIds.push(step.id)
-    current.transactions.push(
-      ...step.transactions.map((tx) => toPoolGroupSquadsTransaction(tx, vault, snapshot, step.id)),
-    )
+    vaultSteps.push({ index: i, step })
   }
+  // first fit, largest step first (ready steps commute): fewer batches than filling in order when
+  // steps differ in size (live P7: 7 + 12 + 6 joins); each batch keeps the ready order inside
+  const bins: { size: number; members: typeof vaultSteps }[] = []
+  for (const entry of [...vaultSteps].sort(
+    (a, b) => b.step.transactions.length - a.step.transactions.length || a.index - b.index,
+  )) {
+    const n = entry.step.transactions.length
+    const bin = bins.find((b) => b.size + n <= max)
+    if (bin) {
+      bin.size += n
+      bin.members.push(entry)
+    } else bins.push({ size: n, members: [entry] })
+  }
+  const batches: ToPoolGroupSquadsBatchResult['batches'] = bins
+    .map((b) => [...b.members].sort((x, y) => x.index - y.index))
+    .sort((a, b) => a[0]!.index - b[0]!.index)
+    .map((members) => ({
+      stepIds: members.map(({ step }) => step.id),
+      transactions: members.flatMap(({ step }) =>
+        step.transactions.map((tx) =>
+          toPoolGroupSquadsTransaction(tx, vault, params.snapshots?.[step.id], step.id),
+        ),
+      ),
+    }))
   return {
     batches,
     otherActorSteps: [...others].map(([address, stepIds]) => ({ address, stepIds })),
