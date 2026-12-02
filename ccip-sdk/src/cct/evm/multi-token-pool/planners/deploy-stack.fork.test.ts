@@ -323,9 +323,30 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
         e.context.param === 'deployed.connectionPolicyStore' &&
         /not the SDK's vendored bytecode/.test(e.message),
     )
+    // N9 (mutant C2): a pool anchor tampered the same way is refused for its code too
+    const realPool = await F.provider.getCode(a.deployed.pool!)
+    const poolMeta = parseInt(realPool.slice(-4), 16)
+    const pflip = realPool.length - 4 - poolMeta * 2 + 4
+    const pbyte = realPool.slice(pflip, pflip + 2)
+    const fakePool = Wallet.createRandom().address
+    await F.provider.send('anvil_setCode', [
+      fakePool,
+      realPool.slice(0, pflip) + (pbyte === 'ff' ? '00' : 'ff') + realPool.slice(pflip + 2),
+    ])
+    await assert.rejects(
+      cct.getMultiTokenPoolStackDeploymentPlan({
+        ...base,
+        deployed: { pool: fakePool },
+        sender: deployer,
+      }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        e.context.param === 'deployed.pool' &&
+        /not the SDK's vendored bytecode/.test(e.message),
+    )
   })
 
-  it('N1 (E12 re-check): the unsigned form over two waves resumes; it never deploys a second stack', async () => {
+  it('N1/N7 (E12 re-check): the unsigned form over two waves, its deploys named by their transactions', async () => {
     const F = f!
     const cct = EVMTokenManager.fromChain(F.chain)
     const live = await withForkRetry(() =>
@@ -349,11 +370,12 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
         hashes[r.step.id] = sent.hash
         assert.equal(await mined(F.provider, Promise.resolve(sent)), 1)
       }
-    // wave 2, as the interface loop calls it (no resume, no deployed): the same deploys never
-    // come back; the stores are found from the deployer's CREATE addresses
+    // wave 2 of the same run: the deploys named by their transactions never come back; the
+    // stores are read from the receipts and checked as anchors
     const w2 = await cct.generateUnsignedDeployMultiTokenPoolStack({
       ...base,
-      pendingStepHashes: hashes,
+      runId: w1.runId,
+      landedTxHashes: hashes,
     })
     const again = w2.ready.filter((r) => deploys.some((d) => d.step.id === r.step.id))
     assert.deepEqual(
@@ -367,6 +389,47 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       JSON.stringify(w2.deployed),
     )
     assert.ok(w2.ready.some((r) => r.step.operation === 'deployPoolConfigManager'))
+    // pendingStepHashes keeps its own meaning (N7): the same ids as pending inputs hashes do not
+    // place the deploys (they stay pending), and nothing reads them as transactions
+    const asPending = await cct.generateUnsignedDeployMultiTokenPoolStack({
+      ...base,
+      runId: w1.runId,
+      pendingStepHashes: hashes,
+    })
+    assert.deepEqual(asPending.deployed, {})
+
+    // N6 repro (1): another account's store deploy, named under this deployer's id: refused
+    const other = Wallet.createRandom().address
+    const oWallet = await impersonate(F.provider, other)
+    const [storeStep] = deploys
+    const foreign = await oWallet.sendTransaction(storeStep!.transaction.transactions[0]!)
+    assert.equal(await mined(F.provider, Promise.resolve(foreign)), 1)
+    const fresh = Wallet.createRandom().address
+    await impersonate(F.provider, fresh)
+    const f1 = await cct.generateUnsignedDeployMultiTokenPoolStack({ ...base, sender: fresh })
+    const freshStore = f1.ready.find((r) => r.step.operation === storeStep!.step.operation)!
+    await assert.rejects(
+      cct.generateUnsignedDeployMultiTokenPoolStack({
+        ...base,
+        sender: fresh,
+        runId: f1.runId,
+        landedTxHashes: { [freshStore.step.id]: foreign.hash },
+      }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        String(e.context.param).startsWith('landedTxHashes.') &&
+        /not the deployer/.test(e.message),
+    )
+    // N6 repro (2): stack A's transactions handed to stack B (same deployer, another run) are never
+    // read: B's deploy ids are its own run's
+    const b1 = await cct.generateUnsignedDeployMultiTokenPoolStack(base)
+    const b2 = await cct.generateUnsignedDeployMultiTokenPoolStack({
+      ...base,
+      runId: b1.runId,
+      landedTxHashes: hashes,
+    })
+    assert.deepEqual(b2.deployed, {})
+    assert.ok(b2.ready.some((r) => r.step.operation === 'deployPolicyStore'))
   })
 
   it('M1/M4 (E12 review): vendored code only; unsigned placeholders never ready; a real renounce after a non-zero admin delay', async () => {
