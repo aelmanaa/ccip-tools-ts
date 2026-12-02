@@ -136,6 +136,7 @@ export type ParsedMigration = {
   confirmRemoteGasBudget: Set<bigint>
   confirmLegacyDrained: Set<bigint>
   confirmThresholdFoldDrained: Set<bigint>
+  confirmRemoteThresholdFolded: Set<bigint>
   base: Pick<OnboardMultiTokenPoolTokensParams, 'minDestGasOverhead' | 'maxTransferFeeBps' | 'evm'>
 }
 
@@ -268,22 +269,24 @@ export function parseMigration(
     confirmRemoteGasBudget,
     confirmLegacyDrained,
     confirmThresholdFoldDrained,
+    confirmRemoteThresholdFolded,
     ...evm
   } = params.evm ?? {}
-  if (confirmThresholdFoldDrained !== undefined && !Array.isArray(confirmThresholdFoldDrained))
-    throw new CCTParamsInvalidError(
-      operation,
-      'evm.confirmThresholdFoldDrained',
-      'must be an array',
-    )
-  ;(confirmThresholdFoldDrained ?? []).forEach((c, i) => {
-    if (typeof c !== 'bigint' || c <= 0n)
-      throw new CCTParamsInvalidError(
-        operation,
-        `evm.confirmThresholdFoldDrained[${i}]`,
-        'must be a positive bigint chain selector',
-      )
-  })
+  for (const [name, list] of [
+    ['confirmThresholdFoldDrained', confirmThresholdFoldDrained],
+    ['confirmRemoteThresholdFolded', confirmRemoteThresholdFolded],
+  ] as const) {
+    if (list !== undefined && !Array.isArray(list))
+      throw new CCTParamsInvalidError(operation, `evm.${name}`, 'must be an array')
+    ;(list ?? []).forEach((c, i) => {
+      if (typeof c !== 'bigint' || c <= 0n)
+        throw new CCTParamsInvalidError(
+          operation,
+          `evm.${name}[${i}]`,
+          'must be a positive bigint chain selector',
+        )
+    })
+  }
   if (evm.confirmClosing !== undefined) parseConfirmClosing(operation, evm.confirmClosing)
   return {
     legacy: getAddress(params.legacyPoolAddress),
@@ -306,6 +309,7 @@ export function parseMigration(
     confirmRemoteGasBudget: anyChains(confirmRemoteGasBudget, 'evm.confirmRemoteGasBudget'),
     confirmLegacyDrained: chains(confirmLegacyDrained, 'evm.confirmLegacyDrained'),
     confirmThresholdFoldDrained: new Set(confirmThresholdFoldDrained ?? []),
+    confirmRemoteThresholdFolded: new Set(confirmRemoteThresholdFolded ?? []),
     base: {
       ...(params.minDestGasOverhead !== undefined && {
         minDestGasOverhead: params.minDestGasOverhead,
@@ -729,9 +733,9 @@ export async function expandMigration(
             signer: { kind: 'anyone' },
           },
           {
-            // S11: the remote side requests our threshold CCVs for every amount, read from the
-            // chain; the drain is always the caller's to confirm; the attestation stands in for
-            // the read only where the side cannot be read (as M3)
+            // S11, N-B1: the remote side requests our threshold CCVs for every amount, proven from
+            // its chain (never a false fold); the drain is always the caller's to confirm; where it
+            // cannot be proven, only both attestations pass (as M3)
             evaluate: async () => {
               const lr = legacyRemotes[String(chainSel)]
               const drained = parsed.confirmThresholdFoldDrained.has(chainSel)
@@ -743,9 +747,10 @@ export async function expandMigration(
                   })
                 : ({ unread: 'the lane trusts no remote pool', attestable: true } as const)
               if ('unread' in fold) {
-                if (fold.attestable && drained) return null
+                if (fold.attestable && drained && parsed.confirmRemoteThresholdFolded.has(chainSel))
+                  return null
                 return {
-                  reason: `${chainSel}'s outbound CCVs cannot be read (${fold.unread})${fold.attestable ? `: once it requests these threshold CCVs for every amount and its earlier messages executed here, list ${chainSel} in evm.confirmThresholdFoldDrained` : ''}`,
+                  reason: `${chainSel}'s fold of its outbound threshold CCVs cannot be proven from its chain (${fold.unread})${fold.attestable ? `. A legacy 2.0 side always reads so: its hooks refuse a base list that repeats a threshold CCV (_assertNoDuplicatedBetweenLists), so a folded side looks the same as one that cleared its threshold without folding. Once it requests these threshold CCVs for every amount, list ${chainSel} in evm.confirmRemoteThresholdFolded; once its earlier messages executed here, in evm.confirmThresholdFoldDrained` : ''}`,
                   remoteChainSelector: chainSel,
                 }
               }

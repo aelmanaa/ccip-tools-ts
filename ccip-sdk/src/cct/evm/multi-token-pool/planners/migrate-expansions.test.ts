@@ -661,12 +661,16 @@ describe('migration expansion goldens (E11 review)', () => {
     const wait = async (
       fold: Awaited<ReturnType<PlannerReads['remoteOutboundFold']>>,
       drained: boolean,
+      attested = false,
     ) => {
       const r = await migrate(
         migrationCtx({ legacy, reads: { remoteOutboundFold: async () => fold } }),
         migrationParams({
           foldLegacyThresholdCCVs: true,
-          ...(drained && { evm: { confirmThresholdFoldDrained: [FUJI] } }),
+          evm: {
+            ...(drained && { confirmThresholdFoldDrained: [FUJI] }),
+            ...(attested && { confirmRemoteThresholdFolded: [FUJI] }),
+          },
         }),
       )
       const [w] = byName(r.specs, 'p1AwaitThresholdFoldDrain')
@@ -680,11 +684,18 @@ describe('migration expansion goldens (E11 review)', () => {
     // folded: the drain is still the caller's to confirm
     assert.match((await wait({ folded: true }, false)) ?? '', /evm\.confirmThresholdFoldDrained/)
     assert.equal(await wait({ folded: true }, true), null)
-    // unreadable: attested only where the read is impossible
-    assert.equal(await wait({ unread: 'Solana', attestable: true }, true), null)
+    // undeterminable (N-B1): both attestations, never the drain alone; the block says why
+    const legacySide = { unread: 'no threshold CCVs left', attestable: true } as const
     assert.match(
-      (await wait({ unread: 'pass getChain', attestable: false }, true)) ?? '',
-      /cannot be read/,
+      (await wait(legacySide, true)) ?? '',
+      /_assertNoDuplicatedBetweenLists.*evm\.confirmRemoteThresholdFolded/,
+    )
+    assert.match((await wait(legacySide, false, true)) ?? '', /evm\.confirmThresholdFoldDrained/)
+    assert.equal(await wait(legacySide, true, true), null)
+    // not attestable (pass getChain): no attestation stands in
+    assert.match(
+      (await wait({ unread: 'pass getChain', attestable: false }, true, true)) ?? '',
+      /cannot be proven/,
     )
   })
 })

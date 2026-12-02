@@ -382,26 +382,34 @@ describe(
         }),
       )
       assert.match(held.blockedBy?.reason ?? '', /requests no CCVs/)
-      // Fuji's legacy pool gets hooks that request its CCVs for every amount (no threshold)
+      // N-B1 (Z1 on chain): Fuji's legacy pool gets hooks that still request its threshold CCV Z
+      //   only above an amount: unfolded, so no attestation stands in for it
+      const Z = '0x' + '7b'.repeat(20)
       const fHooks = await deployed(
         F.chain,
         F.provider,
-        f.cct.deployAdvancedPoolHooks({ authorizedCallers: [fLegacy], wallet: f.wallet }),
+        f.cct.deployAdvancedPoolHooks({
+          authorizedCallers: [fLegacy],
+          thresholdAmount: 1000n * 10n ** 18n,
+          wallet: f.wallet,
+        }),
       )
-      for (const write of [
+      const fuji = (outboundCCVs: string[], thresholdOutboundCCVs: string[]) =>
         f.cct.applyCCVConfigUpdates({
           advancedPoolHooks: fHooks,
           ccvConfigArgs: [
             {
               remoteChainSelector: SEP,
-              outboundCCVs: [BASE_OUT],
-              thresholdOutboundCCVs: [],
+              outboundCCVs,
+              thresholdOutboundCCVs,
               inboundCCVs: [BASE_IN],
               thresholdInboundCCVs: [],
             },
           ],
           wallet: f.wallet,
-        }),
+        })
+      for (const write of [
+        fuji([BASE_OUT], [Z]),
         f.cct.updateAdvancedPoolHooks({
           poolAddress: fLegacy,
           advancedPoolHooks: fHooks,
@@ -409,12 +417,42 @@ describe(
         }),
       ])
         assert.equal(await mined(F.provider, write), 1)
-      // 2. the remote folded (read) and the drain confirmed: the inbound fold, then the threshold
-      //    cleared
-      await settled(S.provider, (r) =>
+      const bothAttested = {
+        confirmThresholdFoldDrained: [FUJI],
+        confirmRemoteThresholdFolded: [FUJI],
+      }
+      const unfolded = await settled(S.provider, (r) =>
+        s.cct.migrateTokenPoolToMultiTokenPool({
+          ...params,
+          evm: bothAttested,
+          ...r,
+          wallet: s.wallet,
+        }),
+      )
+      assert.match(
+        unfolded.blockedBy?.reason ?? '',
+        /still requests the threshold CCVs.*only above/,
+      )
+      // Fuji folds Z into its base list: the hooks refuse Z in both lists, so the fold reads like a
+      //   cleared threshold; the drain confirmation alone does not pass it
+      assert.equal(await mined(F.provider, fuji([BASE_OUT, Z], [])), 1)
+      const unproven = await settled(S.provider, (r) =>
         s.cct.migrateTokenPoolToMultiTokenPool({
           ...params,
           evm: { confirmThresholdFoldDrained: [FUJI] },
+          ...r,
+          wallet: s.wallet,
+        }),
+      )
+      assert.match(
+        unproven.blockedBy?.reason ?? '',
+        /_assertNoDuplicatedBetweenLists.*evm\.confirmRemoteThresholdFolded/,
+      )
+      // 2. the fold attested and the drain confirmed: the inbound fold, then the threshold cleared
+      await settled(S.provider, (r) =>
+        s.cct.migrateTokenPoolToMultiTokenPool({
+          ...params,
+          evm: bothAttested,
           ...r,
           wallet: s.wallet,
         }),
