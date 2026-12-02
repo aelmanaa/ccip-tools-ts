@@ -881,6 +881,14 @@ export type MultiTokenPoolPlanOptions = MultiTokenPoolRemoteCheckOptions & {
    */
   landedStepIds?: string[]
   /**
+   * The transaction that landed each of this run's steps, by step id (EVM: the transaction hash,
+   * as `executedSteps[].hashes` or the multisig's execution gives it). A planner that builds on what
+   * a landed step created (a stack deploy's address) reads it from the receipt and checks it as it
+   * checks any anchor: its sender, type, code, wiring and owner. The ids count as landed. Per run:
+   * pass it with the same `runId`.
+   */
+  landedTxHashes?: Record<string, string>
+  /**
    * The run this call belongs to: the `runId` a plan of this run returned (omitted: a new run). Every
    * pause step id carries it, so a `landedStepIds` list kept from another run never lifts a later
    * pause (an incident pause, say). Pass it on every call of one run, also across flows (enable,

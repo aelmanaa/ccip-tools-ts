@@ -9,7 +9,8 @@ import { describe, it } from 'node:test'
 import { ZeroAddress, getAddress } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
-import type { PlannerContext, StepSpec } from './context.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
+import type { PlannerContext, PlannerReads, StepSpec } from './context.ts'
 import { expandStack, parseStack } from './deploy-stack.ts'
 import type { StackState } from './stack-reads.ts'
 import type { DeployMultiTokenPoolStackParams } from './types.ts'
@@ -78,7 +79,7 @@ const byName = (specs: StepSpec<string>[], name: string) =>
 const idsOf = (specs: StepSpec<string>[], name: string) => byName(specs, name).map((s) => s.step.id)
 
 describe('stack deployment expansion goldens (E12 review M4)', () => {
-  it('N1: a later round knows its deploys exactly: a pending one from its receipt, a landed unknown one blocks', async () => {
+  it('N1/N6/N7: a later round places its deploys from checked receipts only, run-scoped', async () => {
     const scratch = deployedState({
       deployed: {},
       storeCallers: {},
@@ -86,41 +87,60 @@ describe('stack deployment expansion goldens (E12 review M4)', () => {
       admin: undefined as never,
     })
     const STORE = getAddress('0x' + '5a'.repeat(20))
-    const round = async (o: { landed?: boolean; pending?: boolean; resume?: boolean }) => {
-      const seen: { resume?: boolean; created?: Record<string, string> } = {}
+    const HASH = '0x' + 'ab'.repeat(32)
+    type Receipt = Awaited<ReturnType<PlannerReads['receiptOf']>>
+    const round = async (o: { receipt?: Receipt; landedOnly?: boolean; otherRun?: boolean }) => {
+      const seen: { anchors?: object; resume?: boolean } = {}
       const ctx = ctxOf(scratch)
       ctx.reads = {
         ...ctx.reads,
-        deployedBy: async () => STORE,
-        stackState: async (_c, parsed, _d, _b, created) => {
+        receiptOf: async () => o.receipt,
+        stackState: async (_c, parsed) => {
+          seen.anchors = parsed.deployed
           seen.resume = parsed.resume
-          seen.created = created
           return structuredClone(scratch)
         },
       }
       const r1 = await expandStack(ctx, parseStack('deployMultiTokenPoolStack', { router: ROUTER }))
       const store = r1.specs.find((x) => x.step.operation === 'deployPolicyStore')!.step.id
-      ctx.landed = new Set(o.landed ? [store] : [])
-      if (o.pending) ctx.pending = new Map([[store, '0x' + 'ab'.repeat(32)]])
-      const r = await expandStack(
-        ctx,
-        parseStack('deployMultiTokenPoolStack', {
-          router: ROUTER,
-          ...(o.resume && { resume: true }),
-        }),
-      )
-      return { r, seen }
+      if (o.otherRun) ctx.runId = 'r2'
+      if (o.landedOnly) ctx.landed = new Set([store])
+      else {
+        ctx.landedTx = new Map([[store, HASH]])
+        ctx.landed = new Set([store])
+      }
+      const r = await expandStack(ctx, parseStack('deployMultiTokenPoolStack', { router: ROUTER }))
+      return { r, seen, store }
     }
-    // pending: its receipt names the store, handed to discovery as created; no deployer scan
-    const pending = await round({ pending: true })
-    assert.equal(pending.seen.resume, false)
-    assert.ok(Object.values(pending.seen.created ?? {}).includes(STORE))
-    // landed, address unknown: blocked with the remedy, nothing re-planned
-    const lost = await round({ landed: true })
+    const mined = (from: string): Receipt => ({
+      ok: true,
+      from,
+      contractAddress: STORE,
+      blockNumber: 100,
+    })
+    // the deployer's receipt: its contract joins the anchors (checked there), no deployer scan
+    const ok = await round({ receipt: mined(DEPLOYER) })
+    assert.equal(ok.seen.resume, false)
+    assert.ok(Object.values(ok.seen.anchors ?? {}).includes(STORE), JSON.stringify(ok.seen.anchors))
+    // another sender's transaction under this deployer's id: refused (N6)
+    await assert.rejects(
+      round({ receipt: mined(getAddress('0x' + '99'.repeat(20))) }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        /^landedTxHashes\./.test(String(e.context.param)) &&
+        /not the deployer/.test(e.message),
+    )
+    // not mined yet: blocked, nothing planned
+    const waiting = await round({})
+    assert.deepEqual(waiting.r.specs, [])
+    assert.match(waiting.r.blockedBy?.reason ?? '', /not mined yet/)
+    // landed without its transaction: blocked, naming landedTxHashes
+    const lost = await round({ landedOnly: true })
     assert.deepEqual(lost.r.specs, [])
-    assert.match(lost.r.blockedBy?.reason ?? '', /landed .*pass deployed .*resume: true/)
-    // the caller's resume opts into the scan: no block
-    assert.equal((await round({ landed: true, resume: true })).r.blockedBy, undefined)
+    assert.match(lost.r.blockedBy?.reason ?? '', /landedTxHashes/)
+    // another run's ids never match this run's (N6): its transaction is not read
+    const other = await round({ receipt: mined(DEPLOYER), otherRun: true })
+    assert.ok(!Object.values(other.seen.anchors ?? {}).includes(STORE))
   })
 
   it('M1/M6: the transfers wait for every wiring step; the admin begin waits for the transfers', async () => {
