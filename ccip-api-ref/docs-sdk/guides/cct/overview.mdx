@@ -49,6 +49,7 @@ The exact sequence and required parameters differ by chain family, so follow the
 - [EVM](./evm): ERC-20 token, TokenAdminRegistry, v2 pool, lockbox, and remote-chain operations.
 - [Solana](./solana): SPL mint, canonical pool programs, PDAs, lookup tables, and remote-chain operations.
 - [Canton](./canton): registry-pool deployment, atomic lane initialization, and Canton read operations.
+- [Multi-token pools](./mttp-overview): one pool for many tokens, configured through a PoolConfigManager and shared policies (EVM).
 
 :::warning
 Pool administration changes what can be transferred cross-chain. Test with the target pool type, token authority, router, and remote-chain configuration before using a production token.
