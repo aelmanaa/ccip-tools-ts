@@ -17,7 +17,7 @@ import {
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import { policyStoresOf } from '../multi-token-pool/contracts.ts'
 import { attestedRemoteFacts } from './guard-facts.ts'
-import { judgedLanesOf, laneJudgingOf } from './guard-run.ts'
+import { bucketTokensOf, judgedLanesOf, laneJudgingOf } from './guard-run.ts'
 import {
   type MultiTokenPoolGuardFacts,
   type MultiTokenPoolGuardOptions,
@@ -33,6 +33,7 @@ import {
   multiTokenPoolMakesLive,
   multiTokenPoolPcmCheckedLanes,
   multiTokenPoolPcmLaneCheck,
+  multiTokenPoolRefillFindings,
   poolServesKey,
   requiredMultiTokenPoolGuardFacts,
   validateMultiTokenPoolGuardOptions,
@@ -334,35 +335,96 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.deepEqual(run([same]), [])
   })
 
-  it('C7: a changed bucket config refills it; reported when it ends above what the bucket holds', () => {
+  it('C7: a bucket started afresh warns when it will hold more than now, on every affected lane', () => {
     const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
     const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
-    // capacity 100 → 50: lowered, yet the bucket refills to 50
-    const lowered: MultiTokenPoolRecordChange = {
+    const limits = (outbound: { capacity: bigint; rate: bigint }): MultiTokenPoolRecordChange => ({
       kind: 'setInline',
       type: 'rateLimit',
       record: {
         tokenAddress: T1,
         remoteChainSelector: C1,
         rateLimits: {
-          outbound: { enabled: true, capacity: 50n, rate: 1n },
+          outbound: { enabled: true, ...outbound },
           inbound: { enabled: true, capacity: 100n, rate: 1n },
           fastFinalityOutbound: { enabled: false, capacity: 0n, rate: 0n },
           fastFinalityInbound: { enabled: false, capacity: 0n, rate: 0n },
         },
       },
+    })
+    const refills = (change: MultiTokenPoolRecordChange, held: bigint, state = base) => {
+      const after = applyMultiTokenPoolRecordChanges(state, [change])
+      return multiTokenPoolRefillFindings(
+        multiTokenPoolAffectedLanes(state, after),
+        { before: state, after },
+        new Map([[lane, { outbound: held }]]),
+      )
     }
-    const refills = (held: bigint) =>
-      judge([lowered], {
-        base,
-        facts: goodFacts({ bucketTokens: new Map([[lane, { outbound: held }]]) }),
-      }).findings.filter((f) => f.check === 'RATE_LIMIT_REFILL')
-    const r = refills(10n)
+    // a lowered capacity (100 → 50) still refills to 50
+    const r = refills(limits({ capacity: 50n, rate: 1n }), 10n)
     assert.equal(r.length, 1)
     assert.equal(r[0]!.severity, 'warning')
     assert.match(r[0]!.reason, /outbound bucket holds 10 now and 50 after this write/)
-    // it already holds more than the new capacity: no refill to report
-    assert.deepEqual(refills(80n), [])
+    // the boundary (M11): holding exactly the new capacity is no refill
+    assert.deepEqual(refills(limits({ capacity: 50n, rate: 1n }), 50n), [])
+    // a rate-only change refills too (M12)
+    assert.equal(refills(limits({ capacity: 100n, rate: 2n }), 10n).length, 1)
+    // the same config: nothing starts afresh
+    assert.deepEqual(refills(limits({ capacity: 100n, rate: 1n }), 10n), [])
+  })
+
+  it('C7: an inline record removed for a policy with the same config starts the policy bucket afresh', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const same = { enabled: true, capacity: 100n, rate: 1n }
+    const off = { enabled: false, capacity: 0n, rate: 0n }
+    const rateLimits = {
+      outbound: same,
+      inbound: same,
+      fastFinalityOutbound: off,
+      fastFinalityInbound: off,
+    }
+    const base = applyMultiTokenPoolRecordChanges(empty(), [
+      ...inlineLane(T1),
+      {
+        kind: 'setPolicyRecord',
+        type: 'rateLimit',
+        record: { policyName: 'p', remoteChainSelector: 0n, rateLimits },
+      },
+      { kind: 'assignPolicy', type: 'rateLimit', tokenAddress: T1, policyName: 'p' },
+    ] as MultiTokenPoolRecordChange[])
+    const after = applyMultiTokenPoolRecordChanges(base, [
+      { kind: 'removeInline', type: 'rateLimit', tokenAddress: T1, remoteChainSelector: C1 },
+    ] as MultiTokenPoolRecordChange[])
+    const r = multiTokenPoolRefillFindings(
+      multiTokenPoolAffectedLanes(base, after),
+      { before: base, after },
+      new Map([[lane, { outbound: 10n, inbound: 10n }]]),
+    )
+    assert.deepEqual(
+      r.map((f) => f.check),
+      ['RATE_LIMIT_REFILL', 'RATE_LIMIT_REFILL'],
+    )
+    assert.match(r[0]!.reason, /now from policy-default:p/)
+  })
+
+  it('C7 (M13): the bucket read keeps all four buckets, the fast-finality ones included', () => {
+    const t = (tokens: bigint) => ({ tokens })
+    const m = bucketTokensOf([
+      {
+        tokenAddress: T1,
+        remoteChainSelector: C1,
+        outbound: t(1n),
+        inbound: t(2n),
+        fastFinalityOutbound: t(3n),
+        fastFinalityInbound: t(4n),
+      },
+    ])
+    assert.deepEqual(m.get(guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })), {
+      outbound: 1n,
+      inbound: 2n,
+      fastFinalityOutbound: 3n,
+      fastFinalityInbound: 4n,
+    })
   })
 
   it('C5: a pool data provider raises the floor on the side that validates, both ways', () => {

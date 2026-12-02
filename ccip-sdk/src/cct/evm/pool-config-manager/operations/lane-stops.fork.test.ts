@@ -174,6 +174,64 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
     assert.deepEqual(await laneView(CORE_POOL, INLINE_TOKEN), before)
   })
 
+  it('C7 through the op: a lift refills a stopped bucket (0 held) to its capacity, and warns RATE_LIMIT_REFILL', async (t) => {
+    if (!deployed) return t.skip('mttp-core not deployed')
+    if (
+      await skipOnLaneDrift(
+        t,
+        chain,
+        { poolAddress: CORE_POOL, tokenAddress: INLINE_TOKEN, remoteChainSelector: FUJI },
+        getChain,
+      )
+    )
+      return
+    const lanes = [{ tokenAddress: INLINE_TOKEN, remoteChainSelector: FUJI }]
+    const wallet = await signer(CORE_CONFIG)
+    const bucket = new ApplyMultiTokenPoolInlineRateLimitBucketUpdates()
+    const outbound = (config: RateLimitConfig) => ({
+      poolAddress: CORE_POOL,
+      getChain,
+      updates: [{ ...lanes[0]!, direction: 'outbound' as const, fastFinality: false, config }],
+    })
+    // the lane gets an outbound limit (a tightening: never refused), then is stopped outbound
+    const capacity = 10n ** 24n
+    await mined(
+      bucket.execute(chain, { ...outbound({ enabled: true, capacity, rate: 10n ** 20n }), wallet }),
+    )
+    const built = await stop.generate(chain, {
+      poolAddress: CORE_POOL,
+      lanes,
+      direction: 'outbound',
+      sender: CORE_CONFIG,
+    })
+    await mined(
+      stop.execute(chain, {
+        poolAddress: CORE_POOL,
+        lanes,
+        direction: 'outbound',
+        wallet,
+        expectedSnapshot: built.snapshot,
+      }),
+    )
+    // the lift restores the limit: the stopped bucket (0 held) starts full
+    const restore = {
+      poolAddress: CORE_POOL,
+      lanes,
+      direction: 'outbound' as const,
+      getChain,
+      restore: built.snapshot,
+    }
+    const lifting = await lift.generate(chain, { ...restore, sender: CORE_CONFIG })
+    const refill = lifting.warnings.filter((w) => w.check === 'RATE_LIMIT_REFILL')
+    assert.ok(
+      refill.some((w) => w.reason.includes(`outbound bucket holds 0 now and ${capacity} after`)),
+      JSON.stringify(lifting.warnings.map((w) => w.reason)),
+    )
+    await mined(lift.execute(chain, { ...restore, wallet }))
+    // back to no outbound limit, as the fixture was
+    await mined(bucket.execute(chain, { ...outbound({ enabled: false }), wallet }))
+  })
+
   it('lifts a policy lane from chain state: the inline record goes, the policy applies again', async (t) => {
     if (!deployed) return t.skip('mttp-core not deployed')
     const lanes = [{ tokenAddress: POLICY_TOKEN, remoteChainSelector: FUJI }]
