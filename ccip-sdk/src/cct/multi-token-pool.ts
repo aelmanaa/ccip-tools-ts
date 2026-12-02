@@ -274,6 +274,10 @@ export type MultiTokenPoolLane = {
  * - `INBOUND_BELOW_REMOTE_OUTBOUND`: the inbound rate limit is below the remote outbound one.
  * - `RATE_LIMIT_REFILL`: the write refills a bucket above what it holds now (a changed config starts
  *   full: a lowered capacity, a policy switch, an inline record removed, a stop lifted).
+ * - `SECURITY_CHANGED`: the write changes the CCVs a live lane resolves (pending messages that lack
+ *   the new CCVs revert; transfers skip a CCV removed).
+ * - `HOOK_CHANGED`: the write changes the hook a live lane resolves (its allowlist and policy checks),
+ *   or moves it to a hook that shares the policy engine (whose policies are keyed by the old hook).
  * - `DEFAULT_CCVS_DROPPED`: a CCV list without the default placeholder drops the ramps' default CCVs.
  * - `HOOK_CALLER_MISSING`: the lane's hook does not authorize a serving pool.
  * - `UID_MISMATCH`: the additional pool data does not pair: a provider on one side refuses what the
@@ -314,6 +318,8 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TRANSFER_FEE_ABOVE_CAP',
   'INBOUND_BELOW_REMOTE_OUTBOUND',
   'RATE_LIMIT_REFILL',
+  'SECURITY_CHANGED',
+  'HOOK_CHANGED',
   'DEFAULT_CCVS_DROPPED',
   'HOOK_CALLER_MISSING',
   'UID_MISMATCH',

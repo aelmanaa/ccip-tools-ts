@@ -93,6 +93,11 @@ export type MultiTokenPoolGuardOptions = {
   /** Lanes the caller agrees this write closes (connection gone after the write). */
   confirmClosing?: MultiTokenPoolLaneKey[]
   /**
+   * Live lanes whose resolved CCVs or hook the caller agrees this write changes (D1, the EVM side of
+   * A23): without it such a change is refused unless the lane is paused or stopped in that direction.
+   */
+  confirmSecurityChanges?: MultiTokenPoolLaneKey[]
+  /**
    * Lanes, per direction, the caller agrees this write opens: refused when a lane it opens goes
    * live in a direction not listed. A planner passes its planned lanes.
    */
@@ -213,6 +218,8 @@ export type MultiTokenPoolGuardFacts = {
    * (C7: the refill report).
    */
   bucketTokens?: ReadonlyMap<string, Partial<Record<keyof MultiTokenPoolRateLimits, bigint>>>
+  /** Each hook's policy engine (`ZeroAddress`: none), for hooks a write swaps one for another (D8). */
+  hookEngines?: ReadonlyMap<string, string>
 }
 
 /** The facts to read for a set of projected lanes. @internal */
@@ -426,6 +433,7 @@ export function evaluateMultiTokenPoolGuards({
   const maxBps = options.maxTransferFeeBps ?? DEFAULT_MAX_TRANSFER_FEE_BPS
   const confirmed = new Set((options.confirmClosing ?? []).map(guardLaneKey))
   const migration = new Set(options.migrationWindowChains ?? [])
+  const securityConfirmed = new Set((options.confirmSecurityChanges ?? []).map(guardLaneKey))
   const serving = facts.servingPools.map((p) => getAddress(p))
 
   for (const { before, after: lane } of lanes) {
@@ -437,6 +445,67 @@ export function evaluateMultiTokenPoolGuards({
       recordType?: LaneRecordType,
     ) => findings.push({ check, severity, ...key, ...(recordType && { recordType }), reason })
     const c = lane.connection
+
+    // a change of the CCVs or the hook a live lane resolves (D1, the EVM side of A23): refused
+    // unless the lane is paused or stopped in that direction, or the caller confirms it
+    {
+      const was = before.verification
+      const now = lane.verification
+      const confirmedSecurity = securityConfirmed.has(guardLaneKey(key))
+      const sameSet = (a: readonly string[], b: readonly string[]) => {
+        const x = new Set(a.map((v) => v.toLowerCase()))
+        const y = new Set(b.map((v) => v.toLowerCase()))
+        return x.size === y.size && [...x].every((v) => y.has(v))
+      }
+      const live = (d: TransferDirection) => liveIn(before, d) && liveIn(lane, d)
+      const moved = (['outbound', 'inbound'] as const).filter(
+        (d) =>
+          live(d) &&
+          !sameSet(
+            d === 'outbound' ? was.outboundCCVs : was.inboundCCVs,
+            d === 'outbound' ? now.outboundCCVs : now.inboundCCVs,
+          ),
+      )
+      if (moved.length)
+        add(
+          'SECURITY_CHANGED',
+          confirmedSecurity ? 'warning' : 'error',
+          `the write changes the ${moved.join(' and ')} CCVs of this live lane (${moved
+            .map(
+              (d) =>
+                `${d}: ${(d === 'outbound' ? was.outboundCCVs : was.inboundCCVs).join(', ') || 'none'} → ${(d === 'outbound' ? now.outboundCCVs : now.inboundCCVs).join(', ') || 'none'}`,
+            )
+            .join(
+              '; ',
+            )}): pending messages that lack the new CCVs revert${confirmedSecurity ? ' (confirmed in confirmSecurityChanges)' : '; pause or stop the lane first, or list it in confirmSecurityChanges'}`,
+          'security',
+        )
+      const hookMoved =
+        (was.hook ?? '').toLowerCase() !== (now.hook ?? '').toLowerCase() &&
+        (live('outbound') || live('inbound'))
+      if (hookMoved) {
+        add(
+          'HOOK_CHANGED',
+          confirmedSecurity ? 'warning' : 'error',
+          `the write changes this live lane's hook ${was.hook ?? 'none'} → ${now.hook ?? 'none'}: its allowlist and policy checks change with it${now.hook ? '' : ' (none: any sender, no policy)'}${confirmedSecurity ? ' (confirmed in confirmSecurityChanges)' : '; pause or stop the lane first, or list it in confirmSecurityChanges'}`,
+          'security',
+        )
+        // the policy engine keys its policies by hook address (D8)
+        const engine = was.hook && facts.hookEngines?.get(getAddress(was.hook))
+        if (
+          engine &&
+          engine !== ZeroAddress &&
+          now.hook &&
+          facts.hookEngines?.get(getAddress(now.hook)) === engine
+        )
+          add(
+            'HOOK_CHANGED',
+            'warning',
+            `hooks ${was.hook} and ${now.hook} share policy engine ${engine}, which keys its policies by hook address: the ACE policies of ${was.hook} do not apply to ${now.hook}; copy them (addPolicy) before the swap`,
+            'security',
+          )
+      }
+    }
 
     // a changed bucket config starts full (chainlink-ccip spec, rate limits: "a changed config
     // refills"; A25 amended by C7): reported when the refill exceeds what the bucket holds now
@@ -904,6 +973,8 @@ export function validateMultiTokenPoolGuardOptions(
     validateUint32(operation, at('minDestGasOverhead'), o.minDestGasOverhead)
   if (o.confirmClosing !== undefined)
     validateLaneKeys(operation, at('confirmClosing'), o.confirmClosing, 0)
+  if (o.confirmSecurityChanges !== undefined)
+    validateLaneKeys(operation, at('confirmSecurityChanges'), o.confirmSecurityChanges, 0)
   if (o.confirmOpening !== undefined) {
     validateLaneKeys(operation, at('confirmOpening'), o.confirmOpening, 0)
     o.confirmOpening.forEach((l, i) => {

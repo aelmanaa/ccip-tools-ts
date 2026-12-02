@@ -9,7 +9,7 @@
  * @packageDocumentation
  */
 
-import { getAddress, keccak256, toBeHex } from 'ethers'
+import { ZeroAddress, getAddress, isError, keccak256, toBeHex } from 'ethers'
 
 import type { ChainGetter } from '../../../chain.ts'
 import type { EVMChain } from '../../../evm/index.ts'
@@ -37,6 +37,7 @@ import {
   POOL_CONFIG_MANAGER_TYPE,
   getMultiTokenPoolInterface,
   multiTokenPoolFunctionOf,
+  multiTokenPoolHooksContract,
   policyStoresOf,
   poolConfigManagerContract,
 } from '../multi-token-pool/contracts.ts'
@@ -246,6 +247,43 @@ export async function runMultiTokenPoolGuards(
         Object.fromEntries(RATE_LIMIT_BUCKETS.map((b) => [b, r[b].tokens])),
       ]),
     )
+  // the policy engines of hooks a write swaps one for another (D8: its policies are keyed by hook)
+  const swaps = judged.filter(
+    (l) =>
+      l.before.verification.hook &&
+      l.after.verification.hook &&
+      l.before.verification.hook.toLowerCase() !== l.after.verification.hook.toLowerCase(),
+  )
+  if (swaps.length) {
+    const hooks = [
+      ...new Set(
+        swaps.flatMap((l) => [
+          getAddress(l.before.verification.hook!),
+          getAddress(l.after.verification.hook!),
+        ]),
+      ),
+    ]
+    facts.hookEngines = new Map(
+      await Promise.all(
+        hooks.map(
+          async (h) =>
+            [
+              h,
+              await multiTokenPoolHooksContract(chain, h)
+                .getPolicyEngine({ blockTag: blockNumber })
+                .then(
+                  (e) => getAddress(e as string),
+                  (err: unknown) => {
+                    // a hook without the getter has no engine to share
+                    if (isError(err, 'CALL_EXCEPTION')) return ZeroAddress
+                    throw err
+                  },
+                ),
+            ] as const,
+        ),
+      ),
+    )
+  }
   const chainLanes = multiTokenPoolChainLanes(after, [
     ...new Set(afterLanes.map((l) => l.remoteChainSelector)),
   ])
@@ -421,6 +459,14 @@ export function guardOptionsOf(
     ...(o.minDestGasOverhead !== undefined && { minDestGasOverhead: o.minDestGasOverhead }),
     ...(o.confirmClosing?.length && {
       confirmClosing: [...o.confirmClosing]
+        .map(({ tokenAddress, remoteChainSelector }) => ({
+          tokenAddress: getAddress(tokenAddress),
+          remoteChainSelector,
+        }))
+        .sort((a, b) => guardLaneKey(a).localeCompare(guardLaneKey(b))),
+    }),
+    ...(o.confirmSecurityChanges?.length && {
+      confirmSecurityChanges: [...o.confirmSecurityChanges]
         .map(({ tokenAddress, remoteChainSelector }) => ({
           tokenAddress: getAddress(tokenAddress),
           remoteChainSelector,
