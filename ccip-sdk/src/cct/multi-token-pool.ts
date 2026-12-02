@@ -280,6 +280,11 @@ export type MultiTokenPoolLane = {
  *   another pool type, or none): the pause stops none of its transfers.
  * - `REMOTE_TOKEN_CHANGED`: the write changes a connected lane's remote token; inbound messages sent
  *   by the old one revert (`SourceTokenMismatch`) until the mapping is restored.
+ * - `RAMP_NOT_V2`: a direction of the lane goes live (or, in the lane check, is live) while a
+ *   serving pool's Router routes the chain through a ramp below 2.0 (its OnRamp outbound; inbound, no
+ *   OffRamp 2.0 among those it lists), an error: a pre-v2 ramp prices and verifies without the
+ *   PoolConfigManager's fee and CCV records. A warning when the Router has no ramp for the chain in
+ *   that direction (every transfer reverts until it does).
  * - `HOOK_CHANGED`: the write changes the hook a live lane resolves (its allowlist and policy checks),
  *   or moves it to a hook that shares the policy engine (whose policies are keyed by the old hook).
  *   Known gap: the spec's swap preconditions (the new hook's `getAllowListEnabled`/`getAllowList`
@@ -326,6 +331,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'RATE_LIMIT_REFILL',
   'SECURITY_CHANGED',
   'HOOK_CHANGED',
+  'RAMP_NOT_V2',
   'REMOTE_TOKEN_CHANGED',
   'PAUSE_UNSERVED',
   'DEFAULT_CCVS_DROPPED',

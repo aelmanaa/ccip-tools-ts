@@ -16,6 +16,7 @@ import {
 } from '../../multi-token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import { policyStoresOf } from '../multi-token-pool/contracts.ts'
+import { type RouterRampVersions, isV2Ramp } from '../multi-token-pool/router-ramps.ts'
 import { attestedRemoteFacts } from './guard-facts.ts'
 import { bucketTokensOf, judgedLanesOf, laneJudgingOf } from './guard-run.ts'
 import {
@@ -33,6 +34,7 @@ import {
   multiTokenPoolMakesLive,
   multiTokenPoolPcmCheckedLanes,
   multiTokenPoolPcmLaneCheck,
+  multiTokenPoolRampFindings,
   multiTokenPoolRefillFindings,
   poolServesKey,
   requiredMultiTokenPoolGuardFacts,
@@ -1621,5 +1623,114 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.deepEqual(requiredMultiTokenPoolGuardFacts([lane!], [none!]).poolServes, [
       { remoteChainSelector: C1, address: RPOOL, remoteToken: lane!.connection.remoteToken },
     ])
+  })
+})
+
+describe('RAMP_NOT_V2: a lane goes live only through v2 ramps (C-1, spec:1314)', () => {
+  const ROUTER = addr(0x70)
+  const ramp = (n: number, version: string | undefined) => ({ address: addr(n), version })
+  const routerWith = (o: Partial<RouterRampVersions> = {}): RouterRampVersions => ({
+    router: ROUTER,
+    onRamp: ramp(0x71, '2.0.0'),
+    offRamps: [ramp(0x72, '2.0.0')],
+    ...o,
+  })
+  const ramps = (r: RouterRampVersions) => goodFacts({ rampVersions: new Map([[String(C1), [r]]]) })
+  const key = { tokenAddress: T1, remoteChainSelector: C1 }
+
+  it("reads the ramps of the open lanes' chains", () => {
+    const after = resolveMultiTokenPoolLanes(
+      applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1)),
+      [key],
+    )
+    assert.deepEqual(requiredMultiTokenPoolGuardFacts(after).rampChains, [C1])
+  })
+
+  it('passes a lane opened through v2 ramps both ways', () => {
+    const r = judge(inlineLane(T1), { facts: ramps(routerWith()) })
+    assert.deepEqual(r.findings, [])
+    assert.deepEqual(r.factFailures, [])
+  })
+
+  it('refuses a lane opened while the Router sends to the chain through a 1.6 OnRamp', () => {
+    const r = judge(inlineLane(T1), { facts: ramps(routerWith({ onRamp: ramp(0x71, '1.6.0') })) })
+    assert.deepEqual(r.errors, ['RAMP_NOT_V2'])
+    const f = r.findings[0]!
+    assert.match(f.reason, /OnRamp .* \(v1\.6\.0\) is not v2/)
+    assert.match(f.reason, new RegExp(ROUTER))
+  })
+
+  it('keeps a lane whose Router lists earlier OffRamps beside a v2 one (the live Sepolia Router)', () => {
+    const r = judge(inlineLane(T1), {
+      facts: ramps(
+        routerWith({ offRamps: [ramp(0x73, '1.2.0'), ramp(0x74, '1.5.0'), ramp(0x72, '2.0.0')] }),
+      ),
+    })
+    assert.deepEqual(r.findings, [])
+  })
+
+  it('warns, without refusing, when the Router has no ramp for the chain (every transfer reverts)', () => {
+    for (const [r, pattern] of [
+      [routerWith({ offRamps: [] }), /no OffRamp from chain/],
+      [routerWith({ onRamp: null }), /no OnRamp to chain/],
+    ] as const) {
+      const j = judge(inlineLane(T1), { facts: ramps(r) })
+      assert.deepEqual(j.errors, [])
+      const w = j.findings.filter((f) => f.check === 'RAMP_NOT_V2')
+      assert.deepEqual(
+        w.map((f) => f.severity),
+        ['warning'],
+      )
+      assert.match(w[0]!.reason, pattern)
+    }
+  })
+
+  it('refuses a lane opened with only pre-v2 OffRamps, or a pre-v2 OnRamp without a version', () => {
+    for (const [r, pattern] of [
+      [
+        routerWith({ offRamps: [ramp(0x73, '1.5.0'), ramp(0x74, '1.6.0')] }),
+        /no v2 OffRamp from chain .*\(v1\.5\.0\).*\(v1\.6\.0\)/,
+      ],
+      [routerWith({ onRamp: ramp(0x71, undefined) }), /no version\) is not v2/],
+    ] as const) {
+      const j = judge(inlineLane(T1), { facts: ramps(r) })
+      assert.deepEqual(j.errors, ['RAMP_NOT_V2'])
+      assert.match(j.findings[0]!.reason, pattern)
+    }
+  })
+
+  it('leaves alone a write that makes no direction live (an already live lane)', () => {
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const r = judge(
+      inlineLane(T1, { bps: 7 }).filter((c) => 'type' in c && c.type === 'fee'),
+      { base, facts: ramps(routerWith({ onRamp: ramp(0x71, '1.6.0') })) },
+    )
+    assert.equal(r.lanes.length, 1, 'the fee change touches the lane')
+    assert.ok(!r.findings.some((f) => f.check === 'RAMP_NOT_V2'))
+  })
+
+  it('judges only the directions given: an outbound-only problem does not refuse inbound', () => {
+    const facts = ramps(routerWith({ onRamp: ramp(0x71, '1.6.0') }))
+    assert.deepEqual(multiTokenPoolRampFindings(key, ['inbound'], facts).findings, [])
+    assert.equal(multiTokenPoolRampFindings(key, ['outbound'], facts).findings.length, 1)
+  })
+
+  it('a chain whose ramps were not read is a fact failure; ramps never read are not judged', () => {
+    const failures = multiTokenPoolRampFindings(key, ['outbound'], {
+      rampVersions: new Map(),
+    }).failures
+    assert.equal(failures.length, 1)
+    assert.match(failures[0]!.reason, /Router ramps for chain .* were not read/)
+    assert.deepEqual(multiTokenPoolRampFindings(key, ['outbound'], {}), {
+      findings: [],
+      failures: [],
+    })
+  })
+
+  it('isV2Ramp: 2.x and later only', () => {
+    assert.deepEqual(
+      ['2.0.0', '2.1.0-dev', '3.0.0', '1.6.2', '1.5.0', undefined, 'x'].map(isV2Ramp),
+      [true, true, true, false, false, false, false],
+    )
   })
 })

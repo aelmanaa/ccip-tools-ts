@@ -12,6 +12,7 @@ import { after, before, describe, it } from 'node:test'
 
 import {
   type JsonRpcProvider,
+  Contract,
   Interface,
   Wallet,
   ZeroAddress,
@@ -1203,5 +1204,82 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
     assert.equal(await minedOn(sepolia.provider, Promise.resolve(result)), 1)
     assert.ok(result.affectedLanes!.some((l) => l.remoteChainSelector === FUJI))
     assert.ok(Array.isArray(result.warnings) && result.snapshot && result.blockNumber! > 0)
+  })
+
+  it('C-1 RAMP_NOT_V2: lanes going live through a pre-v2 OnRamp are refused; through the live v2 ramps they are not', async () => {
+    const FUJI = 14767482510784806043n
+    const cct = EVMTokenManager.fromChain(sepolia.chain)
+    const getChain: ChainGetter = async (selector) =>
+      BigInt(selector) === FUJI ? fuji.chain : sepolia.chain
+    const stack = await withForkRetry(() =>
+      new GetMultiTokenPoolStack().query(sepolia.chain, { poolAddress: CORE_POOL }),
+    )
+    const admin = await impersonate(sepolia.provider, stack.poolConfigManager.defaultAdmin)
+    const fujiPause = {
+      poolAddress: CORE_POOL,
+      remoteChainSelectors: [FUJI],
+      direction: 'outbound' as const,
+      getChain,
+    }
+    await mined(sepolia.provider, cct.pauseMultiTokenPoolChains({ ...fujiPause, wallet: admin }))
+    /** The RAMP_NOT_V2 findings of unpausing Fuji outbound (the lanes it makes live). */
+    const rampFindings = async () => {
+      const r = await withForkRetry(() =>
+        cct
+          .generateUnsignedUnpauseMultiTokenPoolChains({
+            ...fujiPause,
+            sender: stack.poolConfigManager.defaultAdmin,
+          })
+          .then(
+            (tx) => tx.warnings,
+            (err: unknown) => {
+              if (!(err instanceof CCTParamsInvalidError)) throw err
+              return (err.context.findings ?? []) as MultiTokenPoolLaneFinding[]
+            },
+          ),
+      )
+      return r.filter((f) => f.check === 'RAMP_NOT_V2')
+    }
+    // the live Router: a 2.0 OnRamp to Fuji, and 1.2, 1.5 and 2.0 OffRamps from it
+    assert.deepEqual(await rampFindings(), [])
+    const router = stack.pool.router
+    const onRamp = await sepolia.chain.getOnRampForRouter(router, FUJI)
+    let preV2: string | undefined
+    for (const o of await sepolia.chain.getOffRampsForRouter(router, FUJI)) {
+      const [, version] = await sepolia.chain.typeAndVersion(o)
+      if (version.startsWith('1.')) preV2 = o
+    }
+    assert.ok(preV2, 'the live Router keeps a pre-v2 OffRamp from Fuji')
+    // the Router owner routes Fuji through a pre-v2 ramp (an earlier ramp contract stands in)
+    const owner = (await new Contract(router, Router_ABI, sepolia.provider).getFunction(
+      'owner',
+    )()) as string
+    const wallet = await impersonate(sepolia.provider, owner)
+    const iface = new Interface(Router_ABI)
+    const setOnRamp = (ramp: string) =>
+      mined(
+        sepolia.provider,
+        wallet.sendTransaction({
+          to: router,
+          data: iface.encodeFunctionData('applyRampUpdates', [
+            [{ destChainSelector: FUJI, onRamp: ramp }],
+            [],
+            [],
+          ]),
+        }),
+      )
+    await setOnRamp(preV2)
+    try {
+      const refused = await rampFindings()
+      assert.ok(refused.length > 0, 'the unpause makes Fuji lanes live')
+      for (const f of refused) {
+        assert.equal(f.severity, 'error')
+        assert.equal(f.remoteChainSelector, FUJI)
+        assert.match(f.reason, /the OnRamp .* \(v1\.\d+\.\d+\) is not v2/)
+      }
+    } finally {
+      await setOnRamp(onRamp)
+    }
+    assert.deepEqual(await rampFindings(), [])
   })
 })
