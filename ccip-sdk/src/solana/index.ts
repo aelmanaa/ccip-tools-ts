@@ -143,7 +143,7 @@ import { IDL as CCIP_OFFRAMP_V2_IDL } from './idl/2.0.0/CCIP_OFFRAMP.ts'
 import { IDL as CCIP_ROUTER_V2_IDL } from './idl/2.0.0/CCIP_ROUTER.ts'
 import { simulateLockOrBurn as simulateLockOrBurnSolana } from './lock-or-burn.ts'
 import { getTransactionsForAddress } from './logs.ts'
-import { solanaPoolGroupResolver } from './pool-group-hook.ts'
+import { solanaPoolGroupResolver, warnUnresolvedPoolGroupLane } from './pool-group-hook.ts'
 import {
   type SolanaSendLane,
   generateUnsignedCcipSendV2,
@@ -2293,6 +2293,13 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
     // from, as transfers do (resolve_lane_policy_with); only a group-linked v2 lane has one
     // (registered by @chainlink/ccip-sdk/cct/solana; without it the lane reads as standard)
     const resolver = solanaPoolGroupResolver()
+    if (chainConfig)
+      warnUnresolvedPoolGroupLane(this.logger, {
+        tokenPool,
+        mint: config.mint.toBase58(),
+        remoteChainSelector: opts.destChainSelector,
+        chainConfig: chainConfig.data,
+      })
     if (resolver && chainConfigV2 && chainConfig) {
       const group = await resolver.laneConfig(
         this.connection,
@@ -2494,6 +2501,12 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
         ...decodeTokenPoolFinality(finality),
       }
       overrides.set(name, override?.data ?? null)
+      warnUnresolvedPoolGroupLane(this.logger, {
+        tokenPool,
+        mint: config.mint.toBase58(),
+        remoteChainSelector: networkInfo(name).chainSelector,
+        chainConfig: laneAccounts[name]!.chainConfig.data,
+      })
     }
 
     // a pool-group lane whose RATE_LIMIT comes from a policy record consumes its buckets under the

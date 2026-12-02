@@ -9,7 +9,10 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import '../../../index.ts'
-import { solanaPoolGroupResolver } from '../../../solana/pool-group-hook.ts'
+import {
+  solanaPoolGroupResolver,
+  warnUnresolvedPoolGroupLane,
+} from '../../../solana/pool-group-hook.ts'
 import { LANE_LINKED_MARKER } from './accounts.ts'
 import {
   GCP,
@@ -32,16 +35,45 @@ const feeFromRecord = () =>
       extra: [[GCP, groupChainData({ feeBps: 777 })]],
     }),
   )
-const bps = async () =>
-  (await feeFromRecord().getTokenPoolConfig(STATE.toBase58(), { destChainSelector: SEPOLIA }))
+const warnings: string[] = []
+const capture = <C extends { logger: unknown }>(chain: C): C =>
+  Object.assign(chain, {
+    logger: {
+      debug() {},
+      info() {},
+      error() {},
+      warn: (...args: unknown[]) => void warnings.push(args.map(String).join(' ')),
+    },
+  })
+const bps = async (chain = feeFromRecord()) =>
+  (await capture(chain).getTokenPoolConfig(STATE.toBase58(), { destChainSelector: SEPOLIA }))
     .tokenTransferFeeConfig?.finalityTransferFeeBps
+const standard = () => chainWith(lane({ cc: chainConfigData(), v2: chainConfigV2Data() }))
 
 describe('core reads a pool-group lane only once cct/solana registered its resolver', () => {
   it('without cct/solana: the lane reads as standard; with it: from its record', async () => {
     assert.equal(solanaPoolGroupResolver(), undefined)
+    // a standard lane: no warning
+    await bps(standard())
+    assert.equal(warnings.length, 0)
+    // a pool-group lane read as standard: one warning, once per lane
     assert.notEqual(await bps(), 777)
+    await bps()
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0]!, /import @chainlink\/ccip-sdk\/cct\/solana for the full pre-flight/)
     await import('./register.ts')
     assert.ok(solanaPoolGroupResolver())
     assert.equal(await bps(), 777)
+    // registered: no warning, even for a lane not seen before
+    warnUnresolvedPoolGroupLane(
+      { warn: (...args: unknown[]) => void warnings.push(args.map(String).join(' ')) },
+      {
+        tokenPool: 'another',
+        mint: 'another',
+        remoteChainSelector: 1n,
+        chainConfig: chainConfigData(LANE_LINKED_MARKER),
+      },
+    )
+    assert.equal(warnings.length, 1)
   })
 })
