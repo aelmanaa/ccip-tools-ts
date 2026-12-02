@@ -84,6 +84,7 @@ export type ParsedDataProvider = {
   provider: string | null
   drained: Set<string>
   unpause: boolean
+  confirmRemoteGasBudget: Set<bigint>
 }
 
 /**
@@ -121,12 +122,24 @@ export function parseDataProvider(
   })
   if (params.unpause !== undefined && typeof params.unpause !== 'boolean')
     throw new CCTParamsInvalidError(operation, 'unpause', 'must be a boolean')
+  const budgets = params.evm?.confirmRemoteGasBudget
+  if (budgets !== undefined && !Array.isArray(budgets))
+    throw new CCTParamsInvalidError(operation, 'evm.confirmRemoteGasBudget', 'must be an array')
+  ;(budgets ?? []).forEach((c, i) => {
+    if (typeof c !== 'bigint' || c <= 0n)
+      throw new CCTParamsInvalidError(
+        operation,
+        `evm.confirmRemoteGasBudget[${i}]`,
+        'must be a positive bigint chain selector',
+      )
+  })
   return {
     pool: getAddress(params.poolAddress),
     tokenAddress,
     provider: params.provider === null ? null : getAddress(params.provider),
     drained: confirmedLanes(drained),
     unpause: params.unpause ?? true,
+    confirmRemoteGasBudget: new Set(budgets ?? []),
   }
 }
 
@@ -223,6 +236,18 @@ export async function expandDataProvider(
         remoteToken: lane.remoteToken,
         remotePool: lane.remotePools[0],
       })
+      // a budget the SDK cannot read is never taken as enough: attested only where the read is
+      // impossible (P1 review minor 7, as the migration's budget wait)
+      if (
+        'unread' in budget &&
+        !(budget.attestable && parsed.confirmRemoteGasBudget.has(l.remoteChainSelector))
+      ) {
+        blocks.push({
+          reason: `${l.remoteChainSelector}'s gas budget toward this chain cannot be read (${budget.unread})${budget.attestable ? `: once its destGasOverhead for ${T} is at least ${floor} (the provider validates in the release here), list ${l.remoteChainSelector} in evm.confirmRemoteGasBudget` : ''}`,
+          remoteChainSelector: l.remoteChainSelector,
+        })
+        continue
+      }
       if ('gas' in budget && budget.gas < floor) {
         blocks.push({
           reason: `${l.remoteChainSelector} prices transfers of ${T} to this chain with destGasOverhead ${budget.gas} (${budget.source}), below ${floor} with the provider validating in the release here: raise it on ${l.remoteChainSelector} first`,
