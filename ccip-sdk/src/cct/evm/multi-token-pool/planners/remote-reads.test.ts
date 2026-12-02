@@ -140,11 +140,11 @@ describe('judgeRemoteFold (E11 re-check N-B1: never a false fold)', () => {
         [[X], threshold, [], []],
       ),
     })
-    // a node that ignores the topic filter: every log of the hooks comes back
-    const remoteWith = (logs: ReturnType<typeof log>[]) => {
+    // a node that ignores the topic filter: every log of the hooks comes back; finalized at 1,000
+    const remoteWith = (logs: ReturnType<typeof log>[], head = 1_000) => {
       const provider = {
         getBlock: async () => ({ number: 1_000, timestamp: 1 }),
-        getBlockNumber: async () => 1_000,
+        getBlockNumber: async () => head,
         getLogs: async () => logs,
         _getConnection: () => ({ url: 'unit' }),
       }
@@ -170,6 +170,23 @@ describe('judgeRemoteFold (E11 re-check N-B1: never a false fold)', () => {
         formerThreshold: former!,
       })
       assert.equal('folded' in verdict && verdict.folded, false)
+    })
+
+    it('F1: in ascending order too, the newest list is the one used (never the first)', async () => {
+      const remote = remoteWith([log(SELF, [Y], 100), log(SELF, [], 101), log(SELF, [Z], 102)])
+      assert.deepEqual(await formerThresholdFromLogs(remote, HOOKS, SELF), [Z])
+    })
+
+    it('F2: a change of this lane after the finalized block leaves the fold undeterminable', async () => {
+      // [Y] final; then set and cleared within the finality window: the state reads cleared
+      const remote = remoteWith(
+        [log(SELF, [Y], 100), log(SELF, [Z], 1_005), log(SELF, [], 1_006)],
+        1_010,
+      )
+      assert.equal(await formerThresholdFromLogs(remote, HOOKS, SELF), undefined)
+      // another lane's change after finality does not matter here
+      const other = remoteWith([log(SELF, [Y], 100), log(OTHER, [Z], 1_005)], 1_010)
+      assert.deepEqual(await formerThresholdFromLogs(other, HOOKS, SELF), [Y])
     })
 
     it('Z6: a threshold re-set after a fold: the newest logged list is the one used, in any order', async () => {
