@@ -16,32 +16,30 @@ import type { EVMChain } from '../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { type RampVersion, type RouterRampVersions, readRampVersions } from './router-ramps.ts'
 
-/** Compares two `x.y.z` versions numerically (a missing version sorts first). @internal */
-export function compareVersions(a: string | undefined, b: string | undefined): number {
-  const parts = (v: string | undefined) =>
-    (v ?? '')
-      .split(/[.-]/)
-      .slice(0, 3)
-      .map((p) => Number(p) || 0)
-  const [x, y] = [parts(a), parts(b)]
-  for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) - (y[i] ?? 0)
-  return 0
-}
-
 /**
- * The ramps whose registry a Router's lanes use: per chain, its OnRamp and its newest OffRamp (the
- * earlier ones the Router keeps for messages already sent are retired: not checked), distinct.
+ * The ramps whose registry a Router's lanes use: per chain, its OnRamp and every OffRamp at the
+ * newest major version the chain lists when that is v2 or later (a 2.0 OffRamp beside a 2.1 one
+ * still executes v2 messages); before v2, the OffRamps at the newest version only, as upstream
+ * (a 1.2 OffRamp predates the registry). Earlier ones the Router keeps for messages already sent are
+ * retired: not checked. At least upstream's newest-version rule (review M1). Distinct, by address.
  * @internal
  */
 export function rampsInUse(
   byChain: ReadonlyMap<string, readonly RouterRampVersions[]>,
 ): RampVersion[] {
+  const major = (v: string | undefined) => Number(v?.split('.')[0]) || 0
   const out = new Map<string, RampVersion>()
   for (const routers of byChain.values())
     for (const { onRamp, offRamps } of routers) {
       if (onRamp) out.set(onRamp.address, onRamp)
-      const newest = [...offRamps].sort((a, b) => compareVersions(b.version, a.version))[0]
-      if (newest) out.set(newest.address, newest)
+      const newest = Math.max(0, ...offRamps.map((o) => major(o.version)))
+      // v2 and later: every OffRamp at the newest major; before v2 (out of scope, spec:2213), the
+      // newest version only, as upstream (a 1.2 OffRamp predates the registry: it reports none)
+      const top = offRamps
+        .map((o) => o.version ?? '')
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0]
+      for (const o of offRamps)
+        if (newest >= 2 ? major(o.version) === newest : o.version === top) out.set(o.address, o)
     }
   return [...out.values()].sort((a, b) => a.address.localeCompare(b.address))
 }
