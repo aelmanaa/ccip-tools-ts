@@ -5,6 +5,8 @@
  * @packageDocumentation
  */
 
+import { getAddress } from 'ethers'
+
 import type { EVMChain } from '../../../../evm/index.ts'
 import { POOL_DATA_FORMATS } from '../../../multi-token-pool.ts'
 import { parseRemoteAddress } from '../../../remote-address.ts'
@@ -77,13 +79,37 @@ export class ApplyMultiTokenPoolInlineRemotePoolConfigUpdates extends InlineReco
 
   /**
    * Falling back to the policy, which never sends legacy data, while the remote pool still reads
-   * only legacy would burn tokens it cannot process (`LegacyRemotePoolRecord`).
+   * only legacy would burn tokens it cannot process (`LegacyRemotePoolRecord`). And
+   * `trustPolicyRemotePools` turned on adds the pools of the token's remote pool policy for the
+   * chain: refused while that policy has no record for it (spec:2082; C-6), or the token has none.
    */
   protected override async checkState(
     _chain: EVMChain,
-    { remove = [] }: ApplyMultiTokenPoolInlineRemotePoolConfigUpdatesParams,
+    { remove = [], set = [] }: ApplyMultiTokenPoolInlineRemotePoolConfigUpdatesParams,
     { state }: RecordWriteContext,
   ): Promise<void> {
+    set.forEach((c, i) => {
+      if (!c.trustPolicyRemotePools) return
+      if (inlineRecordOf(state, 'remotePool', c)?.trustPolicyRemotePools) return // already on
+      const policy = state.tokens.find(
+        (t) => getAddress(t.tokenAddress) === getAddress(c.tokenAddress),
+      )?.policies.remotePool
+      if (!policy)
+        throw this.refuse(
+          `set[${i}].trustPolicyRemotePools`,
+          `${c.tokenAddress} has no remote pool policy assigned, so trustPolicyRemotePools would trust no policy pool for chain ${c.remoteChainSelector}: assign one with a record for the chain first (applyMultiTokenPoolTokenPolicyUpdates), or leave it off`,
+        )
+      const record = state.policies.remotePool.find(
+        (r) =>
+          r.policyName === policy &&
+          (r.remoteChainSelector === c.remoteChainSelector || r.remoteChainSelector === 0n),
+      )
+      if (!record)
+        throw this.refuse(
+          `set[${i}].trustPolicyRemotePools`,
+          `remote pool policy ${policy} of ${c.tokenAddress} has no record for chain ${c.remoteChainSelector}, so trustPolicyRemotePools would add no pool (spec: confirm the assigned policy has a record for the chain before enabling it): set the policy's record first (applyMultiTokenPoolRemotePoolPolicyConfigUpdates), or leave it off`,
+        )
+    })
     remove.forEach((l, i) => {
       const record = inlineRecordOf(state, 'remotePool', l)
       if (record?.poolDataFormat === 'legacy')
