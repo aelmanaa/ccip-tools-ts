@@ -1753,7 +1753,8 @@ export type PoolGroupMemberLaneInlineUpdate =
        * The lane's rate limits (`RATE_LIMIT_ROLE`), refused while RATE_LIMIT comes from a policy.
        * Setting them refills both buckets to capacity, unlike an EVM MTTP write (live P5-S1): the
        * program sets both directions together, so changing one direction also refills the other.
-       * A write equal to the lane's configs in both directions builds nothing (and warns).
+       * A write equal to the lane's configs in both directions builds nothing (and warns) when both
+       * buckets are full; over a lower bucket it is built, and refills it (live PX-S1).
        */
       kind: 'rateLimits'
       /** Inbound. */
@@ -1766,7 +1767,8 @@ export type PoolGroupMemberLaneInlineUpdate =
        * The lane's fast-finality override (`RATE_LIMIT_ROLE`): created when missing (the authority
        * pays) while RATE_LIMIT is inline; refused when the group governs it. Setting it refills both
        * of its buckets, whichever direction changed (live P5-S1): a write equal to the override's
-       * configs in both directions builds nothing (and warns).
+       * configs in both directions builds nothing (and warns) when both buckets are full; over a
+       * lower bucket it is built, and refills it (live PX-S1).
        */
       kind: 'fastFinalityRateLimits'
       /** Inbound. */

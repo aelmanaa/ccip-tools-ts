@@ -21,7 +21,7 @@ import {
   deriveTokenPoolChainConfigOverridePda,
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../../solana/token-pool.ts'
-import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
+import { convertRateLimiter, getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../../errors.ts'
 import { decodeRemoteAddress } from '../../../remote-address.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
@@ -37,7 +37,7 @@ import {
   poolGroupPdas,
 } from '../accounts.ts'
 import { decodeClassBits, decodeSections, toBigInt } from '../decode.ts'
-import { isUnread } from '../lane.ts'
+import { type PoolGroupLaneState, isUnread, laneRateLimiters } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
 import {
@@ -838,6 +838,8 @@ function parseClassSource(operation: string, value: unknown): PoolGroupClassSour
 }
 
 type IdlFinality = PolicyChainRecordAccount['sections']['connection']['allowedFinalityConfig']
+/** A record's RATE_LIMIT section. */
+type IdlRateLimitSection = PolicyChainRecordAccount['sections']['rateLimit']
 
 /** `ChainConfigV2.allowed_finality_config` (after discriminator, bump, version, selector, mint). */
 function inlineFinality(data: Buffer | undefined): IdlFinality | undefined {
@@ -1023,6 +1025,21 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       ).sections.connection.allowedFinalityConfig
     }
     const afterNamedFinality = newConnection()
+    // the RATE_LIMIT configs the lanes apply after the assignment (`null`: their own, inline)
+    const newRateLimit = (): IdlRateLimitSection | null | undefined => {
+      const src = sources.classSource[2]!
+      if (src === SOURCE_INLINE) return null
+      if (src === SOURCE_DEFAULT) return gcp.policy.rateLimit
+      const at = named.findIndex((n) => n.slot === src - SOURCE_FIRST_NAMED)
+      if (at < 0) return undefined
+      return decodeOwned(
+        'policyChainRecord',
+        namedInfos[named.length + at]!,
+        slotRecords[named[at]!.slot]!,
+        ref.program,
+      ).sections.rateLimit
+    }
+    const rateLimitAfter = newRateLimit()
     const before = new Set<string>()
     const lanes = mints.map((mint, i) => {
       const where = `the lane of ${mint.toBase58()} toward ${selector}`
@@ -1074,6 +1091,13 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
         },
         `assign_lane_policies for ${where}`,
       )
+      // live PX-S1: a RATE_LIMIT source switch never refills (settle_config_switch): warn when a
+      // bucket comes out below its new capacity, with what it holds and when it is full again
+      if (
+        rateLimitAfter !== undefined &&
+        sourceByte(s.ext.classSource.rateLimit) !== sources.classSource[2]
+      )
+        warnLowBuckets(chain, this.name, where, s, rateLimitAfter)
       // records the lane references now: their counts move, so they are passed too
       const refs = s.ext.policySlots.flatMap((p) =>
         p ? [poolGroupPdas.policyChain(ref.program, new PublicKey(p), selector).toBase58()] : [],
@@ -1428,4 +1452,35 @@ export const POOL_GROUP_POLICY_OPERATIONS = {
   setPoolGroupPolicyDefault: new SetPoolGroupPolicyDefault(),
   assignPoolGroupLanePolicies: new AssignPoolGroupLanePolicies(),
   resetPoolGroupLaneBuckets: new ResetPoolGroupLaneBuckets(),
+}
+
+/**
+ * Warns, per direction, when a lane's buckets come out of a RATE_LIMIT source switch below their
+ * new capacity (live PX-S1, EVM's RATE_LIMIT_REFILL): the switch carries the tokens over, refilled
+ * to now under the old configs and capped at the new capacity, and never refills.
+ */
+function warnLowBuckets(
+  chain: SolanaChain,
+  operation: string,
+  where: string,
+  state: PoolGroupLaneState,
+  after: IdlRateLimitSection | null,
+): void {
+  const before = laneRateLimiters(state, null)
+  const { base } = state.chainConfig
+  for (const direction of ['outbound', 'inbound'] as const) {
+    const stored = direction === 'outbound' ? base.outboundRateLimit : base.inboundRateLimit
+    const cfg = after ? after[direction] : stored.cfg
+    if (!cfg.enabled) continue
+    const capacity = BigInt(cfg.capacity.toString())
+    const rate = BigInt(cfg.rate.toString())
+    const now = before && !isUnread(before) ? before[direction] : convertRateLimiter(stored)
+    const held = now ? now.tokens : BigInt(stored.tokens.toString())
+    const kept = held < capacity ? held : capacity
+    if (kept >= capacity) continue
+    const seconds = rate > 0n ? (capacity - kept + rate - 1n) / rate : undefined
+    chain.logger.warn(
+      `${operation}: after the assignment, ${where}'s ${direction} bucket holds ${kept} of ${capacity} (a RATE_LIMIT source switch never refills)${seconds !== undefined ? `; it refills at ${rate}/s, full in about ${seconds} s` : ''}. Transfers above what it holds are refused until then. To refill now, ${after ? 'reset the buckets (resetPoolGroupLaneBuckets)' : 'write its inline limits (setPoolGroupMemberLaneInline, rateLimits), which refills both buckets'}`,
+    )
+  }
 }
