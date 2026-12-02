@@ -8,6 +8,7 @@ import type { UnsignedEVMTx } from '../../evm/types.ts'
 import { networkInfo } from '../../networks.ts'
 import { CCTParamsInvalidError, CCTTxFailedError } from '../errors.ts'
 import { type DeployArtifact, EVMDeployOperation, EVMOperation, callTx } from './operation.ts'
+import { DEFAULT_CONFIRM_TIMEOUT_MS } from './submit.ts'
 
 const SENDER = '0x' + '11'.repeat(20)
 const DEPLOYED = getCreateAddress({ from: SENDER, nonce: 0 })
@@ -48,7 +49,7 @@ function stubChain(): EVMChain {
   } as unknown as EVMChain
 }
 
-function fakeSigner(contractAddress: string | null) {
+function fakeSigner(contractAddress: string | null, waits: (number | undefined)[] = []) {
   return {
     signTransaction: () => Promise.resolve('0x'),
     getAddress: () => Promise.resolve(SENDER),
@@ -56,7 +57,10 @@ function fakeSigner(contractAddress: string | null) {
     sendTransaction: () =>
       Promise.resolve({
         hash: HASH,
-        wait: () => Promise.resolve({ status: 1, contractAddress }),
+        wait: (_confirms?: number, timeout?: number) => {
+          waits.push(timeout)
+          return Promise.resolve({ status: 1, contractAddress })
+        },
       }),
   }
 }
@@ -79,6 +83,28 @@ describe('EVMOperation', () => {
         }),
       (error: unknown) => error instanceof CCTParamsInvalidError,
     )
+  })
+})
+
+describe('confirmTimeoutMs reaches the confirmation wait (confirm-timeout review M6)', () => {
+  it("EVMOperation: the caller's limit, else the default", async () => {
+    const waits: (number | undefined)[] = []
+    await new TestOperation().execute(stubChain(), {
+      wallet: fakeSigner(null, waits),
+      confirmTimeoutMs: 77_000,
+    })
+    await new TestOperation().execute(stubChain(), { wallet: fakeSigner(null, waits) })
+    assert.deepEqual(waits, [77_000, DEFAULT_CONFIRM_TIMEOUT_MS])
+  })
+
+  it("EVMDeployOperation: the caller's limit, else the default", async () => {
+    const waits: (number | undefined)[] = []
+    await new TestDeploy().execute(stubChain(), {
+      wallet: fakeSigner(DEPLOYED, waits),
+      confirmTimeoutMs: 88_000,
+    })
+    await new TestDeploy().execute(stubChain(), { wallet: fakeSigner(DEPLOYED, waits) })
+    assert.deepEqual(waits, [88_000, DEFAULT_CONFIRM_TIMEOUT_MS])
   })
 })
 
