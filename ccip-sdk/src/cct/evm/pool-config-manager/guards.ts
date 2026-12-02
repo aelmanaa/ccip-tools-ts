@@ -502,6 +502,11 @@ export type EvaluateMultiTokenPoolGuardsInput = {
   facts: MultiTokenPoolGuardFacts
   /** The write's thresholds and confirmations. */
   options?: MultiTokenPoolGuardOptions
+  /**
+   * Tokens whose pool data provider the write changes (A32: a dest-gas floor the write raises is
+   * the write's to meet, an error; one a lane already missed is a warning).
+   */
+  providerChanged?: ReadonlySet<string>
 }
 
 /**
@@ -524,6 +529,7 @@ export function evaluateMultiTokenPoolGuards({
   chainLanes,
   facts,
   options = {},
+  providerChanged,
 }: EvaluateMultiTokenPoolGuardsInput): {
   findings: MultiTokenPoolLaneFinding[]
   factFailures: MultiTokenPoolGuardFactFailure[]
@@ -721,10 +727,17 @@ export function evaluateMultiTokenPoolGuards({
         { hook: remoteHook, provider: remoteProvider },
         options.minDestGasOverhead,
       )
+      // the write's to meet when it sets this lane's gas config or opens the lane; a floor an
+      // existing lane already missed, under a write that leaves its gas alone, is a warning (A32)
+      const gasSet =
+        !before.connection.hasConnection ||
+        !before.tokenTransferFeeConfig.isEnabled ||
+        before.levels.destOverhead !== lane.levels.destOverhead ||
+        before.tokenTransferFeeConfig.destGasOverhead !== fee.destGasOverhead
       if (evmDestination && fee.destGasOverhead < minGas)
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
-          'error',
+          gasSet ? 'error' : 'warning',
           `destGasOverhead ${fee.destGasOverhead} is below the SDK minimum ${minGas}${options.minDestGasOverhead === undefined ? ` (200,000, +100,000 when a hook resolves, +30,000 when the token has a pool data provider${remoteHook ? '; a hook resolves on the remote lane' : ''}${remoteProvider ? '; the remote token has a provider' : ''})` : ''}: a backstop, not a measurement. ${DEST_GAS_RECIPE}; raise this lane's destGasOverhead (applyMultiTokenPoolInlineDestOverheadConfigUpdates), or pass minDestGasOverhead`,
           'destOverhead',
         )
@@ -871,6 +884,13 @@ export function evaluateMultiTokenPoolGuards({
     const localProvider =
       facts.additionalPoolData?.has(guardLaneKey(key)) === true ||
       facts.providerDataRefused?.has(guardLaneKey(key)) === true
+    // the write's to meet when it raises this floor (a hook or a provider it sets) or opens the lane;
+    // a floor the lane already missed is a warning (A32): only the remote side can raise its gas
+    const floorRaised =
+      !before.connection.hasConnection ||
+      (before.verification.hook ?? ZeroAddress).toLowerCase() !==
+        (lane.verification.hook ?? ZeroAddress).toLowerCase() ||
+      !!providerChanged?.has(getAddress(key.tokenAddress))
     if ((lane.verification.hook || localProvider) && remote.remoteDestGasOverhead !== undefined) {
       const minInbound = minDestGasOverheadFor(
         { hook: !!lane.verification.hook, provider: localProvider },
@@ -883,7 +903,7 @@ export function evaluateMultiTokenPoolGuards({
       if (remote.remoteDestGasOverhead < minInbound)
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
-          'error',
+          floorRaised ? 'error' : 'warning',
           `the remote lane back's destGasOverhead ${remote.remoteDestGasOverhead} is below the SDK minimum ${minInbound}${options.minDestGasOverhead === undefined ? ' (200,000, +100,000 when a hook resolves, +30,000 when the token has a pool data provider)' : ''}, and ${runs.join(' and ')} run${runs.length > 1 ? '' : 's'} in this chain's release (a release that runs short needs manual execution). ${DEST_GAS_RECIPE}. Only the remote side can raise it: raise its destGasOverhead toward this chain first, then retry this write`,
           'destOverhead',
         )

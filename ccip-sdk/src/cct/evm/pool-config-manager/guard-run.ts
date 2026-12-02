@@ -291,7 +291,23 @@ export async function runMultiTokenPoolGuards(
     ...new Set(afterLanes.map((l) => l.remoteChainSelector)),
   ])
   const { findings, factFailures } = judge
-    ? evaluateMultiTokenPoolGuards({ after, lanes: judged, chainLanes, facts, options: input })
+    ? evaluateMultiTokenPoolGuards({
+        after,
+        lanes: judged,
+        chainLanes,
+        facts,
+        options: input,
+        providerChanged: new Set(
+          [...profiles.providers]
+            .filter(
+              ([token, provider]) =>
+                (
+                  tokenRecordsOf(before, token)?.profile?.additionalPoolDataProvider ?? ZeroAddress
+                ).toLowerCase() !== (provider ?? ZeroAddress).toLowerCase(),
+            )
+            .map(([token]) => getAddress(token)),
+        ),
+      })
     : { findings: [], factFailures: [] }
 
   if (factFailures.length) {

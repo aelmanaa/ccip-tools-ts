@@ -452,6 +452,72 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     })
   })
 
+  it('A32: a dest-gas floor an existing lane already misses warns on writes that leave its gas alone; setting it is an error', () => {
+    const key = { tokenAddress: T1, remoteChainSelector: C1 }
+    const lane = guardLaneKey(key)
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1, { gas: 200_000 }))
+    const remote = (o: object) =>
+      new Map([
+        [
+          lane,
+          {
+            ...knownRemote(),
+            remoteSendsData: '0x',
+            remoteHasHook: false,
+            ...o,
+          } as MultiTokenPoolRemoteLaneFacts,
+        ],
+      ])
+    const severity = (
+      changes: MultiTokenPoolRecordChange[],
+      o: { facts?: object; providerChanged?: Set<string> } = {},
+    ) => {
+      const after = applyMultiTokenPoolRecordChanges(base, changes)
+      return evaluateMultiTokenPoolGuards({
+        after,
+        lanes: multiTokenPoolAffectedLanes(base, after),
+        chainLanes: multiTokenPoolChainLanes(after, [C1]),
+        facts: goodFacts(o.facts),
+        ...(o.providerChanged && { providerChanged: o.providerChanged }),
+      })
+        .findings.filter((f) => f.check === 'DEST_GAS_OVERHEAD_TOO_LOW')
+        .map((f) => f.severity)
+    }
+    const rateOnly: MultiTokenPoolRecordChange = {
+      kind: 'setInline',
+      type: 'rateLimit',
+      record: {
+        ...key,
+        rateLimits: {
+          outbound: { enabled: true, capacity: 50n, rate: 1n },
+          inbound: { enabled: true, capacity: 100n, rate: 1n },
+          fastFinalityOutbound: { enabled: false, capacity: 0n, rate: 0n },
+          fastFinalityInbound: { enabled: false, capacity: 0n, rate: 0n },
+        },
+      },
+    }
+    const gas = (g: number) =>
+      inlineLane(T1, { gas: g }).find((c) => c.kind === 'setInline' && c.type === 'destOverhead')!
+    // forward: the remote token's provider refuses (M9: a refusing provider counts too)
+    const forward = { remoteLanes: remote({ remoteProviderRefused: 'TokenNotFromFactory' }) }
+    assert.deepEqual(severity([rateOnly], { facts: forward }), ['warning'])
+    assert.deepEqual(severity([gas(210_000)], { facts: forward }), ['error'])
+    assert.deepEqual(severity([gas(230_000)], { facts: forward }), [])
+    // reverse: the remote lane back's gas is short for this token's provider
+    const reverse = {
+      remoteLanes: remote({ remoteAcceptsOutbound: true, remoteDestGasOverhead: 200_000 }),
+      additionalPoolData: new Map([[lane, '0x' + 'ab'.repeat(32)]]),
+      additionalPoolDataBytes: new Map([[lane, 32]]),
+      localAcceptsInbound: new Map([[lane, true]]),
+    }
+    const lifted = gas(260_000)
+    assert.deepEqual(severity([lifted], { facts: reverse }), ['warning'])
+    assert.deepEqual(
+      severity([lifted], { facts: reverse, providerChanged: new Set([getAddress(T1)]) }),
+      ['error'],
+    )
+  })
+
   it('C5: a pool data provider raises the floor on the side that validates, both ways', () => {
     const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
     const UID = '0x' + 'ab'.repeat(32)
