@@ -85,7 +85,7 @@ A proposal that waits while chain state moves under it shows up in `stalePending
 
 ## Batch gas
 
-Each batch is capped at `maxGasPerBatch` (default 10,000,000) of estimated gas and at `maxBytesPerBatch` (default 120,000) of calldata; a single step above a cap gets a batch of its own. A batch's `gas` is the sum of its calls' build-time estimates, MultiSend's dispatch and the Safe's own execution (`batchOverheadGas`, default 100,000: raise it for a Safe with many owners). Sign with `gasLimit`, which adds the SDK's 20% margin; never with `gas`.
+Each batch is capped at `maxGasPerBatch` (default 10,000,000) of estimated gas and at `maxBytesPerBatch` (default 120,000) of calldata; a single step above a cap gets a batch of its own. A batch's `gas` is the sum of its calls' build-time estimates, MultiSend's dispatch and the Safe's own execution (`batchOverheadGas`, default 100,000: raise it for a Safe with many owners). Sign with `gasLimit`, which adds the SDK's 20% margin; never with `gas`. A call is sized by its step's estimate, else by its own `gasLimit`; a call with neither (built without `sender`, or its estimate failed: an RPC error, or a call that reverts as built) is refused (`CCTParamsInvalidError`) rather than sized with a guess. Build the steps with `sender` set to the Safe, so each call is estimated from it.
 
 On the live Safe runs below, every batch landed within its estimate, and the highest gas used was 82% of the gas limit.
 

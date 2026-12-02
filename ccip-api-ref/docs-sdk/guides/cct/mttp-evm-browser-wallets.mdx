@@ -30,7 +30,7 @@ const POOL = config.pool
 
 ## One operation
 
-Every single operation has an unsigned form: build it with `sender` set to the connected account, and send its transactions through the wallet.
+Every single operation has an unsigned form: build it with `sender` set to the connected account, and send its transactions through the wallet. With `sender`, each transaction carries a `gasLimit` (see [the gas limit](#the-gas-limit)).
 
 ```typescript
 const pause = await cct.generateUnsignedPauseMultiTokenPoolTokens({
@@ -86,7 +86,9 @@ async function runInWallet(onboarding: OnboardMultiTokenPoolTokensParams) {
 
 ## The gas limit
 
-Each transaction from an unsigned planner carries a `gasLimit`: the larger of the step's estimate at build time and a fresh estimate, plus a 20% margin (the same margin the signed path uses). Send it as is. Without it a wallet uses its own estimate, which for a PCM write that calls the policy stores can run out of gas: a guarded write is estimated on the state the wallet sees, and the stores' work varies with the records it touches. When the SDK cannot estimate a call, it leaves `gasLimit` unset rather than guess; the wallet then estimates, and the step may need a retry.
+Each transaction from an unsigned planner carries a `gasLimit`: the larger of the step's estimate at build time and a fresh estimate, plus a 20% margin (the same margin the signed path uses). A single operation built with `sender` carries the estimate from `sender` plus the same margin. Send it as is. Without it a wallet uses its own estimate, which for a PCM write that calls the policy stores can run out of gas: a guarded write is estimated on the state the wallet sees, and the stores' work varies with the records it touches. When the SDK cannot estimate a call, it leaves `gasLimit` unset rather than guess; the wallet then estimates, and the step may need a retry.
+
+MetaMask on an EIP-7702 smart account (an account whose code starts `0xef0100`) does not send the SDK's call as is: it sends its own transaction to its delegation framework, which runs the call inside. MetaMask then sets the gas itself and ignores the dApp's `gasLimit`, and an explorer shows the gas of that outer transaction, not of the SDK's call. On live Sepolia runs the outer transaction used about 150,000 to 260,000 gas more than the call it carried (an unpause used 221,582 in all, 26,334 of it in the PoolConfigManager). Read the call's own gas in a trace of the transaction, not in its gas used.
 
 ## What the signer sees
 
