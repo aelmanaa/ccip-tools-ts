@@ -922,7 +922,7 @@ export async function executePoolGroupTransactions<R extends PoolGroupUnsignedRe
  * Puts a durable nonce on a pool-group transaction built with `budget.reserveDurableNonce` (or
  * without a nonce): `AdvanceNonceAccount` as instruction 0, as Solana requires, and `durableNonce`
  * set, for `serializeUnsignedTx` with the nonce value. The packer counted this instruction, so the
- * transaction still fits (live P6-S1).
+ * transaction still fits.
  * @param tx - A transaction a pool-group op or planner built, with no nonce yet.
  * @param durableNonce - The nonce account and its authority (who must sign).
  * @returns The transaction with the nonce.
