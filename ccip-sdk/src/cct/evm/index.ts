@@ -8946,7 +8946,9 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * @remarks The token is paused outbound and its lanes' outbound buckets stopped; each lane then waits
    * (`blockedBy`) until its remote side stops sending here (read through `getChain` for an EVM
    * multi-token pool remote) and its in-flight messages drained, which the caller confirms by listing
-   * the lane in `evm.confirmClosing` (also the attestation of an unread remote's stop). Then the
+   * the lane in `evm.confirmInFlightDrained` (an unread remote's stop in
+   * `evm.confirmRemoteOutboundStopped`); the planner builds the guard's `confirmClosing` from the
+   * drain. Then the
    * connection goes (subsets, the policy assignment, the inline connections), the other records, the
    * profile, and with `registryAddress` the registry entry (`setPool` to zero). The pause is never
    * lifted. Each step is an existing op with its guards.
@@ -8991,7 +8993,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
    * @example
    * ```typescript
-   * const { steps, blockedBy } = await cct.removeMultiTokenPoolToken({ ...params, evm: { confirmClosing }, wallet })
+   * const { steps, blockedBy } = await cct.removeMultiTokenPoolToken({ ...params, evm: { confirmInFlightDrained: [lane] }, wallet })
    * ```
    */
   removeMultiTokenPoolToken(
@@ -9006,7 +9008,9 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * @remarks The lane's outbound buckets stop (a full inline rate limit record, never lifted); it
    * then waits (`blockedBy`) until its remote side stops sending here (read through `getChain` for
    * an EVM multi-token pool remote) and the messages in flight either way drained, which the caller
-   * confirms by listing the lane in `evm.confirmClosing`. Then its connection goes, and only its: an
+   * confirms by listing the lane in `evm.confirmInFlightDrained` (an unread remote's stop in
+   * `evm.confirmRemoteOutboundStopped`; the planner builds the guard's `confirmClosing` from the
+   * drain). Then its connection goes, and only its: an
    * inline connection is removed; a subset-only policy record drops the token from that subset; a
    * policy record open to every token closes for this token only with its policy assignment, so the
    * token's other lanes from that policy first move to inline connections (same remote token) and
@@ -9054,7 +9058,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * @throws {@link CCIPError} once steps have landed, carrying `context.executedSteps`
    * @example
    * ```typescript
-   * const { steps, blockedBy } = await cct.closeMultiTokenPoolLane({ ...params, evm: { confirmClosing }, wallet })
+   * const { steps, blockedBy } = await cct.closeMultiTokenPoolLane({ ...params, evm: { confirmInFlightDrained: [lane] }, wallet })
    * ```
    */
   closeMultiTokenPoolLane(
