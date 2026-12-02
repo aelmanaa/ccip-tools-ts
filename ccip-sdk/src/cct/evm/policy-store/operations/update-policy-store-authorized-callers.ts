@@ -46,7 +46,6 @@ import {
 import { readPoolsServingPoolConfigManager } from '../../pool-config-manager/serving-pools.ts'
 import { assertUnique, validateArray, validateNonZeroAddress } from '../../validate.ts'
 
-/** `updatePolicyStoreAuthorizedCallers`. Store owner. */
 /** What deauthorizing a serving PCM breaks, per store (C10; chainlink-ccip fafa17ca). */
 const DEAUTH_EFFECT = {
   SecurityPolicyStore:
@@ -56,6 +55,7 @@ const DEAUTH_EFFECT = {
   FeePolicyStore: 'leaves transfers running, but every fee and gas write through it reverts',
 } as const
 
+/** `updatePolicyStoreAuthorizedCallers`. Store owner. */
 export type UpdatePolicyStoreAuthorizedCallersParams = {
   /** The policy store (connection, fee or security). */
   policyStore: string
