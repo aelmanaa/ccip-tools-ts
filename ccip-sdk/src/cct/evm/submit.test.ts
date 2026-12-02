@@ -11,7 +11,7 @@ import {
 import type { EVMChain } from '../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../evm/types.ts'
 import { ChainFamily, networkInfo } from '../../networks.ts'
-import { CCTTxFailedError, CCTTxNotConfirmedError } from '../errors.ts'
+import { CCTParamsInvalidError, CCTTxFailedError, CCTTxNotConfirmedError } from '../errors.ts'
 import { submit } from './submit.ts'
 
 const TAR = '0x' + '44'.repeat(20)
@@ -35,9 +35,11 @@ function spy(): Spy {
   return { nonces: 0, rollbacks: 0, signed: 0, sent: 0 }
 }
 
-function stubChain(s: Spy = spy()): EVMChain {
+function stubChain(s: Spy = spy(), late?: { status: number } | null): EVMChain {
   return {
-    provider: {} as never,
+    provider: (late === undefined
+      ? {}
+      : { getTransactionReceipt: () => Promise.resolve(late) }) as never,
     logger: { debug() {}, info() {}, warn() {}, error() {} },
     network: { chainId: CHAIN_ID, name: 'base-sepolia' },
     nextNonce: async () => {
@@ -62,6 +64,8 @@ function fakeSigner(opts: {
   /** Chain ids the provider reports, one per read (last repeats), as a switching wallet would. */
   providerChainIds?: number[]
   spy?: Spy
+  /** Receives the confirmation timeout `wait` was given. */
+  waited?: (timeout: number | undefined) => void
 }) {
   const fail = opts.submitError
   const s = opts.spy
@@ -89,8 +93,8 @@ function fakeSigner(opts: {
         ? Promise.reject(fail)
         : Promise.resolve({
             hash: HASH,
-            wait: (_c?: number, _t?: number) =>
-              opts.waitError
+            wait: (_c?: number, t?: number) =>
+              (opts.waited?.(t), opts.waitError)
                 ? Promise.reject(opts.waitError)
                 : Promise.resolve(opts.receipt ?? null),
           })
@@ -162,6 +166,78 @@ describe('submit (sign-and-confirm pipeline)', () => {
       (err: unknown) =>
         err instanceof CCTTxNotConfirmedError && err.context.txHash === HASH && err.isTransient,
     )
+  })
+
+  describe('confirmTimeoutMs', () => {
+    const timeout = () => makeError('timed out', 'TIMEOUT')
+    it('waits 60s by default, or what the caller asks', async () => {
+      const seen: (number | undefined)[] = []
+      const receipt = { status: 1 }
+      await submit(
+        stubChain(),
+        fakeSigner({ receipt, waited: (t) => seen.push(t) }),
+        UNSIGNED,
+        'op',
+      )
+      await submit(
+        stubChain(),
+        fakeSigner({ receipt, waited: (t) => seen.push(t) }),
+        UNSIGNED,
+        'op',
+        {
+          confirmTimeoutMs: 600_000,
+        },
+      )
+      assert.deepEqual(seen, [60_000, 600_000])
+    })
+
+    it('refuses a timeout that is not a positive integer, before signing', async () => {
+      const s = spy()
+      for (const confirmTimeoutMs of [0, -1, 1.5])
+        await assert.rejects(
+          submit(stubChain(s), fakeSigner({ spy: s }), UNSIGNED, 'op', { confirmTimeoutMs }),
+          (e: unknown) =>
+            e instanceof CCTParamsInvalidError && e.context.param === 'confirmTimeoutMs',
+        )
+      assert.equal(s.signed + s.sent, 0)
+    })
+
+    it('a receipt that arrives after the wait gave up is the result, not an error', async () => {
+      const r = await submit(
+        stubChain(spy(), { status: 1 }),
+        fakeSigner({ waitError: timeout() }),
+        UNSIGNED,
+        'op',
+      )
+      assert.equal(r.receipt.status, 1)
+    })
+
+    it('a late receipt that reverted is the revert', async () => {
+      await assert.rejects(
+        submit(
+          stubChain(spy(), { status: 0 }),
+          fakeSigner({ waitError: timeout() }),
+          UNSIGNED,
+          'op',
+        ),
+        (e: unknown) => e instanceof CCIPExecTxRevertedError && e.context.txHash === HASH,
+      )
+    })
+
+    it('still pending: a retryable error with the hash, the sender, the nonce and the limit', async () => {
+      await assert.rejects(
+        submit(stubChain(spy(), null), fakeSigner({ waitError: timeout() }), UNSIGNED, 'op', {
+          confirmTimeoutMs: 1_000,
+        }),
+        (e: unknown) =>
+          e instanceof CCTTxNotConfirmedError &&
+          e.isTransient &&
+          e.context.txHash === HASH &&
+          e.context.nonce === 0 &&
+          e.context.confirmTimeoutMs === 1_000 &&
+          typeof e.context.sender === 'string',
+      )
+    })
   })
 
   it('throws CCTTxFailedError without double-wrapping when populated tx has no nonce', async () => {
