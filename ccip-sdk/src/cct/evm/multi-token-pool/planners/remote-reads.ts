@@ -261,8 +261,9 @@ const CCV_CONFIG_UPDATED = new Interface([
 ])
 
 /**
- * The last non-empty threshold outbound list toward `self` the hooks logged in the last
- * {@link FOLD_LOG_WINDOW} blocks (chainlink-ccip `AdvancedPoolHooks.CCVConfigUpdated`), or
+ * The last non-empty threshold outbound list toward `self` the hooks logged in the
+ * {@link FOLD_LOG_WINDOW} blocks up to the finalized one (chainlink-ccip
+ * `AdvancedPoolHooks.CCVConfigUpdated`; each log's decoded selector is checked), or
  * `undefined`: none in the window, or the logs could not be read (a range limit, a pruned node).
  * Never throws: a log read failure leaves the side undeterminable, never refused.
  * @internal
@@ -273,21 +274,31 @@ export async function formerThresholdFromLogs(
   self: bigint,
 ): Promise<unknown[] | undefined> {
   try {
-    const head = await remote.provider.getBlockNumber()
+    // finalized logs only: a list a reorg can undo never proves a fold
+    const head = (await remote.provider.getBlock('finalized'))?.number
+    if (head === undefined) return undefined
     const event = CCV_CONFIG_UPDATED.getEvent('CCVConfigUpdated')!
-    let last: unknown[] | undefined
+    let last: { at: [number, number]; list: unknown[] } | undefined
     for await (const log of remote.getLogs({
       address: hooks,
-      topics: [event.topicHash, zeroPadValue(toBeHex(self), 32)],
+      // positional: topic0 AND the selector (an all-strings list would be read as topic0
+      // alternatives); the selector is checked again after decoding, never trusted to the filter
+      topics: [[event.topicHash], zeroPadValue(toBeHex(self), 32)],
       startBlock: Math.max(0, head - FOLD_LOG_WINDOW),
       endBlock: head,
     })) {
       if (typeof log.data !== 'string') continue
       const parsed = CCV_CONFIG_UPDATED.parseLog({ topics: [...log.topics], data: log.data })
-      const list = parsed ? [...(parsed.args.thresholdOutboundCCVs as unknown[])] : []
-      if (list.length) last = list
+      // this lane's config only (E11 re-check N2-B1): another chain's list proves nothing here
+      if (!parsed || BigInt(parsed.args.remoteChainSelector as bigint) !== self) continue
+      const list = [...(parsed.args.thresholdOutboundCCVs as unknown[])]
+      if (!list.length) continue
+      // the newest list, by block and log index, whatever order the logs come in (Z6)
+      const at: [number, number] = [Number(log.blockNumber), Number(log.index)]
+      if (!last || at[0] > last.at[0] || (at[0] === last.at[0] && at[1] > last.at[1]))
+        last = { at, list }
     }
-    return last
+    return last?.list
   } catch {
     return undefined
   }

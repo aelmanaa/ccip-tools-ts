@@ -437,6 +437,8 @@ describe(
       //   reads like a cleared threshold; its CCVConfigUpdated log of [Z] proves the fold (the
       //   logs follow-up), so the drain confirmation alone completes it, no fold attestation
       assert.equal(await mined(F.provider, fuji([BASE_OUT, Z], [])), 1)
+      // the proof reads finalized logs only: let the fold finalize (anvil finalizes two epochs back)
+      await F.provider.send('anvil_mine', ['0x60'])
       // 2. the fold proven and the drain confirmed: the inbound fold, then the threshold cleared
       await settled(S.provider, (r) =>
         s.cct.migrateTokenPoolToMultiTokenPool({
