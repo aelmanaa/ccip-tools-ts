@@ -6,6 +6,9 @@
 
 import type { Connection } from '@solana/web3.js'
 
+// core SolanaChain reads pool-group lanes (send pre-flight) through this registration
+import './pool-group/register.ts'
+
 import type { ChainContext } from '../../chain.ts'
 import { ChainFamily } from '../../networks.ts'
 import type { SolanaChain } from '../../solana/index.ts'

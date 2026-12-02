@@ -18,6 +18,8 @@ import { BN } from '@coral-xyz/anchor'
 import { Connection, PublicKey } from '@solana/web3.js'
 
 import '../../../index.ts'
+// as a user's import of @chainlink/ccip-sdk/cct/solana does: core reads pool-group lanes
+import './register.ts'
 import { rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
 import { CCIPFinalityNotAllowedError, CCIPRateLimitExceededError } from '../../../errors/index.ts'
 import { networkInfo } from '../../../networks.ts'
