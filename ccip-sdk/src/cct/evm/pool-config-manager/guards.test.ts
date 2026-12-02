@@ -1069,6 +1069,17 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
       ).errors,
       ['UID_MISMATCH'],
     )
+    // the remedy keeps allowLegacyPoolData, as the spec does (C9)
+    assert.match(
+      run(
+        { remoteSendsData: UID },
+        {
+          localAcceptsLegacy: new Map([[lane, false]]),
+          localAcceptsInbound: new Map([[lane, true]]),
+        },
+      ).findings.find((f) => f.check === 'UID_MISMATCH')!.reason,
+      /use no provider, or one that accepts empty data/,
+    )
     // the provider refuses to produce data for its own token: every send reverts
     assert.deepEqual(
       run(
