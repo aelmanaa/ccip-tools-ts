@@ -9315,11 +9315,17 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * Builds every ready step of a stack deployment (up to `maxReadySteps`, default 20), each with its
    * own op on current state, as the step's signer: the deployer's deploys and wiring first; the
    * accepts are `newOwner`'s and become ready in a later wave, after the transfers land.
-   * @remarks Same plan as {@link getMultiTokenPoolStackDeploymentPlan}.
+   * @remarks Same plan as {@link getMultiTokenPoolStackDeploymentPlan}. The unsigned form keeps no
+   * memory between calls: a later wave passes the earlier deploys' ids in `pendingStepHashes` (or
+   * `landedStepIds`), which turns `resume` on, so discovery finds them from the deployer's CREATE
+   * addresses instead of deploying a second stack; or pass `resume: true` (or `deployed`) yourself.
    * @throws {@link CCTParamsInvalidError} if a param is invalid, or a step's op refuses it
    * @example
    * ```typescript
-   * const { ready, deployed } = await cct.generateUnsignedDeployMultiTokenPoolStack({ router: '0xRouter...', newOwner: '0xSafe...', sender: '0xDeployer...' })
+   * const opts = { router: '0xRouter...', newOwner: '0xSafe...', sender: '0xDeployer...', resume: true }
+   * let wave = await cct.generateUnsignedDeployMultiTokenPoolStack(opts)
+   * // send wave.ready, then build the next wave from what landed
+   * wave = await cct.generateUnsignedDeployMultiTokenPoolStack({ ...opts, landedStepIds: wave.ready.map((r) => r.step.id) })
    * ```
    */
   generateUnsignedDeployMultiTokenPoolStack(opts: DeployMultiTokenPoolStackParams): Promise<

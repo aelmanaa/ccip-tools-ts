@@ -202,7 +202,26 @@ export async function expandStack(
   const specs: StepSpec<Name>[] = []
   const blocks: MultiTokenPoolPlanBlock[] = []
   const findings: MultiTokenPoolLaneFinding[] = []
-  const state = await readsOf(ctx).stackState(chain, parsed, deployer, blockTag, ctx.created)
+  // a later round of the unsigned form (E12 re-check N1): the caller names one of this stack's
+  // deploys as landed or pending, so the stack exists or is on its way; the ids anchor on the
+  // deployer (M2), so a match is this stack's. Discovery then resumes from the deployer's CREATE
+  // addresses, never deploying a second set
+  const deployIds = [
+    ...POLICY_STORE_TYPES.map((t) => stepId(ctx, 'deployPolicyStore', t)),
+    stepId(ctx, 'deployPoolConfigManager'),
+    stepId(ctx, 'deployMultiTokenPool'),
+    ...parsed.providers.map((p) =>
+      stepId(ctx, 'deployMultiTokenPoolProvider', typeof p === 'string' ? p : p.type),
+    ),
+  ]
+  const continuing = deployIds.some((id) => ctx.landed.has(id) || !!ctx.pending?.has(id))
+  const state = await readsOf(ctx).stackState(
+    chain,
+    continuing && !parsed.resume ? { ...parsed, resume: true } : parsed,
+    deployer,
+    blockTag,
+    ctx.created,
+  )
   const { rmnProxy, deployed: s0 } = state
   const tar = state.tar
   const s = s0

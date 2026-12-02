@@ -81,6 +81,8 @@ export type PlannerContext = {
   confirmDropped?: MultiTokenPoolInlineRemotePoolDrop[]
   /** This run's landed step ids (`landedStepIds`, plus what the signed run landed). */
   landed: Set<string>
+  /** The step ids the caller has pending (`pendingStepHashes` keys): sent, not yet landed. */
+  pending?: Set<string>
   /** This run's id: every pause step id carries it, so a landed list never crosses runs. */
   runId: string
   /** The expansions' reads, each overridable (the expansion goldens inject a record state). */
