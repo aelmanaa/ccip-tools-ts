@@ -370,3 +370,48 @@ describe('step binders forward the run options to the op (confirm-timeout review
     assert.equal(seen[0]!.wallet, 'w')
   })
 })
+
+describe('a step refused on a defaulted actor names actors as the remedy (PX-O2)', () => {
+  const refuse = (spec: StepSpec<string>) => {
+    spec.run!.generate = () =>
+      Promise.reject(
+        new CCTParamsInvalidError(
+          'grantMintAndBurnRoles',
+          'sender',
+          'must hold the mint-role admin',
+        ),
+      )
+    return spec
+  }
+  const expand = (spec: StepSpec<string>) => async (): Promise<Expansion<string>> => ({
+    specs: [spec],
+    findings: [],
+    observedAt: 1n,
+  })
+
+  it('a signer that defaulted to sender: the refusal says to name it in actors', async () => {
+    const ctx = context()
+    await assert.rejects(
+      generateFlow(ctx, expand(refuse(writeStep(ctx, 'grant', 'k'))), {}),
+      (e: unknown) => {
+        assert.ok(e instanceof CCTParamsInvalidError)
+        assert.equal(e.context.param, 'sender')
+        assert.equal(e.context.operation, 'grantMintAndBurnRoles')
+        assert.match(
+          String(e.context.reason),
+          /must hold the mint-role admin\. Step grant is signed by the pcm-role actor, which defaulted to sender .*name the account that holds it in actors/,
+        )
+        return true
+      },
+    )
+  })
+
+  it('a named actor, or another refusal, is passed through as is', async () => {
+    const ctx = context()
+    await assert.rejects(
+      generateFlow(ctx, expand(refuse(writeStep(ctx, 'grant', 'k', { actor: EOA }))), {}),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && e.context.reason === 'must hold the mint-role admin',
+    )
+  })
+})
