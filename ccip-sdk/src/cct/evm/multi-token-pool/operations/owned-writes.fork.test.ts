@@ -1315,6 +1315,42 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
         String(refused.context.reason),
         /pre-v2 ramps: .*the OnRamp .* \(v1\.\d+\.\d+\) is not v2/,
       )
+      // review M4: a v2 OnRamp on another registry. The live OnRamp's code with its immutable
+      // registry patched to another address reports the same version and another registry
+      const liveOnRamp = ramps.find((r) => r.chain === FUJI)!.onRamp
+      const tar = (await sepolia.chain.getTokenAdminRegistryFor(liveOnRamp)).toLowerCase().slice(2)
+      const code = (await sepolia.provider.getCode(liveOnRamp)).toLowerCase()
+      assert.ok(code.includes(tar), 'the OnRamp bakes its registry into its code')
+      const foreign = Wallet.createRandom().address
+      await sepolia.provider.send('anvil_setCode', [
+        foreign,
+        code.split(tar).join(Wallet.createRandom().address.toLowerCase().slice(2)),
+      ])
+      await mined(
+        sepolia.provider,
+        (await impersonate(sepolia.provider, copyOwner)).sendTransaction({
+          to: copy,
+          data: iface.encodeFunctionData('applyRampUpdates', [
+            [{ destChainSelector: FUJI, onRamp: foreign }],
+            [],
+            [],
+          ]),
+        }),
+      )
+      const wrongRegistry = await withForkRetry(() =>
+        rejectionOf(
+          new SetMultiTokenPoolRouter().generate(sepolia.chain, {
+            poolAddress: CORE_POOL,
+            router: copy,
+            getChain,
+            sender: owner,
+          }),
+          'expected a refusal',
+        ),
+      )
+      assert.ok(wrongRegistry instanceof CCTParamsInvalidError, String(wrongRegistry))
+      assert.equal(wrongRegistry.context.param, 'router')
+      assert.match(String(wrongRegistry.context.reason), new RegExp(`${foreign}.* reports 0x`, 'i'))
     }
     const admin = await impersonate(sepolia.provider, stack.poolConfigManager.defaultAdmin)
     const fujiPause = {
