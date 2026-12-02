@@ -98,6 +98,8 @@ function ctxOf(
     accepts?: boolean
     peerStopped?: boolean
     providerRefused?: string
+    /** C5: the remote side's destGasOverhead toward this chain. */
+    remoteGas?: number
   } = {},
 ): PlannerContext {
   const chain = {
@@ -130,6 +132,9 @@ function ctxOf(
           ? o.peer
           : { registryPool: RPOOL, ...(o.peer ?? { sends: '0x', acceptsOurs: true }) },
       providerAccepts: async () => o.accepts ?? true,
+      ...(o.remoteGas !== undefined && {
+        remoteGasBudget: async () => ({ gas: o.remoteGas!, source: 'pool' as const }),
+      }),
       ...(o.peerStopped !== undefined && {
         remoteStop: async () =>
           o.peerStopped
@@ -667,6 +672,15 @@ describe('data provider change expansion goldens (A31)', () => {
     const ok = await change()
     assert.equal(transitions(ok.specs), undefined)
     assert.equal(ok.blockedBy, undefined)
+  })
+
+  it('C5: blocks while the remote budget toward this chain is below the floor with the provider', async () => {
+    const short = await change({ remoteGas: 200_000 })
+    assert.deepEqual(byName(short.specs, 'setProvider'), [])
+    assert.match(short.blockedBy?.reason ?? '', /destGasOverhead 200000 \(pool\), below 230000/)
+    const enough = await change({ remoteGas: 230_000 })
+    assert.equal(byName(enough.specs, 'setProvider').length, 1)
+    assert.equal(enough.blockedBy, undefined)
   })
 
   it('A18: a UID provider the factory does not map the token to is refused first, before any step', async () => {

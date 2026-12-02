@@ -25,10 +25,10 @@ import {
   DEFAULT_MIN_DEST_GAS_OVERHEAD,
   HOOK_DEST_GAS_OVERHEAD,
   LEGACY_POOL_DATA_BYTES,
-  PROVIDER_DEST_GAS_OVERHEAD,
   effectiveRateLimit,
   isLaneStopped,
   longPoolDataBytes,
+  minDestGasOverheadFor,
   sortFindings,
 } from '../../multi-token-pool.ts'
 import { laneFamilyOf, parseUniqueRemoteAddresses } from '../../remote-address.ts'
@@ -631,11 +631,10 @@ export function evaluateMultiTokenPoolGuards({
           remoteAt.remoteProviderRefused !== undefined)
       const family = laneFamilyOf(key.remoteChainSelector)
       const evmDestination = family === undefined || family === ChainFamily.EVM
-      const minGas =
-        options.minDestGasOverhead ??
-        DEFAULT_MIN_DEST_GAS_OVERHEAD +
-          (remoteHook ? HOOK_DEST_GAS_OVERHEAD : 0) +
-          (remoteProvider ? PROVIDER_DEST_GAS_OVERHEAD : 0)
+      const minGas = minDestGasOverheadFor(
+        { hook: remoteHook, provider: remoteProvider },
+        options.minDestGasOverhead,
+      )
       if (evmDestination && fee.destGasOverhead < minGas)
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
@@ -787,11 +786,10 @@ export function evaluateMultiTokenPoolGuards({
       facts.additionalPoolData?.has(guardLaneKey(key)) === true ||
       facts.providerDataRefused?.has(guardLaneKey(key)) === true
     if ((lane.verification.hook || localProvider) && remote.remoteDestGasOverhead !== undefined) {
-      const minInbound =
-        options.minDestGasOverhead ??
-        DEFAULT_MIN_DEST_GAS_OVERHEAD +
-          (lane.verification.hook ? HOOK_DEST_GAS_OVERHEAD : 0) +
-          (localProvider ? PROVIDER_DEST_GAS_OVERHEAD : 0)
+      const minInbound = minDestGasOverheadFor(
+        { hook: !!lane.verification.hook, provider: localProvider },
+        options.minDestGasOverhead,
+      )
       const runs = [
         ...(lane.verification.hook ? [`hook ${lane.verification.hook}`] : []),
         ...(localProvider ? ["this token's pool data provider"] : []),

@@ -24,10 +24,11 @@
 import { getAddress } from 'ethers'
 
 import { CCTParamsInvalidError } from '../../../errors.ts'
-import type {
-  MultiTokenPoolLaneFinding,
-  MultiTokenPoolLaneKey,
-  MultiTokenPoolPlanBlock,
+import {
+  type MultiTokenPoolLaneFinding,
+  type MultiTokenPoolLaneKey,
+  type MultiTokenPoolPlanBlock,
+  minDestGasOverheadFor,
 } from '../../../multi-token-pool.ts'
 import type { MultiTokenPoolLaneDirections } from '../../pool-config-manager/contracts.ts'
 import {
@@ -209,6 +210,26 @@ export async function expandDataProvider(
         reason: `the peer side of ${T} → ${l.remoteChainSelector} cannot be read (${peer.unread}): pass getChain for it; a provider change is never judged on an unread peer`,
       })
       continue
+    }
+    // the provider validates in this chain's release, priced by the remote side's budget (C5):
+    // below the floor, the release runs short after the set; only the remote side can raise it
+    if (parsed.provider !== null && setPending && lane.remotePools[0]) {
+      const floor = minDestGasOverheadFor(
+        { hook: !!l.verification.hook, provider: true },
+        ctx.thresholds.minDestGasOverhead,
+      )
+      const budget = await reads.remoteGasBudget(chain, ctx.getChain, {
+        remoteChainSelector: l.remoteChainSelector,
+        remoteToken: lane.remoteToken,
+        remotePool: lane.remotePools[0],
+      })
+      if ('gas' in budget && budget.gas < floor) {
+        blocks.push({
+          reason: `${l.remoteChainSelector} prices transfers of ${T} to this chain with destGasOverhead ${budget.gas} (${budget.source}), below ${floor} with the provider validating in the release here: raise it on ${l.remoteChainSelector} first`,
+          remoteChainSelector: l.remoteChainSelector,
+        })
+        continue
+      }
     }
     judged.push({
       lane,

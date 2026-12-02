@@ -112,7 +112,7 @@ describe(
               chains: [
                 {
                   remoteChainSelector: remote,
-                  destOverheadConfig: { destGasOverhead: 200_000, destBytesOverhead: 256 },
+                  destOverheadConfig: { destGasOverhead: 230_000, destBytesOverhead: 256 },
                 },
               ],
             },
