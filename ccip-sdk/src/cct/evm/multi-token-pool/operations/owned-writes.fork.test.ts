@@ -435,6 +435,8 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
           poolAddress: pool,
           set: [security(hook)],
           getChain,
+          // a hook set or cleared on this live lane is a security change (D1): confirmed here
+          confirmSecurityChanges: lanes,
           wallet: configWallet,
         }),
       )
