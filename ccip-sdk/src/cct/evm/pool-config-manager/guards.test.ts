@@ -238,14 +238,73 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
           /share policy engine/.test(f.reason),
       ),
     )
-    // a paused lane: nothing is in flight to judge
-    const paused: MultiTokenPoolRecordChange = {
+    // D8: two hooks without a policy engine share nothing (M5)
+    const noEngine = run([security([ZeroAddress], H2)], {
+      facts: {
+        hookEngines: new Map([
+          [getAddress(HOOK), ZeroAddress],
+          [H2, ZeroAddress],
+        ]),
+      },
+    })
+    assert.ok(!noEngine.findings.some((f) => /share policy engine/.test(f.reason)))
+  })
+
+  it('A32: an inbound change is judged on a connected lane, paused or not; waived by the remote stop with the drain confirmed', () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const key = guardLaneKey(lane)
+    const X = getAddress('0x' + '7c'.repeat(20))
+    const H2 = getAddress('0x' + 'ce'.repeat(20))
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1, { hook: HOOK }))
+    const sec = (outboundCCVs: string[], inboundCCVs: string[], hook: string | null) =>
+      ({
+        kind: 'setInline',
+        type: 'security',
+        record: { ...lane, securityConfig: { outboundCCVs, inboundCCVs, hook } },
+      }) as MultiTokenPoolRecordChange
+    const pause = (outbound: boolean, inbound: boolean): MultiTokenPoolRecordChange => ({
       kind: 'setTokenPause',
       tokenAddress: T1,
-      outbound: true,
-      inbound: true,
-    }
-    assert.ok(!run([ccvs, paused]).errors.includes('SECURITY_CHANGED'))
+      outbound,
+      inbound,
+    })
+    const callers = new Map([
+      [HOOK, [POOL, OTHER_POOL]],
+      [H2, [POOL, OTHER_POOL]],
+    ])
+    const run = (
+      changes: MultiTokenPoolRecordChange[],
+      o: { stopped?: boolean; drained?: boolean } = {},
+    ) =>
+      judge(changes, {
+        base,
+        facts: goodFacts({
+          hookCallers: callers,
+          ...(o.stopped !== undefined && {
+            transitionInboundStopped: new Map([[key, o.stopped]]),
+          }),
+        }),
+        ...(o.drained && { options: { confirmInboundDrained: [lane] } }),
+      })
+    const security = (r: ReturnType<typeof run>, check = 'SECURITY_CHANGED') =>
+      r.findings.filter((f) => f.check === check && f.severity === 'error')
+    // inbound only (M3): refused, and paused both ways it still is (pending messages wait)
+    const inbound = sec([ZeroAddress], [ZeroAddress, X], HOOK)
+    assert.match(security(run([inbound]))[0]?.reason ?? '', /inbound CCVs/)
+    assert.equal(security(run([inbound, pause(true, true)])).length, 1)
+    // the remote stopped and the drain confirmed: waived; either alone is not
+    assert.equal(security(run([inbound], { stopped: true, drained: true })).length, 0)
+    assert.equal(security(run([inbound], { stopped: false, drained: true })).length, 1)
+    assert.equal(security(run([inbound], { stopped: true })).length, 1)
+    // outbound only: a local outbound pause still waives it
+    const outbound = sec([ZeroAddress, X], [ZeroAddress], HOOK)
+    assert.equal(security(run([outbound])).length, 1)
+    assert.equal(security(run([outbound, pause(true, false)])).length, 0)
+    // the hook on a lane paused outbound, live inbound (M4): still refused, for inbound
+    const hook = run([sec([ZeroAddress], [ZeroAddress], H2), pause(true, false)])
+    assert.match(security(hook, 'HOOK_CHANGED')[0]?.reason ?? '', /\(inbound\)/)
+    // the same effective lists: [] and [address(0)] both resolve the defaults, no change
+    assert.equal(security(run([sec([], [], HOOK)])).length, 0)
   })
 
   it('D2: a connected lane whose remote token changes is refused unless confirmed, paused or not', () => {

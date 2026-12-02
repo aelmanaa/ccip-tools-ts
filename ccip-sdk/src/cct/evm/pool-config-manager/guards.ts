@@ -94,11 +94,20 @@ export type MultiTokenPoolGuardOptions = {
   confirmClosing?: MultiTokenPoolLaneKey[]
   /**
    * Live lanes whose resolved CCVs or hook the caller agrees this write changes (D1, the EVM side of
-   * A23): without it such a change is refused unless the lane is paused or stopped in that direction.
+   * A23, amended by A32): without it an outbound change is refused unless the lane is paused or
+   * stopped outbound here, and an inbound change unless the remote side stopped sending and the lane
+   * is in `confirmInboundDrained` (a local inbound pause only holds pending messages back: they are
+   * verified against the CCVs that hold when they execute).
    * Also the connected lanes whose remote token the caller agrees this write changes, once their
    * inbound messages from the old remote token have drained (D2): a pause does not clear those.
    */
   confirmSecurityChanges?: MultiTokenPoolLaneKey[]
+  /**
+   * Lanes whose remote side stopped sending toward this chain (read, not attested) and whose
+   * messages sent before the caller confirms executed here: an inbound CCV or hook change on them is
+   * waived (A32).
+   */
+  confirmInboundDrained?: MultiTokenPoolLaneKey[]
   /**
    * Lanes, per direction, the caller agrees this write opens: refused when a lane it opens goes
    * live in a direction not listed. A planner passes its planned lanes.
@@ -226,7 +235,7 @@ export type MultiTokenPoolGuardFacts = {
   localAcceptsLegacy?: ReadonlyMap<string, boolean>
   /**
    * Whether the remote side stopped sending toward this chain, per lane key, for lanes whose inbound
-   * a provider transition confirms (`true` only when read stopped).
+   * a provider transition confirms or `confirmInboundDrained` lists (`true` only when read stopped).
    */
   transitionInboundStopped?: ReadonlyMap<string, boolean>
   /**
@@ -460,6 +469,7 @@ export function evaluateMultiTokenPoolGuards({
     (options.confirmProviderTransition ?? []).map((l) => [guardLaneKey(l), new Set(l.directions)]),
   )
   const securityConfirmed = new Set((options.confirmSecurityChanges ?? []).map(guardLaneKey))
+  const inboundDrained = new Set((options.confirmInboundDrained ?? []).map(guardLaneKey))
   const serving = facts.servingPools.map((p) => getAddress(p))
 
   for (const { before, after: lane } of lanes) {
@@ -472,21 +482,44 @@ export function evaluateMultiTokenPoolGuards({
     ) => findings.push({ check, severity, ...key, ...(recordType && { recordType }), reason })
     const c = lane.connection
 
-    // a change of the CCVs or the hook a live lane resolves (D1, the EVM side of A23): refused
-    // unless the lane is paused or stopped in that direction, or the caller confirms it
+    // a change of the CCVs or the hook a lane resolves (D1, the EVM side of A23, amended by A32):
+    // outbound, refused while the lane sends here (a local outbound pause or stop waives it);
+    // inbound, refused while the lane is connected, since pending messages are verified against the
+    // CCVs that hold when they execute: waived only by the remote side's stop (read) with the drain
+    // confirmed (confirmInboundDrained); either way, confirmSecurityChanges turns it into a warning.
+    // The effective lists are compared: an empty list and [address(0)] both resolve the defaults
     {
       const was = before.verification
       const now = lane.verification
-      const confirmedSecurity = securityConfirmed.has(guardLaneKey(key))
+      const laneKey = guardLaneKey(key)
+      const confirmedSecurity = securityConfirmed.has(laneKey)
+      const effective = (l: readonly string[]) =>
+        new Set((l.length ? l : [ZeroAddress]).map((v) => v.toLowerCase()))
       const sameSet = (a: readonly string[], b: readonly string[]) => {
-        const x = new Set(a.map((v) => v.toLowerCase()))
-        const y = new Set(b.map((v) => v.toLowerCase()))
+        const x = effective(a)
+        const y = effective(b)
         return x.size === y.size && [...x].every((v) => y.has(v))
       }
-      const live = (d: TransferDirection) => liveIn(before, d) && liveIn(lane, d)
+      const inboundHeld =
+        inboundDrained.has(laneKey) && facts.transitionInboundStopped?.get(laneKey) === true
+      const judgedIn = (d: TransferDirection) =>
+        d === 'outbound'
+          ? liveIn(before, 'outbound') && liveIn(lane, 'outbound')
+          : before.connection.hasConnection && c.hasConnection && !inboundHeld
+      const remedy = (d: readonly TransferDirection[]) =>
+        confirmedSecurity
+          ? ' (confirmed in confirmSecurityChanges)'
+          : `; ${[
+              ...(d.includes('outbound') ? ['pause or stop the lane outbound here first'] : []),
+              ...(d.includes('inbound')
+                ? [
+                    'for inbound, stop the remote side sending toward this chain, wait until its earlier messages executed here, and list the lane in confirmInboundDrained (a pause here only holds them back)',
+                  ]
+                : []),
+            ].join('; ')}; or list it in confirmSecurityChanges`
       const moved = (['outbound', 'inbound'] as const).filter(
         (d) =>
-          live(d) &&
+          judgedIn(d) &&
           !sameSet(
             d === 'outbound' ? was.outboundCCVs : was.inboundCCVs,
             d === 'outbound' ? now.outboundCCVs : now.inboundCCVs,
@@ -496,24 +529,24 @@ export function evaluateMultiTokenPoolGuards({
         add(
           'SECURITY_CHANGED',
           confirmedSecurity ? 'warning' : 'error',
-          `the write changes the ${moved.join(' and ')} CCVs of this live lane (${moved
+          `the write changes the ${moved.join(' and ')} CCVs of this lane (${moved
             .map(
               (d) =>
                 `${d}: ${(d === 'outbound' ? was.outboundCCVs : was.inboundCCVs).join(', ') || 'none'} → ${(d === 'outbound' ? now.outboundCCVs : now.inboundCCVs).join(', ') || 'none'}`,
             )
-            .join(
-              '; ',
-            )}): pending messages that lack the new CCVs revert${confirmedSecurity ? ' (confirmed in confirmSecurityChanges)' : '; pause or stop the lane first, or list it in confirmSecurityChanges'}`,
+            .join('; ')}): pending messages that lack the new CCVs revert${remedy(moved)}`,
           'security',
         )
+      // the hook runs in this chain's sends and in its releases
+      const hookDirections = (['outbound', 'inbound'] as const).filter(judgedIn)
       const hookMoved =
-        (was.hook ?? '').toLowerCase() !== (now.hook ?? '').toLowerCase() &&
-        (live('outbound') || live('inbound'))
+        (was.hook ?? ZeroAddress).toLowerCase() !== (now.hook ?? ZeroAddress).toLowerCase() &&
+        hookDirections.length > 0
       if (hookMoved) {
         add(
           'HOOK_CHANGED',
           confirmedSecurity ? 'warning' : 'error',
-          `the write changes this live lane's hook ${was.hook ?? 'none'} → ${now.hook ?? 'none'}: its allowlist and policy checks change with it${now.hook ? '' : ' (none: any sender, no policy)'}${confirmedSecurity ? ' (confirmed in confirmSecurityChanges)' : '; pause or stop the lane first, or list it in confirmSecurityChanges'}`,
+          `the write changes this lane's hook ${was.hook ?? 'none'} → ${now.hook ?? 'none'} (${hookDirections.join(' and ')}): its allowlist and policy checks change with it${now.hook ? '' : ' (none: any sender, no policy)'}${remedy(hookDirections)}`,
           'security',
         )
         // the policy engine keys its policies by hook address (D8)
@@ -1024,6 +1057,8 @@ export function validateMultiTokenPoolGuardOptions(
     validateLaneKeys(operation, at('confirmClosing'), o.confirmClosing, 0)
   if (o.confirmSecurityChanges !== undefined)
     validateLaneKeys(operation, at('confirmSecurityChanges'), o.confirmSecurityChanges, 0)
+  if (o.confirmInboundDrained !== undefined)
+    validateLaneKeys(operation, at('confirmInboundDrained'), o.confirmInboundDrained, 0)
   if (o.confirmOpening !== undefined) {
     validateLaneKeys(operation, at('confirmOpening'), o.confirmOpening, 0)
     o.confirmOpening.forEach((l, i) => {
