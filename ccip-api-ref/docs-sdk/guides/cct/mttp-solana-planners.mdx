@@ -181,8 +181,6 @@ const firstPlan = await sol.getMultiTokenPoolTokenOnboardingPlan({
 console.log(firstPlan.steps.map((s) => s.name))
 ```
 
-Each chain's `sections` are written in the order you list them, and the program refuses a CONNECTION that sends `long` pool data until the record's FEE covers its bytes (`destBytesOverhead` of at least 192). So list the FEE section before such a CONNECTION section.
-
 A join needs the group to have a fee recipient, and the planner does not set one: until a `FEE_COLLECTOR_ROLE` holder sets it with `setPoolGroupFeeRecipient`, the plan is blocked before the joins.
 
 ### Closed groups: the approver
