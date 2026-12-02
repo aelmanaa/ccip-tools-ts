@@ -9050,7 +9050,9 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * connection first, then any subset (a subset before the connection is refused `NO_CONNECTION`),
    * then lift the stop with {@link liftMultiTokenPoolLaneStops} without `restore` (a token on a rate
    * limit policy goes back to it; otherwise pass `rateLimits`), then unpause; the lane check
-   * confirms the lane is live.
+   * confirms the lane is live. A security record changed while the lane was closed is not compared
+   * with the hook before the close (the allowlist gate needs a connection on both sides): compare the
+   * hook's allowlist with the one it had before reopening.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
    * @example
    * ```typescript
