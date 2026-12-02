@@ -5,7 +5,7 @@
  * @packageDocumentation
  */
 
-import { type Result, Contract, ZeroAddress, dataLength, getAddress } from 'ethers'
+import { type Result, Contract, Wallet, ZeroAddress, dataLength, getAddress, isError } from 'ethers'
 
 import type { Chain, ChainGetter } from '../../../chain.ts'
 import {
@@ -25,6 +25,7 @@ import {
 import { type MultiTokenPoolRemoteAttestation, abiWord } from '../../multi-token-pool.ts'
 import { decodeRemoteAddress, laneFamilyOf } from '../../remote-address.ts'
 import { readAllAuthorizedCallers } from '../advanced-pool-hooks/contracts.ts'
+import { type HooksAllowlist, readHooksAllowlist } from '../multi-token-pool-hooks/allowlist.ts'
 import {
   type MultiTokenPoolVersion,
   ANY_FINALITY_CONFIG,
@@ -146,6 +147,9 @@ export async function readMultiTokenPoolGuardFacts(
         remotePoolServes.set(poolServesKey(remoteChainSelector, address, remoteToken), served)
     }),
   )
+  const hookAllowlists = requests.allowlistHooks?.length
+    ? await readSwappedHookAllowlists(chain, requests.allowlistHooks, blockTag)
+    : undefined
   const rampVersions = requests.rampChains?.length
     ? await readServingRampVersions(chain, servingPools, requests.rampChains, blockTag)
     : undefined
@@ -167,7 +171,34 @@ export async function readMultiTokenPoolGuardFacts(
     localAcceptsInbound,
     localAcceptsLegacy,
     ...(rampVersions && { rampVersions }),
+    ...(hookAllowlists && { hookAllowlists }),
   }
+}
+
+/**
+ * The allowlists of the hooks a write swaps (C-4), every one probed with the same sender in neither
+ * list. A hook whose allowlist reverts (no hook contract) is left out: the rule fails closed on it.
+ * Transport errors propagate.
+ */
+async function readSwappedHookAllowlists(
+  chain: EVMChain,
+  hooks: readonly string[],
+  blockTag: number,
+) {
+  const stranger = Wallet.createRandom().address
+  const out = new Map<string, HooksAllowlist>()
+  await Promise.all(
+    hooks.map(async (hook) => {
+      const list = await readHooksAllowlist(chain, hook, stranger, blockTag).catch(
+        (err: unknown) => {
+          if (isError(err, 'CALL_EXCEPTION')) return undefined
+          throw err
+        },
+      )
+      if (list) out.set(getAddress(hook), list)
+    }),
+  )
+  return out
 }
 
 /**

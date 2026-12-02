@@ -15,6 +15,7 @@ import {
   isStop,
 } from '../../multi-token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
+import { type HooksAllowlist, allowlistDifferences } from '../multi-token-pool-hooks/allowlist.ts'
 import { policyStoresOf } from '../multi-token-pool/contracts.ts'
 import { type RouterRampVersions, isV2Ramp } from '../multi-token-pool/router-ramps.ts'
 import { attestedRemoteFacts } from './guard-facts.ts'
@@ -1731,6 +1732,132 @@ describe('RAMP_NOT_V2: a lane goes live only through v2 ramps (C-1, spec:1314)',
     assert.deepEqual(
       ['2.0.0', '2.1.0-dev', '3.0.0', '1.6.2', '1.5.0', undefined, 'x'].map(isV2Ramp),
       [true, true, true, false, false, false, false],
+    )
+  })
+})
+
+describe('HOOK_CHANGED: a swapped hook must gate senders alike (C-4, spec:1502-1506)', () => {
+  const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+  const H2 = getAddress('0x' + 'ce'.repeat(20))
+  const M1 = getAddress('0x' + '51'.repeat(20))
+  const M2 = getAddress('0x' + '52'.repeat(20))
+  const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1, { hook: HOOK }))
+  const swapTo = (hook: string | null) =>
+    inlineLane(T1, { hook }).filter((c) => c.kind === 'setInline' && c.type === 'security')
+  const gate = (
+    enabled: boolean,
+    members: string[] = [],
+    refusesStranger = enabled,
+  ): HooksAllowlist => ({
+    enabled,
+    members,
+    refusesStranger,
+  })
+  const strict = gate(true, [M1])
+  const run = (
+    to: string | null,
+    lists: [string, HooksAllowlist][],
+    options: MultiTokenPoolGuardOptions = {},
+  ) =>
+    judge(swapTo(to), {
+      base,
+      facts: goodFacts({
+        hookCallers: new Map([
+          [HOOK, [POOL, OTHER_POOL]],
+          [H2, [POOL, OTHER_POOL]],
+        ]),
+        hookAllowlists: new Map(lists),
+      }),
+      options,
+    })
+  const gateFindings = (r: ReturnType<typeof judge>) =>
+    r.findings.filter(
+      (f) => f.check === 'HOOK_CHANGED' && /gates senders differently/.test(f.reason),
+    )
+
+  it('requests the allowlists of both hooks of a swap on a connected lane', () => {
+    const after = applyMultiTokenPoolRecordChanges(base, swapTo(H2))
+    const [b] = resolveMultiTokenPoolLanes(base, [lane])
+    const [a] = resolveMultiTokenPoolLanes(after, [lane])
+    assert.deepEqual(requiredMultiTokenPoolGuardFacts([a!], [b!]).allowlistHooks, [HOOK, H2].sort())
+    assert.equal(requiredMultiTokenPoolGuardFacts([b!], [b!]).allowlistHooks, undefined)
+  })
+
+  it('the study scenario: a hook deployed with [] takes every sender; refused even under confirmSecurityChanges', () => {
+    const lists: [string, HooksAllowlist][] = [
+      [HOOK, strict],
+      [H2, gate(false)],
+    ]
+    for (const options of [{}, { confirmSecurityChanges: [lane] }]) {
+      const f = gateFindings(run(H2, lists, options))
+      assert.equal(f.length, 1)
+      assert.equal(f[0]!.severity, 'error')
+      assert.match(f[0]!.reason, /enabled → disabled/)
+      assert.match(f[0]!.reason, new RegExp(`members removed: ${M1}`))
+      assert.match(f[0]!.reason, /refused → taken/)
+      assert.match(f[0]!.reason, /confirmAllowListChanges/)
+    }
+  })
+
+  it('confirmAllowListChanges turns it into a warning; equal lists raise none', () => {
+    const lists: [string, HooksAllowlist][] = [
+      [HOOK, strict],
+      [H2, gate(false)],
+    ]
+    const confirmed = gateFindings(run(H2, lists, { confirmAllowListChanges: [lane] }))
+    assert.deepEqual(
+      confirmed.map((f) => f.severity),
+      ['warning'],
+    )
+    assert.deepEqual(
+      gateFindings(
+        run(H2, [
+          [HOOK, strict],
+          [H2, gate(true, [M1])],
+        ]),
+      ),
+      [],
+    )
+  })
+
+  it('members, and the stranger probe, are compared on their own', () => {
+    const members = gateFindings(
+      run(H2, [
+        [HOOK, strict],
+        [H2, gate(true, [M1, M2])],
+      ]),
+    )
+    assert.match(members[0]!.reason, new RegExp(`members added: ${M2}`))
+    const probe = gateFindings(
+      run(H2, [
+        [HOOK, strict],
+        [H2, gate(true, [M1], false)],
+      ]),
+    )
+    assert.match(probe[0]!.reason, /a sender in neither list is refused → taken/)
+    assert.doesNotMatch(probe[0]!.reason, /members|enabled/)
+  })
+
+  it('no hook is a disabled, empty list: removing an enforcing hook is a change', () => {
+    const f = gateFindings(run(null, [[HOOK, strict]]))
+    assert.equal(f.length, 1)
+    assert.match(
+      f[0]!.reason,
+      /gates senders differently from .*: the allowlist goes enabled → disabled/,
+    )
+  })
+
+  it('a swapped hook whose allowlist was not read is a fact failure (fail closed)', () => {
+    const r = run(H2, [[HOOK, strict]])
+    assert.ok(
+      r.factFailures.some((x) => new RegExp(`allowlist of hook ${H2} was not read`).test(x.reason)),
+    )
+  })
+
+  it('allowlistDifferences ignores order, case and the zero placeholder', () => {
+    assert.deepEqual(
+      allowlistDifferences(gate(true, [M1, M2, ZeroAddress]), gate(true, [M2.toLowerCase(), M1])),
+      [],
     )
   })
 })
