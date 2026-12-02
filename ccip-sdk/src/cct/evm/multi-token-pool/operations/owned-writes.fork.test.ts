@@ -436,8 +436,10 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
           poolAddress: pool,
           set: [security(hook)],
           getChain,
-          // a hook set or cleared on this live lane is a security change (D1): confirmed here
+          // a hook set or cleared on this live lane is a security change (D1), and a change of its
+          // sender gate when the hooks enforce an allowlist (C-4): both confirmed here
           confirmSecurityChanges: lanes,
+          confirmAllowListChanges: lanes,
           wallet: configWallet,
         }),
       )
@@ -463,6 +465,40 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
       }),
     )
     await raiseFujiRecord(token, 350_000)
+    // C-4: no hook takes every sender; the copied hooks' gate differs when they enforce an
+    // allowlist, refused under confirmSecurityChanges alone
+    const gate = await withForkRetry(() =>
+      new GetMultiTokenPoolHooksState().query(sepolia.chain, { hooks }),
+    )
+    const unconfirmedGate = await withForkRetry(() =>
+      cct
+        .generateUnsignedApplyMultiTokenPoolInlineSecurityConfigUpdates({
+          poolAddress: pool,
+          set: [security(hooks)],
+          getChain,
+          confirmSecurityChanges: lanes,
+          sender: config,
+        })
+        .then(
+          () => undefined,
+          (e: unknown) => e,
+        ),
+    )
+    if (gate.allowlistEnabled) {
+      assert.ok(unconfirmedGate instanceof CCTParamsInvalidError, String(unconfirmedGate))
+      const f = (unconfirmedGate.context.findings ?? []) as MultiTokenPoolLaneFinding[]
+      assert.ok(
+        f.some(
+          (x) =>
+            x.check === 'HOOK_CHANGED' &&
+            x.severity === 'error' &&
+            /gates senders differently from none: the allowlist goes disabled → enabled/.test(
+              x.reason,
+            ),
+        ),
+        JSON.stringify(f.map((x) => [x.check, x.severity])),
+      )
+    } else assert.equal(unconfirmedGate, undefined, 'a disabled list gates as no hook')
     await setSecurity(hooks)
     const remove = { hooks, removedCallers: [pool] }
     const refusal = await withForkRetry(() =>

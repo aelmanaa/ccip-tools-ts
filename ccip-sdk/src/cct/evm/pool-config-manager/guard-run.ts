@@ -514,6 +514,14 @@ export function guardOptionsOf(
         }))
         .sort((a, b) => guardLaneKey(a).localeCompare(guardLaneKey(b))),
     }),
+    ...(o.confirmAllowListChanges?.length && {
+      confirmAllowListChanges: [...o.confirmAllowListChanges]
+        .map(({ tokenAddress, remoteChainSelector }) => ({
+          tokenAddress: getAddress(tokenAddress),
+          remoteChainSelector,
+        }))
+        .sort((a, b) => guardLaneKey(a).localeCompare(guardLaneKey(b))),
+    }),
     ...(o.confirmSecurityChanges?.length && {
       confirmSecurityChanges: [...o.confirmSecurityChanges]
         .map(({ tokenAddress, remoteChainSelector }) => ({

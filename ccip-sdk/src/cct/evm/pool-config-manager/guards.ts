@@ -32,6 +32,7 @@ import {
   sortFindings,
 } from '../../multi-token-pool.ts'
 import { laneFamilyOf, parseUniqueRemoteAddresses } from '../../remote-address.ts'
+import { type HooksAllowlist, allowlistDifferences } from '../multi-token-pool-hooks/allowlist.ts'
 import { type RouterRampVersions, isV2Ramp } from '../multi-token-pool/router-ramps.ts'
 import {
   assertUnique,
@@ -109,6 +110,14 @@ export type MultiTokenPoolGuardOptions = {
    * waived (A32).
    */
   confirmInboundDrained?: MultiTokenPoolLaneKey[]
+  /**
+   * Connected lanes whose new hook the caller agrees gates senders differently from the old one
+   * (C-4, spec:1502-1506): a different allowlist flag, different members, or a different decision on
+   * a sender in neither list is otherwise refused, paused or not (an unpause does not revisit the
+   * hook). `confirmSecurityChanges` does not waive it: a swap to a hook deployed with `[]` takes
+   * every sender.
+   */
+  confirmAllowListChanges?: MultiTokenPoolLaneKey[]
   /**
    * Lanes, per direction, the caller agrees this write opens: refused when a lane it opens goes
    * live in a direction not listed. A planner passes its planned lanes.
@@ -246,6 +255,11 @@ export type MultiTokenPoolGuardFacts = {
    * each ramp reports; absent when no lane needed them. A chain the map lacks is unknown.
    */
   rampVersions?: ReadonlyMap<string, readonly RouterRampVersions[]>
+  /**
+   * The allowlist of each hook a write swaps on a connected lane (old and new), by canonical address,
+   * probed with one sender for all; absent when no lane's hook moves. A hook the map lacks is unknown.
+   */
+  hookAllowlists?: ReadonlyMap<string, HooksAllowlist>
 }
 
 /** The facts to read for a set of projected lanes. @internal */
@@ -262,6 +276,8 @@ export type MultiTokenPoolGuardFactRequests = {
   poolServes?: { remoteChainSelector: bigint; address: string; remoteToken: string }[]
   /** Chains of open lanes: the serving pools' Routers' ramps for each (C-1). */
   rampChains?: bigint[]
+  /** Hooks a write swaps on a connected lane, old and new: their allowlists (C-4). */
+  allowlistHooks?: string[]
 }
 
 /**
@@ -473,6 +489,19 @@ export function requiredMultiTokenPoolGuardFacts(
           }))
       })
     : []
+  // the hooks swapped on a connected lane, both sides: their allowlists are compared (C-4)
+  const swapped = [
+    ...new Set(
+      (before ?? []).flatMap((b) => {
+        const l = after.find(
+          (a) =>
+            a.tokenAddress === b.tokenAddress && a.remoteChainSelector === b.remoteChainSelector,
+        )
+        if (!l || !hookSwapped(b, l)) return []
+        return [b.verification.hook, l.verification.hook].flatMap((h) => (h ? [getAddress(h)] : []))
+      }),
+    ),
+  ].sort()
   const pools = new Map<string, { remoteChainSelector: bigint; address: string }>()
   for (const l of open)
     for (const p of l.connection.remotePools)
@@ -493,6 +522,7 @@ export function requiredMultiTokenPoolGuardFacts(
     ...(open.length && {
       rampChains: [...new Set(open.map((l) => l.remoteChainSelector))],
     }),
+    ...(swapped.length && { allowlistHooks: swapped }),
   }
 }
 
@@ -561,6 +591,16 @@ export function multiTokenPoolRampFindings(
       })
   }
   return { findings, failures }
+}
+
+/** A connected lane whose resolved hook the write changes (C-4). */
+function hookSwapped(before: ProjectedMultiTokenPoolLane, after: ProjectedMultiTokenPoolLane) {
+  return (
+    before.connection.hasConnection &&
+    after.connection.hasConnection &&
+    (before.verification.hook ?? ZeroAddress).toLowerCase() !==
+      (after.verification.hook ?? ZeroAddress).toLowerCase()
+  )
 }
 
 /** The key of a pool-serves fact: `chain:pool:remoteToken`, lowercase. @internal */
@@ -633,6 +673,7 @@ export function evaluateMultiTokenPoolGuards({
   )
   const securityConfirmed = new Set((options.confirmSecurityChanges ?? []).map(guardLaneKey))
   const inboundDrained = new Set((options.confirmInboundDrained ?? []).map(guardLaneKey))
+  const allowListConfirmed = new Set((options.confirmAllowListChanges ?? []).map(guardLaneKey))
   const serving = facts.servingPools.map((p) => getAddress(p))
 
   for (const { before, after: lane } of lanes) {
@@ -734,6 +775,40 @@ export function evaluateMultiTokenPoolGuards({
             `hooks ${was.hook} and ${now.hook} share policy engine ${engine}, which keys its policies by hook address: the ACE policies of ${was.hook} do not apply to ${now.hook}; copy them (addPolicy) before the swap`,
             'security',
           )
+      }
+    }
+
+    // the sender gate of a swapped hook (C-4, spec:1502-1506): the old and new allowlists must gate
+    // alike, on any connected lane (a paused one goes live later with the hook it has now); not read
+    // when the write was judged without the allowlists
+    if (hookSwapped(before, lane) && facts.hookAllowlists) {
+      const [was, now] = [before.verification.hook, lane.verification.hook]
+      const read = (h: string | null | undefined) =>
+        h ? facts.hookAllowlists!.get(getAddress(h)) : null
+      const [a, b] = [read(was), read(now)]
+      const unread = [...(a === undefined ? [was] : []), ...(b === undefined ? [now] : [])]
+      if (unread.length)
+        factFailures.push({
+          ...key,
+          status: 'unknown',
+          scope: 'local',
+          reason: `the allowlist of hook ${unread.join(', ')} was not read`,
+        })
+      else {
+        const diffs = allowlistDifferences(a!, b!)
+        if (diffs.length) {
+          const ok = allowListConfirmed.has(guardLaneKey(key))
+          add(
+            'HOOK_CHANGED',
+            ok ? 'warning' : 'error',
+            `the new hook ${now ?? 'none'} gates senders differently from ${was ?? 'none'}: ${diffs.join('; ')}${
+              ok
+                ? ' (confirmed in confirmAllowListChanges)'
+                : '; give the new hook the same allowlist (applyMultiTokenPoolHooksAllowlistUpdates), or list the lane in confirmAllowListChanges'
+            }`,
+            'security',
+          )
+        }
       }
     }
 
@@ -1232,6 +1307,8 @@ export function validateMultiTokenPoolGuardOptions(
     validateLaneKeys(operation, at('confirmSecurityChanges'), o.confirmSecurityChanges, 0)
   if (o.confirmInboundDrained !== undefined)
     validateLaneKeys(operation, at('confirmInboundDrained'), o.confirmInboundDrained, 0)
+  if (o.confirmAllowListChanges !== undefined)
+    validateLaneKeys(operation, at('confirmAllowListChanges'), o.confirmAllowListChanges, 0)
   if (o.confirmOpening !== undefined) {
     validateLaneKeys(operation, at('confirmOpening'), o.confirmOpening, 0)
     o.confirmOpening.forEach((l, i) => {

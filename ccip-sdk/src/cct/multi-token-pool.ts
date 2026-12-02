@@ -287,8 +287,10 @@ export type MultiTokenPoolLane = {
  *   that direction (every transfer reverts until it does).
  * - `HOOK_CHANGED`: the write changes the hook a live lane resolves (its allowlist and policy checks),
  *   or moves it to a hook that shares the policy engine (whose policies are keyed by the old hook).
- *   Known gap: the spec's swap preconditions (the new hook's `getAllowListEnabled`/`getAllowList`
- *   equal to the old one's, and the target-default agreement) are not compared.
+ *   On any connected lane, also when the new hook gates senders differently (spec:1502-1506: the
+ *   allowlist flag, its members, or the decision on a sender in neither list; no hook is a disabled,
+ *   empty list): an error unless `confirmAllowListChanges` lists the lane. Known gap: the policy
+ *   engine's target-default agreement (spec step 3) is not compared.
  * - `DEFAULT_CCVS_DROPPED`: a CCV list without the default placeholder drops the ramps' default CCVs.
  * - `HOOK_CALLER_MISSING`: the lane's hook does not authorize a serving pool.
  * - `UID_MISMATCH`: the additional pool data does not pair: a provider on one side refuses what the
