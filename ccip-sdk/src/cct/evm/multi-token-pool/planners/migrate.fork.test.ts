@@ -433,26 +433,15 @@ describe(
         unfolded.blockedBy?.reason ?? '',
         /still requests the threshold CCVs.*only above/,
       )
-      // Fuji folds Z into its base list: the hooks refuse Z in both lists, so the fold reads like a
-      //   cleared threshold; the drain confirmation alone does not pass it
+      // Fuji folds Z into its base list. The hooks refuse Z in both lists, so today's config alone
+      //   reads like a cleared threshold; its CCVConfigUpdated log of [Z] proves the fold (the
+      //   logs follow-up), so the drain confirmation alone completes it, no fold attestation
       assert.equal(await mined(F.provider, fuji([BASE_OUT, Z], [])), 1)
-      const unproven = await settled(S.provider, (r) =>
-        s.cct.migrateTokenPoolToMultiTokenPool({
-          ...params,
-          evm: { confirmThresholdFoldDrained: [FUJI] },
-          ...r,
-          wallet: s.wallet,
-        }),
-      )
-      assert.match(
-        unproven.blockedBy?.reason ?? '',
-        /_assertNoDuplicatedBetweenLists.*evm\.confirmRemoteThresholdFolded/,
-      )
-      // 2. the fold attested and the drain confirmed: the inbound fold, then the threshold cleared
+      // 2. the fold proven and the drain confirmed: the inbound fold, then the threshold cleared
       await settled(S.provider, (r) =>
         s.cct.migrateTokenPoolToMultiTokenPool({
           ...params,
-          evm: bothAttested,
+          evm: { confirmThresholdFoldDrained: [FUJI] },
           ...r,
           wallet: s.wallet,
         }),

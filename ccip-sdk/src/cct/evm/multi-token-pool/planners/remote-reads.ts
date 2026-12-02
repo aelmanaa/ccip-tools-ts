@@ -8,7 +8,7 @@
  * @packageDocumentation
  */
 
-import { Contract, ZeroAddress, getAddress } from 'ethers'
+import { Contract, Interface, ZeroAddress, getAddress, toBeHex, zeroPadValue } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
 import { CCIPTokenPoolChainConfigNotFoundError } from '../../../../errors/index.ts'
@@ -201,7 +201,15 @@ export type LegacyThreshold =
  */
 export function judgeRemoteFold(
   read:
-    | { multiTokenPool: false; legacy: LegacyThreshold }
+    | {
+        multiTokenPool: false
+        legacy: LegacyThreshold
+        /**
+         * The last non-empty threshold outbound list toward this chain the hooks logged
+         * (`CCVConfigUpdated`), recovered best-effort; absent when not found.
+         */
+        formerThreshold?: readonly unknown[]
+      }
     | {
         multiTokenPool: true
         pool: string
@@ -224,16 +232,64 @@ export function judgeRemoteFold(
       why: `the remote multi-token pool ${pool} requests ${outboundCCVs.join(', ') || 'no CCVs'} toward this chain, not all of ${legacy.thresholdCCVs.join(', ')}`,
     }
   }
-  const { legacy } = read
+  const { legacy, formerThreshold } = read
   if ('none' in legacy) return { unread: legacy.none, attestable: true }
   if (legacy.thresholdCCVs.length)
     return {
       folded: false,
       why: `its hooks ${legacy.hooks} still request ${legacy.thresholdCCVs.join(', ')} only above ${legacy.threshold}`,
     }
+  // the threshold list the hooks logged last: folded when today's base list covers it
+  if (formerThreshold?.length)
+    return covers(legacy.base, formerThreshold)
+      ? { folded: true }
+      : {
+          folded: false,
+          why: `its hooks ${legacy.hooks} cleared threshold CCVs ${formerThreshold.join(', ')} without folding them into the base list (${legacy.base.join(', ') || 'empty'})`,
+        }
   return {
     unread: `its hooks ${legacy.hooks} have no threshold CCVs toward this chain, which reads the same whether they were folded into ${legacy.base.join(', ') || 'an empty base list'} or cleared (the hooks refuse a base list that repeats a threshold CCV: _assertNoDuplicatedBetweenLists)`,
     attestable: true,
+  }
+}
+
+/** Blocks back from the remote head the fold's log recovery searches (best-effort). @internal */
+export const FOLD_LOG_WINDOW = 50_000
+
+const CCV_CONFIG_UPDATED = new Interface([
+  'event CCVConfigUpdated(uint64 indexed remoteChainSelector, address[] outboundCCVs, address[] thresholdOutboundCCVs, address[] inboundCCVs, address[] thresholdInboundCCVs)',
+])
+
+/**
+ * The last non-empty threshold outbound list toward `self` the hooks logged in the last
+ * {@link FOLD_LOG_WINDOW} blocks (chainlink-ccip `AdvancedPoolHooks.CCVConfigUpdated`), or
+ * `undefined`: none in the window, or the logs could not be read (a range limit, a pruned node).
+ * Never throws: a log read failure leaves the side undeterminable, never refused.
+ * @internal
+ */
+export async function formerThresholdFromLogs(
+  remote: EVMChain,
+  hooks: string,
+  self: bigint,
+): Promise<unknown[] | undefined> {
+  try {
+    const head = await remote.provider.getBlockNumber()
+    const event = CCV_CONFIG_UPDATED.getEvent('CCVConfigUpdated')!
+    let last: unknown[] | undefined
+    for await (const log of remote.getLogs({
+      address: hooks,
+      topics: [event.topicHash, zeroPadValue(toBeHex(self), 32)],
+      startBlock: Math.max(0, head - FOLD_LOG_WINDOW),
+      endBlock: head,
+    })) {
+      if (typeof log.data !== 'string') continue
+      const parsed = CCV_CONFIG_UPDATED.parseLog({ topics: [...log.topics], data: log.data })
+      const list = parsed ? [...(parsed.args.thresholdOutboundCCVs as unknown[])] : []
+      if (list.length) last = list
+    }
+    return last
+  } catch {
+    return undefined
   }
 }
 
@@ -272,7 +328,10 @@ async function legacyThresholdOf(
  * - a legacy 2.0 remote with hooks: its threshold outbound list toward this chain is not empty, so
  *   those CCVs are still requested only above the threshold: not folded. The hooks refuse a base
  *   list that repeats a threshold CCV, so a folded side has an empty threshold list, and an empty
- *   list cannot tell a fold from a threshold cleared without one: undeterminable;
+ *   list cannot tell a fold from a threshold cleared without one. The hooks' last logged
+ *   non-empty threshold list (`CCVConfigUpdated`, within {@link FOLD_LOG_WINDOW} blocks) settles
+ *   it: folded when today's base list covers it, not folded when it does not; without that log
+ *   (none in the window, or the logs cannot be read): undeterminable;
  * - a remote multi-token pool: its resolved outbound CCVs for this lane must cover the threshold
  *   outbound list of the legacy remote pool the lane still trusts, while that list is readable;
  *   otherwise undeterminable;
@@ -320,8 +379,14 @@ export async function readRemoteOutboundFold(
       ...(lane && { outboundCCVs: lane.outboundCCVs }),
     })
   }
+  const legacy = await legacyThresholdOf(remote, pool, self)
+  const formerThreshold =
+    'none' in legacy || legacy.thresholdCCVs.length
+      ? undefined
+      : await formerThresholdFromLogs(remote, legacy.hooks, self)
   return judgeRemoteFold({
     multiTokenPool: false,
-    legacy: await legacyThresholdOf(remote, pool, self),
+    legacy,
+    ...(formerThreshold && { formerThreshold }),
   })
 }

@@ -579,8 +579,9 @@ export type EVMMultiTokenPoolMigrationOptions = EVMMultiTokenPoolPlannerExecutio
   confirmThresholdFoldDrained?: bigint[]
   /**
    * Chains (any legacy lane) whose side the caller attests requests this chain's threshold CCVs for
-   * every amount, where the SDK cannot prove it from chain (E11 re-check N-B1). Always needed for a
-   * legacy 2.0 remote: its hooks refuse a base list that repeats a threshold CCV
+   * every amount, where the SDK cannot prove it from chain (E11 re-check N-B1). A legacy 2.0 remote
+   * needs it unless its hooks logged the former threshold list recently (`CCVConfigUpdated`, about
+   * the last 50,000 blocks): its hooks refuse a base list that repeats a threshold CCV
    * (`_assertNoDuplicatedBetweenLists`), so a folded side reads the same as one whose threshold was
    * cleared without folding. Only with `confirmThresholdFoldDrained` for the same chain.
    */

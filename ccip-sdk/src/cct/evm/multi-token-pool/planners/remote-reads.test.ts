@@ -3,7 +3,8 @@ import { describe, it } from 'node:test'
 
 import { getAddress } from 'ethers'
 
-import { judgeRemoteFold } from './remote-reads.ts'
+import type { EVMChain } from '../../../../evm/index.ts'
+import { formerThresholdFromLogs, judgeRemoteFold } from './remote-reads.ts'
 
 const X = getAddress('0x' + '7c'.repeat(20))
 const Y = getAddress('0x' + '7d'.repeat(20))
@@ -85,5 +86,37 @@ describe('judgeRemoteFold (E11 re-check N-B1: never a false fold)', () => {
     const r = judgeRemoteFold({ multiTokenPool: false, legacy: legacy([X], [Y], 5n) })
     assert.equal('folded' in r && r.folded, false)
     assert.match((r as { why: string }).why, /only above 5/)
+  })
+
+  it("logs follow-up: the last logged threshold list proves a fold when today's base covers it", () => {
+    const cleared = legacy([X], [], 0n)
+    assert.deepEqual(
+      judgeRemoteFold({
+        multiTokenPool: false,
+        legacy: legacy([X, Y], [], 0n),
+        formerThreshold: [Y],
+      }),
+      { folded: true },
+    )
+    const notFolded = judgeRemoteFold({
+      multiTokenPool: false,
+      legacy: cleared,
+      formerThreshold: [Y],
+    })
+    assert.equal('folded' in notFolded && notFolded.folded, false)
+    assert.match((notFolded as { why: string }).why, /without folding/)
+    // no logged list: undeterminable as before
+    assert.ok('unread' in judgeRemoteFold({ multiTokenPool: false, legacy: cleared }))
+  })
+
+  it('logs follow-up: a log read that fails (range limit) never throws: undeterminable', async () => {
+    const remote = {
+      provider: { getBlockNumber: async () => 1_000_000 },
+      // oxlint-disable-next-line require-yield
+      getLogs: async function* () {
+        throw new Error('query exceeds max block range 10000')
+      },
+    } as unknown as EVMChain
+    assert.equal(await formerThresholdFromLogs(remote, HOOKS, 1n), undefined)
   })
 })

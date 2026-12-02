@@ -62,6 +62,7 @@ import {
 } from './context.ts'
 import { mergeAll, parseConfirmClosing, sameRemote } from './flow-common.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
+import { FOLD_LOG_WINDOW } from './remote-reads.ts'
 import type {
   MigrateTokenPoolToMultiTokenPoolParams,
   MultiTokenPoolMigrationRecordSource,
@@ -759,7 +760,7 @@ export async function expandMigration(
                 if (fold.attestable && drained && parsed.confirmRemoteThresholdFolded.has(chainSel))
                   return null
                 return {
-                  reason: `${chainSel}'s fold of its outbound threshold CCVs cannot be proven from its chain (${fold.unread})${fold.attestable ? `. A legacy 2.0 side always reads so: its hooks refuse a base list that repeats a threshold CCV (_assertNoDuplicatedBetweenLists), so a folded side looks the same as one that cleared its threshold without folding. Once it requests these threshold CCVs for every amount, list ${chainSel} in evm.confirmRemoteThresholdFolded; once its earlier messages executed here, in evm.confirmThresholdFoldDrained` : ''}`,
+                  reason: `${chainSel}'s fold of its outbound threshold CCVs cannot be proven from its chain (${fold.unread})${fold.attestable ? `. A legacy 2.0 side reads so unless its hooks logged the former threshold list within the last ${FOLD_LOG_WINDOW} blocks: they refuse a base list that repeats a threshold CCV (_assertNoDuplicatedBetweenLists), so a folded side looks the same as one that cleared its threshold without folding. Once it requests these threshold CCVs for every amount, list ${chainSel} in evm.confirmRemoteThresholdFolded; once its earlier messages executed here, in evm.confirmThresholdFoldDrained` : ''}`,
                   remoteChainSelector: chainSel,
                 }
               }
