@@ -9,9 +9,10 @@
  * @packageDocumentation
  */
 
-import { PublicKey } from '@solana/web3.js'
+import { ComputeBudgetProgram, PublicKey } from '@solana/web3.js'
 
 import type { FinalityAllowed } from '../../../../extra-args.ts'
+import type { UnsignedSolanaTx } from '../../../../solana/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
   mergeBlocks,
@@ -44,12 +45,17 @@ import { POOL_GROUP_LANE_OPERATIONS } from '../operations/lanes.ts'
 import { POOL_GROUP_LIFECYCLE_OPERATIONS } from '../operations/lifecycle.ts'
 import { parseMemberChains } from '../operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
+import { packPoolGroupTransactions } from '../packer.ts'
 import type {
   GetPoolGroupChainResult,
   PoolGroupMemberRemoteToken,
   PoolGroupPolicyClass,
 } from '../types.ts'
-import type { PoolGroupMemberEntry, PoolGroupSectionUpdate } from '../write-types.ts'
+import type {
+  PoolGroupMemberEntry,
+  PoolGroupSectionUpdate,
+  PoolGroupUnsignedTx,
+} from '../write-types.ts'
 import {
   type Expansion,
   type PlannerContext,
@@ -502,9 +508,17 @@ function tokenSpecs(
                   ...(ctx.lookupTablePayer && { lookupTablePayer: ctx.lookupTablePayer }),
                 })
                 return {
-                  transactions: r.transactions.map((tx) =>
-                    toPlannerTx(tx, r.payer, [token.mint], 'token-admin'),
-                  ),
+                  // onboardToken builds for a wallet: under Squads, each transaction is rebuilt
+                  // for the vault message, so the batcher takes it (docs review 2)
+                  transactions: ctx.squads
+                    ? (
+                        await Promise.all(
+                          r.transactions.map((tx) => squadsTokenTx(ctx, tx, r.payer, token.mint)),
+                        )
+                      ).flat()
+                    : r.transactions.map((tx) =>
+                        toPlannerTx(tx, r.payer, [token.mint], 'token-admin'),
+                      ),
                   findings: [],
                   ...(r.lookupTableAddress && {
                     created: { lookupTableAddress: r.lookupTableAddress },
@@ -533,6 +547,43 @@ function tokenSpecs(
     previous = [id]
     return spec
   })
+}
+
+/**
+ * A wallet-built `onboardToken` transaction rebuilt for a Squads vault message: its compute-budget
+ * instructions dropped (the execute carries its own), its instructions packed as one item under the
+ * run's `'squads-v4'` budget (vault payer, the Squads byte and lock margins, the execute's CU
+ * overhead). A transaction another key must also sign keeps that signer, so the batcher hands its
+ * step to that signer (`otherActorSteps`).
+ */
+async function squadsTokenTx(
+  ctx: PlannerContext,
+  tx: UnsignedSolanaTx,
+  payer: string,
+  mint: string,
+): Promise<PoolGroupUnsignedTx[]> {
+  const instructions = tx.instructions.filter(
+    (ix) => !ix.programId.equals(ComputeBudgetProgram.programId),
+  )
+  const signerRoles: Record<string, 'token-admin'> = {}
+  for (const ix of instructions)
+    for (const k of ix.keys)
+      if (k.isSigner && k.pubkey.toBase58() !== payer)
+        signerRoles[k.pubkey.toBase58()] = 'token-admin'
+  const { transactions } = await packPoolGroupTransactions({
+    operation: NAME,
+    chain: ctx.chain,
+    payer: new PublicKey(payer),
+    items: [{ tokenAddresses: [mint], instructions, signerRoles }],
+    budget: {
+      ...ctx.budget,
+      lookupTableAddresses: [
+        ...(ctx.budget?.lookupTableAddresses ?? []),
+        ...(tx.lookupTables ?? []).map((t) => t.key.toBase58()),
+      ],
+    },
+  })
+  return transactions
 }
 
 /** The chains a create adds and the sections per chain. */
