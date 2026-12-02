@@ -65,7 +65,7 @@ Before it builds the transaction, `sendMessage` checks each token against its so
 
 A lane whose accounts were closed has no remote config anymore: the send fails because the token's remote chain is not configured.
 
-Import `@chainlink/ccip-sdk/cct/solana` before you send over a lane in a group, even when you only send. The core `SolanaChain` does not include the pool-group code: the import registers it. Without the import, the pre-flight reads such a lane as a standard one, from the lane's own accounts. It then checks the lane's own buckets, fee and allowed finality, not the record's, and skips the pause and finality checks above. The pool's own simulation (step 4) still refuses what the program refuses.
+Import `@chainlink/ccip-sdk/cct/solana` before you send over a lane in a group, even when you only send. The core `SolanaChain` does not include the pool-group code: the import registers it. Without the import, the pre-flight reads such a lane as a standard one, from the lane's own accounts. It then checks the lane's own buckets, fee and allowed finality, not the record's, and skips the pause and finality checks above. The SDK logs a warning once per such lane ("import @chainlink/ccip-sdk/cct/solana for the full pre-flight"). The pool's own simulation (step 4) still refuses what the program refuses.
 
 ```ts
 import '@chainlink/ccip-sdk/cct/solana' // registers the pool-group lane reads for the send pre-flight
