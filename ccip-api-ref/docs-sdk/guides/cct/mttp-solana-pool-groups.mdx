@@ -1,0 +1,159 @@
+---
+id: mttp-solana-pool-groups
+title: 'Pool Groups on Solana'
+description: 'How multi-token pools work on Solana: pool groups, members, chain records, policies, inline records and group-driven lanes, and how they map onto EVM multi-token pools.'
+sidebar_label: Solana Pool Groups
+---
+
+# Pool Groups on Solana
+
+On EVM, a multi-token pool (MTTP) serves many tokens from one pool contract, configured through one `PoolConfigManager`. On Solana, every token keeps its own pool, and a **pool group** gives many pools one shared configuration. See the [MTTP overview](./mttp-overview) for the concepts both families share.
+
+This guide covers the Solana model. The other Solana guides cover:
+
+- [Planners on Solana](./mttp-solana-planners): onboarding tokens, enabling a chain, removing a token;
+- [Roles on Solana](./mttp-solana-roles): who may sign what;
+- [Wallets and Multisig on Solana](./mttp-solana-wallets-multisig): Phantom, durable nonces and Squads;
+- [Sending through a Pool Group](./mttp-solana-sending): what the send pre-flight reads.
+
+## The pool program
+
+Pool groups are a feature of the burn-mint pool program: a version of the CCIP burn-mint pool that adds the group accounts and instructions. A standard pool of the same program keeps its accounts and behaviour. A token joins a group, and can leave it again and run as a standalone pool.
+
+Only burn-mint pools join a group. Every SDK pool-group operation probes the program first, and refuses with `CCTOperationUnsupportedError` when the feature it needs is missing. Run the probe yourself to see what a program supports:
+
+```typescript
+import { SolanaChain, networkInfo } from '@chainlink/ccip-sdk'
+import { SolanaTokenManager } from '@chainlink/ccip-sdk/cct/solana'
+
+const chain = await SolanaChain.fromUrl('https://api.devnet.solana.com')
+const sol = SolanaTokenManager.fromChain(chain)
+
+// [] on a program without pool groups; e.g. ['groups', 'hooks', 'drivenLanes', 'drivenLanesV2Layout', 'roles']
+const features = await sol.getPoolGroupFeatures({})
+```
+
+`getPoolGroupFeatures` and every other pool-group call take `poolProgramAddress`, which defaults to the canonical burn-mint program. Pass it when your group lives on another deployment of the program.
+
+## The accounts
+
+| Account | One per | Holds |
+| --- | --- | --- |
+| `Group` | pool group | The owner, the 12-role table, the chain list, the settings (BPS fee cap, open membership, the CCV notice) and the **group default**: the four policy classes that every chain record starts from. |
+| `GroupMember` | mint | The member's group, its index, and its **remote tokens**: for each remote chain it serves, the counterpart token and its decimals. A mint is a member of at most one group. |
+| `GroupChainPolicy` (the **chain record**) | group and remote chain | The four policy classes for that chain, the chain pauses, the **lane mode** (`off`, `all-members` or `subset`, with a subset bitmap) and the driven-lanes pause. |
+| `Policy` and `PolicyChainRecord` | named policy, and named policy and chain | A named, shared set of classes, with a policy default and one record per chain. |
+| `ChainConfig` and `ChainConfigV2` (the **lane**) | mint and remote chain | The per-lane accounts the Router and the OffRamp read, as for any pool. A lane in a group has a tail that names its group, the source of each class, and its pause flags. |
+
+The group's id is any base58 public key you choose when you create it; the `Group` account's address derives from it. Every call takes the group either as `poolGroupId` or as `poolGroupAddress`.
+
+```typescript
+const poolGroupId = process.env.POOL_GROUP_ID! // the id the group was created with
+const sepolia = networkInfo('ethereum-testnet-sepolia').chainSelector
+
+const group = await sol.getPoolGroup({ poolGroupId })
+console.log(group.owner, group.maxBpsFee, group.openMembership, group.remoteChainSelectors)
+
+const record = await sol.getPoolGroupChain({ poolGroupId, remoteChainSelector: sepolia })
+console.log(record.laneMode, record.drivenLanesPaused, record.subsetTokens)
+
+const { poolGroupMembers } = await sol.getPoolGroupMembers({ poolGroupId })
+```
+
+## Policy classes
+
+A lane's configuration comes in four classes. EVM has six record types; Solana stores two pairs of them together:
+
+| Class | Holds | EVM record types |
+| --- | --- | --- |
+| `connection` | Trusted remote pools, the pool-data format (`legacy` or `long`), the allowed finality | connection, remote pool |
+| `fee` | USD and BPS fees, `isEnabled`, the destination gas and bytes overheads | fee, destination overhead |
+| `rateLimit` | The four buckets: outbound, inbound, and the faster-than-finality (FTF) pair | rate limit |
+| `security` | The CCVs and the hooks (allowlist, blocklist, policy engine) | security |
+
+Each class of a lane comes from one of three sources:
+
+- **inline:** the lane's own fields;
+- **the group:** the chain record, which inherits each class from the group default until a write detaches it;
+- **a named policy:** the policy's chain record for this chain, which inherits from the policy default the same way.
+
+A lane in a group takes the four classes from the chain record until a write moves a class elsewhere. `assignPoolGroupLanePolicies` moves classes to a named policy; the planners take a `policy` id and do this for you. A group default write reaches every chain record that still inherits the class, and through them every lane that reads the record. A send reads one record per distinct source, so the transfer path never loads the `Group` itself.
+
+`getMultiTokenPoolLane` returns the resolved view of a lane, the same shape as on EVM, with `sources` saying where each record type comes from:
+
+```typescript
+const mint = process.env.MINT!
+const lane = await sol.getMultiTokenPoolLane({ tokenAddress: mint, remoteChainSelector: sepolia })
+console.log(lane.sources.rateLimit, lane.rateLimits.outbound, lane.remotePools)
+```
+
+## Three kinds of lane
+
+| Kind | How it is created | Who writes it |
+| --- | --- | --- |
+| **standard** | The pool owner, with the per-mint lane operations (`applyChainUpdates`, `initChainConfigV2`). | The pool owner. It has no group tail. |
+| **linked** | The pool owner links an existing lane to the group (`linkPoolGroupLanes`), or creates a linked one (`initPoolGroupLanes`). It keeps inline records the group can write. | The group's roles, through `setPoolGroupMemberLaneInline`. The pool owner can always unlink it. |
+| **driven** | Anyone, from the group's settings: `materializePoolGroupLanes` creates the lane for each admitted member, from the member's remote token and the chain record. | The group. Its remote token comes from the member, its pools from the chain record. |
+
+Driven lanes are the default and the scalable path. A token joins once. The group then enables a chain for all members or for a subset in one write, and lane creation is permissionless. Every send, receive and fee quote of a driven lane checks the chain record: a lane the record no longer admits fails with `GroupLaneNotEnabled`, and a paused chain with `GroupLanesPaused`. So one write stops a chain, or drops a token from it, in both directions.
+
+A driven lane stays a pair of Solana accounts the Router derives, so the lanes still exist per mint and chain. `closePoolGroupLanes` closes, for anyone, a lane the record no longer admits or the member no longer lists, and returns the rent to whoever paid for it.
+
+## Mapping to EVM multi-token pools
+
+| Concept | EVM | Solana |
+| --- | --- | --- |
+| Shared configuration | `PoolConfigManager` (PCM) | pool group (`Group`) |
+| Token in the MTTP | token registered with a profile | pool group member (`GroupMember`) |
+| Shared default | policy default (chain 0) | group default, copied into each chain record |
+| Per-chain shared record | policy record | chain record (group) or policy chain record (named policy) |
+| Named shared set | policy | policy |
+| Own record | inline record | inline (the lane's own fields) |
+| Record types | 6 | 4 classes |
+| Subset of tokens on a chain | `onlySubsetTokens` and `applySubsetTokenUpdates` | lane mode `subset` and its bitmap |
+| A token leaves | TAR `setPool` to another pool | `closePoolGroupMembers`: the pool becomes standalone again |
+| Roles | 12 PCM roles plus `DEFAULT_ADMIN_ROLE` | the same 12 names, the group owner as `DEFAULT_ADMIN_ROLE` |
+
+The cross-family reads (`getMultiTokenPoolLane`, `checkMultiTokenPoolLane`, `getMultiTokenPoolTransferQuote`) and the three planners take the same parameters and return the same shapes on both families.
+
+## Differences from EVM
+
+These differ from EVM multi-token pools by design.
+
+### An identical rate-limit write refills the bucket
+
+On Solana, writing a lane's rate-limit config starts its buckets full, as on standard Solana pools. So an inline rate-limit or FTF rate-limit write refills both buckets of the lane to capacity, even when it sets the configs the lane already has. On EVM, an MTTP record write keeps the bucket level.
+
+`setPoolGroupMemberLaneInline` therefore builds nothing for a rate-limit write equal to the lane's configs in both directions, and logs a warning. A write that changes either direction still refills both. Writes of the group default, a chain record or a policy record do not refill.
+
+```typescript
+import type { RateLimitConfig } from '@chainlink/ccip-sdk/cct/solana'
+
+const limit: RateLimitConfig = { enabled: true, capacity: 5_000_000n, rate: 1_000n }
+const { transactions } = await sol.generateUnsignedSetPoolGroupMemberLaneInline({
+  poolGroupId,
+  tokenAddress: mint,
+  remoteChainSelector: sepolia,
+  update: { kind: 'rateLimits', inbound: limit, outbound: limit },
+  payer: process.env.RATE_LIMIT_ADMIN!,
+})
+// [] when the lane already has exactly these configs: sending them would refill its buckets
+console.log(transactions.length)
+```
+
+### Other differences
+
+- **Allowed finality on records.** On EVM, allowed finality is a token-profile field. On Solana it lives in the CONNECTION class, and only `CONFIG_ROLE` changes it on a chain or policy record; on a linked lane's inline record, `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE`. See [Roles on Solana](./mttp-solana-roles).
+- **Fee vaults.** A member's fees in the token itself move to the group's fee recipient when it leaves. Fees in other tokens (LINK, wSOL) sit in vaults the program cannot enumerate: the removal planner sweeps the fee tokens the Router bills in before the leave, and reports any other vault.
+- **The legacy sender allowlist.** A linked or driven lane ignores the pool's own sender allowlist; the group restricts senders through the hooks of the lane's SECURITY source. The pool's list applies again once the token leaves.
+- **Join and leave.** The token owner's consent to join, and its right to leave or unlink, stand in for the EVM token admin's `setPool`. Materialize, close and CCV sync are permissionless: they take every value from the group and the member.
+- **Role holders.** Each role holds at most 4 keys; use a Squads vault per role for N-of-M. A CONNECTION record stores the `CONNECTION_ROLE` and `REMOTE_POOL_ROLE` fields together, so detaching it from its default needs one signer that holds both, or `CONFIG_ROLE` or `POLICY_ROLE`.
+- **Driven lanes start paused.** Moving a chain record out of `off` must set the driven-lanes pause, which only the owner or an `UNPAUSER_ROLE` holder clears. The planners set it and lift it after the lane check.
+- **The group cannot be closed.** Lanes, members and chain records close and return their rent; the `Group` and its member registry have no close instruction.
+
+## Related
+
+- [Planners on Solana](./mttp-solana-planners)
+- [Roles on Solana](./mttp-solana-roles)
+- [CCT on Solana](./solana): the standard pool operations
+- [SolanaTokenManager API reference](/sdk/classes/SolanaTokenManager)

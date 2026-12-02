@@ -102,11 +102,11 @@ export function toPoolGroupSquadsTransaction(
  * registry. A join's snapshot seals the registry's next index only when a listed chain runs its
  * driven lanes over a subset (admission by index), and the onboarding planner never lists a running
  * chain in a join (a live chain's lanes come from the paused-creation step), so its joins land in
- * any order without a stale re-check (review M2). Steps are packed first fit, largest first, and
+ * any order without a stale re-check. Steps are packed first fit, largest first, and
  * the batches of one wave are independent: propose and approve them in the same round, so rounds =
  * waves. A wave
- * of T vault transactions in steps of at most `max` takes at least ceil(T / max) batches (live P7:
- * 30 joins under the 2g fee accounts are 25 transactions, so 2 batches whatever the split). Steps
+ * of T vault transactions in steps of at most `max` takes at least ceil(T / max) batches (30
+ * joins pack into 25 transactions, so 2 batches whatever the split). Steps
  * that need any other signer come back in `otherActorSteps`, grouped by that signer.
  * @param params - The ready steps, the vault, the batch size and the steps' snapshots.
  * @returns The batches and the steps for other actors.
@@ -114,7 +114,12 @@ export function toPoolGroupSquadsTransaction(
  *   `'squads-v4'`, or a step alone has more transactions than a batch takes
  * @example
  * ```ts
- * const { batches, otherActorSteps } = toPoolGroupSquadsBatch({ ready, vault })
+ * // `ready` from a planner's generateUnsigned form, built with payer: vault and
+ * // solana: { budget: { executor: 'squads-v4' } }
+ * const { batches, otherActorSteps } = toPoolGroupSquadsBatch({
+ *   ready: ready.map(({ step, transactions }) => ({ id: step.id, transactions })),
+ *   vault,
+ * })
  * for (const b of batches) await proposeSquadsBatch(b.transactions)
  * ```
  */

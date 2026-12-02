@@ -68,9 +68,10 @@ export type SolanaTxBudget = {
   /**
    * `'wallet'` only: pack every transaction with room for an `AdvanceNonceAccount` instruction
    * (its bytes and accounts counted, as instruction 0), so a durable nonce can be put on it after
-   * the build with `withPoolGroupDurableNonce` (live P6-S1: a planner wave has no nonce per
+   * the build with `withPoolGroupDurableNonce` (a planner wave has no nonce per
    * transaction ahead of time, and a dApp-added nonce overflowed a full transaction). Defaults to
-   * `false`; implied when `durableNonces` are given.
+   * `false`; implied when `durableNonces` are given. Refused with `walletMayAddComputeBudget`, since a
+   * wallet that prepends its own compute budget moves `AdvanceNonceAccount` off instruction 0.
    */
   reserveDurableNonce?: boolean
   /** Lookup tables to compile with (bytes only, never locks). Entries extended in the current slot are not used. */
@@ -96,7 +97,9 @@ export type PoolGroupBatchOptions = {
 
 /**
  * Generate-only batch options. Durable nonces exist only on `generateUnsigned*` (a signed `<op>`
- * signs at once) and only with the wallet executor: with `'squads-v4'` they are `never`.
+ * signs at once) and only with the wallet executor: with `'squads-v4'` they are `never`. The
+ * planners take no `durableNonces`: build their waves with `budget.reserveDurableNonce` and put a
+ * nonce on each transaction with `withPoolGroupDurableNonce`.
  */
 export type PoolGroupGenerateBatchOptions =
   | {
@@ -300,7 +303,7 @@ export type ToPoolGroupSquadsBatchResult = {
 }
 
 /**
- * The guard options of every pool-group write (A21, A23): a write that drops remote pools a lane
+ * The guard options of every pool-group write: a write that drops remote pools a lane
  * trusts (or turns off `allowLegacyPoolData` on a pool it keeps), or swaps a live lane's CCVs at once,
  * is refused unless each lane is listed here. They are sealed into the snapshot.
  */
@@ -313,14 +316,14 @@ export type PoolGroupGuardOptions = {
   /**
    * Live lanes whose SECURITY source the write changes, and whose CCVs therefore change at once
    * (no notice). Without its entry such a lane is refused unless its effective CCVs stay the same
-   * or it is paused (A23).
+   * or it is paused.
    */
   confirmCCVChanges?: MultiTokenPoolLaneKey[]
 }
 
 /**
  * Options of every write that can make lanes live or change a live lane's CONNECTION or FEE. The
- * write runs `checkMultiTokenPoolLane` on each such lane as the write leaves it (A23), chunked, and
+ * write runs `checkMultiTokenPoolLane` on each such lane as the write leaves it, chunked, and
  * refuses on a new error finding (any error on a lane it makes live). No attestations are accepted
  * here: every remote chain must be readable through `getChain`, or the lane fails closed
  * (`REMOTE_UNREADABLE`).
@@ -344,7 +347,7 @@ export type PoolGroupWriteParams = PoolGroupRef &
 
 /**
  * `create_group` (+ `grant_role` for `initialRoles` and `add_group_chain` for `initialChains`,
- * packed after it). A new group has no role holder, not even its owner (A26, EVM parity): grant
+ * packed after it). A new group has no role holder, not even its owner (as on EVM): grant
  * the roles the team needs with `initialRoles`; `initialChains` need `authority` to hold
  * `CONFIG_ROLE` or `POLICY_ROLE` after those grants. Refused when the PDA exists and someone else
  * owns it: a group at that id may be a squatter's. When it exists and `authority` owns it (an
@@ -399,11 +402,11 @@ export type RenouncePoolGroupRoleParams = PoolGroupWriteParams & {
   role: PoolGroupRole
 }
 /**
- * `migrate_group`: maps a 2a-2f group's seven keys onto the role table in place
+ * `migrate_group`: maps the seven single keys of a group created before the role table onto it in place
  * (`GroupRoleTable::migrated`; nobody loses a power). Permissionless; `payer` pays the table's
  * rent. The result's `migratedRoles` is the table it writes, and `followUps` the runbook:
  * grant `FEE_COLLECTOR_ROLE`, set the fee recipient, and optionally revoke the migration-only
- * grants (D1).
+ * grants.
  */
 export type MigratePoolGroupParams = PoolGroupWriteParams
 /** Result fields of `migratePoolGroup`. */
@@ -433,7 +436,7 @@ export type PoolGroupMigrationRunbookResult = {
   transactions: PoolGroupExecuteResult['transactions']
   /** The runbook steps it ran. */
   ran: ('migratePoolGroup' | 'grantPoolGroupRole' | 'setPoolGroupFeeRecipient')[]
-  /** What is left: steps another signer runs, and the optional revokes of migration-only grants (D1). */
+  /** What is left: steps another signer runs, and the optional revokes of migration-only grants. */
   followUps: PoolGroupFollowUp[]
 }
 
@@ -470,7 +473,7 @@ export type TransferPoolGroupOwnershipResult = {
   acceptAfter: bigint
 }
 
-/** `accept_group_ownership`. The proposed owner, once the admin delay passed. Roles are kept (D3); nothing is reset (D6). */
+/** `accept_group_ownership`. The proposed owner, once the admin delay passed. Roles are kept; nothing is reset. */
 export type AcceptPoolGroupOwnershipParams = PoolGroupWriteParams
 /** `cancel_group_ownership_transfer` (OZ `cancelDefaultAdminTransfer`). Owner; refused when none is pending. */
 export type CancelPoolGroupOwnershipTransferParams = PoolGroupWriteParams
@@ -763,7 +766,7 @@ export type PoolGroupClassSourceInputEntry =
     }
 /** Where a lane should take each class from. */
 export type PoolGroupClassSourceInput = Record<PoolGroupPolicyClass, PoolGroupClassSourceInputEntry>
-/** `assign_lane_policies`. A `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder, or the type roles of every class whose source changes (`token_gate`); no lane owner signs (2g). */
+/** `assign_lane_policies`. A `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder, or the type roles of every class whose source changes (`token_gate`); no lane owner signs. */
 export type AssignPoolGroupLanePoliciesParams = PoolGroupWriteParams & {
   /** The lanes' chain. */
   remoteChainSelector: bigint
@@ -1409,7 +1412,7 @@ export type SetPoolGroupLanePoolDataParams = PoolGroupProgramRef &
     /** The factory UID (32-byte hex), or `null` for none. */
     uid: string | null
     /**
-     * Unlinked lane: the pool owner. Linked lane (2g): a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE`
+     * Unlinked lane: the pool owner. Linked lane: a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE`
      * holder, or `REMOTE_POOL_ROLE` for a format change. Defaults to `payer`.
      */
     authority?: string
@@ -1472,7 +1475,7 @@ export type SetPoolGroupMemberRemoteTokensParams = PoolGroupWriteParams & {
   confirmDroppedLanes?: PoolGroupLaneKey[]
   /**
    * Close the dropped lanes in the same transaction (`close_group_lanes`). Refused unless each lane
-   * is paused outbound and listed in `confirmInFlightDrained` (a pause is not a drain: an inbound pause makes in-flight messages fail, design §7.6).
+   * is paused outbound and listed in `confirmInFlightDrained` (a pause is not a drain: an inbound pause makes in-flight messages fail).
    */
   closeDroppedLanes?: boolean
   /** Lanes whose inbound in-flight messages the caller confirms drained. */
@@ -1569,7 +1572,7 @@ export type MaterializePoolGroupLanesParams = PoolGroupWriteParams & {
 /**
  * `close_group_lanes` (permissionless): closes driven lanes the group no longer admits, or whose
  * member no longer lists the chain. Closing strands inbound in-flight messages, so each lane must be
- * paused outbound and listed in `confirmInFlightDrained`: a pause is not a drain (design §7.6).
+ * paused outbound and listed in `confirmInFlightDrained`: a pause is not a drain.
  */
 export type ClosePoolGroupLanesParams = PoolGroupWriteParams & {
   /** The chain. */
@@ -1751,7 +1754,7 @@ export type PoolGroupMemberLaneInlineUpdate =
   | {
       /**
        * The lane's rate limits (`RATE_LIMIT_ROLE`), refused while RATE_LIMIT comes from a policy.
-       * Setting them refills both buckets to capacity, unlike an EVM MTTP write (live P5-S1): the
+       * Setting them refills both buckets to capacity, unlike an EVM MTTP write: the
        * program sets both directions together, so changing one direction also refills the other.
        * A write equal to the lane's configs in both directions builds nothing (and warns).
        */
@@ -1765,7 +1768,7 @@ export type PoolGroupMemberLaneInlineUpdate =
       /**
        * The lane's fast-finality override (`RATE_LIMIT_ROLE`): created when missing (the authority
        * pays) while RATE_LIMIT is inline; refused when the group governs it. Setting it refills both
-       * of its buckets, whichever direction changed (live P5-S1): a write equal to the override's
+       * of its buckets, whichever direction changed: a write equal to the override's
        * configs in both directions builds nothing (and warns).
        */
       kind: 'fastFinalityRateLimits'
@@ -1790,7 +1793,7 @@ export type PoolGroupMemberLaneInlineUpdate =
     }
 
 /**
- * `set_member_lane_inline`: writes one inline record of a lane linked to the group (2g, the only
+ * `set_member_lane_inline`: writes one inline record of a lane linked to the group (the only
  * writer of a linked lane's inline records). Gate: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or the type
  * roles of the fields it changes (`token_gate`).
  */
