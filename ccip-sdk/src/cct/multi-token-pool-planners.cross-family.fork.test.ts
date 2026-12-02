@@ -249,9 +249,74 @@ const EXPECTED: Trace = {
 const traces: Partial<Record<MultiTokenPoolFamily, Trace>> = {}
 
 describe('X1: the shared planners, one driver, both families', { timeout: 2_400_000 }, () => {
-  // Solana first: its half reads Sepolia live, and the EVM half's writes on the Sepolia fork raise
-  // the SDK's per-chain read-after-write floor (cct/evm/mined-block.ts) past the live head, so a
-  // live Sepolia read after them fails with CCIPBlockNotFoundError
+  describe('EVM (fresh stack on a Sepolia fork, toward Fuji)', { skip: skipEVM }, () => {
+    let sepolia: Fork | undefined
+    let fujiLive: EVMChain | undefined
+    before(async () => {
+      sepolia = await fork('RPC_SEPOLIA', 11155111)
+      fujiLive = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_FUJI'))
+    })
+    after(async () => {
+      sepolia?.chain.provider.destroy()
+      fujiLive?.provider.destroy()
+      await sepolia?.instance.stop()
+    })
+
+    it('runs the shared sequence', async () => {
+      assert.ok(sepolia && fujiLive, 'the forks started')
+      const [sepoliaFork, fuji] = [sepolia, fujiLive]
+      const FUJI = fuji.network.chainSelector
+      const getChain: ChainGetter = async (selector) =>
+        BigInt(selector) === FUJI ? fuji : sepoliaFork.chain
+      const stack = await freshStack(sepoliaFork, SEPOLIA_POOL)
+      const s = await side(sepoliaFork, stack.poolAddress)
+      const token = await s.newToken(1)
+      // a counterpart the Fuji MTTP serves (its decimals read live), whose Fuji lane knows no fresh pool
+      const { tokens: fujiTokens } = await EVMTokenManager.fromChain(
+        fuji,
+      ).getMultiTokenPoolConfiguredTokens({ poolAddress: FUJI_POOL })
+      assert.ok(fujiTokens.length > 0, 'the Fuji MTTP serves a token')
+      const sc: Scenario<'EVM'> = {
+        network: sepoliaFork.chain.network.name,
+        target: stack.poolAddress,
+        enable: {
+          poolAddress: stack.poolAddress,
+          policy: POLICY,
+          remoteChain: {
+            remoteChainSelector: FUJI,
+            remotePools: [{ address: FUJI_POOL, allowLegacyPoolData: false }],
+            rateLimits: OPEN_BUCKETS,
+            tokenTransferFeeConfig: {
+              destGasOverhead: 300_000,
+              destBytesOverhead: 192,
+              finalityFeeUSDCents: 0,
+              fastFinalityFeeUSDCents: 0,
+              finalityTransferFeeBps: 0,
+              fastFinalityTransferFeeBps: 0,
+              isEnabled: true,
+            },
+          },
+          tokenAddresses: 'all-policy-tokens',
+          evm: { rateLimitDecimals: 18 },
+          getChain,
+        },
+        onboard: onboarding(s, [token], [fujiTokens[0]!], FUJI, getChain),
+        remove: {
+          poolAddress: stack.poolAddress,
+          tokenAddress: token,
+          registryAddress: s.router,
+          getChain,
+        },
+        signer: { wallet: s.wallet },
+        unsignedSigner: { sender: s.operator },
+        settle: (call, from) => settled(sepoliaFork.provider, call, from),
+      }
+      const cct = s.cct
+      traces.EVM = await drive<'EVM'>(cct, sc)
+      assert.deepEqual(traces.EVM, EXPECTED)
+    })
+  })
+
   describe('Solana (G2 on a Devnet fork, toward Sepolia)', { skip: !isSurfpoolAvailable() }, () => {
     const owner = Keypair.generate()
     let fx: Awaited<ReturnType<typeof forkFixture>> | undefined
@@ -321,74 +386,6 @@ describe('X1: the shared planners, one driver, both families', { timeout: 2_400_
       }
       traces.SVM = await drive<'SVM'>(cct, sc)
       assert.deepEqual(traces.SVM, EXPECTED)
-    })
-  })
-
-  describe('EVM (fresh stack on a Sepolia fork, toward Fuji)', { skip: skipEVM }, () => {
-    let sepolia: Fork | undefined
-    let fujiLive: EVMChain | undefined
-    before(async () => {
-      sepolia = await fork('RPC_SEPOLIA', 11155111)
-      fujiLive = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_FUJI'))
-    })
-    after(async () => {
-      sepolia?.chain.provider.destroy()
-      fujiLive?.provider.destroy()
-      await sepolia?.instance.stop()
-    })
-
-    it('runs the shared sequence', async () => {
-      assert.ok(sepolia && fujiLive, 'the forks started')
-      const [sepoliaFork, fuji] = [sepolia, fujiLive]
-      const FUJI = fuji.network.chainSelector
-      const getChain: ChainGetter = async (selector) =>
-        BigInt(selector) === FUJI ? fuji : sepoliaFork.chain
-      const stack = await freshStack(sepoliaFork, SEPOLIA_POOL)
-      const s = await side(sepoliaFork, stack.poolAddress)
-      const token = await s.newToken(1)
-      // a counterpart the Fuji MTTP serves (its decimals read live), whose Fuji lane knows no fresh pool
-      const { tokens: fujiTokens } = await EVMTokenManager.fromChain(
-        fuji,
-      ).getMultiTokenPoolConfiguredTokens({ poolAddress: FUJI_POOL })
-      assert.ok(fujiTokens.length > 0, 'the Fuji MTTP serves a token')
-      const sc: Scenario<'EVM'> = {
-        network: sepoliaFork.chain.network.name,
-        target: stack.poolAddress,
-        enable: {
-          poolAddress: stack.poolAddress,
-          policy: POLICY,
-          remoteChain: {
-            remoteChainSelector: FUJI,
-            remotePools: [{ address: FUJI_POOL, allowLegacyPoolData: false }],
-            rateLimits: OPEN_BUCKETS,
-            tokenTransferFeeConfig: {
-              destGasOverhead: 300_000,
-              destBytesOverhead: 192,
-              finalityFeeUSDCents: 0,
-              fastFinalityFeeUSDCents: 0,
-              finalityTransferFeeBps: 0,
-              fastFinalityTransferFeeBps: 0,
-              isEnabled: true,
-            },
-          },
-          tokenAddresses: 'all-policy-tokens',
-          evm: { rateLimitDecimals: 18 },
-          getChain,
-        },
-        onboard: onboarding(s, [token], [fujiTokens[0]!], FUJI, getChain),
-        remove: {
-          poolAddress: stack.poolAddress,
-          tokenAddress: token,
-          registryAddress: s.router,
-          getChain,
-        },
-        signer: { wallet: s.wallet },
-        unsignedSigner: { sender: s.operator },
-        settle: (call, from) => settled(sepoliaFork.provider, call, from),
-      }
-      const cct = s.cct
-      traces.EVM = await drive<'EVM'>(cct, sc)
-      assert.deepEqual(traces.EVM, EXPECTED)
     })
   })
 
