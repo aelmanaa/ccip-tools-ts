@@ -3,6 +3,7 @@ import { describe, it } from 'node:test'
 
 import { getAddress, makeError } from 'ethers'
 
+import { CCIPExecTxRevertedError } from '../../../../errors/index.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError, CCTTxNotConfirmedError } from '../../../errors.ts'
 import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-engine.ts'
@@ -163,6 +164,28 @@ describe('EVM planners: the runner on the shared engine', () => {
     assert.ok(ctx.landed.has(stepId(ctx, 'mine')))
     assert.equal(result.blockedBy?.actor?.address, SAFE)
     await assert.rejects(executeFlow(ctx, expand, {}, {}), /wallet/i)
+  })
+
+  it('M2: a step whose transaction reverted is never reported as pending', async () => {
+    const ctx = context(EOA)
+    const a = writeStep(ctx, 'a', 'k1')
+    a.run!.execute = async () => {
+      throw new CCIPExecTxRevertedError('0x' + 'd4'.repeat(32))
+    }
+    const expand = async (): Promise<Expansion<string>> => ({
+      specs: [a],
+      findings: [],
+      observedAt: 1n,
+    })
+    await assert.rejects(
+      executeFlow(ctx, expand, {}, { getAddress: async () => EOA }),
+      (e: unknown) => {
+        assert.ok(e instanceof CCIPExecTxRevertedError)
+        assert.equal(e.context.pendingStepId, a.step.id)
+        assert.equal(e.context.pendingTxHash, undefined)
+        return true
+      },
+    )
   })
 
   it('a step not confirmed in time ends the run with what to resume from; each step gets the confirm timeout', async () => {
