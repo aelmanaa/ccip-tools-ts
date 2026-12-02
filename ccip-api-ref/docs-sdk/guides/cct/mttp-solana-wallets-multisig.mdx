@@ -1,0 +1,227 @@
+---
+id: mttp-solana-wallets-multisig
+title: 'Wallets and Multisig on Solana'
+description: 'Run the Solana pool-group planners from a browser wallet such as Phantom, with durable nonces, and from a Squads v4 vault with batched proposals.'
+sidebar_label: Solana Wallets and Multisig
+---
+
+# Wallets and Multisig on Solana
+
+The signed planner forms need a key in Node. A browser wallet or a multisig uses the unsigned forms instead: each call returns a **wave** of ready steps, built into unsigned transactions, and the next wave can be built only once this one landed, because the planner plans from chain state. So the number of approvals is the number of waves, not the number of transactions.
+
+This guide assumes [Planners on Solana](./mttp-solana-planners).
+
+```typescript
+import {
+  type GenerateOnboardMultiTokenPoolTokensParams,
+  type MultiTokenPoolSnapshot,
+  type PoolGroupSquadsTransaction,
+  type SolanaDurableNonce,
+  SolanaTokenManager,
+  toPoolGroupSquadsBatch,
+  withPoolGroupDurableNonce,
+} from '@chainlink/ccip-sdk/cct/solana'
+import { SolanaChain } from '@chainlink/ccip-sdk'
+import { PublicKey, VersionedMessage, VersionedTransaction } from '@solana/web3.js'
+
+const chain = await SolanaChain.fromUrl(process.env.SOLANA_RPC!)
+const sol = SolanaTokenManager.fromChain(chain)
+```
+
+## A browser wallet, wave by wave
+
+Each wave is one `signAllTransactions` approval. Send the signed transactions yourself, in order: a step's transactions depend on each other. (`signAndSendAllTransactions` sends in parallel and does not keep that order.)
+
+```typescript
+/** The part of an injected Solana wallet (e.g. `window.phantom.solana`) this loop uses. */
+type BrowserWallet = {
+  publicKey: PublicKey
+  signAllTransactions<T extends VersionedTransaction>(transactions: T[]): Promise<T[]>
+}
+
+async function signWave(
+  wallet: BrowserWallet,
+  messages: string[], // base64 messages from serializeUnsignedTx, in landing order
+): Promise<void> {
+  const unsigned = messages.map(
+    (m) => new VersionedTransaction(VersionedMessage.deserialize(Buffer.from(m, 'base64'))),
+  )
+  for (const tx of await wallet.signAllTransactions(unsigned)) {
+    const signature = await chain.connection.sendRawTransaction(tx.serialize())
+    await chain.connection.confirmTransaction(signature, 'confirmed')
+  }
+}
+```
+
+The run state is the same as for any unsigned run: `runId`, `landedStepIds` and `pendingStepHashes`. Keep them for the whole run, for example in the page's session state. If a reload loses them, the next plan fails closed: the run's own pauses stay in place, and `blockedBy.reason` names the pause step it needs.
+
+## Durable nonces
+
+A transaction signed against a recent blockhash expires after about 150 blocks: about a minute, and less on a busy cluster. A wave's approval can take longer than that. On a public testnet, a wave onboarding 10 mints took 30 to 35 seconds before Phantom even opened the approval, and 44 to 51 seconds to sign, while a blockhash lived 36 seconds there. Four approvals in a row expired, and none landed.
+
+A **durable nonce** replaces the blockhash with a value stored in a nonce account, which does not expire until it is advanced. With nonces, the same onboarding of 10 mints landed: 87 transactions in 9 approvals, each approval opening in under a second.
+
+To use them:
+
+1. Create nonce accounts once, with the wallet as their authority (`SystemProgram.createNonceAccount` in `@solana/web3.js`). A wave needs one per transaction; the same accounts serve every wave, since each landed transaction advances its nonce.
+2. Build each wave with `solana.budget.reserveDurableNonce: true`. The packer then leaves room in every transaction for the `AdvanceNonceAccount` instruction, which Solana requires as instruction 0.
+3. Put a nonce on each transaction with `withPoolGroupDurableNonce`, and serialize it with the nonce's current value.
+
+```typescript
+async function onboardWithNonces(
+  wallet: BrowserWallet,
+  onboard: Omit<GenerateOnboardMultiTokenPoolTokensParams, 'payer'>,
+  nonceAccounts: string[],
+): Promise<void> {
+  const payer = wallet.publicKey.toBase58()
+  const nonces: SolanaDurableNonce[] = nonceAccounts.map((nonceAccount) => ({
+    nonceAccount,
+    nonceAuthority: payer,
+  }))
+  const pendingStepHashes: Record<string, string> = {}
+  const landedStepIds: string[] = []
+  let runId: string | undefined
+  for (;;) {
+    const wave = await sol.generateUnsignedOnboardMultiTokenPoolTokens({
+      ...onboard,
+      payer,
+      unpause: true,
+      pendingStepHashes,
+      landedStepIds,
+      ...(runId && { runId }),
+      solana: { ...onboard.solana, budget: { reserveDurableNonce: true } },
+    })
+    runId = wave.runId
+    if (wave.stalePendingSteps.length) throw new Error('state moved under a proposed step')
+    if (!wave.ready.length) {
+      if (wave.blockedBy) throw new Error(wave.blockedBy.reason)
+      return // the plan is empty: done
+    }
+    const transactions = wave.ready.flatMap((s) => s.transactions)
+    if (transactions.length > nonces.length) throw new Error('lower maxReadySteps, or add nonce accounts')
+    const messages = await Promise.all(
+      transactions.map(async (tx, i) => {
+        const durableNonce = nonces[i]!
+        const onNonce = withPoolGroupDurableNonce(tx, durableNonce)
+        const stored = await chain.connection.getNonce(new PublicKey(durableNonce.nonceAccount))
+        return sol.serializeUnsignedTx(onNonce, wave.payer, { encoding: 'base64', nonce: stored!.nonce })
+      }),
+    )
+    for (const { step } of wave.ready) pendingStepHashes[step.id] = step.inputsHash
+    await signWave(wallet, messages)
+    for (const { step } of wave.ready) {
+      landedStepIds.push(step.id)
+      delete pendingStepHashes[step.id]
+    }
+  }
+}
+```
+
+Things to know:
+
+- **Nonces remove the expiry, not the waves.** Onboarding still takes one approval per wave. In the run above that was 9 approvals, a number that does not grow with the number of mints: the waves of the per-token setup, then the group steps.
+- **Reserve the room.** `withPoolGroupDurableNonce` throws when a transaction built without `reserveDurableNonce` no longer fits 1,232 bytes and 64 account locks with the nonce instruction. Without the reserve, a wallet-added nonce overflowed a full transaction, and Phantom failed before showing the approval.
+- **The wallet's own compute budget.** `reserveDurableNonce` cannot go with `walletMayAddComputeBudget`: a wallet that prepends its own compute-budget instructions would move `AdvanceNonceAccount` off instruction 0. The SDK places both the compute-unit limit and the priority fee itself.
+- **What the wallet shows.** Phantom shows a durable-nonce batch with a warning banner, and shows the pool program's instructions as unknown. Tell your users what each wave does, from each step's `summary`.
+- **Nonces are wallet-only.** A Squads vault message cannot advance a nonce: `withPoolGroupDurableNonce` refuses a transaction built for Squads.
+
+## A Squads v4 vault
+
+With a Squads vault as the actor, build every wave with `solana.budget.executor: 'squads-v4'` and the vault as `payer`. Each transaction is then sized for a vault message: its Squads encoding plus the proposer's overhead fits 1,232 bytes, the execute's own account locks are reserved, and no compute-budget instruction goes inside (the compute estimate is returned for the outer execute transaction). Every inner signer must be the vault, which also pays the inner rent.
+
+`toPoolGroupSquadsBatch` groups a wave's ready steps into Squads batches of at most 20 inner transactions. A step's transactions stay together and in order; the batches of one wave are independent, so propose them all in the same approval round.
+
+```typescript
+/** Your Squads integration (e.g. `@sqds/multisig`): batchCreate, a draft proposal, one
+ * batchAddTransaction per inner transaction, activate; then, after the approvals, one
+ * batchExecuteTransaction per inner transaction, in order. */
+declare function proposeSquadsBatch(transactions: PoolGroupSquadsTransaction[]): Promise<void>
+/** Proposes one transaction as its own vault transaction (vaultTransactionCreate). */
+declare function proposeVaultTransaction(message: string): Promise<void>
+
+async function onboardThroughVault(
+  vault: string,
+  onboard: Omit<GenerateOnboardMultiTokenPoolTokensParams, 'payer'>,
+  run: { runId?: string; landedStepIds: string[]; pendingStepHashes: Record<string, string> },
+): Promise<boolean> {
+  const wave = await sol.generateUnsignedOnboardMultiTokenPoolTokens({
+    ...onboard,
+    payer: vault,
+    landedStepIds: run.landedStepIds,
+    pendingStepHashes: run.pendingStepHashes,
+    ...(run.runId && { runId: run.runId }),
+    solana: { ...onboard.solana, budget: { executor: 'squads-v4' } },
+  })
+  run.runId = wave.runId
+  const vaultOnly = (step: (typeof wave.ready)[number]) =>
+    step.transactions.every((tx) => tx.requiredSigners.every((s) => s.address === vault))
+  // steps another key signs, e.g. lookup-table creation by solana.lookupTablePayer
+  const otherSteps = wave.ready.filter((s) => !vaultOnly(s))
+  if (otherSteps.length) console.log('for other signers:', otherSteps.map((s) => s.step.id))
+  // the per-token setup steps (`token…`) are not pool-group transactions: each is its own vault transaction
+  const tokenSteps = wave.ready.filter((s) => vaultOnly(s) && s.step.name.startsWith('token'))
+  const groupSteps = wave.ready.filter((s) => vaultOnly(s) && !s.step.name.startsWith('token'))
+  for (const { transactions } of tokenSteps)
+    for (const tx of transactions) await proposeVaultTransaction(await sol.serializeUnsignedTx(tx, vault))
+
+  const snapshots: Record<string, MultiTokenPoolSnapshot> = {}
+  for (const { step, snapshot } of groupSteps) if (snapshot) snapshots[step.id] = snapshot
+  const { batches } = toPoolGroupSquadsBatch({
+    vault,
+    ready: groupSteps.map(({ step, transactions }) => ({ id: step.id, transactions })),
+    snapshots,
+  })
+  for (const batch of batches) await proposeSquadsBatch(batch.transactions)
+  for (const { step } of [...tokenSteps, ...groupSteps]) run.pendingStepHashes[step.id] = step.inputsHash
+  return wave.steps.length > 0
+}
+```
+
+Once a proposal executed, move its steps from `pendingStepHashes` to `landedStepIds` and call again for the next wave.
+
+### Before executing an approved proposal
+
+Squads executes whatever was approved, so a proposal approved against old state can overwrite a change that landed since. Store each step's snapshot with its proposal, and check it right before execution:
+
+```typescript
+async function stillValid(
+  poolGroupId: string,
+  stepId: string,
+  batch: PoolGroupSquadsTransaction[],
+): Promise<boolean> {
+  const own = batch.filter((t) => t.stepId === stepId)
+  const snapshot = own[0]?.snapshot
+  if (!snapshot) return true // a step that reads nothing it writes over
+  const check = await sol.checkPoolGroupSnapshot({ poolGroupId, snapshot, transactions: own })
+  return check.ok // false: reject the proposal and rebuild from the next plan
+}
+```
+
+The planners re-check proposed steps on every call too: a step whose state moved comes back in `stalePendingSteps`.
+
+### Lookup tables and cranks
+
+Solana creates a lookup table from a slot of the last 512 (about 3 minutes), which a vault transaction waiting for approvals cannot meet. Pass a hot wallet as `solana.lookupTablePayer`: it creates and pays for the tables in steps of their own, which it signs right away, and the vault stays each table's authority. `toPoolGroupSquadsBatch` returns any step with a signer other than the vault in `otherActorSteps`, grouped by that signer. `solana.crankPayer` pays the permissionless lane creation and CCV sync; it defaults to the actor, and its rent comes back when the lanes close.
+
+### How many approval rounds
+
+Rounds equal waves. A wave of T vault transactions, in steps of at most 20, takes at least ⌈T / 20⌉ batches, all proposed and approved in the same round. Each batch costs its proposer one `batchCreate`, one draft proposal, one `batchAddTransaction` per inner transaction and an activate; each member approval is one transaction; then one `batchExecuteTransaction` per inner transaction.
+
+Measured on a public testnet with a 2-of-3 Squads vault holding all 12 roles:
+
+| Flow | Approval rounds | Inner transactions | Approvals | Execute transactions |
+| --- | --- | --- | --- | --- |
+| Enable a chain with no chain record yet | 4 | 4 | 8 | 4 |
+| Onboard 10 registered mints | 2 | 13 | 4 | 13 |
+| Onboard 30 registered mints | 3 | 33 | 6 | 33 |
+| Remove 10 mints | 3 | 27 | 6 | 27 |
+| Remove 30 mints | 6 | 80 | 12 | 80 |
+| Grant a role, pause, unpause, change a fee | 1 each | 1 each | 2 each | 1 each |
+
+Onboarding 30 mints took 3 rounds rather than 2: a join transaction holds 1 or 2 members, so the join wave alone was 25 transactions, more than one batch of 20. A step is never split across batches, since its transactions may depend on each other and Squads may execute two batches in either order. These counts are for mints already registered: the per-token setup steps of a new mint go through the vault one transaction at a time.
+
+## Related
+
+- [Planners on Solana](./mttp-solana-planners)
+- [Onboard a Token on Solana](./solana-onboarding): the per-token setup with a Squads vault
+- [Roles on Solana](./mttp-solana-roles)

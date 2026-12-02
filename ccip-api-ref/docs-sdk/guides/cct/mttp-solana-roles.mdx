@@ -1,0 +1,128 @@
+---
+id: mttp-solana-roles
+title: 'Roles on Solana'
+description: 'The 12 pool-group roles on Solana, which instructions each one gates, and the owner rules, matching the roles of EVM multi-token pools.'
+sidebar_label: Solana Roles
+---
+
+# Roles on Solana
+
+A pool group has the same 12 roles as an EVM `PoolConfigManager`, with the same names and the same permissions, and the group owner plays `DEFAULT_ADMIN_ROLE`. A key that holds a role on an EVM multi-token pool can hold the same role on a Solana pool group and do the same things. See the [MTTP overview](./mttp-overview) for the roles on EVM.
+
+Every SDK operation checks the signer against the group's role table before it builds anything, and refuses with `CCTParamsInvalidError` naming the roles that pass and the roles the signer holds. Planner steps report the roles that pass in `step.signer.anyOf`, with `A+B` for one signer holding both.
+
+## The roles
+
+| Role | On a pool group it may |
+| --- | --- |
+| `CONFIG_ROLE` | Make every policy and token write, allowed finality included. Not pause, unpause or fee withdrawal. |
+| `POLICY_ROLE` | Make every shared policy write except allowed finality: chain and policy records, policies and their lifecycle, subsets and lane modes, bucket resets, the CCV schedule, hooks. |
+| `CONNECTION_ROLE` | Set lane modes and subsets, member remote tokens, a linked lane's remote token. |
+| `REMOTE_POOL_ROLE` | Set trusted remote pools, their legacy flag, and the pool-data format. |
+| `RATE_LIMIT_ROLE` | Set rate limits and reset buckets; create a linked lane's missing FTF rate limits. |
+| `FEE_ROLE` | Set USD and BPS fees and `isEnabled`. The group's `maxBpsFee` still caps every BPS fee. |
+| `DEST_OVERHEAD_ROLE` | Set the destination gas and bytes overheads. |
+| `SECURITY_ROLE` | Schedule CCV changes, activate them at once, opt out of the default CCVs, change hooks. |
+| `TOKEN_MANAGER_ROLE` | Approve joins and links, remove members, assign lanes to policies, write a linked lane's inline records (allowed finality included). |
+| `PAUSER_ROLE` | Set the group, chain, driven-lanes and lane pauses. |
+| `UNPAUSER_ROLE` | Clear them. |
+| `FEE_COLLECTOR_ROLE` | Withdraw member fees, and set the group's fee recipient. No other role, and not the owner, sets the recipient. |
+
+The type roles (`CONNECTION_ROLE` to `SECURITY_ROLE`) map onto the four classes: CONNECTION needs `CONNECTION_ROLE` and `REMOTE_POOL_ROLE`, FEE needs `FEE_ROLE` and `DEST_OVERHEAD_ROLE`, RATE_LIMIT needs `RATE_LIMIT_ROLE`, SECURITY needs `SECURITY_ROLE`. A write is judged by the fields it changes: a fee write that changes only `destGasOverhead` needs `DEST_OVERHEAD_ROLE`, not `FEE_ROLE`. A write that detaches a record from its default, or creates or closes a record, moves every field of its classes, so it needs every type role of those classes in one signer, or `CONFIG_ROLE` or `POLICY_ROLE`.
+
+## Which instruction each role gates
+
+The gates mirror EVM's: a **policy gate** passes `CONFIG_ROLE`, `POLICY_ROLE` or the type roles of the change; a **token gate** passes `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or the type roles of the change.
+
+| Instruction | SDK operation | Who may sign |
+| --- | --- | --- |
+| `grant_role`, `revoke_role` | `grantPoolGroupRole`, `revokePoolGroupRole` | Owner |
+| `renounce_role` | `renouncePoolGroupRole` | The holder |
+| `set_group_settings` | `setPoolGroupSettings` | Owner |
+| `transfer_group_ownership`, `cancel_group_ownership_transfer`, `change_group_admin_delay`, `renounce_group_ownership` | `transferPoolGroupOwnership`, `cancelPoolGroupOwnershipTransfer`, `changePoolGroupAdminDelay`, `rollbackPoolGroupAdminDelay`, `renouncePoolGroupOwnership` | Owner |
+| `accept_group_ownership` | `acceptPoolGroupOwnership` | The proposed owner, once the delay passed |
+| `add_group_chain`, `remove_group_chain` | `addPoolGroupChain`, `removePoolGroupChain` | Policy gate, all four classes |
+| `set_group_default`, `set_group_chain_policy` | `setPoolGroupDefault`, `setPoolGroupChainPolicy` | Policy gate, by the fields changed; allowed finality: `CONFIG_ROLE` only |
+| `inherit_group_default` | `inheritPoolGroupDefault` | Policy gate, every type role of the class |
+| `create_policy`, `close_policy`, `init_policy_chain_record`, `close_policy_chain_record` | `createPoolGroupPolicy`, `closePoolGroupPolicy`, `initPoolGroupPolicyChainRecord`, `closePoolGroupPolicyChainRecord` | Policy gate, every type role of the policy's classes |
+| `edit_policy_chain_record`, `set_policy_default` | `editPoolGroupPolicyChainRecord`, `setPoolGroupPolicyDefault` | Policy gate, by the fields changed; allowed finality: `CONFIG_ROLE` only |
+| `reset_lane_buckets` | `resetPoolGroupLaneBuckets` | Policy gate, `RATE_LIMIT_ROLE` |
+| `set_group_chain_lanes` | `setPoolGroupChainLanes` | Policy gate, `CONNECTION_ROLE`; its driven-lanes pause flag follows the pause rules, except that enabling a chain may set it |
+| `schedule_group_ccvs`, `activate_group_ccvs_now`, `set_allow_dropping_default_ccvs`, `reset_policy_security` | `schedulePoolGroupCCVs`, `activatePoolGroupCCVsNow`, `setPoolGroupAllowDroppingDefaultCCVs`, `resetPoolGroupPolicySecurity` | Policy gate, `SECURITY_ROLE` |
+| `create_allowlist` | `createPoolGroupAllowlist` | Policy gate, `SECURITY_ROLE` |
+| `set_hook_config` | `setPoolGroupHookConfig` | Policy gate, `SECURITY_ROLE`; a change that keeps the allowlist (a blocklist change) also the owner |
+| `set_policy_engine` | `setPoolGroupPolicyEngine` | Policy gate, `SECURITY_ROLE`, or the owner |
+| `create_blocklist` | `createPoolGroupBlocklist` | Anyone: the blocklist takes effect only once `set_hook_config` points a record at it |
+| `apply_list_updates`, `transfer_list_admin`, `accept_list_admin` | `applyPoolGroupListUpdates`, `transferPoolGroupListAdmin`, `acceptPoolGroupListAdmin` | The list's admin (an allowlist's transfer also the group owner) |
+| `join_group`, `init_group_lanes`, `link_lanes` | `joinPoolGroup`, `initPoolGroupLanes`, `linkPoolGroupLanes` | The pool owner, plus a `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder unless membership is open |
+| `set_member_remote_tokens` | `setPoolGroupMemberRemoteTokens` | Token gate, `CONNECTION_ROLE`; the pool owner alone may only drop chains |
+| `assign_lane_policies` | `assignPoolGroupLanePolicies` | Token gate, by the classes moved |
+| `set_member_lane_inline` | `setPoolGroupMemberLaneInline` | Token gate, by the fields changed; allowed finality: `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` |
+| `close_group_members` | `closePoolGroupMembers` | The pool owner (a leave), or `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` (a removal) |
+| `unlink_lanes` | `unlinkPoolGroupLanes` | The pool owner |
+| `set_group_pause`, `set_group_chain_pause`, `set_lane_pause` | `setPoolGroupPause`, `setPoolGroupChainPause`, `setPoolGroupLanePause` | Setting a flag: owner or `PAUSER_ROLE`; clearing one: owner or `UNPAUSER_ROLE` |
+| `withdraw_member_fee_tokens`, `set_group_fee_recipient` | `withdrawPoolGroupMemberFeeTokens`, `setPoolGroupFeeRecipient` | `FEE_COLLECTOR_ROLE` only |
+| `materialize_group_lanes`, `close_group_lanes`, CCV sync, `migrate_group` | `materializePoolGroupLanes`, `closePoolGroupLanes`, `syncPoolGroupCCVs`, `migratePoolGroup` | Anyone |
+
+### The token owner
+
+A token's pool owner has no configuration power over the group, as an EVM token admin has none over a multi-token pool. It consents to a join, drops chains from its member, leaves, and unlinks a linked lane; it also chooses its member's rent receiver. While its lane is in the group, the per-mint lane operations refuse it (`LaneConfiguredByGroup`); while its mint is a member, `withdrawFeeTokens` refuses it (`MintIsGroupMember`): fees belong to `FEE_COLLECTOR_ROLE`.
+
+## Grant and read roles
+
+```typescript
+import { readFileSync } from 'node:fs'
+
+import { SolanaChain } from '@chainlink/ccip-sdk'
+import { SolanaTokenManager } from '@chainlink/ccip-sdk/cct/solana'
+import { Wallet } from '@coral-xyz/anchor'
+import { Keypair } from '@solana/web3.js'
+
+const sol = SolanaTokenManager.fromChain(await SolanaChain.fromUrl(process.env.SOLANA_RPC!))
+const owner = new Wallet(
+  Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync('group-owner.json', 'utf8')))),
+)
+const poolGroupId = process.env.POOL_GROUP_ID!
+
+await sol.grantPoolGroupRole({
+  poolGroupId,
+  role: 'PAUSER_ROLE',
+  account: process.env.PAUSER!,
+  wallet: owner,
+})
+
+const { roles, admin } = await sol.getPoolGroup({ poolGroupId })
+console.log(roles.PAUSER_ROLE, admin.delay, admin.feeRecipient)
+```
+
+The SDK refuses a grant of a role the account already holds, and a revoke of one it does not hold, since the program would change nothing.
+
+## Owner rules
+
+The group owner follows OpenZeppelin `AccessControlDefaultAdminRules`:
+
+- **No configuration by itself.** A new group has no role holder, not even its owner. The owner grants and revokes every role, pauses and unpauses, and keeps two powers with no EVM role: `setPoolGroupSettings` (fee cap, open membership, the CCV notice, the hook lookup table) and the hooks owner's blocklist and policy-engine changes. For any other write it grants itself a role first.
+- **Holders are sets.** Each role holds at most 4 keys; a fifth grant is refused with `TooManyRoleHolders`. For N-of-M control, grant the role to a Squads vault.
+- **Two-step transfer with a delay.** `transferPoolGroupOwnership` schedules the transfer after the admin delay in force, and returns `acceptAfter`. The proposed owner accepts with `acceptPoolGroupOwnership` once that time has passed. The owner can cancel a pending transfer. Acceptance keeps every role holder and resets nothing.
+- **The admin delay.** New groups start at delay 0, as an EVM PCM does. `changePoolGroupAdminDelay` schedules a change: an increase applies after the smaller of the new delay and 5 days, a decrease after the difference. `rollbackPoolGroupAdminDelay` cancels a pending change.
+- **Renouncing.** `transferPoolGroupOwnership({ proposedOwner: null })` schedules a renounce, which `renouncePoolGroupOwnership` completes after the delay. It needs a fee recipient set, and it is irreversible: nobody grants, revokes or pauses as owner again.
+
+```typescript
+const newOwner = process.env.NEW_OWNER! // e.g. a Squads vault
+const { acceptAfter } = await sol.transferPoolGroupOwnership({
+  poolGroupId,
+  proposedOwner: newOwner,
+  wallet: owner,
+})
+console.log('the new owner accepts after', new Date(Number(acceptAfter) * 1000))
+// later, signed by the new owner:
+// await sol.acceptPoolGroupOwnership({ poolGroupId, wallet: newOwnerWallet })
+```
+
+A group created by an earlier version of the program holds no role until `migratePoolGroup` (permissionless) maps its keys onto the role table; until then every role-gated write refuses it with `GroupNotMigrated`.
+
+## Related
+
+- [Planners on Solana](./mttp-solana-planners): `actors` tells the planners who holds which role
+- [Wallets and Multisig on Solana](./mttp-solana-wallets-multisig)
+- [Pool Groups on Solana](./mttp-solana-pool-groups)
