@@ -25,7 +25,7 @@ import {
   settled,
   skip,
 } from './__tests__/fork-harness.ts'
-import { runsVendoredCode } from './stack-reads.ts'
+import { vendoredCodeMismatch } from './stack-reads.ts'
 
 describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 }, () => {
   let f: Fork | undefined
@@ -277,6 +277,12 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       }),
       (e: unknown) => e instanceof CCTParamsInvalidError && /token factory is/.test(e.message),
     )
+  }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        e.context.param === 'deployed.connectionPolicyStore' &&
+        /not the SDK's vendored bytecode/.test(e.message),
+    )
   })
 
   it('M1/M4 (E12 review): vendored code only; unsigned placeholders never ready; a real renounce after a non-zero admin delay', async () => {
@@ -287,13 +293,28 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     )
     // M1: the live mttp-core pool (2.1.0-dev) runs the vendored code; a SameAddress provider is not
     //   the vendored UID provider whatever it answers
+    // read at a block, from a sender with no code (N4, N5)
+    const at = { from: Wallet.createRandom().address, blockTag: await F.provider.getBlockNumber() }
     assert.equal(
-      await runsVendoredCode(F.chain, SEPOLIA_POOL, 'BurnMintMultiTokenPool', [
-        live.rmnProxy,
-        live.router,
-        live.poolConfigManager,
-      ]),
-      true,
+      await vendoredCodeMismatch(
+        F.chain,
+        SEPOLIA_POOL,
+        'BurnMintMultiTokenPool',
+        [live.rmnProxy, live.router, live.poolConfigManager],
+        at,
+      ),
+      undefined,
+    )
+    // no code at the plan's block: its own, retryable reason (N5)
+    assert.match(
+      (await vendoredCodeMismatch(
+        F.chain,
+        Wallet.createRandom().address,
+        'BurnMintMultiTokenPool',
+        [],
+        at,
+      )) ?? '',
+      /no code at the plan's block/,
     )
     const deployer = Wallet.createRandom().address
     const dWallet = await impersonate(F.provider, deployer)
@@ -319,11 +340,15 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     )
     const d = s1.deployed
     const sameAddress = d.providers![0]!.address
-    assert.equal(
-      await runsVendoredCode(F.chain, sameAddress, 'FactoryTokenWithUIDPoolDataProvider', [
+    assert.match(
+      (await vendoredCodeMismatch(
+        F.chain,
         sameAddress,
-      ]),
-      false,
+        'FactoryTokenWithUIDPoolDataProvider',
+        [sameAddress],
+        { from: deployer, blockTag: await F.provider.getBlockNumber() },
+      )) ?? '',
+      /not the SDK's vendored bytecode/,
     )
     // M4 (b, c): the deployer holds CONFIG_ROLE, and the admin transfer waits an hour
     for (const write of [

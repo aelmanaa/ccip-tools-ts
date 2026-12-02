@@ -82,42 +82,66 @@ const ownsIt = (req: StackRequest, account: string) =>
 const VERIFIED = new WeakMap<EVMChain, Set<string>>()
 
 /**
- * Whether `address` runs the SDK's vendored bytecode of `type` (E12 review M1, A28): its init code,
- * rebuilt from the artifact of each known version with the constructor args its getters return, run
- * through `eth_call`, yields exactly the runtime code at the address (immutables included). A
- * contract built from other source that answers the same `typeAndVersion()` fails it. Transport
- * errors propagate.
+ * Why `address` does not run the SDK's vendored bytecode of `type` (`undefined`: it does; E12 review
+ * M1, A28): its init code, rebuilt from the artifact of each known version with the constructor args
+ * its getters return, run through `eth_call`, must yield exactly the runtime code at the address
+ * (immutables included), compared by keccak. A contract built from other source that answers the
+ * same `typeAndVersion()` fails it. Read at the plan's block (N5); simulated from `from`, an account
+ * with no code (N4: a node that enforces EIP-3607 in `eth_call` refuses a sender with code). No code
+ * at the plan's block is its own, retryable reason. Transport errors propagate.
  * @internal
  */
-export async function runsVendoredCode(
+export async function vendoredCodeMismatch(
   chain: EVMChain,
   address: string,
   type: MultiTokenPoolContractType,
   constructorArgs: unknown[],
-): Promise<boolean> {
+  at: { from: string; blockTag: number },
+): Promise<string | undefined> {
   const seen = VERIFIED.get(chain) ?? new Set<string>()
   VERIFIED.set(chain, seen)
   const key = `${type}:${getAddress(address)}`
-  if (seen.has(key)) return true
-  const code = await chain.provider.getCode(address)
-  if (code === '0x') return false
+  if (seen.has(key)) return undefined
+  const code = await chain.provider.getCode(address, at.blockTag)
+  if (code === '0x') return NO_CODE
   for (const version of Object.values(MultiTokenPoolVersion)) {
     const { bytecode, iface } = getMultiTokenPoolArtifact(type, version)
     const runtime = await chain.provider
-      // from a non-zero sender: the constructors take it as the owner (in storage, not the code)
-      .call({ from: address, data: bytecode + iface.encodeDeploy(constructorArgs).slice(2) })
+      // the constructors take the sender as the owner (in storage, not the code): any EOA but zero
+      .call({
+        from: at.from,
+        data: bytecode + iface.encodeDeploy(constructorArgs).slice(2),
+        blockTag: at.blockTag,
+      })
       .catch((err: unknown) => {
         if (isError(err, 'CALL_EXCEPTION')) return undefined
         throw err
       })
     if (runtime !== undefined && keccak256(runtime) === keccak256(code)) {
       seen.add(key)
-      return true
+      return undefined
     }
   }
-  return false
+  return NOT_VENDORED
 }
 
+/** {@link vendoredCodeMismatch} as a reason list, from the request's deployer at its block. */
+async function vendoredReasons(
+  chain: EVMChain,
+  address: string,
+  type: MultiTokenPoolContractType,
+  req: StackRequest,
+  constructorArgs: unknown[],
+): Promise<string[]> {
+  const why = await vendoredCodeMismatch(chain, address, type, constructorArgs, {
+    from: req.deployer,
+    blockTag: req.blockTag,
+  })
+  return why ? [why] : []
+}
+
+const NO_CODE =
+  "it has no code at the plan's block (not mined yet, or another chain's address): retry once it is"
 const NOT_VENDORED = "its code is not the SDK's vendored bytecode (2.1.0 or 2.1.0-dev)"
 
 async function poolMismatch(
@@ -135,13 +159,11 @@ async function poolMismatch(
     ...(getAddress(state.router) !== req.router ? [`its Router is ${state.router}`] : []),
     ...(getAddress(state.rmnProxy) !== req.rmnProxy ? [`its RMN proxy is ${state.rmnProxy}`] : []),
     ...(ownsIt(req, owner) ? [] : [`it is owned by ${owner}`]),
-    ...((await runsVendoredCode(chain, pool, MULTI_TOKEN_POOL_TYPES[0], [
+    ...(await vendoredReasons(chain, pool, MULTI_TOKEN_POOL_TYPES[0], req, [
       state.rmnProxy,
       state.router,
       state.poolConfigManager,
-    ]))
-      ? []
-      : [NOT_VENDORED]),
+    ])),
   ].join(', ')
   return { pcm: getAddress(state.poolConfigManager), ...(why && { why }) }
 }
@@ -170,14 +192,12 @@ async function pcmMismatch(
       ? [`its TokenAdminRegistry is ${config.tokenAdminRegistry}`]
       : []),
     ...(ownsIt(req, admin.defaultAdmin) ? [] : [`its default admin is ${admin.defaultAdmin}`]),
-    ...((await runsVendoredCode(chain, pcm, POOL_CONFIG_MANAGER_TYPE, [
+    ...(await vendoredReasons(chain, pcm, POOL_CONFIG_MANAGER_TYPE, req, [
       config.tokenAdminRegistry,
       ...POLICY_STORE_TYPES.map((t) => new Map(policyStoresOf(config)).get(t) ?? ZeroAddress),
       // the admin lives in storage: any non-zero account rebuilds the same runtime code
       admin.defaultAdmin === ZeroAddress ? req.deployer : admin.defaultAdmin,
-    ]))
-      ? []
-      : [NOT_VENDORED]),
+    ])),
   ].join(', ')
   return {
     stores: new Map(
@@ -206,7 +226,7 @@ async function storeMismatch(
       ...(ownsIt(req, owner) ? [] : [`it is owned by ${owner}`]),
       ...(foreign.length ? [`it authorizes ${foreign.join(', ')}`] : []),
       // the callers live in storage: an empty list rebuilds the same runtime code
-      ...((await runsVendoredCode(chain, store, type, [[]])) ? [] : [NOT_VENDORED]),
+      ...(await vendoredReasons(chain, store, type, req, [[]])),
     ].join(', ') || undefined
   )
 }
@@ -216,6 +236,7 @@ async function providerMismatch(
   chain: EVMChain,
   address: string,
   want: MultiTokenPoolStackProvider,
+  req: StackRequest,
 ): Promise<string | undefined> {
   const type = typeof want === 'string' ? want : want.type
   const read = await new GetMultiTokenPoolProvider().query(chain, { provider: address })
@@ -226,9 +247,10 @@ async function providerMismatch(
   )
     return `its token factory is ${read.tokenFactory}`
   const args = typeof want === 'string' ? [] : [want.tokenFactory]
-  if (!(await runsVendoredCode(chain, address, type as MultiTokenPoolContractType, args)))
-    return NOT_VENDORED
-  return undefined
+  return vendoredCodeMismatch(chain, address, type as MultiTokenPoolContractType, args, {
+    from: req.deployer,
+    blockTag: req.blockTag,
+  })
 }
 
 /**
@@ -331,13 +353,14 @@ export async function discoverStack(
     const type = typeof want === 'string' ? want : want.type
     const anchor = a.providers?.find((x) => x.type === type)?.address
     if (anchor) {
-      const why = await providerMismatch(chain, getAddress(anchor), want)
+      const why = await providerMismatch(chain, getAddress(anchor), want, req)
       if (why) refuse(`deployed.providers[${i}]`, anchor, why)
       providers.push({ type, address: getAddress(anchor) })
       continue
     }
     const at =
-      created[type] ?? (await unique(type, async (c) => !(await providerMismatch(chain, c, want))))
+      created[type] ??
+      (await unique(type, async (c) => !(await providerMismatch(chain, c, want, req))))
     if (at) providers.push({ type, address: getAddress(at) })
   }
   return {
