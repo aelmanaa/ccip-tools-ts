@@ -69,6 +69,16 @@ const tryDecode = `(() => {
 const chainFamilies = Object.values(ChainFamily).filter((f) => f !== ChainFamily.Unknown)
 
 describe('bundling', () => {
+  it('review S1: a bare import of cct/solana registers the pool-group resolver (sideEffects)', async () => {
+    const { result, bundled } = await bundleAndRun(`
+      import './cct/solana/index.ts'
+      import { solanaPoolGroupResolver } from './solana/pool-group-hook.ts'
+      console.log(JSON.stringify({ registered: !!solanaPoolGroupResolver() }))
+    `)
+    assert.equal(result.registered, true)
+    assert.ok(bundled.some((p) => p.endsWith('cct/solana/pool-group/register.ts')))
+  })
+
   it('bundles no chain family for utility-only imports, which fail with a recovery hint', async () => {
     const { result, chainModules } = await bundleAndRun(`
       import { decodeExtraArgs, supportedChains } from './index.ts'
