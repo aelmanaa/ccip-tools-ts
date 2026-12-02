@@ -89,6 +89,7 @@ import {
   fillProviderAnswers,
   readMultiTokenPoolRecordState,
 } from './record-state.ts'
+import { readPoolsServingPoolConfigManager } from './serving-pools.ts'
 
 /** Inputs of {@link runMultiTokenPoolGuards}. @internal */
 export type RunMultiTokenPoolGuardsInput = MultiTokenPoolGuardOptions & {
@@ -349,6 +350,39 @@ export async function runMultiTokenPoolGuards(
       )
     )
       findings.push(f)
+  // a pause only stops what the token's registry pool routes through this PCM (D7): one aimed
+  // at a PCM no registered pool calls stops nothing. Read on the pause path only, and a failed
+  // read never holds a pause back
+  if (decoded.changes.some((c) => isPauseOn(c))) {
+    const named = decoded.changes.flatMap((c) =>
+      c.kind === 'setTokenPause' && isPauseOn(c) ? [c.tokenAddress] : [],
+    )
+    const tokens = named.length ? named : before.tokens.map((t) => t.tokenAddress)
+    const served = tokens.length
+      ? await readPoolsServingPoolConfigManager(chain, {
+          poolConfigManager,
+          version,
+          tokenAdminRegistry: staticConfig.tokenAdminRegistry,
+          tokens,
+          blockTag: blockNumber,
+        }).catch(() => undefined)
+      : undefined
+    for (const token of served ? [...served.entries.keys()] : []) {
+      const pool = served!.entries.get(token)?.pool ?? null
+      const other = served!.diverged.find((d) => getAddress(d.token) === token)
+      if (pool !== null && !other) continue
+      findings.push({
+        check: 'PAUSE_UNSERVED',
+        severity: 'warning',
+        tokenAddress: token,
+        remoteChainSelector: 0n,
+        reason:
+          pool === null
+            ? `the TokenAdminRegistry names no pool for ${token}: this pause stops none of its transfers`
+            : `${token}'s registry pool ${pool} does not call PCM ${getAddress(poolConfigManager)} (another PCM, or not a multi-token pool): this pause stops none of its transfers; pause that pool's own PCM or pool`,
+      })
+    }
+  }
   const errors = findings.filter((f) => f.severity === 'error')
   if (errors.length && !input.reportFindings)
     throw new CCTParamsInvalidError(
@@ -958,6 +992,13 @@ const LANE_JUDGING: Readonly<Record<string, 'loosened' | 'goingLive' | 'none'>> 
   [multiTokenPoolFunctionOf('applyMultiTokenPoolRateLimitPolicyConfigUpdates')]: 'loosened',
   [multiTokenPoolFunctionOf('applyMultiTokenPoolInlineRateLimitBucketUpdates')]: 'loosened',
   [multiTokenPoolFunctionOf('applyMultiTokenPoolRateLimitPolicyBucketUpdates')]: 'loosened',
+}
+
+/** A change that sets a pause flag (an unpause, or a flag cleared, is not one). */
+function isPauseOn(c: MultiTokenPoolRecordChange): boolean {
+  if (c.kind === 'setGlobalPause') return c.paused
+  if (c.kind === 'setTokenPause' || c.kind === 'setChainPause') return !!(c.outbound || c.inbound)
+  return false
 }
 
 /**
