@@ -5,11 +5,15 @@
  * @packageDocumentation
  */
 
-import { ZeroAddress, getAddress } from 'ethers'
+import { ZeroAddress, getAddress, isHexString } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
-import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-engine.ts'
+import {
+  parseLandedStepIds,
+  parseLandedTxHashes,
+  parseRunId,
+} from '../../../multi-token-pool-plan-engine.ts'
 import type { MultiTokenPoolPlanOptions } from '../../../multi-token-pool.ts'
 import type { EVMExecuteParams } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
@@ -113,6 +117,14 @@ async function contextOf(
     }),
   }
   validateMultiTokenPoolGuardOptions(operation, 'evm.', confirmations)
+  const landedTx = parseLandedTxHashes(operation, params.landedTxHashes)
+  for (const [id, tx] of landedTx)
+    if (!isHexString(tx, 32))
+      throw new CCTParamsInvalidError(
+        operation,
+        `landedTxHashes.${id}`,
+        'must be a 32-byte transaction hash',
+      )
   const { pool, pcm } = await target(chain, params, actor)
   return {
     ctx: {
@@ -138,10 +150,10 @@ async function contextOf(
           maxTransferFeeBps: params.maxTransferFeeBps,
         }),
       },
-      landed: parseLandedStepIds(operation, params.landedStepIds),
-      ...(params.pendingStepHashes && {
-        pending: new Map(Object.entries(params.pendingStepHashes)),
-      }),
+      // a step landed by a named transaction counts as landed too
+      landed: new Set([...parseLandedStepIds(operation, params.landedStepIds), ...landedTx.keys()]),
+      ...(landedTx.size && { landedTx }),
+
       runId: parseRunId(operation, params.runId),
     },
     options: {

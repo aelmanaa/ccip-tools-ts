@@ -86,8 +86,8 @@ export type PlannerContext = {
   confirmInboundDrained?: MultiTokenPoolLaneKey[]
   /** This run's landed step ids (`landedStepIds`, plus what the signed run landed). */
   landed: Set<string>
-  /** The steps the caller has pending (`pendingStepHashes`): id → the hash of its transaction. */
-  pending?: Map<string, string>
+  /** The transaction that landed each step the caller names (`landedTxHashes`): id → hash. */
+  landedTx?: Map<string, string>
   /** This run's id: every pause step id carries it, so a landed list never crosses runs. */
   runId: string
   /** The expansions' reads, each overridable (the expansion goldens inject a record state). */
@@ -156,8 +156,13 @@ export type PlannerReads = {
   ) => Promise<{ hook: string | null; outboundCCVs: string[]; inboundCCVs: string[] }[]>
   /** A remote side's gas budget toward this chain (D10). */
   remoteGasBudget: typeof readRemoteGasBudget
-  /** The contract a mined deploy created (`undefined`: not mined, reverted, or no contract). */
-  deployedBy: (chain: EVMChain, txHash: string) => Promise<string | undefined>
+  /** A transaction's receipt as the planners use it (`undefined`: not mined yet). */
+  receiptOf: (
+    chain: EVMChain,
+    txHash: string,
+  ) => Promise<
+    { ok: boolean; from: string; contractAddress?: string; blockNumber: number } | undefined
+  >
   /** Whether a remote side requests this chain's threshold CCVs for every amount (S11). */
   remoteOutboundFold: typeof readRemoteOutboundFold
   /** What a stack deployment expansion reads (E12 review M4). */
@@ -184,9 +189,15 @@ export const PLANNER_READS: PlannerReads = {
   remoteOutboundFold: readRemoteOutboundFold,
   stackState: (...args) => readStackState(...args),
   remoteGasBudget: readRemoteGasBudget,
-  deployedBy: async (chain, txHash) => {
+  receiptOf: async (chain, txHash) => {
     const r = await chain.provider.getTransactionReceipt(txHash)
-    return r?.status === 1 && r.contractAddress ? getAddress(r.contractAddress) : undefined
+    if (!r) return undefined
+    return {
+      ok: r.status === 1,
+      from: getAddress(r.from),
+      ...(r.contractAddress && { contractAddress: getAddress(r.contractAddress) }),
+      blockNumber: r.blockNumber,
+    }
   },
   hooksAllowlist: async (chain, hooks) => {
     const state = await new GetMultiTokenPoolHooksState().query(chain, { hooks })
