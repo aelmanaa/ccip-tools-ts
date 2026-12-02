@@ -28,6 +28,7 @@ import {
   effectiveRateLimit,
   isLaneStopped,
   longPoolDataBytes,
+  minDestGasOverheadFor,
   sortFindings,
 } from '../../multi-token-pool.ts'
 import { laneFamilyOf, parseUniqueRemoteAddresses } from '../../remote-address.ts'
@@ -68,6 +69,7 @@ export {
   HOOK_DEST_GAS_OVERHEAD,
   LEGACY_POOL_DATA_BYTES,
   LONG_POOL_DATA_BYTES,
+  PROVIDER_DEST_GAS_OVERHEAD,
   longPoolDataBytes,
 } from '../../multi-token-pool.ts'
 
@@ -91,6 +93,22 @@ export type MultiTokenPoolGuardOptions = {
   /** Lanes the caller agrees this write closes (connection gone after the write). */
   confirmClosing?: MultiTokenPoolLaneKey[]
   /**
+   * Live lanes whose resolved CCVs or hook the caller agrees this write changes (D1, the EVM side of
+   * A23, amended by A32): without it an outbound change is refused unless the lane is paused or
+   * stopped outbound here, and an inbound change unless the remote side stopped sending and the lane
+   * is in `confirmInboundDrained` (a local inbound pause only holds pending messages back: they are
+   * verified against the CCVs that hold when they execute).
+   * Also the connected lanes whose remote token the caller agrees this write changes, once their
+   * inbound messages from the old remote token have drained (D2): a pause does not clear those.
+   */
+  confirmSecurityChanges?: MultiTokenPoolLaneKey[]
+  /**
+   * Lanes whose remote side stopped sending toward this chain (read, not attested) and whose
+   * messages sent before the caller confirms executed here: an inbound CCV or hook change on them is
+   * waived (A32).
+   */
+  confirmInboundDrained?: MultiTokenPoolLaneKey[]
+  /**
    * Lanes, per direction, the caller agrees this write opens: refused when a lane it opens goes
    * live in a direction not listed. A planner passes its planned lanes.
    */
@@ -105,6 +123,15 @@ export type MultiTokenPoolGuardOptions = {
    * a migration window.
    */
   migrationWindowChains?: bigint[]
+  /**
+   * Lanes, per direction, where the caller agrees a provider change leaves the two tokens' providers
+   * mismatched while that direction is stopped (A31): the UID_MISMATCH of that lane and direction
+   * is a warning, only while the guard reads the direction stopped (inbound: the remote side's
+   * outbound toward this chain, read as the planners' close reads it, unreadable counting as live;
+   * outbound: this token's outbound paused). The lane stays paused until the providers match: its
+   * unpause and the lane check take no such confirmation.
+   */
+  confirmProviderTransition?: MultiTokenPoolLaneDirections[]
 }
 
 // the family-neutral remote fact and the lane directions; re-exported so importers keep their path
@@ -144,6 +171,11 @@ export type MultiTokenPoolRemoteLaneFacts = MultiTokenPoolRemoteFact<{
   remoteProviderRefused?: string
   /** Whether the remote side sends legacy pool data (no source token) toward this chain. */
   remoteSendsLegacy?: boolean
+  /**
+   * A remote multi-token pool's lane back: the pools it accepts legacy pool data from
+   * (`allowLegacyPoolData`), for the legacy-send rule (E11 review B1).
+   */
+  remoteAcceptsLegacyFrom?: string[]
   /** Set when what the remote side sends and accepts cannot be read: the rules never pass on it. */
   remoteSideUnread?: string
   /** Whether the remote token has code on the remote chain (read when the registry names no pool). */
@@ -180,10 +212,17 @@ export type MultiTokenPoolGuardFacts = {
   remoteLanes: ReadonlyMap<string, MultiTokenPoolRemoteLaneFacts>
   /** Per `chain:pool`, for trusted pools that may send legacy data. */
   remotePools: ReadonlyMap<string, MultiTokenPoolRemotePoolFacts>
+  /** Per {@link poolServesKey}: whether an added remote pool serves the remote token (absent: unread). */
+  remotePoolServes?: ReadonlyMap<string, boolean>
   /** Authorized callers per resolved hook. */
   hookCallers: ReadonlyMap<string, readonly string[]>
   /** The pools that call this PCM (the target pool and every pool sharing it). */
   servingPools: readonly string[]
+  /**
+   * Tokens the pools of this PCM do not send yet (the registry names another pool, or none): a
+   * rule about what this chain's multi-token pool sends does not apply to them.
+   */
+  unservedTokens?: ReadonlySet<string>
   /** Bytes of additional pool data the token's provider adds, per lane key, for lanes with one. */
   additionalPoolDataBytes: ReadonlyMap<string, number>
   /** The additional pool data itself (`0x` hex), per lane key, for lanes with a provider. */
@@ -194,6 +233,13 @@ export type MultiTokenPoolGuardFacts = {
   localAcceptsInbound?: ReadonlyMap<string, boolean>
   /** Whether the token's provider accepts the empty data of legacy receive, per lane key. */
   localAcceptsLegacy?: ReadonlyMap<string, boolean>
+  /**
+   * Whether the remote side stopped sending toward this chain, per lane key, for lanes whose inbound
+   * a provider transition confirms or `confirmInboundDrained` lists (`true` only when read stopped).
+   */
+  transitionInboundStopped?: ReadonlyMap<string, boolean>
+  /** Each hook's policy engine (`ZeroAddress`: none), for hooks a write swaps one for another (D8). */
+  hookEngines?: ReadonlyMap<string, string>
 }
 
 /** The facts to read for a set of projected lanes. @internal */
@@ -206,7 +252,122 @@ export type MultiTokenPoolGuardFactRequests = {
   hooks: string[]
   /** Open lanes: the reader reads the provider data length of those whose token has a provider. */
   providerLanes: MultiTokenPoolLaneKey[]
+  /** Remote pools a write adds to an open lane: whether each serves the lane's remote token (O-E2). */
+  poolServes?: { remoteChainSelector: bigint; address: string; remoteToken: string }[]
 }
+
+/**
+ * The pool data a lane sends against its `destBytesOverhead`: the bytes needed when they do not fit
+ * (pool data longer than the overhead reverts every send), else `undefined`. `extra` is the
+ * provider's additional data length (0 without one). The lane guard and the planners share it.
+ * @internal
+ */
+export function shortBytesOverhead(
+  lane: ProjectedMultiTokenPoolLane,
+  extra: number,
+): { needed: number } | undefined {
+  const fee = lane.tokenTransferFeeConfig
+  if (!fee.isEnabled) return undefined
+  const needed =
+    lane.connection.poolDataFormat === 'legacy' ? LEGACY_POOL_DATA_BYTES : longPoolDataBytes(extra)
+  return fee.destBytesOverhead < needed ? { needed } : undefined
+}
+
+/** How the spec sizes destGasOverhead (chainlink-ccip spec, "Setting transfer budgets"; C5). */
+const DEST_GAS_RECIPE =
+  'Measure the release as the spec\'s "Setting transfer budgets" says: in OffRamp.executeSingleMessage, the full releaseOrMint with both TokenAdminRegistry lookups, the ERC-165 checks, getRequiredCCVs and the two balanceOf reads, for each pool data format the lane uses, from a first-transfer state with representative provider data, and take the highest'
+
+/** Where a lane's buckets live: inline, or a policy's (each policy keeps its own). @internal */
+export function rateLimitSourceOf(
+  state: Pick<MultiTokenPoolRecordState, 'tokens'>,
+  lane: ProjectedMultiTokenPoolLane,
+): string {
+  const level = lane.levels.rateLimit
+  if (level === 'policy-chain' || level === 'policy-default')
+    return `${level}:${tokenRecordsOf(state, lane.tokenAddress)?.policies.rateLimit ?? ''}`
+  return level
+}
+
+/**
+ * The buckets a write starts afresh on a lane (C7, A25 amended): an enabled bucket whose config
+ * changes (a lowered capacity or a new rate included), or whose source changes (an inline record
+ * removed for a policy's, a policy switched: each keeps its own bucket, so even an equal config
+ * starts full). A bucket off before or after is no refill.
+ * @internal
+ */
+export function multiTokenPoolRefills(
+  l: { before: ProjectedMultiTokenPoolLane; after: ProjectedMultiTokenPoolLane },
+  states: {
+    before: Pick<MultiTokenPoolRecordState, 'tokens'>
+    after: Pick<MultiTokenPoolRecordState, 'tokens'>
+  },
+): (keyof MultiTokenPoolRateLimits)[] {
+  const moved =
+    rateLimitSourceOf(states.before, l.before) !== rateLimitSourceOf(states.after, l.after)
+  return RATE_LIMIT_BUCKETS.filter((b) => {
+    const was = l.before.rateLimits?.[b]
+    const now = l.after.rateLimits?.[b]
+    if (!now?.enabled) return false
+    // a fast-finality bucket switched on starts full beside the default bucket its traffic drew on
+    // until now (P1 review minor 9: the effective bucket changes)
+    if (!was?.enabled)
+      return b in FAST_DEFAULT && !!l.before.rateLimits?.[FAST_DEFAULT[b as FastBucket]].enabled
+    return moved || was.capacity !== now.capacity || was.rate !== now.rate
+  })
+}
+
+/**
+ * `RATE_LIMIT_REFILL` warnings over every lane a write affects (whatever the op judges): a bucket
+ * started afresh that will hold more than it does now (chainlink-ccip spec, rate limits: "a changed
+ * config refills").
+ * @internal
+ */
+export function multiTokenPoolRefillFindings(
+  lanes: readonly { before: ProjectedMultiTokenPoolLane; after: ProjectedMultiTokenPoolLane }[],
+  states: {
+    before: Pick<MultiTokenPoolRecordState, 'tokens'>
+    after: Pick<MultiTokenPoolRecordState, 'tokens'>
+  },
+  bucketTokens: ReadonlyMap<string, Partial<Record<keyof MultiTokenPoolRateLimits, bigint>>>,
+): MultiTokenPoolLaneFinding[] {
+  return lanes.flatMap((l) =>
+    multiTokenPoolRefills(l, states).flatMap((bucket): MultiTokenPoolLaneFinding[] => {
+      const switchedOn = !l.before.rateLimits?.[bucket].enabled
+      // a bucket switched on: its traffic drew on the default bucket until now
+      const from = switchedOn ? FAST_DEFAULT[bucket as FastBucket] : bucket
+      const was = l.before.rateLimits![from]!
+      const now = l.after.rateLimits![bucket]!
+      const held = bucketTokens.get(guardLaneKey(l.after))?.[from]
+      if (held === undefined || (now.capacity ?? 0n) <= held) return []
+      const source = rateLimitSourceOf(states.after, l.after)
+      return [
+        {
+          check: 'RATE_LIMIT_REFILL',
+          severity: 'warning',
+          tokenAddress: l.after.tokenAddress,
+          remoteChainSelector: l.after.remoteChainSelector,
+          recordType: 'rateLimit',
+          reason: `${switchedOn ? `the ${bucket} bucket is switched on: its traffic drew on the ${from} bucket, which holds ${held} now, and gets ${now.capacity} of its own` : `the ${bucket} bucket holds ${held} now and ${now.capacity} after this write`} (capacity ${was.capacity} → ${now.capacity}, rate ${was.rate} → ${now.rate}${source !== rateLimitSourceOf(states.before, l.before) ? `; now from ${source}` : ''}): a bucket started afresh is full, so more can move at once than before`,
+        },
+      ]
+    }),
+  )
+}
+
+type FastBucket = 'fastFinalityOutbound' | 'fastFinalityInbound'
+/** The default bucket each fast-finality bucket stands beside. */
+const FAST_DEFAULT: Record<FastBucket, 'outbound' | 'inbound'> = {
+  fastFinalityOutbound: 'outbound',
+  fastFinalityInbound: 'inbound',
+}
+
+/** The four buckets of a lane. @internal */
+export const RATE_LIMIT_BUCKETS = [
+  'outbound',
+  'inbound',
+  'fastFinalityOutbound',
+  'fastFinalityInbound',
+] as const satisfies readonly (keyof MultiTokenPoolRateLimits)[]
 
 /** The lane key the facts maps use. @internal */
 export const guardLaneKey = ({ tokenAddress, remoteChainSelector }: MultiTokenPoolLaneKey) =>
@@ -279,8 +440,31 @@ export function multiTokenPoolCandidateLanes(
  */
 export function requiredMultiTokenPoolGuardFacts(
   after: readonly ProjectedMultiTokenPoolLane[],
+  before?: readonly ProjectedMultiTokenPoolLane[],
 ): MultiTokenPoolGuardFactRequests {
   const open = after.filter((l) => l.connection.hasConnection && l.connection.remoteToken !== null)
+  // the pools a write adds to an open lane toward an EVM chain: read whether each serves the token
+  const poolServes = before
+    ? open.flatMap((l) => {
+        if (laneFamilyOf(l.remoteChainSelector) !== ChainFamily.EVM) return []
+        const was = before.find(
+          (b) =>
+            b.tokenAddress === l.tokenAddress && b.remoteChainSelector === l.remoteChainSelector,
+        )
+        return l.connection.remotePools
+          .filter(
+            (p) =>
+              !was?.connection.remotePools.some(
+                (q) => q.address.toLowerCase() === p.address.toLowerCase(),
+              ),
+          )
+          .map((p) => ({
+            remoteChainSelector: l.remoteChainSelector,
+            address: p.address,
+            remoteToken: l.connection.remoteToken!,
+          }))
+      })
+    : []
   const pools = new Map<string, { remoteChainSelector: bigint; address: string }>()
   for (const l of open)
     for (const p of l.connection.remotePools)
@@ -297,8 +481,13 @@ export function requiredMultiTokenPoolGuardFacts(
       tokenAddress,
       remoteChainSelector,
     })),
+    ...(poolServes.length && { poolServes }),
   }
 }
+
+/** The key of a pool-serves fact: `chain:pool:remoteToken`, lowercase. @internal */
+export const poolServesKey = (remoteChainSelector: bigint, pool: string, remoteToken: string) =>
+  `${remoteChainSelector}:${pool.toLowerCase()}:${remoteToken.toLowerCase()}`
 
 /** A rule's failure to read a fact: the framework throws it as `CCTParamsInvalidError`. @internal */
 export type MultiTokenPoolGuardFactFailure = MultiTokenPoolLaneKey & {
@@ -324,10 +513,22 @@ export type EvaluateMultiTokenPoolGuardsInput = {
   facts: MultiTokenPoolGuardFacts
   /** The write's thresholds and confirmations. */
   options?: MultiTokenPoolGuardOptions
+  /**
+   * Tokens whose pool data provider the write changes (A32: a dest-gas floor the write raises is
+   * the write's to meet, an error; one a lane already missed is a warning).
+   */
+  providerChanged?: ReadonlySet<string>
 }
 
 /**
  * Evaluates the post-state rules on the affected lanes.
+ *
+ * @remarks Known gaps (chainlink-ccip spec at fafa17ca, not judged yet): a raised transfer-fee bps
+ * on a live lane is not reported below `maxTransferFeeBps` (D4); a trusted legacy remote pool that
+ * sends empty pool data (1.5.0) with decimals other than the local token's is not refused (D5); and
+ * the provider rules ask with `ANY_FINALITY_CONFIG` and empty token args, so a custom provider that
+ * answers per finality or token args can pass here and refuse a send of another finality (D9; the
+ * factory UID provider ignores both).
  *
  * @returns Findings (errors refuse the write; warnings are reported) and fact failures (the framework
  *   refuses with `CCTParamsInvalidError`: a guard never passes on a fact it could not read).
@@ -339,6 +540,7 @@ export function evaluateMultiTokenPoolGuards({
   chainLanes,
   facts,
   options = {},
+  providerChanged,
 }: EvaluateMultiTokenPoolGuardsInput): {
   findings: MultiTokenPoolLaneFinding[]
   factFailures: MultiTokenPoolGuardFactFailure[]
@@ -348,6 +550,11 @@ export function evaluateMultiTokenPoolGuards({
   const maxBps = options.maxTransferFeeBps ?? DEFAULT_MAX_TRANSFER_FEE_BPS
   const confirmed = new Set((options.confirmClosing ?? []).map(guardLaneKey))
   const migration = new Set(options.migrationWindowChains ?? [])
+  const transitions = new Map(
+    (options.confirmProviderTransition ?? []).map((l) => [guardLaneKey(l), new Set(l.directions)]),
+  )
+  const securityConfirmed = new Set((options.confirmSecurityChanges ?? []).map(guardLaneKey))
+  const inboundDrained = new Set((options.confirmInboundDrained ?? []).map(guardLaneKey))
   const serving = facts.servingPools.map((p) => getAddress(p))
 
   for (const { before, after: lane } of lanes) {
@@ -359,6 +566,108 @@ export function evaluateMultiTokenPoolGuards({
       recordType?: LaneRecordType,
     ) => findings.push({ check, severity, ...key, ...(recordType && { recordType }), reason })
     const c = lane.connection
+
+    // a change of the CCVs or the hook a lane resolves (D1, the EVM side of A23, amended by A32):
+    // outbound, refused while the lane sends here (a local outbound pause or stop waives it);
+    // inbound, refused while the lane is connected, since pending messages are verified against the
+    // CCVs that hold when they execute: waived only by the remote side's stop (read) with the drain
+    // confirmed (confirmInboundDrained); either way, confirmSecurityChanges turns it into a warning.
+    // The effective lists are compared: an empty list and [address(0)] both resolve the defaults
+    {
+      const was = before.verification
+      const now = lane.verification
+      const laneKey = guardLaneKey(key)
+      const confirmedSecurity = securityConfirmed.has(laneKey)
+      const effective = (l: readonly string[]) =>
+        new Set((l.length ? l : [ZeroAddress]).map((v) => v.toLowerCase()))
+      const sameSet = (a: readonly string[], b: readonly string[]) => {
+        const x = effective(a)
+        const y = effective(b)
+        return x.size === y.size && [...x].every((v) => y.has(v))
+      }
+      const inboundHeld =
+        inboundDrained.has(laneKey) && facts.transitionInboundStopped?.get(laneKey) === true
+      const judgedIn = (d: TransferDirection) =>
+        d === 'outbound'
+          ? liveIn(before, 'outbound') && liveIn(lane, 'outbound')
+          : before.connection.hasConnection && c.hasConnection && !inboundHeld
+      const remedy = (d: readonly TransferDirection[]) =>
+        confirmedSecurity
+          ? ' (confirmed in confirmSecurityChanges)'
+          : `; ${[
+              ...(d.includes('outbound') ? ['pause or stop the lane outbound here first'] : []),
+              ...(d.includes('inbound')
+                ? [
+                    'for inbound, stop the remote side sending toward this chain, wait until its earlier messages executed here, and list the lane in confirmInboundDrained (a pause here only holds them back)',
+                  ]
+                : []),
+            ].join('; ')}; or list it in confirmSecurityChanges`
+      const moved = (['outbound', 'inbound'] as const).filter(
+        (d) =>
+          judgedIn(d) &&
+          !sameSet(
+            d === 'outbound' ? was.outboundCCVs : was.inboundCCVs,
+            d === 'outbound' ? now.outboundCCVs : now.inboundCCVs,
+          ),
+      )
+      if (moved.length)
+        add(
+          'SECURITY_CHANGED',
+          confirmedSecurity ? 'warning' : 'error',
+          `the write changes the ${moved.join(' and ')} CCVs of this lane (${moved
+            .map(
+              (d) =>
+                `${d}: ${(d === 'outbound' ? was.outboundCCVs : was.inboundCCVs).join(', ') || 'none'} → ${(d === 'outbound' ? now.outboundCCVs : now.inboundCCVs).join(', ') || 'none'}`,
+            )
+            .join('; ')}): pending messages that lack the new CCVs revert${remedy(moved)}`,
+          'security',
+        )
+      // the hook runs in this chain's sends and in its releases
+      const hookDirections = (['outbound', 'inbound'] as const).filter(judgedIn)
+      const hookMoved =
+        (was.hook ?? ZeroAddress).toLowerCase() !== (now.hook ?? ZeroAddress).toLowerCase() &&
+        hookDirections.length > 0
+      if (hookMoved) {
+        add(
+          'HOOK_CHANGED',
+          confirmedSecurity ? 'warning' : 'error',
+          `the write changes this lane's hook ${was.hook ?? 'none'} → ${now.hook ?? 'none'} (${hookDirections.join(' and ')}): its allowlist and policy checks change with it${now.hook ? '' : ' (none: any sender, no policy)'}${remedy(hookDirections)}`,
+          'security',
+        )
+        // the policy engine keys its policies by hook address (D8)
+        const engine = was.hook && facts.hookEngines?.get(getAddress(was.hook))
+        if (
+          engine &&
+          engine !== ZeroAddress &&
+          now.hook &&
+          facts.hookEngines?.get(getAddress(now.hook)) === engine
+        )
+          add(
+            'HOOK_CHANGED',
+            'warning',
+            `hooks ${was.hook} and ${now.hook} share policy engine ${engine}, which keys its policies by hook address: the ACE policies of ${was.hook} do not apply to ${now.hook}; copy them (addPolicy) before the swap`,
+            'security',
+          )
+      }
+    }
+
+    // the remote token of a connected lane (D2): inbound long-format messages name their source
+    // token, so those the old one sent revert until the mapping is restored; a pause does not help
+    // (a remote token set where there was none is no change: nothing was in flight from one; A32)
+    if (
+      before.connection.hasConnection &&
+      c.hasConnection &&
+      before.connection.remoteToken !== null &&
+      before.connection.remoteToken !== c.remoteToken
+    ) {
+      const ok = securityConfirmed.has(guardLaneKey(key))
+      add(
+        'REMOTE_TOKEN_CHANGED',
+        ok ? 'warning' : 'error',
+        `the write changes this lane's remote token ${before.connection.remoteToken} → ${c.remoteToken}: inbound messages the old remote token sent revert (SourceTokenMismatch) until the mapping is restored${ok ? ' (confirmed in confirmSecurityChanges)' : '; pause the lane inbound on both sides, wait until nothing the old remote token sent is pending, then list the lane in confirmSecurityChanges'}`,
+        'connection',
+      )
+    }
 
     // a lane the write closes strands in-flight inbound messages
     if (before.connection.hasConnection && !c.hasConnection) {
@@ -401,15 +710,15 @@ export function evaluateMultiTokenPoolGuards({
 
     const fee = lane.tokenTransferFeeConfig
     if (fee.isEnabled) {
-      // pool data longer than destBytesOverhead reverts the send
-      const extra = facts.additionalPoolDataBytes.get(guardLaneKey(key)) ?? 0
-      const needed =
-        c.poolDataFormat === 'legacy' ? LEGACY_POOL_DATA_BYTES : longPoolDataBytes(extra)
-      if (fee.destBytesOverhead < needed)
+      const short = shortBytesOverhead(
+        lane,
+        facts.additionalPoolDataBytes.get(guardLaneKey(key)) ?? 0,
+      )
+      if (short)
         add(
           'DEST_BYTES_OVERHEAD_TOO_LOW',
           'error',
-          `destBytesOverhead ${fee.destBytesOverhead} is below the ${needed} bytes of ${c.poolDataFormat} pool data this lane sends: every send reverts`,
+          `destBytesOverhead ${fee.destBytesOverhead} is below the ${short.needed} bytes of ${c.poolDataFormat} pool data this lane sends: every send reverts`,
           'destOverhead',
         )
       // too little gas for the destination releaseOrMint: it runs on the remote chain, with the
@@ -418,16 +727,31 @@ export function evaluateMultiTokenPoolGuards({
       // Solana OffRamp has no per-token gas limit), so no floor applies; an unknown family keeps it
       const remoteAt = facts.remoteLanes.get(guardLaneKey(key))
       const remoteHook = remoteAt?.status === 'known' && !!remoteAt.remoteHasHook
+      // the remote token's provider validates in the remote release (C5)
+      const remoteProvider =
+        remoteAt?.status === 'known' &&
+        (remoteAt.remoteAcceptsOutbound !== undefined ||
+          remoteAt.remoteProviderRefused !== undefined)
       const family = laneFamilyOf(key.remoteChainSelector)
       const evmDestination = family === undefined || family === ChainFamily.EVM
-      const minGas =
-        options.minDestGasOverhead ??
-        DEFAULT_MIN_DEST_GAS_OVERHEAD + (remoteHook ? HOOK_DEST_GAS_OVERHEAD : 0)
+      const minGas = minDestGasOverheadFor(
+        { hook: remoteHook, provider: remoteProvider },
+        options.minDestGasOverhead,
+      )
+      // the write's to meet when it sets this lane's gas config, or takes the lane live outbound
+      // (an unpause, a lift, an open, an admission: a short lane never goes live on a warning); a
+      // floor a lane already missed, under a write that leaves its gas alone and the lane held or
+      // as live as before, is a warning (A32)
+      const gasSet =
+        (!liveIn(before, 'outbound') && liveIn(lane, 'outbound')) ||
+        !before.tokenTransferFeeConfig.isEnabled ||
+        before.levels.destOverhead !== lane.levels.destOverhead ||
+        before.tokenTransferFeeConfig.destGasOverhead !== fee.destGasOverhead
       if (evmDestination && fee.destGasOverhead < minGas)
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
-          'error',
-          `destGasOverhead ${fee.destGasOverhead} is below the SDK minimum ${minGas}${options.minDestGasOverhead === undefined ? ` (200,000, +100,000 when a hook resolves${remoteHook ? '; one resolves on the remote lane' : ''})` : ''} for a safety margin on the destination release; raise this lane's destGasOverhead (applyMultiTokenPoolInlineDestOverheadConfigUpdates), or pass minDestGasOverhead`,
+          gasSet ? 'error' : 'warning',
+          `destGasOverhead ${fee.destGasOverhead} is below the SDK minimum ${minGas}${options.minDestGasOverhead === undefined ? ` (200,000, +100,000 when a hook resolves, +30,000 when the token has a pool data provider${remoteHook ? '; a hook resolves on the remote lane' : ''}${remoteProvider ? '; the remote token has a provider' : ''})` : ''}: a backstop, not a measurement. ${DEST_GAS_RECIPE}; raise this lane's destGasOverhead (applyMultiTokenPoolInlineDestOverheadConfigUpdates), or pass minDestGasOverhead`,
           'destOverhead',
         )
       // a remote hook the SDK cannot read (another pool type, Solana, an attestation) is never taken
@@ -507,6 +831,20 @@ export function evaluateMultiTokenPoolGuards({
         'connection',
       )
 
+    // a remote pool the write adds that does not serve the remote token (O-E2)
+    for (const p of c.remotePools)
+      if (
+        facts.remotePoolServes?.get(
+          poolServesKey(lane.remoteChainSelector, p.address, c.remoteToken),
+        ) === false
+      )
+        add(
+          'REMOTE_LANE_MISMATCH',
+          'warning',
+          `remote pool ${p.address} does not serve remote token ${c.remoteToken} (isSupportedToken is false): it never sends this token here, and a send to it is refused there; trust the pool that serves the token`,
+          'remotePool',
+        )
+
     // legacy data received from a remote multi-token pool cannot identify the source token
     for (const p of c.remotePools) {
       if (!p.allowLegacyPoolData || migration.has(lane.remoteChainSelector)) continue
@@ -555,14 +893,32 @@ export function evaluateMultiTokenPoolGuards({
     }
     // the local hook runs in this chain's release (postflightCheck), under the remote lane back's
     // destGasOverhead: that record must carry it (A26); only the remote side can raise it
-    if (lane.verification.hook && remote.remoteDestGasOverhead !== undefined) {
-      const minInbound =
-        options.minDestGasOverhead ?? DEFAULT_MIN_DEST_GAS_OVERHEAD + HOOK_DEST_GAS_OVERHEAD
+    // this token's provider validates in this chain's release too (C5)
+    const localProvider =
+      facts.additionalPoolData?.has(guardLaneKey(key)) === true ||
+      facts.providerDataRefused?.has(guardLaneKey(key)) === true
+    // the write's to meet when it raises this floor (a hook or a provider it sets) or takes the lane
+    // live inbound; a floor the lane already missed is a warning (A32): only the remote side can
+    // raise its gas
+    const floorRaised =
+      (!liveIn(before, 'inbound') && liveIn(lane, 'inbound')) ||
+      (before.verification.hook ?? ZeroAddress).toLowerCase() !==
+        (lane.verification.hook ?? ZeroAddress).toLowerCase() ||
+      !!providerChanged?.has(getAddress(key.tokenAddress))
+    if ((lane.verification.hook || localProvider) && remote.remoteDestGasOverhead !== undefined) {
+      const minInbound = minDestGasOverheadFor(
+        { hook: !!lane.verification.hook, provider: localProvider },
+        options.minDestGasOverhead,
+      )
+      const runs = [
+        ...(lane.verification.hook ? [`hook ${lane.verification.hook}`] : []),
+        ...(localProvider ? ["this token's pool data provider"] : []),
+      ]
       if (remote.remoteDestGasOverhead < minInbound)
         add(
           'DEST_GAS_OVERHEAD_TOO_LOW',
-          'error',
-          `the remote lane back's destGasOverhead ${remote.remoteDestGasOverhead} is below the SDK minimum ${minInbound}${options.minDestGasOverhead === undefined ? ' (200,000, +100,000 when a hook resolves)' : ''} for a safety margin, and hook ${lane.verification.hook} runs in this chain's release (a release that runs short needs manual execution). Only the remote side can raise it: raise its destGasOverhead toward this chain first, then retry this write`,
+          floorRaised ? 'error' : 'warning',
+          `the remote lane back's destGasOverhead ${remote.remoteDestGasOverhead} is below the SDK minimum ${minInbound}${options.minDestGasOverhead === undefined ? ' (200,000, +100,000 when a hook resolves, +30,000 when the token has a pool data provider)' : ''}, and ${runs.join(' and ')} run${runs.length > 1 ? '' : 's'} in this chain's release (a release that runs short needs manual execution). ${DEST_GAS_RECIPE}. Only the remote side can raise it: raise its destGasOverhead toward this chain first, then retry this write`,
           'destOverhead',
         )
     }
@@ -640,25 +996,34 @@ export function evaluateMultiTokenPoolGuards({
         `this token's additional pool data provider refuses to produce data for it (${refused}): every send reverts; use a provider that maps the token (a UID factory must have deployed it)`,
         'connection',
       )
+    // a provider transition the caller confirmed for a direction read stopped (A31): a warning that
+    // names the lane; any other lane, a live direction or an unread remote stays an error
+    const transition = (direction: TransferDirection) =>
+      transitions.get(laneKeyStr)?.has(direction) === true &&
+      (direction === 'outbound'
+        ? c.isOutboundPaused
+        : facts.transitionInboundStopped?.get(laneKeyStr) === true)
+    const stays = (direction: TransferDirection) =>
+      ` (confirmed in confirmProviderTransition while the ${direction} is stopped: the lane stays paused until the providers match)`
     if (remote.remoteAcceptsOutbound === false)
       add(
         'UID_MISMATCH',
-        'error',
-        `the remote token's provider refuses the additional pool data this lane sends (${c.poolDataFormat === 'legacy' ? 'none: the lane sends legacy data' : (facts.additionalPoolData?.get(laneKeyStr) ?? 'none')}): the release there reverts (InvalidAdditionalPoolData) and the burned tokens are stuck; pair the providers, or send long data`,
+        transition('outbound') ? 'warning' : 'error',
+        `the remote token's provider refuses the additional pool data this lane sends (${c.poolDataFormat === 'legacy' ? 'none: the lane sends legacy data' : (facts.additionalPoolData?.get(laneKeyStr) ?? 'none')}): the release there reverts (InvalidAdditionalPoolData) and the burned tokens are stuck; pair the providers, or send long data${transition('outbound') ? stays('outbound') : ''}`,
         'connection',
       )
     if (facts.localAcceptsInbound?.get(laneKeyStr) === false)
       add(
         'UID_MISMATCH',
-        'error',
-        `this token's provider refuses the additional pool data the remote side sends (${remote.remoteSendsData}): inbound releases revert here (InvalidAdditionalPoolData); pair the providers`,
+        transition('inbound') ? 'warning' : 'error',
+        `this token's provider refuses the additional pool data the remote side sends (${remote.remoteSendsData}): inbound releases revert here (InvalidAdditionalPoolData); pair the providers${transition('inbound') ? stays('inbound') : ''}`,
         'connection',
       )
     if (facts.localAcceptsLegacy?.get(laneKeyStr) === false)
       add(
         'UID_MISMATCH',
         'error',
-        "a trusted remote pool may send legacy pool data, which carries no additional data, and this token's provider refuses empty data: such inbound releases revert; clear allowLegacyPoolData",
+        "a trusted remote pool may send legacy pool data, which carries no additional data, and this token's provider refuses empty data: such inbound releases revert; use no provider, or one that accepts empty data (the spec keeps allowLegacyPoolData on while a pool may still send legacy data) (C9)",
         'remotePool',
       )
     const hasProvider = facts.additionalPoolData?.has(laneKeyStr) === true || refused !== undefined
@@ -682,6 +1047,21 @@ export function evaluateMultiTokenPoolGuards({
           remote.remoteSideUnread ??
           "the additional pool data the remote side sends cannot be read, so this token's provider cannot be checked against it",
       })
+    // a legacy send toward a remote multi-token pool that refuses legacy data from every pool serving
+    // this PCM: each release there reverts (LegacyPoolDataNotAllowed; E11 review B1)
+    if (
+      c.poolDataFormat === 'legacy' &&
+      remote.readsLongData &&
+      !facts.unservedTokens?.has(getAddress(lane.tokenAddress)) &&
+      remote.remoteAcceptsLegacyFrom !== undefined &&
+      !remote.remoteAcceptsLegacyFrom.some((p) => serving.includes(getAddress(p)))
+    )
+      add(
+        'POOL_DATA_FORMAT_MISMATCH',
+        'error',
+        `the lane sends legacy pool data, which remote multi-token pool ${remote.registryPool} refuses from this chain's pools (LegacyPoolDataNotAllowed): every release there reverts and the burned tokens are stuck; send long data`,
+        'remotePool',
+      )
     // legacy data names no source token: the lane must trust the sending pool with allowLegacyPoolData
     // (chainlink-ccip c950d9bc ConnectionPolicyStore._checkPoolData, LegacyPoolDataNotAllowed)
     const sender = c.remotePools.find((p) => p.address === remote.registryPool)
@@ -762,6 +1142,10 @@ export function validateMultiTokenPoolGuardOptions(
     validateUint32(operation, at('minDestGasOverhead'), o.minDestGasOverhead)
   if (o.confirmClosing !== undefined)
     validateLaneKeys(operation, at('confirmClosing'), o.confirmClosing, 0)
+  if (o.confirmSecurityChanges !== undefined)
+    validateLaneKeys(operation, at('confirmSecurityChanges'), o.confirmSecurityChanges, 0)
+  if (o.confirmInboundDrained !== undefined)
+    validateLaneKeys(operation, at('confirmInboundDrained'), o.confirmInboundDrained, 0)
   if (o.confirmOpening !== undefined) {
     validateLaneKeys(operation, at('confirmOpening'), o.confirmOpening, 0)
     o.confirmOpening.forEach((l, i) => {
@@ -809,6 +1193,21 @@ export function validateMultiTokenPoolGuardOptions(
       (d) => guardLaneKey(d.lane),
       'lane',
     )
+  }
+  if (o.confirmProviderTransition !== undefined) {
+    validateLaneKeys(operation, at('confirmProviderTransition'), o.confirmProviderTransition, 0)
+    o.confirmProviderTransition.forEach((l, i) => {
+      const { directions } = l as { directions?: unknown }
+      validateArray(operation, at(`confirmProviderTransition[${i}].directions`), directions)
+      Array.from(directions, (d, j) =>
+        validateOneOf(
+          operation,
+          at(`confirmProviderTransition[${i}].directions[${j}]`),
+          d,
+          DIRECTIONS,
+        ),
+      )
+    })
   }
   if (o.migrationWindowChains !== undefined) {
     validateArray(operation, at('migrationWindowChains'), o.migrationWindowChains)

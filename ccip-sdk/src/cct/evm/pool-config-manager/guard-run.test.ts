@@ -5,13 +5,20 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { getAddress, isError } from 'ethers'
+import { getAddress, isError, makeError } from 'ethers'
 
 import { sealMultiTokenPoolSnapshot } from '../../canonical.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
 import type { MultiTokenPoolRemoteAttestation } from '../../multi-token-pool.ts'
 import { MAX_ATTESTATION_SECONDS, attestationRefusal, remoteChainOf } from './guard-facts.ts'
-import { assertSnapshotHolds, guardOptionsOf } from './guard-run.ts'
+import {
+  assertSnapshotHolds,
+  guardOptionsOf,
+  isPauseOn,
+  noPolicyEngine,
+  readTransitionInboundStops,
+  unservedPauseFindings,
+} from './guard-run.ts'
 
 const OP = 'applyMultiTokenPoolInlineFeeConfigUpdates'
 const T = getAddress('0x' + 'a1'.repeat(20))
@@ -78,6 +85,21 @@ describe('snapshot checks (cct/evm pool-config-manager)', () => {
       migrationWindowChains: [1n, 3n],
     })
   })
+
+  it('M16: seals confirmSecurityChanges and confirmInboundDrained, checksummed and sorted', () => {
+    const lanes = [
+      { tokenAddress: T.toLowerCase(), remoteChainSelector: 2n },
+      { tokenAddress: T, remoteChainSelector: 1n },
+    ]
+    const sorted = [
+      { tokenAddress: T, remoteChainSelector: 1n },
+      { tokenAddress: T, remoteChainSelector: 2n },
+    ]
+    assert.deepEqual(
+      guardOptionsOf({ confirmSecurityChanges: lanes, confirmInboundDrained: lanes }),
+      { confirmInboundDrained: sorted, confirmSecurityChanges: sorted },
+    )
+  })
 })
 
 describe('remote attestations (cct/evm pool-config-manager)', () => {
@@ -141,5 +163,93 @@ describe('getChain failures (cct/evm pool-config-manager)', () => {
     const fact = await remoteChainOf({ getChain: () => Promise.reject(timeout) }, FUJI)
     assert.ok('status' in fact)
     assert.ok(isError(fact.cause, 'TIMEOUT'))
+  })
+})
+
+describe('readTransitionInboundStops (A31)', () => {
+  it('reads an unreadable remote as live, and only confirmed inbound lanes', async () => {
+    const T = getAddress('0x' + 'a1'.repeat(20))
+    const SEP = 16015286601757825753n
+    const FUJI = 14767482510784806043n
+    const chain = { network: { chainSelector: SEP } } as never
+    const lane = (tokenAddress: string) =>
+      ({
+        tokenAddress,
+        remoteChainSelector: FUJI,
+        connection: {
+          hasConnection: true,
+          remoteToken: getAddress('0x' + 'b1'.repeat(20)),
+          remotePools: [{ address: getAddress('0x' + 'c1'.repeat(20)) }],
+        },
+      }) as never
+    const other = getAddress('0x' + 'a2'.repeat(20))
+    // an EVM remote with no getChain cannot be read: not stopped
+    const stops = await readTransitionInboundStops(
+      chain,
+      {
+        confirmProviderTransition: [
+          { tokenAddress: T, remoteChainSelector: FUJI, directions: ['inbound'] },
+          { tokenAddress: other, remoteChainSelector: FUJI, directions: ['outbound'] },
+        ],
+      },
+      [lane(T), lane(other)],
+    )
+    assert.deepEqual([...stops.values()], [false])
+    assert.equal(stops.size, 1)
+  })
+})
+
+describe('D7 (M15): only a pause set is a pause', () => {
+  it('an unpause, or a flag cleared, never counts as a pause', () => {
+    const T = '0x' + '7a'.repeat(20)
+    assert.equal(isPauseOn({ kind: 'setGlobalPause', paused: true }), true)
+    assert.equal(isPauseOn({ kind: 'setGlobalPause', paused: false }), false)
+    assert.equal(isPauseOn({ kind: 'setTokenPause', tokenAddress: T, outbound: true }), true)
+    assert.equal(
+      isPauseOn({ kind: 'setTokenPause', tokenAddress: T, outbound: false, inbound: false }),
+      false,
+    )
+    assert.equal(isPauseOn({ kind: 'setChainPause', remoteChainSelector: 1n, inbound: true }), true)
+    assert.equal(
+      isPauseOn({ kind: 'setChainPause', remoteChainSelector: 1n, outbound: false }),
+      false,
+    )
+  })
+})
+
+describe('D8 (P1 review minor 4): a hook with no engine', () => {
+  it('a missing getter or no code means no engine; any other failure propagates', () => {
+    assert.equal(noPolicyEngine(makeError('reverted', 'CALL_EXCEPTION')), true)
+    assert.equal(noPolicyEngine(makeError('could not decode result data', 'BAD_DATA')), true)
+    assert.equal(noPolicyEngine(makeError('timeout', 'TIMEOUT')), false)
+    assert.equal(noPolicyEngine(new Error('boom')), false)
+  })
+})
+
+describe('D7 (P1 review minor 10): what a pause stops', () => {
+  const PCM = getAddress('0x' + 'aa'.repeat(20))
+  const T = getAddress('0x' + '7a'.repeat(20))
+  const OTHER_POOL = getAddress('0x' + 'bb'.repeat(20))
+  it('a pause on a PCM that stores no token warns once', () => {
+    const r = unservedPauseFindings(PCM, [], undefined)
+    assert.equal(r.length, 1)
+    assert.match(r[0]!.reason, /stores no token/)
+  })
+  it('a token routed to another PCM or nowhere warns; a served one does not; a failed read is silent', () => {
+    const entries = new Map([
+      [T, { pool: OTHER_POOL, administrator: null, pendingAdministrator: null }],
+    ])
+    assert.equal(
+      unservedPauseFindings(PCM, [T], { entries, diverged: [{ token: T, pool: OTHER_POOL }] })
+        .length,
+      1,
+    )
+    assert.deepEqual(unservedPauseFindings(PCM, [T], { entries, diverged: [] }), [])
+    const nowhere = new Map([[T, { pool: null, administrator: null, pendingAdministrator: null }]])
+    assert.match(
+      unservedPauseFindings(PCM, [T], { entries: nowhere, diverged: [] })[0]!.reason,
+      /names no pool/,
+    )
+    assert.deepEqual(unservedPauseFindings(PCM, [T], undefined), [])
   })
 })

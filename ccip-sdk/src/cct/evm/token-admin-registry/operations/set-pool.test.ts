@@ -116,6 +116,24 @@ describe('SetPool (cct/evm)', () => {
         assert.equal(called, false)
       })
     }
+
+    it("rejects a malformed lane-check threshold before TAR discovery (the planners' names; m8)", async () => {
+      for (const [bad, param] of [
+        [{ minDestGasOverhead: 1.5 }, 'minDestGasOverhead'],
+        [{ maxTransferFeeBps: -1 }, 'maxTransferFeeBps'],
+      ] as const) {
+        let called = false
+        await assert.rejects(
+          () =>
+            generate(
+              stubChain(() => (called = true)),
+              bad,
+            ),
+          (err: unknown) => err instanceof CCTParamsInvalidError && err.context.param === param,
+        )
+        assert.equal(called, false)
+      }
+    })
   })
 
   describe('execute', () => {

@@ -1,7 +1,7 @@
 /**
  * The multi-token pool deploys end to end on an anvil fork of Sepolia: a fresh account builds a
  * whole stack from scratch (three stores, the PCM, the pool, hooks, both providers) with the
- * `2.1.0-dev` bytecode, wires the stores to the PCM, and the stack read finds it all. The Router, RMN
+ * release `2.1.0` bytecode (beside the live `2.1.0-dev` UID stack it reads), wires the stores to the PCM, and the stack read finds it all. The Router, RMN
  * proxy and registry are read from the live mttp-core pool, not hardcoded.
  */
 
@@ -11,7 +11,7 @@ import { Console } from 'node:console'
 import { type AddressInfo, createServer } from 'node:net'
 import { after, before, describe, it } from 'node:test'
 
-import { type JsonRpcProvider, Wallet, getAddress } from 'ethers'
+import { type JsonRpcProvider, Wallet, ZeroAddress, getAddress } from 'ethers'
 import { Instance } from 'prool'
 
 import { rpcEndpoint } from '../../../../../../scripts/test-endpoints.ts'
@@ -28,6 +28,7 @@ import { DeployPoolConfigManager } from '../../pool-config-manager/operations/de
 import {
   deployed,
   mined as minedOn,
+  mttpForkOptions,
 } from '../../pool-config-manager/operations/fork.test.helpers.ts'
 import { POLICY_STORE_TYPES, readProviderPoolData } from '../contracts.ts'
 import { DeployMultiTokenPool } from './deploy-multi-token-pool.ts'
@@ -70,9 +71,7 @@ describe('MTTP deploys: a stack from scratch (Sepolia fork)', { skip, timeout: 9
         forkUrl: rpcEndpoint('RPC_SEPOLIA'),
         chainId: 11155111,
         port: await freePort(),
-        retries: 8,
-        timeout: 15_000,
-        forkRetryBackoff: 1_000,
+        ...mttpForkOptions('RPC_SEPOLIA'),
       },
       {},
     )
@@ -178,7 +177,7 @@ describe('MTTP deploys: a stack from scratch (Sepolia fork)', { skip, timeout: 9
     const stack = await withForkRetry(() =>
       new GetMultiTokenPoolStack().query(chain, { poolAddress: pool }),
     )
-    assert.equal(stack.pool.typeAndVersion, 'BurnMintMultiTokenPool 2.1.0-dev')
+    assert.equal(stack.pool.typeAndVersion, 'BurnMintMultiTokenPool 2.1.0')
     assert.equal(stack.pool.owner, getAddress(deployer))
     assert.equal(stack.pool.poolConfigManager, pcm)
     assert.equal(stack.pool.router, getAddress(live.router))
@@ -193,6 +192,20 @@ describe('MTTP deploys: a stack from scratch (Sepolia fork)', { skip, timeout: 9
     )
     assert.equal(hooksState.allowlistEnabled, false)
     assert.deepEqual(hooksState.authorizedCallers, [pool])
+    // C3: exactly [ZeroAddress] deploys hooks whose allowlist is enabled with no member
+    const closed = await deploy(
+      new DeployMultiTokenPoolHooks().execute(chain, {
+        type: 'MultiTokenPoolHooks',
+        allowlist: [ZeroAddress],
+        authorizedCallers: [pool],
+        wallet,
+      }),
+    )
+    const closedState = await withForkRetry(() =>
+      new GetMultiTokenPoolHooksState().query(chain, { hooks: closed }),
+    )
+    assert.equal(closedState.allowlistEnabled, true)
+    assert.deepEqual(closedState.allowlist, [])
     for (const [address, type] of [
       [sameAddress, 'SameAddressRemoteTokenAddressProvider'],
       [uid, 'FactoryTokenWithUIDPoolDataProvider'],

@@ -27,6 +27,7 @@ import {
   CCIPRateLimitExceededError,
   CCIPSourcePoolRevertError,
   CCIPTokenNotConfiguredError,
+  CCIPTokenNotInRegistryError,
   CCIPTokenPoolChainConfigNotFoundError,
   CCIPTokenTransferPausedError,
 } from '../errors/index.ts'
@@ -600,6 +601,17 @@ describe('EVMChain multi-token pool send preflight', () => {
       assert.equal(err.context.token, TOKEN)
       assert.equal(err.context.tokenPool, POOL)
       assert.equal(err.context.destChainSelector, DEST.chainSelector)
+      return true
+    })
+  })
+
+  it('P8-E1: a token the registry names no pool for (delisted) is a typed refusal, not a TypeError', async () => {
+    const chain = chainWithRegistry(oneLaneProvider({}))
+    chain.getRegistryTokenConfig = async () => ({ administrator: ROUTER })
+    await assert.rejects(chain.checkSendMessage(sendOpts(1n)), (err: unknown) => {
+      assert.ok(err instanceof CCIPTokenNotInRegistryError, String(err))
+      assert.equal(err.context.token, TOKEN)
+      assert.equal(err.context.registry, REGISTRY)
       return true
     })
   })

@@ -5,7 +5,7 @@
  * @packageDocumentation
  */
 
-import { type Result, ZeroAddress, dataLength, getAddress } from 'ethers'
+import { type Result, Contract, ZeroAddress, dataLength, getAddress } from 'ethers'
 
 import type { Chain, ChainGetter } from '../../../chain.ts'
 import {
@@ -22,7 +22,7 @@ import {
   CCTOperationUnsupportedError,
 } from '../../errors.ts'
 import { type MultiTokenPoolRemoteAttestation, abiWord } from '../../multi-token-pool.ts'
-import { laneFamilyOf } from '../../remote-address.ts'
+import { decodeRemoteAddress, laneFamilyOf } from '../../remote-address.ts'
 import { readAllAuthorizedCallers } from '../advanced-pool-hooks/contracts.ts'
 import {
   type MultiTokenPoolVersion,
@@ -45,6 +45,7 @@ import {
   type MultiTokenPoolRemotePoolFacts,
   guardLaneKey,
   guardPoolKey,
+  poolServesKey,
 } from './guards.ts'
 import type { ProjectedMultiTokenPoolLane } from './projection.ts'
 import {
@@ -106,7 +107,7 @@ export async function readMultiTokenPoolGuardFacts(
   input: ReadMultiTokenPoolGuardFactsInput,
 ): Promise<MultiTokenPoolGuardFacts> {
   const { chain, requests, blockTag } = input
-  const [hookCallers, servingPools, provided] = await Promise.all([
+  const [hookCallers, { servingPools, unservedTokens }, provided] = await Promise.all([
     readHookCallers(chain, requests.hooks, blockTag),
     readServingPools(input),
     readProviderData(input),
@@ -135,6 +136,14 @@ export async function readMultiTokenPoolGuardFacts(
       ),
     ),
   ])
+  const remotePoolServes = new Map<string, boolean>()
+  await Promise.all(
+    (requests.poolServes ?? []).map(async ({ remoteChainSelector, address, remoteToken }) => {
+      const served = await readPoolServes(input, remoteChainSelector, address, remoteToken)
+      if (served !== undefined)
+        remotePoolServes.set(poolServesKey(remoteChainSelector, address, remoteToken), served)
+    }),
+  )
   const { localAcceptsInbound, localAcceptsLegacy } = await readLocalAcceptance(
     input,
     provided.providers,
@@ -143,8 +152,10 @@ export async function readMultiTokenPoolGuardFacts(
   return {
     remoteLanes,
     remotePools,
+    ...(remotePoolServes.size && { remotePoolServes }),
     hookCallers,
     servingPools,
+    unservedTokens,
     additionalPoolDataBytes,
     additionalPoolData,
     providerDataRefused: provided.refused,
@@ -175,8 +186,11 @@ async function readServingPools({
   blockTag,
   poolAddress,
   requests,
-}: ReadMultiTokenPoolGuardFactsInput): Promise<string[]> {
-  const { serving } = await readPoolsServingPoolConfigManager(chain, {
+}: ReadMultiTokenPoolGuardFactsInput): Promise<{
+  servingPools: string[]
+  unservedTokens: Set<string>
+}> {
+  const { serving, diverged, entries } = await readPoolsServingPoolConfigManager(chain, {
     poolConfigManager,
     version,
     tokenAdminRegistry,
@@ -184,7 +198,16 @@ async function readServingPools({
     ...(poolAddress !== undefined && { targetPool: poolAddress }),
     blockTag,
   })
-  return [...new Set([...(poolAddress ? [getAddress(poolAddress)] : []), ...serving])].sort()
+  return {
+    servingPools: [
+      ...new Set([...(poolAddress ? [getAddress(poolAddress)] : []), ...serving]),
+    ].sort(),
+    // tokens this PCM's pools do not send yet: the registry names another pool, or none
+    unservedTokens: new Set([
+      ...diverged.map((d) => getAddress(d.token)),
+      ...[...entries].filter(([, e]) => e.pool === null).map(([t]) => getAddress(t)),
+    ]),
+  }
 }
 
 /** What each lane's token provider adds to a send, after the write. */
@@ -464,8 +487,9 @@ async function readRemoteLane(
 /**
  * `isAdditionalPoolDataValid`, as the receiving store runs it: a revert, or a provider without the
  * function, refuses the receive (`false`); transport errors propagate.
+ * @internal
  */
-async function isDataValid(
+export async function isDataValid(
   provider: ReturnType<typeof uidProviderContract>,
   token: string,
   remoteChainSelector: bigint,
@@ -500,6 +524,7 @@ export async function readRemoteMultiTokenPoolSide(
     | 'remoteSendsData'
     | 'remoteProviderRefused'
     | 'remoteSendsLegacy'
+    | 'remoteAcceptsLegacyFrom'
     | 'remoteSideUnread'
     | 'remoteHasHook'
     | 'remoteDestGasOverhead'
@@ -537,10 +562,18 @@ export async function readRemoteMultiTokenPoolSide(
     remoteHasHook,
     ...(backFee.isEnabled && { remoteDestGasOverhead: backFee.destGasOverhead }),
   }
-  const remoteSendsLegacy =
-    decodeLaneConnection(resultToObject(connection!), String).poolDataFormat === 'legacy'
+  const laneBack = decodeLaneConnection(resultToObject(connection!), (b) =>
+    decodeRemoteAddress(b, localSelector),
+  )
+  const remoteSendsLegacy = laneBack.poolDataFormat === 'legacy'
+  // the pools the lane back accepts legacy data from (E11 review B1's legacy-send rule)
+  const legacyFrom = {
+    remoteAcceptsLegacyFrom: laneBack.remotePools
+      .filter((p) => p.allowLegacyPoolData)
+      .map((p) => p.address),
+  }
   const provider = decodeTokenProfileFields(resultToObject(config!)).additionalPoolDataProvider
-  if (!provider) return { remoteSendsData: '0x', remoteSendsLegacy, ...gas }
+  if (!provider) return { remoteSendsData: '0x', remoteSendsLegacy, ...legacyFrom, ...gas }
   const [remoteAcceptsOutbound, adds] = await Promise.all([
     isDataValid(uidProviderContract(remote, provider), remoteToken, localSelector, sends),
     readProviderPoolData(remote, provider, remoteToken, localSelector),
@@ -548,6 +581,7 @@ export async function readRemoteMultiTokenPoolSide(
   return {
     remoteAcceptsOutbound,
     remoteSendsLegacy,
+    ...legacyFrom,
     ...gas,
     ...('refused' in adds
       ? {
@@ -704,5 +738,89 @@ export async function standardPoolHook(
     )
       return {}
     throw err
+  }
+}
+
+/**
+ * Whether an EVM remote pool serves a token (`isSupportedToken`, on a standard pool and a multi-token
+ * pool alike), or `undefined` when it cannot be read (no remote, or no such function): the warning
+ * is only raised on a read. Transport errors propagate.
+ */
+async function readPoolServes(
+  input: ReadMultiTokenPoolGuardFactsInput,
+  remoteChainSelector: bigint,
+  pool: string,
+  remoteToken: string,
+): Promise<boolean | undefined> {
+  const remote = await remoteChainOf(input, remoteChainSelector)
+  if ('status' in remote || !(remote instanceof EVMChain)) return undefined
+  const token = decodeRemoteAddress(remoteToken, remoteChainSelector)
+  return new Contract(
+    pool,
+    ['function isSupportedToken(address) view returns (bool)'],
+    remote.provider,
+  )
+    .getFunction('isSupportedToken')(token)
+    .then(
+      (r: unknown) => r === true,
+      (err: unknown) => {
+        if (isMissingFunction(err)) return undefined
+        throw err
+      },
+    )
+}
+
+/** A peer's side of a lane, as a provider change judges it (A31). @internal */
+export type PeerProviderSide =
+  | {
+      /** The additional data the peer sends toward this chain (`0x`: none). */
+      sends: string
+      /** Whether the peer's provider accepts what this lane will send (no provider: `true`). */
+      acceptsOurs: boolean
+      /** The pool the peer's registry names. */
+      registryPool: string
+    }
+  | { unread: string }
+
+/**
+ * The peer's side of a lane for a provider change (A31): the pool its registry names, what it sends
+ * toward this chain, and its provider's verdict on `ours` (the data this lane will send). A standard
+ * pool sends no data and checks none; a multi-token pool is read as the lane guard reads it. Anything
+ * the SDK cannot read is `unread` (fail closed). Transport errors propagate.
+ * @internal
+ */
+export async function readPeerProviderSide(
+  local: EVMChain,
+  getChain: ChainGetter | undefined,
+  lane: { remoteChainSelector: bigint; remoteToken: string; remotePools: string[] },
+  ours: string,
+): Promise<PeerProviderSide> {
+  const remote = await remoteChainOf({ ...(getChain && { getChain }) }, lane.remoteChainSelector)
+  if ('status' in remote) return { unread: remote.reason }
+  if (!(remote instanceof EVMChain))
+    return {
+      unread: `the SDK reads the provider of an EVM peer only (${lane.remoteChainSelector})`,
+    }
+  if (!lane.remotePools.length) return { unread: 'the lane trusts no remote pool' }
+  const registry = await locateRemoteRegistry(remote, lane.remotePools[0]!)
+  if (typeof registry !== 'string') return { unread: registry.reason }
+  const pool = await readRegistryPool(remote, registry, lane.remoteToken)
+  if (pool === null) return { unread: `the peer's registry names no pool for ${lane.remoteToken}` }
+  const type = await readContractTypeOrNull(remote, pool)
+  if (type === null) return { unread: `the peer's registry pool ${pool} answers no CCIP read` }
+  if (!reportsMultiTokenPool(type)) return { sends: '0x', acceptsOurs: true, registryPool: pool }
+  const side = await readRemoteMultiTokenPoolSide(
+    remote,
+    pool,
+    lane.remoteToken,
+    local.network.chainSelector,
+    ours,
+  )
+  if (side.remoteSideUnread !== undefined) return { unread: side.remoteSideUnread }
+  if (side.remoteProviderRefused !== undefined) return { unread: side.remoteProviderRefused }
+  return {
+    sends: side.remoteSendsData ?? '0x',
+    acceptsOurs: side.remoteAcceptsOutbound ?? true,
+    registryPool: pool,
   }
 }

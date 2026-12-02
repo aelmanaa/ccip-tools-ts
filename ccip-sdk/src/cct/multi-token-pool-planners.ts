@@ -11,10 +11,15 @@ import type { ChainFamily } from '../networks.ts'
 import type { EVMMultiTokenPoolPlannerBindings } from './evm/multi-token-pool/planners/types.ts'
 import type {
   CheckMultiTokenPoolLaneParams,
+  GetMultiTokenPoolTransferQuoteParams,
+  MultiTokenPoolLane,
+  MultiTokenPoolLaneCheckResult,
+  MultiTokenPoolLaneParams,
   MultiTokenPoolPlanOptions,
   MultiTokenPoolRateLimits,
   MultiTokenPoolRemotePool,
   MultiTokenPoolRemoteToken,
+  MultiTokenPoolTransferQuote,
   PoolDataFormat,
 } from './multi-token-pool.ts'
 
@@ -188,6 +193,16 @@ type BindingsOf<F extends MultiTokenPoolFamily> = MultiTokenPoolPlannerBindingsB
  */
 export interface MultiTokenPoolPlanners<F extends MultiTokenPoolFamily> {
   readonly family: F
+  /** One lane's resolved view (shared read, §2.4). */
+  getMultiTokenPoolLane(opts: MultiTokenPoolLaneParams): Promise<MultiTokenPoolLane>
+  /** The lane check every planner's check step runs (shared read, §2.4; §5.1 calls it). */
+  checkMultiTokenPoolLane(
+    opts: CheckMultiTokenPoolLaneParams,
+  ): Promise<MultiTokenPoolLaneCheckResult>
+  /** The transfer quote of a lane (shared read, §2.4). */
+  getMultiTokenPoolTransferQuote(
+    opts: GetMultiTokenPoolTransferQuoteParams,
+  ): Promise<MultiTokenPoolTransferQuote>
   getMultiTokenPoolTokenOnboardingPlan(
     opts: OnboardMultiTokenPoolTokensInput<BindingsOf<F>> & BindingsOf<F>['unsignedSigner'],
   ): Promise<BindingsOf<F>['onboarding']['plan']>

@@ -219,6 +219,27 @@ export function parseLandedStepIds(operation: string, value: unknown): Set<strin
   return new Set(value as string[])
 }
 
+/**
+ * Parses `landedTxHashes`: step id → the transaction that landed it (a non-empty string; the
+ * family checks its format). @internal
+ */
+export function parseLandedTxHashes(operation: string, value: unknown): Map<string, string> {
+  if (value === undefined) return new Map()
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    throw new CCTParamsInvalidError(
+      operation,
+      'landedTxHashes',
+      'must be an object of step id → transaction',
+    )
+  return new Map(
+    Object.entries(value as Record<string, unknown>).map(([id, tx]) => {
+      if (typeof tx !== 'string' || !tx)
+        throw new CCTParamsInvalidError(operation, `landedTxHashes.${id}`, 'must be a transaction')
+      return [id, tx]
+    }),
+  )
+}
+
 /** A new run id: 16 random hex characters (a pause step id carries it, S6 review M2). @internal */
 export function newRunId(): string {
   // Web Crypto (Node 20+ and browsers): the engine imports no family library
@@ -448,6 +469,10 @@ export type EngineLanded = {
   findings: MultiTokenPoolLaneFinding[]
   /** Accounts the step created, by name. */
   created?: Record<string, string>
+  /** An EVM deploy's address. */
+  contractAddress?: string
+  /** An EVM deploy's explorer verification input (E9, A28). */
+  verification?: object
 }
 
 /**
@@ -533,6 +558,8 @@ export async function runSignedPlan<
         ...spec.step,
         hashes: result.hashes,
         ...(result.created && { created: result.created }),
+        ...(result.contractAddress && { contractAddress: result.contractAddress }),
+        ...(result.verification && { verification: result.verification }),
       }
       executed.push(step)
       last = { id: spec.step.id, progress: spec.step.progress, findings: result.findings }

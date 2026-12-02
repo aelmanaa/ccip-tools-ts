@@ -7,15 +7,19 @@
  * @packageDocumentation
  */
 
-import { getAddress } from 'ethers'
+import { getAddress, isError } from 'ethers'
 
 import { CCIPError, CCIPWalletInvalidError } from '../../../../errors/index.ts'
+import type { UnsignedEVMTx } from '../../../../evm/types.ts'
 import { evaluateExpansion, runSignedPlan } from '../../../multi-token-pool-plan-engine.ts'
 import type {
   MultiTokenPoolExecutedStep,
   MultiTokenPoolLaneFinding,
 } from '../../../multi-token-pool.ts'
-import type { MultiTokenPoolFollowUp } from '../write-operation.ts'
+import {
+  type MultiTokenPoolFollowUp,
+  MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT,
+} from '../write-operation.ts'
 import type { Expansion, LandedStep, PlannerContext, StepSpec } from './context.ts'
 import type {
   EVMMultiTokenPoolPlan,
@@ -30,6 +34,8 @@ export type RunOptions = {
   maxReadySteps?: number
   onStep?: (step: MultiTokenPoolExecutedStep) => void | Promise<void>
   signal?: AbortSignal
+  /** Each step's confirmation wait, in ms (signed path); the operations' default otherwise. */
+  confirmTimeoutMs?: number
 }
 
 /** One evaluated plan: the remaining specs, the ready ones and the block. @internal */
@@ -89,7 +95,35 @@ export async function generateFlow<Name extends string>(
   const findings = [...plan.findings]
   for (const spec of ready) {
     const b = await spec.run!.generate(spec.step.signer.address)
-    built.push({ step: spec.step, transaction: b.transaction })
+    const txs = b.transaction.transactions
+    const each = await estimateEach(ctx, spec.step.signer.address, txs)
+    const gas = each?.reduce((a, g) => a + g, 0n)
+    // each call carries a limit, as the signed path and toSafeTransactions do (P6-E1: a wallet's own
+    // estimate ran out of gas): the larger of the step's and a fresh estimate, plus the MTTP margin;
+    // a limit the builder set is kept; a failed estimate leaves it unset, so the revert surfaces
+    const prior = txs.length === 1 ? spec.step.estimate?.gas : undefined
+    const transactions = txs.map((tx, i) =>
+      tx.gasLimit != null || !each
+        ? tx
+        : {
+            ...tx,
+            gasLimit:
+              ((prior !== undefined && prior > each[i]! ? prior : each[i]!) *
+                MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT) /
+              100n,
+          },
+    )
+    built.push({
+      step: {
+        ...spec.step,
+        estimate: {
+          ...spec.step.estimate,
+          transactions: txs.length,
+          ...(gas !== undefined && { gas }),
+        },
+      },
+      transaction: { ...b.transaction, transactions },
+    })
     findings.push(...b.findings)
   }
   return { ...plan, findings, ready: built }
@@ -132,7 +166,12 @@ export async function executeFlow<Name extends string>(
     // EVM reads pin to the read-after-write floor every landed write sets: nothing to drop
     refresh: () => {},
     land: async (spec) => {
-      const landed = await spec.run!.execute(wallet)
+      const landed = await spec.run!.execute(
+        wallet,
+        options.confirmTimeoutMs !== undefined
+          ? { confirmTimeoutMs: options.confirmTimeoutMs }
+          : {},
+      )
       return { ...landed, followUps: landed.followUps ?? [] }
     },
     landed: ctx.landed,
@@ -141,6 +180,8 @@ export async function executeFlow<Name extends string>(
         if (!findings.some((g) => g.check === f.check && g.reason === f.reason)) findings.push(f)
     },
     onLanded: (_spec, landed) => {
+      // what a deploy created: the run's next expansion builds on it (E12 review M3)
+      if (landed.created) ctx.created = { ...ctx.created, ...landed.created }
       findings.push(...landed.findings)
       followUps.push(...landed.followUps)
     },
@@ -148,8 +189,23 @@ export async function executeFlow<Name extends string>(
     ...(options.signal && { signal: options.signal }),
   })
   const { steps, blockedBy } = await run.catch((err: unknown) => {
-    // the run to resume: pass this runId, and the landed ids, on the next call
-    if (CCIPError.isCCIPError(err)) Object.assign(err.context, { runId: ctx.runId })
+    // the run to resume: pass this runId, and the landed steps' transactions, on the next call; a
+    // step whose transaction was sent but not confirmed in time is `pendingStepId`, its hash
+    // `pendingTxHash`: once it is mined, add it to landedTxHashes and resume
+    if (CCIPError.isCCIPError(err)) {
+      const executed = (err.context.executedSteps ?? []) as { id: string; hashes?: string[] }[]
+      const pendingTxHash =
+        err.context.pendingStepId !== undefined && typeof err.context.txHash === 'string'
+          ? err.context.txHash
+          : undefined
+      Object.assign(err.context, {
+        runId: ctx.runId,
+        landedTxHashes: Object.fromEntries(
+          executed.flatMap((st) => (st.hashes?.[0] ? [[st.id, st.hashes[0]]] : [])),
+        ),
+        ...(pendingTxHash && { pendingTxHash }),
+      })
+    }
     throw err
   })
   return {
@@ -159,4 +215,28 @@ export async function executeFlow<Name extends string>(
     findings,
     ...(followUps.length && { followUps }),
   }
+}
+
+/**
+ * The gas each of a built step's calls takes from its actor, on current state (ready steps commute,
+ * so each is estimated alone; E10 review M2): `undefined` without an actor or when a call reverts in
+ * the estimate (its op's guard already judged it). Transport errors propagate.
+ */
+async function estimateEach(
+  ctx: PlannerContext,
+  from: string | undefined,
+  txs: UnsignedEVMTx['transactions'],
+): Promise<bigint[] | undefined> {
+  if (!from) return undefined
+  const each: bigint[] = []
+  for (const tx of txs) {
+    if (!tx.to) return undefined
+    try {
+      each.push(await ctx.chain.provider.estimateGas({ ...tx, from }))
+    } catch (err) {
+      if (isError(err, 'CALL_EXCEPTION')) return undefined
+      throw err
+    }
+  }
+  return each
 }

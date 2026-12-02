@@ -9,7 +9,7 @@
  * @packageDocumentation
  */
 
-import { getAddress, keccak256, toBeHex } from 'ethers'
+import { ZeroAddress, getAddress, isError, keccak256, toBeHex } from 'ethers'
 
 import type { ChainGetter } from '../../../chain.ts'
 import type { EVMChain } from '../../../evm/index.ts'
@@ -26,6 +26,7 @@ import {
 import { assertDropsConfirmed, sealConfirmDropped } from '../../multi-token-pool-drops.ts'
 import type {
   MultiTokenPoolLaneFinding,
+  MultiTokenPoolRateLimits,
   MultiTokenPoolRemoteAttestation,
   MultiTokenPoolSnapshot,
 } from '../../multi-token-pool.ts'
@@ -37,6 +38,7 @@ import {
   POOL_CONFIG_MANAGER_TYPE,
   getMultiTokenPoolInterface,
   multiTokenPoolFunctionOf,
+  multiTokenPoolHooksContract,
   policyStoresOf,
   poolConfigManagerContract,
 } from '../multi-token-pool/contracts.ts'
@@ -55,6 +57,7 @@ import {
   type MultiTokenPoolGuardFacts,
   type MultiTokenPoolGuardOptions,
   type MultiTokenPoolLaneDirections,
+  RATE_LIMIT_BUCKETS,
   evaluateMultiTokenPoolGuards,
   guardLaneKey,
   loosensRateLimits,
@@ -66,8 +69,11 @@ import {
   multiTokenPoolMakesLive,
   multiTokenPoolPcmCheckedLanes,
   multiTokenPoolPcmLaneCheck,
+  multiTokenPoolRefillFindings,
+  multiTokenPoolRefills,
   requiredMultiTokenPoolGuardFacts,
 } from './guards.ts'
+import { GetMultiTokenPoolLaneRateLimiterStates } from './operations/get-multi-token-pool-lane-rate-limiter-states.ts'
 import { decodeLaneRecordLevels } from './operations/get-multi-token-pool-lane-record-levels.ts'
 import { decodeLaneVerification } from './operations/get-multi-token-pool-lane-verifications.ts'
 import {
@@ -86,6 +92,11 @@ import {
   fillProviderAnswers,
   readMultiTokenPoolRecordState,
 } from './record-state.ts'
+import { readRemoteOutboundStop } from './remote-stop.ts'
+import {
+  type PoolConfigManagerServingPools,
+  readPoolsServingPoolConfigManager,
+} from './serving-pools.ts'
 
 /** Inputs of {@link runMultiTokenPoolGuards}. @internal */
 export type RunMultiTokenPoolGuardsInput = MultiTokenPoolGuardOptions & {
@@ -203,7 +214,10 @@ export async function runMultiTokenPoolGuards(
         tokenAdminRegistry: staticConfig.tokenAdminRegistry,
         blockTag: blockNumber,
         ...(input.poolAddress && { poolAddress: input.poolAddress }),
-        requests: requiredMultiTokenPoolGuardFacts(judged.map((l) => l.after)),
+        requests: requiredMultiTokenPoolGuardFacts(
+          judged.map((l) => l.after),
+          judged.map((l) => l.before),
+        ),
         ...(input.getChain && { getChain: input.getChain }),
         ...(input.remoteAttestations && { remoteAttestations: input.remoteAttestations }),
         now: BigInt(Math.floor(Date.now() / 1000)),
@@ -215,11 +229,87 @@ export async function runMultiTokenPoolGuards(
           ),
         ),
       })
+  // a confirmed inbound provider transition (A31), or an inbound security change on a drained lane
+  // (A32), is judged on the remote side's stop, read now
+  if (judge && (input.confirmProviderTransition?.length || input.confirmInboundDrained?.length))
+    facts.transitionInboundStopped = await readTransitionInboundStops(
+      chain,
+      input,
+      judged.map((l) => l.after),
+    )
+  // what each bucket holds now, on every affected lane a write starts a bucket afresh on (C7; the
+  // refill is reported whatever lanes the op judges: a lowered capacity, a bucket write, a policy
+  // switch and an inline record removed all refill)
+  const refilling = lanes.filter((l) => multiTokenPoolRefills(l, { before, after }).length > 0)
+  const bucketTokens = refilling.length
+    ? bucketTokensOf(
+        await new GetMultiTokenPoolLaneRateLimiterStates().query(chain, {
+          poolConfigManager,
+          lanes: refilling.map((l) => ({
+            tokenAddress: l.after.tokenAddress,
+            remoteChainSelector: l.after.remoteChainSelector,
+          })),
+          blockTag: blockNumber,
+        }),
+      )
+    : new Map<string, Partial<Record<keyof MultiTokenPoolRateLimits, bigint>>>()
+  // the policy engines of hooks a write swaps one for another (D8: its policies are keyed by hook)
+  const swaps = judged.filter(
+    (l) =>
+      l.before.verification.hook &&
+      l.after.verification.hook &&
+      l.before.verification.hook.toLowerCase() !== l.after.verification.hook.toLowerCase(),
+  )
+  if (swaps.length) {
+    const hooks = [
+      ...new Set(
+        swaps.flatMap((l) => [
+          getAddress(l.before.verification.hook!),
+          getAddress(l.after.verification.hook!),
+        ]),
+      ),
+    ]
+    facts.hookEngines = new Map(
+      await Promise.all(
+        hooks.map(
+          async (h) =>
+            [
+              h,
+              await multiTokenPoolHooksContract(chain, h)
+                .getPolicyEngine({ blockTag: blockNumber })
+                .then(
+                  (e) => getAddress(e as string),
+                  (err: unknown) => {
+                    if (noPolicyEngine(err)) return ZeroAddress
+                    throw err
+                  },
+                ),
+            ] as const,
+        ),
+      ),
+    )
+  }
   const chainLanes = multiTokenPoolChainLanes(after, [
     ...new Set(afterLanes.map((l) => l.remoteChainSelector)),
   ])
   const { findings, factFailures } = judge
-    ? evaluateMultiTokenPoolGuards({ after, lanes: judged, chainLanes, facts, options: input })
+    ? evaluateMultiTokenPoolGuards({
+        after,
+        lanes: judged,
+        chainLanes,
+        facts,
+        options: input,
+        providerChanged: new Set(
+          [...profiles.providers]
+            .filter(
+              ([token, provider]) =>
+                (
+                  tokenRecordsOf(before, token)?.profile?.additionalPoolDataProvider ?? ZeroAddress
+                ).toLowerCase() !== (provider ?? ZeroAddress).toLowerCase(),
+            )
+            .map(([token]) => getAddress(token)),
+        ),
+      })
     : { findings: [], factFailures: [] }
 
   if (factFailures.length) {
@@ -280,6 +370,26 @@ export async function runMultiTokenPoolGuards(
       )
     )
       findings.push(f)
+  // a pause only stops what the token's registry pool routes through this PCM (D7): one aimed
+  // at a PCM no registered pool calls stops nothing. Read on the pause path only, and a failed
+  // read never holds a pause back
+  if (decoded.changes.some((c) => isPauseOn(c))) {
+    const named = decoded.changes.flatMap((c) =>
+      c.kind === 'setTokenPause' && isPauseOn(c) ? [c.tokenAddress] : [],
+    )
+    const tokens = named.length ? named : before.tokens.map((t) => t.tokenAddress)
+    const served = tokens.length
+      ? await readPoolsServingPoolConfigManager(chain, {
+          poolConfigManager,
+          version,
+          tokenAdminRegistry: staticConfig.tokenAdminRegistry,
+          tokens,
+          blockTag: blockNumber,
+        }).catch(() => undefined)
+      : undefined
+    findings.push(...unservedPauseFindings(poolConfigManager, tokens, served))
+  }
+  findings.push(...multiTokenPoolRefillFindings(refilling, { before, after }, bucketTokens))
   const errors = findings.filter((f) => f.severity === 'error')
   if (errors.length && !input.reportFindings)
     throw new CCTParamsInvalidError(
@@ -396,6 +506,22 @@ export function guardOptionsOf(
         }))
         .sort((a, b) => guardLaneKey(a).localeCompare(guardLaneKey(b))),
     }),
+    ...(o.confirmInboundDrained?.length && {
+      confirmInboundDrained: [...o.confirmInboundDrained]
+        .map(({ tokenAddress, remoteChainSelector }) => ({
+          tokenAddress: getAddress(tokenAddress),
+          remoteChainSelector,
+        }))
+        .sort((a, b) => guardLaneKey(a).localeCompare(guardLaneKey(b))),
+    }),
+    ...(o.confirmSecurityChanges?.length && {
+      confirmSecurityChanges: [...o.confirmSecurityChanges]
+        .map(({ tokenAddress, remoteChainSelector }) => ({
+          tokenAddress: getAddress(tokenAddress),
+          remoteChainSelector,
+        }))
+        .sort((a, b) => guardLaneKey(a).localeCompare(guardLaneKey(b))),
+    }),
     ...(o.confirmOpening && {
       confirmOpening: [...o.confirmOpening]
         .map(({ tokenAddress, remoteChainSelector, directions }) => ({
@@ -417,6 +543,15 @@ export function guardOptionsOf(
       migrationWindowChains: [...o.migrationWindowChains].sort((a, b) =>
         a < b ? -1 : a > b ? 1 : 0,
       ),
+    }),
+    ...(o.confirmProviderTransition && {
+      confirmProviderTransition: [...o.confirmProviderTransition]
+        .map(({ tokenAddress, remoteChainSelector, directions }) => ({
+          tokenAddress: getAddress(tokenAddress),
+          remoteChainSelector,
+          directions: [...new Set(directions)].sort(),
+        }))
+        .sort((a, b) => guardLaneKey(a).localeCompare(guardLaneKey(b))),
     }),
   }
 }
@@ -883,6 +1018,77 @@ const LANE_JUDGING: Readonly<Record<string, 'loosened' | 'goingLive' | 'none'>> 
   [multiTokenPoolFunctionOf('applyMultiTokenPoolRateLimitPolicyBucketUpdates')]: 'loosened',
 }
 
+/** What each bucket holds, per lane key, from the rate limiter state read (all four buckets). @internal */
+export function bucketTokensOf(
+  rows: readonly (MultiTokenPoolLaneKey &
+    Record<keyof MultiTokenPoolRateLimits, { tokens: bigint }>)[],
+): Map<string, Partial<Record<keyof MultiTokenPoolRateLimits, bigint>>> {
+  return new Map(
+    rows.map((r) => [
+      guardLaneKey(r),
+      Object.fromEntries(RATE_LIMIT_BUCKETS.map((b) => [b, r[b].tokens])),
+    ]),
+  )
+}
+
+/**
+ * Whether a `getPolicyEngine` failure means the hook has no engine to share: no such getter
+ * (`CALL_EXCEPTION`), or no code at all, whose `0x` answer ethers cannot decode (`BAD_DATA`; P1
+ * review minor 4). Any other failure propagates. @internal
+ */
+export function noPolicyEngine(err: unknown): boolean {
+  return isError(err, 'CALL_EXCEPTION') || isError(err, 'BAD_DATA')
+}
+
+/**
+ * `PAUSE_UNSERVED` warnings (D7): each paused token whose registry pool does not call this PCM, or
+ * that the registry routes nowhere; and a pause with no token to cover at all (a global or chain
+ * pause on a PCM that stores none: P1 review minor 10) stops nothing either. `served` undefined: the
+ * read failed, and a pause is never held back by it. @internal
+ */
+export function unservedPauseFindings(
+  poolConfigManager: string,
+  tokens: readonly string[],
+  served: Pick<PoolConfigManagerServingPools, 'entries' | 'diverged'> | undefined,
+): MultiTokenPoolLaneFinding[] {
+  if (!tokens.length)
+    return [
+      {
+        check: 'PAUSE_UNSERVED',
+        severity: 'warning',
+        tokenAddress: ZeroAddress,
+        remoteChainSelector: 0n,
+        reason: `PCM ${getAddress(poolConfigManager)} stores no token: this pause stops no transfer; pause the PCM a pool actually calls`,
+      },
+    ]
+  return (served ? [...served.entries.keys()] : []).flatMap(
+    (token): MultiTokenPoolLaneFinding[] => {
+      const pool = served!.entries.get(token)?.pool ?? null
+      const other = served!.diverged.find((d) => getAddress(d.token) === token)
+      if (pool !== null && !other) return []
+      return [
+        {
+          check: 'PAUSE_UNSERVED',
+          severity: 'warning',
+          tokenAddress: token,
+          remoteChainSelector: 0n,
+          reason:
+            pool === null
+              ? `the TokenAdminRegistry names no pool for ${token}: this pause stops none of its transfers`
+              : `${token}'s registry pool ${pool} does not call PCM ${getAddress(poolConfigManager)} (another PCM, or not a multi-token pool): this pause stops none of its transfers; pause that pool's own PCM or pool`,
+        },
+      ]
+    },
+  )
+}
+
+/** A change that sets a pause flag (an unpause, or a flag cleared, is not one). @internal */
+export function isPauseOn(c: MultiTokenPoolRecordChange): boolean {
+  if (c.kind === 'setGlobalPause') return c.paused
+  if (c.kind === 'setTokenPause' || c.kind === 'setChainPause') return !!(c.outbound || c.inbound)
+  return false
+}
+
 /**
  * The refusal of a write whose simulation reverts, single `eth_call` or `eth_simulateV1` bundle
  * alike: the decoded revert (`errorName`, `errorArgs`, `revertData`) and who it was simulated from.
@@ -912,4 +1118,44 @@ export function revertRefusal(
       },
     },
   )
+}
+
+/**
+ * The remote stop of each judged open lane whose inbound a provider transition confirms (A31), read as
+ * the planners read a close: `true` only when read stopped, so an unreadable remote stays live.
+ * @internal
+ */
+export async function readTransitionInboundStops(
+  chain: EVMChain,
+  input: {
+    getChain?: ChainGetter
+    confirmProviderTransition?: MultiTokenPoolLaneDirections[]
+    confirmInboundDrained?: MultiTokenPoolLaneKey[]
+  },
+  lanes: readonly ProjectedMultiTokenPoolLane[],
+): Promise<Map<string, boolean>> {
+  const inbound = new Set([
+    ...(input.confirmProviderTransition ?? [])
+      .filter((l) => l.directions.includes('inbound'))
+      .map(guardLaneKey),
+    ...(input.confirmInboundDrained ?? []).map(guardLaneKey),
+  ])
+  const out = new Map<string, boolean>()
+  await Promise.all(
+    lanes
+      .filter((l) => inbound.has(guardLaneKey(l)) && l.connection.hasConnection)
+      .map(async (l) => {
+        const stop = await readRemoteOutboundStop(
+          { chain, ...(input.getChain && { getChain: input.getChain }) },
+          {
+            tokenAddress: l.tokenAddress,
+            remoteChainSelector: l.remoteChainSelector,
+            remoteToken: l.connection.remoteToken,
+            remotePools: l.connection.remotePools.map((p) => p.address),
+          },
+        )
+        out.set(guardLaneKey(l), 'stopped' in stop && stop.stopped)
+      }),
+  )
+  return out
 }

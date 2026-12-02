@@ -26,6 +26,26 @@ export async function patientReceipt(provider: JsonRpcProvider, hash: string) {
 }
 
 /**
+ * The anvil fork options of the MTTP fork suites: generous retries, backoff and timeout for an
+ * upstream that degrades under load, and a pinned fork block when `FORK_BLOCK_<NAME>` is set (`NAME`
+ * the RPC variable without `RPC_`, e.g. `FORK_BLOCK_SEPOLIA`), so a rerun reuses anvil's RPC cache.
+ */
+export function mttpForkOptions(rpc: string): {
+  retries: number
+  timeout: number
+  forkRetryBackoff: number
+  forkBlockNumber?: number
+} {
+  const pinned = process.env[`FORK_BLOCK_${rpc.replace(/^RPC_/, '')}`]
+  return {
+    retries: 12,
+    timeout: 45_000,
+    forkRetryBackoff: 3_000,
+    ...(pinned && { forkBlockNumber: Number(pinned) }),
+  }
+}
+
+/**
  * Awaits a signed write and returns its receipt's status (`1` for success; the test asserts it). A
  * fork can mine slower than the confirmation timeout while it fetches upstream state, so a
  * `CCTTxNotConfirmedError` is recovered as its `recovery` says: wait for the receipt by its hash,

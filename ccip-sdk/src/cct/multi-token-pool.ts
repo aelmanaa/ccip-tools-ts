@@ -272,6 +272,18 @@ export type MultiTokenPoolLane = {
  * - `NO_FEE_RECORD`: no fee record resolves; a send reverts.
  * - `TRANSFER_FEE_ABOVE_CAP`: the resolved basis-point fee is above the caller's cap.
  * - `INBOUND_BELOW_REMOTE_OUTBOUND`: the inbound rate limit is below the remote outbound one.
+ * - `RATE_LIMIT_REFILL`: the write refills a bucket above what it holds now (a changed config starts
+ *   full: a lowered capacity, a policy switch, an inline record removed, a stop lifted).
+ * - `SECURITY_CHANGED`: the write changes the CCVs a live lane resolves (pending messages that lack
+ *   the new CCVs revert; transfers skip a CCV removed).
+ * - `PAUSE_UNSERVED`: a pause names a token whose registry pool does not call this PCM (another PCM,
+ *   another pool type, or none): the pause stops none of its transfers.
+ * - `REMOTE_TOKEN_CHANGED`: the write changes a connected lane's remote token; inbound messages sent
+ *   by the old one revert (`SourceTokenMismatch`) until the mapping is restored.
+ * - `HOOK_CHANGED`: the write changes the hook a live lane resolves (its allowlist and policy checks),
+ *   or moves it to a hook that shares the policy engine (whose policies are keyed by the old hook).
+ *   Known gap: the spec's swap preconditions (the new hook's `getAllowListEnabled`/`getAllowList`
+ *   equal to the old one's, and the target-default agreement) are not compared.
  * - `DEFAULT_CCVS_DROPPED`: a CCV list without the default placeholder drops the ramps' default CCVs.
  * - `HOOK_CALLER_MISSING`: the lane's hook does not authorize a serving pool.
  * - `UID_MISMATCH`: the additional pool data does not pair: a provider on one side refuses what the
@@ -311,6 +323,11 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'NO_FEE_RECORD',
   'TRANSFER_FEE_ABOVE_CAP',
   'INBOUND_BELOW_REMOTE_OUTBOUND',
+  'RATE_LIMIT_REFILL',
+  'SECURITY_CHANGED',
+  'HOOK_CHANGED',
+  'REMOTE_TOKEN_CHANGED',
+  'PAUSE_UNSERVED',
   'DEFAULT_CCVS_DROPPED',
   'HOOK_CALLER_MISSING',
   'UID_MISMATCH',
@@ -399,6 +416,11 @@ export type CheckMultiTokenPoolLaneParams = MultiTokenPoolLaneParams &
     minDestGasOverhead?: number
     /** Highest acceptable transfer fee in bps, both tiers; defaults to 1,000. */
     maxTransferFeeBps?: number
+    /**
+     * EVM only: remote chains where the lane may accept legacy pool data from a remote multi-token
+     * pool (a migration window; `migrateTokenPoolToMultiTokenPool` sets it for its own lanes).
+     */
+    migrationWindowChains?: bigint[]
     /** Solana only: extra accounts a program caller adds, for the send lock budget. */
     lockBudget?: {
       /** Accounts the calling program adds to the send. */
@@ -861,6 +883,19 @@ export type MultiTokenPoolPlanOptions = MultiTokenPoolRemoteCheckOptions & {
    */
   landedStepIds?: string[]
   /**
+   * The transaction that landed each of this run's steps, by step id (EVM: the transaction hash,
+   * as `executedSteps[].hashes` or the multisig's execution gives it). A planner that builds on what
+   * a landed step created (a stack deploy's address) reads it from the receipt and checks it as it
+   * checks any anchor: its sender, type, code, wiring and owner. The ids count as landed. Per run:
+   * pass it with the same `runId`. A hash the node does not know is refused.
+   *
+   * Warning: step ids belong to their run, and a stack's deploy ids to the run that planned them.
+   * Keying another run's transactions under this run's step ids, or reusing another stack's `runId`,
+   * deliberately adopts that stack's contracts, exactly as naming them in `deployed` does (each is
+   * still checked against the request).
+   */
+  landedTxHashes?: Record<string, string>
+  /**
    * The run this call belongs to: the `runId` a plan of this run returned (omitted: a new run). Every
    * pause step id carries it, so a `landedStepIds` list kept from another run never lifts a later
    * pause (an incident pause, say). Pass it on every call of one run, also across flows (enable,
@@ -896,6 +931,8 @@ export type MultiTokenPoolExecutedStep = MultiTokenPoolPlanStep<string> & {
   contractAddress?: string
   /** Accounts the step created, by name (e.g. `poolGroupAddress`, `poolGroupId`, `lookupTableAddress`). */
   created?: Record<string, string>
+  /** EVM deploy steps: the explorer verification input (`ExplorerVerificationInput`). */
+  verification?: object
 }
 
 /** Default `maxTransferFeeBps` of the post-state guards (the token fee cap, both tiers). @internal */
@@ -908,6 +945,32 @@ export const DEFAULT_MAX_TRANSFER_FEE_BPS = 1_000
 export const DEFAULT_MIN_DEST_GAS_OVERHEAD = 200_000
 /** Gas a resolved hook adds to the default minimum destination gas. @internal */
 export const HOOK_DEST_GAS_OVERHEAD = 100_000
+/**
+ * Gas a token's additional pool data provider adds to the default minimum destination gas (C5): the
+ * receiving store validates the data in the release (`isAdditionalPoolDataValid`). Measured at about
+ * 12,900 for the `FactoryTokenWithUIDPoolDataProvider` on Sepolia (a cold call and the factory
+ * lookup), doubled for a margin. A backstop like the rest of the floor, not a measurement of a lane.
+ * @internal
+ */
+export const PROVIDER_DEST_GAS_OVERHEAD = 30_000
+
+/**
+ * The SDK's minimum destination gas for a release (A27, C5): 200,000, plus 100,000 when a hook
+ * resolves on the releasing side, plus 30,000 when the token has a pool data provider there; or the
+ * caller's `minDestGasOverhead`. The one floor the guard and the planners share.
+ * @internal
+ */
+export function minDestGasOverheadFor(
+  release: { hook: boolean; provider: boolean },
+  minDestGasOverhead?: number,
+): number {
+  return (
+    minDestGasOverhead ??
+    DEFAULT_MIN_DEST_GAS_OVERHEAD +
+      (release.hook ? HOOK_DEST_GAS_OVERHEAD : 0) +
+      (release.provider ? PROVIDER_DEST_GAS_OVERHEAD : 0)
+  )
+}
 /** Long pool data without additional data: decimals, source token and two offsets/lengths. @internal */
 export const LONG_POOL_DATA_BYTES = 192
 /** Legacy pool data: the decimals word. @internal */
