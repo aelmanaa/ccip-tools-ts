@@ -156,12 +156,18 @@ export type PlannerReads = {
   ) => Promise<{ hook: string | null; outboundCCVs: string[]; inboundCCVs: string[] }[]>
   /** A remote side's gas budget toward this chain (D10). */
   remoteGasBudget: typeof readRemoteGasBudget
-  /** A transaction's receipt as the planners use it (`undefined`: not mined yet). */
+  /**
+   * A transaction's receipt as the planners use it: `undefined` when the node knows the
+   * transaction but it is not mined yet, `{ unknown: true }` when the node does not know it at all
+   * (a typo, another chain's hash, or a transaction never sent).
+   */
   receiptOf: (
     chain: EVMChain,
     txHash: string,
   ) => Promise<
-    { ok: boolean; from: string; contractAddress?: string; blockNumber: number } | undefined
+    | { ok: boolean; from: string; contractAddress?: string; blockNumber: number }
+    | { unknown: true }
+    | undefined
   >
   /** Whether a remote side requests this chain's threshold CCVs for every amount (S11). */
   remoteOutboundFold: typeof readRemoteOutboundFold
@@ -191,7 +197,7 @@ export const PLANNER_READS: PlannerReads = {
   remoteGasBudget: readRemoteGasBudget,
   receiptOf: async (chain, txHash) => {
     const r = await chain.provider.getTransactionReceipt(txHash)
-    if (!r) return undefined
+    if (!r) return (await chain.provider.getTransaction(txHash)) ? undefined : { unknown: true }
     return {
       ok: r.status === 1,
       from: getAddress(r.from),

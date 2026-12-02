@@ -891,7 +891,12 @@ export type MultiTokenPoolPlanOptions = MultiTokenPoolRemoteCheckOptions & {
    * as `executedSteps[].hashes` or the multisig's execution gives it). A planner that builds on what
    * a landed step created (a stack deploy's address) reads it from the receipt and checks it as it
    * checks any anchor: its sender, type, code, wiring and owner. The ids count as landed. Per run:
-   * pass it with the same `runId`.
+   * pass it with the same `runId`. A hash the node does not know is refused.
+   *
+   * Warning: step ids belong to their run, and a stack's deploy ids to the run that planned them.
+   * Keying another run's transactions under this run's step ids, or reusing another stack's `runId`,
+   * deliberately adopts that stack's contracts, exactly as naming them in `deployed` does (each is
+   * still checked against the request).
    */
   landedTxHashes?: Record<string, string>
   /**
