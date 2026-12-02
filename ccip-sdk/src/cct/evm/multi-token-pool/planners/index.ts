@@ -115,6 +115,9 @@ async function contextOf(
     ...(evm.confirmInboundDrained !== undefined && {
       confirmInboundDrained: evm.confirmInboundDrained,
     }),
+    ...(evm.confirmAllowListChanges !== undefined && {
+      confirmAllowListChanges: evm.confirmAllowListChanges,
+    }),
   }
   validateMultiTokenPoolGuardOptions(operation, 'evm.', confirmations)
   const landedTx = parseLandedTxHashes(operation, params.landedTxHashes)
@@ -133,6 +136,9 @@ async function contextOf(
       }),
       ...(confirmations.confirmInboundDrained?.length && {
         confirmInboundDrained: confirmations.confirmInboundDrained,
+      }),
+      ...(confirmations.confirmAllowListChanges?.length && {
+        confirmAllowListChanges: confirmations.confirmAllowListChanges,
       }),
       operation,
       chain,

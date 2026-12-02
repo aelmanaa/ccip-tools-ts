@@ -8,6 +8,7 @@
 
 import { getAddress } from 'ethers'
 
+import type { RateLimiterState } from '../../../../chain.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import { resultToObject } from '../../../../evm/types.ts'
 import { scaleDecimals } from '../../../../utils.ts'
@@ -17,6 +18,7 @@ import {
   type MultiTokenPoolFact,
   type MultiTokenPoolLaneCheckResult,
   type MultiTokenPoolLaneFinding,
+  type MultiTokenPoolLaneRateLimits,
   sortFindings,
 } from '../../../multi-token-pool.ts'
 import { latestBlock } from '../../mined-block.ts'
@@ -36,7 +38,9 @@ import {
   TRANSFER_DIRECTIONS,
   evaluateMultiTokenPoolGuards,
   guardLaneKey,
+  liveIn,
   multiTokenPoolChainLanes,
+  multiTokenPoolRampFindings,
   requiredMultiTokenPoolGuardFacts,
   validateMultiTokenPoolGuardOptions,
 } from '../guards.ts'
@@ -181,6 +185,14 @@ export class CheckMultiTokenPoolLane extends EVMQuery<
         },
       })
       findings.push(...evaluated.findings)
+      // ramps: every direction the lane is live in needs v2 ramps (C-1)
+      const ramps = multiTokenPoolRampFindings(
+        key,
+        TRANSFER_DIRECTIONS.filter((d) => liveIn(projected!, d)),
+        facts,
+      )
+      findings.push(...ramps.findings)
+      evaluated.factFailures.push(...ramps.failures)
       // fail closed: a fact that could not be read is an error finding, never a pass
       for (const f of evaluated.factFailures)
         if (f.scope === 'remote')
@@ -200,20 +212,12 @@ export class CheckMultiTokenPoolLane extends EVMQuery<
           'warning',
           `the remote outbound limit could not be read (${read.remoteOutboundUnknownReason}), so the inbound limit was not compared with it`,
         )
-      const local = lane.rateLimits.inbound
-      const theirs = read?.status === 'known' ? read.remoteOutbound : undefined
-      const remoteDecimals = read?.status === 'known' ? read.remoteDecimals : undefined
-      if (local && theirs && remoteDecimals !== undefined) {
-        const toLocal = (amount: bigint) =>
-          scaleDecimals(amount, remoteDecimals, token.localDecimals)
-        const [capacity, rate] = [toLocal(theirs.capacity), toLocal(theirs.rate)]
-        if (local.capacity < capacity || local.rate < rate)
-          add(
-            'INBOUND_BELOW_REMOTE_OUTBOUND',
-            'warning',
-            `the inbound limit (capacity ${local.capacity}, rate ${local.rate}) is below the remote outbound one (capacity ${capacity}, rate ${rate} in local units): a burst the remote side lets out waits here for the bucket to refill; raise the inbound limit`,
-          )
-      }
+      // both buckets, each side's fast-finality one falling back to its default one when it has none
+      // or it is disabled, as the store does (C-3; CLD sets each inbound from the counterpart's
+      // outbound, default and FTF alike)
+      if (read?.status === 'known')
+        for (const reason of inboundCoverReasons(lane.rateLimits, read, token.localDecimals))
+          add('INBOUND_BELOW_REMOTE_OUTBOUND', 'warning', reason)
     }
 
     // pauses and stops, by the directions that must be open
@@ -291,4 +295,48 @@ export function laneCheckRemote(
   if (!read) return 'unknown'
   if (read.status === 'known' && read.registryPool === null) return 'missing'
   return read.status
+}
+
+/**
+ * Where the local inbound limits do not cover the remote outbound ones (the spec's "each inbound
+ * limit covers the other side's outbound limit", spec:1634): the default buckets, and the
+ * fast-finality ones (each side's falling back to its default bucket when it has none or it is
+ * disabled, as the store does; skipped when neither side has one in force); a remote bucket
+ * disabled while the local one is enabled lets an unbounded burst out (C-3). The remote limits are
+ * in remote token units, compared in local units. Empty when the remote outbound was not read.
+ * @internal
+ */
+export function inboundCoverReasons(
+  local: Pick<MultiTokenPoolLaneRateLimits, 'inbound' | 'fastFinalityInbound'>,
+  remote: {
+    remoteOutbound?: RateLimiterState
+    remoteFastOutbound?: RateLimiterState
+    remoteDecimals?: number
+  },
+  localDecimals: number,
+): string[] {
+  const { remoteOutbound, remoteDecimals } = remote
+  if (remoteOutbound === undefined || remoteDecimals === undefined) return []
+  const toLocal = (amount: bigint) => scaleDecimals(amount, remoteDecimals, localDecimals)
+  const out: string[] = []
+  const compare = (label: string, mine: RateLimiterState, theirs: RateLimiterState) => {
+    if (!mine) return // no local limit: nothing waits here
+    if (!theirs) {
+      out.push(
+        `the ${label}inbound limit (capacity ${mine.capacity}, rate ${mine.rate}) is enabled while the remote ${label}outbound one is disabled: any burst the remote side lets out waits here for the bucket to refill; set the remote ${label}outbound limit`,
+      )
+      return
+    }
+    const [capacity, rate] = [toLocal(theirs.capacity), toLocal(theirs.rate)]
+    if (mine.capacity < capacity || mine.rate < rate)
+      out.push(
+        `the ${label}inbound limit (capacity ${mine.capacity}, rate ${mine.rate}) is below the remote ${label}outbound one (capacity ${capacity}, rate ${rate} in local units): a burst the remote side lets out waits here for the bucket to refill; raise the ${label}inbound limit`,
+      )
+  }
+  compare('', local.inbound, remoteOutbound)
+  const localFast = local.fastFinalityInbound ?? undefined
+  const remoteFast = remote.remoteFastOutbound ?? undefined
+  if (localFast || remoteFast)
+    compare('fast-finality ', localFast ?? local.inbound, remoteFast ?? remoteOutbound)
+  return out
 }

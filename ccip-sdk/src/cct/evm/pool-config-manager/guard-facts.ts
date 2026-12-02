@@ -5,13 +5,14 @@
  * @packageDocumentation
  */
 
-import { type Result, Contract, ZeroAddress, dataLength, getAddress } from 'ethers'
+import { type Result, Contract, Wallet, ZeroAddress, dataLength, getAddress, isError } from 'ethers'
 
 import type { Chain, ChainGetter } from '../../../chain.ts'
 import {
   CCIPContractNotRouterError,
   CCIPTokenPoolChainConfigNotFoundError,
 } from '../../../errors/index.ts'
+import { interfaces } from '../../../evm/const.ts'
 import { EVMChain } from '../../../evm/index.ts'
 import { decodeLaneConnection, decodeTokenProfileFields } from '../../../evm/multi-token-pool.ts'
 import { resultToObject } from '../../../evm/types.ts'
@@ -24,6 +25,7 @@ import {
 import { type MultiTokenPoolRemoteAttestation, abiWord } from '../../multi-token-pool.ts'
 import { decodeRemoteAddress, laneFamilyOf } from '../../remote-address.ts'
 import { readAllAuthorizedCallers } from '../advanced-pool-hooks/contracts.ts'
+import { type HooksAllowlist, readHooksAllowlist } from '../multi-token-pool-hooks/allowlist.ts'
 import {
   type MultiTokenPoolVersion,
   ANY_FINALITY_CONFIG,
@@ -34,6 +36,7 @@ import {
   resolveMultiTokenPool,
   uidProviderContract,
 } from '../multi-token-pool/contracts.ts'
+import { readRampVersions } from '../multi-token-pool/router-ramps.ts'
 import { isMissingFunction, isNotCcipContract, readContractTypeOrNull } from '../query.ts'
 import { toTokenTransferFeeConfig } from '../token-pool/contracts.ts'
 import { GetAdvancedPoolHooks } from '../token-pool/operations/get-advanced-pool-hooks.ts'
@@ -144,6 +147,12 @@ export async function readMultiTokenPoolGuardFacts(
         remotePoolServes.set(poolServesKey(remoteChainSelector, address, remoteToken), served)
     }),
   )
+  const hookAllowlists = requests.allowlistHooks?.length
+    ? await readSwappedHookAllowlists(chain, requests.allowlistHooks, blockTag)
+    : undefined
+  const rampVersions = requests.rampChains?.length
+    ? await readServingRampVersions(chain, servingPools, requests.rampChains, blockTag)
+    : undefined
   const { localAcceptsInbound, localAcceptsLegacy } = await readLocalAcceptance(
     input,
     provided.providers,
@@ -161,7 +170,59 @@ export async function readMultiTokenPoolGuardFacts(
     providerDataRefused: provided.refused,
     localAcceptsInbound,
     localAcceptsLegacy,
+    ...(rampVersions && { rampVersions }),
+    ...(hookAllowlists && { hookAllowlists }),
   }
+}
+
+/**
+ * The allowlists of the hooks a write swaps (C-4), every one probed with the same sender in neither
+ * list. A hook whose allowlist reverts (no hook contract) is left out: the rule fails closed on it.
+ * Transport errors propagate.
+ */
+async function readSwappedHookAllowlists(
+  chain: EVMChain,
+  hooks: readonly string[],
+  blockTag: number,
+) {
+  const stranger = Wallet.createRandom().address
+  const out = new Map<string, HooksAllowlist>()
+  await Promise.all(
+    hooks.map(async (hook) => {
+      const list = await readHooksAllowlist(chain, hook, stranger, blockTag).catch(
+        (err: unknown) => {
+          if (isError(err, 'CALL_EXCEPTION')) return undefined
+          throw err
+        },
+      )
+      if (list) out.set(getAddress(hook), list)
+    }),
+  )
+  return out
+}
+
+/**
+ * The ramps of each serving pool's Router for `chains`, with their versions (C-1): one Router read
+ * per pool, and each distinct Router's ramps once. Transport errors propagate.
+ */
+async function readServingRampVersions(
+  chain: EVMChain,
+  servingPools: readonly string[],
+  chains: readonly bigint[],
+  blockTag: number,
+) {
+  const routers = await Promise.all(
+    servingPools.map(async (pool) =>
+      getAddress(
+        resultToObject(
+          await new Contract(pool, interfaces.MultiTokenPool_v2_1, chain.provider).getFunction(
+            'getRouter',
+          )({ blockTag }),
+        ) as string,
+      ),
+    ),
+  )
+  return readRampVersions(chain, [...new Set(routers)].sort(), chains, blockTag)
 }
 
 async function readHookCallers(chain: EVMChain, hooks: readonly string[], blockTag: number) {
@@ -479,6 +540,9 @@ async function readRemoteLane(
     ...(input.readRemoteRateLimits &&
       back && {
         remoteOutbound: back.outboundRateLimiterState,
+        ...('fastOutboundRateLimiterState' in back && {
+          remoteFastOutbound: back.fastOutboundRateLimiterState,
+        }),
         remoteDecimals: (await remote.getTokenInfo(remoteToken)).decimals,
       }),
   }

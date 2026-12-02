@@ -73,8 +73,6 @@ export type SafeOtherActorSteps = {
 
 /** Default gas cap of one MultiSend batch. */
 export const DEFAULT_SAFE_BATCH_GAS = 10_000_000n
-/** Estimate of one call when its step carries none (a PCM write with its guards' store calls). */
-export const DEFAULT_CALL_GAS = 1_000_000n
 /**
  * What a batch costs on top of its calls' own estimates: the Safe's `execTransaction` (signature
  * check, nonce, events) and the MultiSend dispatch; measured on a Sepolia fork at about 50k for a
@@ -125,13 +123,19 @@ export function toSafeTransactions({
         operation: 0,
       }
     })
+    // the step's estimate, else each call's own limit: never a guess (PX-E1: a 1M guess left a
+    // live round at 91% of its limit)
+    const unlimited = transaction.transactions.findIndex((tx) => tx.gasLimit == null)
+    if (step.estimate?.gas == null && unlimited >= 0)
+      throw new CCTParamsInvalidError(
+        'toSafeTransactions',
+        'ready',
+        `step ${step.id} call ${unlimited} has no gasLimit and the step no estimate, so the batch cannot be sized: it was built without sender, or its estimate failed (an RPC error, or a call that reverts as built). Build it with sender set to the Safe (${owner}), retrying a transient RPC failure`,
+      )
     const gas =
       MULTISEND_CALL_OVERHEAD_GAS * BigInt(calls.length) +
       (step.estimate?.gas ??
-        transaction.transactions.reduce(
-          (sum, tx) => sum + (tx.gasLimit != null ? BigInt(tx.gasLimit) : DEFAULT_CALL_GAS),
-          0n,
-        ))
+        transaction.transactions.reduce((sum, tx) => sum + BigInt(tx.gasLimit!), 0n))
     // MultiSend packs each call as operation (1) + to (20) + value (32) + length (32) + data
     const bytes = calls.reduce((n, c) => n + 85 + dataLength(c.data), 0)
     if (!open || open.gas + gas > maxGasPerBatch || openBytes + bytes > maxBytesPerBatch) {

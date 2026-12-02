@@ -12,6 +12,7 @@ import { after, before, describe, it } from 'node:test'
 
 import {
   type JsonRpcProvider,
+  Contract,
   Interface,
   Wallet,
   ZeroAddress,
@@ -435,8 +436,10 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
           poolAddress: pool,
           set: [security(hook)],
           getChain,
-          // a hook set or cleared on this live lane is a security change (D1): confirmed here
+          // a hook set or cleared on this live lane is a security change (D1), and a change of its
+          // sender gate when the hooks enforce an allowlist (C-4): both confirmed here
           confirmSecurityChanges: lanes,
+          confirmAllowListChanges: lanes,
           wallet: configWallet,
         }),
       )
@@ -462,6 +465,40 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
       }),
     )
     await raiseFujiRecord(token, 350_000)
+    // C-4: no hook takes every sender; the copied hooks' gate differs when they enforce an
+    // allowlist, refused under confirmSecurityChanges alone
+    const gate = await withForkRetry(() =>
+      new GetMultiTokenPoolHooksState().query(sepolia.chain, { hooks }),
+    )
+    const unconfirmedGate = await withForkRetry(() =>
+      cct
+        .generateUnsignedApplyMultiTokenPoolInlineSecurityConfigUpdates({
+          poolAddress: pool,
+          set: [security(hooks)],
+          getChain,
+          confirmSecurityChanges: lanes,
+          sender: config,
+        })
+        .then(
+          () => undefined,
+          (e: unknown) => e,
+        ),
+    )
+    if (gate.allowlistEnabled) {
+      assert.ok(unconfirmedGate instanceof CCTParamsInvalidError, String(unconfirmedGate))
+      const f = (unconfirmedGate.context.findings ?? []) as MultiTokenPoolLaneFinding[]
+      assert.ok(
+        f.some(
+          (x) =>
+            x.check === 'HOOK_CHANGED' &&
+            x.severity === 'error' &&
+            /gates senders differently from none: the allowlist goes disabled → enabled/.test(
+              x.reason,
+            ),
+        ),
+        JSON.stringify(f.map((x) => [x.check, x.severity])),
+      )
+    } else assert.equal(unconfirmedGate, undefined, 'a disabled list gates as no hook')
     await setSecurity(hooks)
     const remove = { hooks, removedCallers: [pool] }
     const refusal = await withForkRetry(() =>
@@ -1203,5 +1240,184 @@ describe('MTTP owner-gated writes (Sepolia and Fuji forks)', { skip, timeout: 90
     assert.equal(await minedOn(sepolia.provider, Promise.resolve(result)), 1)
     assert.ok(result.affectedLanes!.some((l) => l.remoteChainSelector === FUJI))
     assert.ok(Array.isArray(result.warnings) && result.snapshot && result.blockNumber! > 0)
+  })
+
+  it('C-1 RAMP_NOT_V2: lanes going live through a pre-v2 OnRamp are refused; through the live v2 ramps they are not', async () => {
+    const FUJI = 14767482510784806043n
+    const cct = EVMTokenManager.fromChain(sepolia.chain)
+    const getChain: ChainGetter = async (selector) =>
+      BigInt(selector) === FUJI ? fuji.chain : sepolia.chain
+    const stack = await withForkRetry(() =>
+      new GetMultiTokenPoolStack().query(sepolia.chain, { poolAddress: CORE_POOL }),
+    )
+    // review B1: a Router swap is judged on the NEW Router's ramps. A copy of the live Router that
+    // keeps every OffRamp but routes Fuji through a pre-v2 ramp is refused while Fuji lanes are live
+    {
+      const live = stack.pool.router
+      const { tokens } = await withForkRetry(() =>
+        cct.getMultiTokenPoolConfiguredTokens({ poolAddress: CORE_POOL }),
+      )
+      const configs = await withForkRetry(() =>
+        cct.getMultiTokenPoolTokenConfigs({ poolAddress: CORE_POOL, tokenAddresses: tokens }),
+      )
+      const chains = [...new Set(configs.flatMap((c) => c.supportedChains))]
+      const ramps = await Promise.all(
+        chains.map(async (c) => ({
+          chain: c,
+          onRamp: await sepolia.chain.getOnRampForRouter(live, c),
+          offRamps: await sepolia.chain.getOffRampsForRouter(live, c),
+        })),
+      )
+      let stand: string | undefined
+      for (const o of ramps.find((r) => r.chain === FUJI)!.offRamps)
+        if ((await sepolia.chain.typeAndVersion(o))[1].startsWith('1.')) stand = o
+      assert.ok(stand, 'the live Router keeps a pre-v2 OffRamp from Fuji')
+      const copy = Wallet.createRandom().address
+      const copyOwner = Wallet.createRandom().address
+      await sepolia.provider.send('anvil_setCode', [copy, await sepolia.provider.getCode(live)])
+      await sepolia.provider.send('anvil_setStorageAt', [
+        copy,
+        toBeHex(0, 32),
+        zeroPadValue(copyOwner, 32),
+      ])
+      const iface = new Interface(Router_ABI)
+      await mined(
+        sepolia.provider,
+        (await impersonate(sepolia.provider, copyOwner)).sendTransaction({
+          to: copy,
+          data: iface.encodeFunctionData('applyRampUpdates', [
+            ramps.map((r) => ({
+              destChainSelector: r.chain,
+              onRamp: r.chain === FUJI ? stand : r.onRamp,
+            })),
+            [],
+            ramps.flatMap((r) =>
+              r.offRamps.map((offRamp) => ({ sourceChainSelector: r.chain, offRamp })),
+            ),
+          ]),
+        }),
+      )
+      const { owner } = await withForkRetry(() => readOwnership(sepolia.chain, CORE_POOL))
+      const refused = await withForkRetry(() =>
+        rejectionOf(
+          new SetMultiTokenPoolRouter().generate(sepolia.chain, {
+            poolAddress: CORE_POOL,
+            router: copy,
+            getChain,
+            sender: owner,
+          }),
+          'expected a refusal',
+        ),
+      )
+      assert.ok(refused instanceof CCTParamsInvalidError, String(refused))
+      assert.equal(refused.context.param, 'router')
+      assert.match(
+        String(refused.context.reason),
+        /pre-v2 ramps: .*the OnRamp .* \(v1\.\d+\.\d+\) is not v2/,
+      )
+      // review M4: a v2 OnRamp on another registry. The live OnRamp's code with its immutable
+      // registry patched to another address reports the same version and another registry
+      const liveOnRamp = ramps.find((r) => r.chain === FUJI)!.onRamp
+      const tar = (await sepolia.chain.getTokenAdminRegistryFor(liveOnRamp)).toLowerCase().slice(2)
+      const code = (await sepolia.provider.getCode(liveOnRamp)).toLowerCase()
+      assert.ok(code.includes(tar), 'the OnRamp bakes its registry into its code')
+      const foreign = Wallet.createRandom().address
+      await sepolia.provider.send('anvil_setCode', [
+        foreign,
+        code.split(tar).join(Wallet.createRandom().address.toLowerCase().slice(2)),
+      ])
+      await mined(
+        sepolia.provider,
+        (await impersonate(sepolia.provider, copyOwner)).sendTransaction({
+          to: copy,
+          data: iface.encodeFunctionData('applyRampUpdates', [
+            [{ destChainSelector: FUJI, onRamp: foreign }],
+            [],
+            [],
+          ]),
+        }),
+      )
+      const wrongRegistry = await withForkRetry(() =>
+        rejectionOf(
+          new SetMultiTokenPoolRouter().generate(sepolia.chain, {
+            poolAddress: CORE_POOL,
+            router: copy,
+            getChain,
+            sender: owner,
+          }),
+          'expected a refusal',
+        ),
+      )
+      assert.ok(wrongRegistry instanceof CCTParamsInvalidError, String(wrongRegistry))
+      assert.equal(wrongRegistry.context.param, 'router')
+      assert.match(String(wrongRegistry.context.reason), new RegExp(`${foreign}.* reports 0x`, 'i'))
+    }
+    const admin = await impersonate(sepolia.provider, stack.poolConfigManager.defaultAdmin)
+    const fujiPause = {
+      poolAddress: CORE_POOL,
+      remoteChainSelectors: [FUJI],
+      direction: 'outbound' as const,
+      getChain,
+    }
+    await mined(sepolia.provider, cct.pauseMultiTokenPoolChains({ ...fujiPause, wallet: admin }))
+    /** The RAMP_NOT_V2 findings of unpausing Fuji outbound (the lanes it makes live). */
+    const rampFindings = async () => {
+      const r = await withForkRetry(() =>
+        cct
+          .generateUnsignedUnpauseMultiTokenPoolChains({
+            ...fujiPause,
+            sender: stack.poolConfigManager.defaultAdmin,
+          })
+          .then(
+            (tx) => tx.warnings,
+            (err: unknown) => {
+              if (!(err instanceof CCTParamsInvalidError)) throw err
+              return (err.context.findings ?? []) as MultiTokenPoolLaneFinding[]
+            },
+          ),
+      )
+      return r.filter((f) => f.check === 'RAMP_NOT_V2')
+    }
+    // the live Router: a 2.0 OnRamp to Fuji, and 1.2, 1.5 and 2.0 OffRamps from it
+    assert.deepEqual(await rampFindings(), [])
+    const router = stack.pool.router
+    const onRamp = await sepolia.chain.getOnRampForRouter(router, FUJI)
+    let preV2: string | undefined
+    for (const o of await sepolia.chain.getOffRampsForRouter(router, FUJI)) {
+      const [, version] = await sepolia.chain.typeAndVersion(o)
+      if (version.startsWith('1.')) preV2 = o
+    }
+    assert.ok(preV2, 'the live Router keeps a pre-v2 OffRamp from Fuji')
+    // the Router owner routes Fuji through a pre-v2 ramp (an earlier ramp contract stands in)
+    const owner = (await new Contract(router, Router_ABI, sepolia.provider).getFunction(
+      'owner',
+    )()) as string
+    const wallet = await impersonate(sepolia.provider, owner)
+    const iface = new Interface(Router_ABI)
+    const setOnRamp = (ramp: string) =>
+      mined(
+        sepolia.provider,
+        wallet.sendTransaction({
+          to: router,
+          data: iface.encodeFunctionData('applyRampUpdates', [
+            [{ destChainSelector: FUJI, onRamp: ramp }],
+            [],
+            [],
+          ]),
+        }),
+      )
+    await setOnRamp(preV2)
+    try {
+      const refused = await rampFindings()
+      assert.ok(refused.length > 0, 'the unpause makes Fuji lanes live')
+      for (const f of refused) {
+        assert.equal(f.severity, 'error')
+        assert.equal(f.remoteChainSelector, FUJI)
+        assert.match(f.reason, /the OnRamp .* \(v1\.\d+\.\d+\) is not v2/)
+      }
+    } finally {
+      await setOnRamp(onRamp)
+    }
+    assert.deepEqual(await rampFindings(), [])
   })
 })

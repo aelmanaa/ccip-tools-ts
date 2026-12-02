@@ -7,13 +7,27 @@
  */
 
 import type { EVMChain } from '../../../evm/index.ts'
+import type { UnsignedEVMTx } from '../../../evm/types.ts'
 import { noteMinedBlock } from '../mined-block.ts'
 import { type DeployResult, type EVMExecuteParams, EVMDeployOperation } from '../operation.ts'
+import { withGasMargin } from './write-operation.ts'
+import { assertNotZkSyncVM } from './zksync.ts'
 
 /** Base of the multi-token pool deploys. @internal */
 export abstract class MultiTokenPoolDeployOperation<
   P extends { sender?: string },
 > extends EVMDeployOperation<P> {
+  /**
+   * Builds as main's base does, refused on a zkSync VM chain (C-8: the artifacts are EVM bytecode);
+   * with `sender`, the deploy carries the estimate from it plus the MTTP margin as its `gasLimit`
+   * (PX-E1), else none. `execute` builds through here, so a signed deploy is refused too.
+   */
+  override async generate(chain: EVMChain, params: P): Promise<UnsignedEVMTx> {
+    await assertNotZkSyncVM(chain, this.name)
+    const built = await super.generate(chain, params)
+    return params.sender ? withGasMargin(chain, params.sender, built) : built
+  }
+
   /**
    * Deploys as main's base does, then records the block it mined in (best effort: the deployment
    * already landed, so a failed receipt read never loses its hash or address).

@@ -284,10 +284,20 @@ export type MultiTokenPoolLane = {
  *   another pool type, or none): the pause stops none of its transfers.
  * - `REMOTE_TOKEN_CHANGED`: the write changes a connected lane's remote token; inbound messages sent
  *   by the old one revert (`SourceTokenMismatch`) until the mapping is restored.
+ * - `RAMP_NOT_V2`: a direction of the lane goes live (or, in the lane check, is live) while a
+ *   serving pool's Router routes the chain through a ramp below 2.0 (its OnRamp outbound; inbound, no
+ *   OffRamp 2.0 among those it lists), an error: a pre-v2 ramp prices and verifies without the
+ *   PoolConfigManager's fee and CCV records. A warning when the Router has no ramp for the chain in
+ *   that direction (every transfer reverts until it does).
+ * - `DEST_BYTES_OVERHEAD_ABOVE_LEGACY`: a legacy lane toward a pool that reads no long pool data (a
+ *   non-MTTP) has `destBytesOverhead` above 32: the spec wants exactly 32, so the size check refuses
+ *   an accidental long-format send before the burn (a warning).
  * - `HOOK_CHANGED`: the write changes the hook a live lane resolves (its allowlist and policy checks),
  *   or moves it to a hook that shares the policy engine (whose policies are keyed by the old hook).
- *   Known gap: the spec's swap preconditions (the new hook's `getAllowListEnabled`/`getAllowList`
- *   equal to the old one's, and the target-default agreement) are not compared.
+ *   On any connected lane, also when the new hook gates senders differently (spec:1502-1506: the
+ *   allowlist flag, its members, or the decision on a sender in neither list; no hook is a disabled,
+ *   empty list): an error unless `confirmAllowListChanges` lists the lane. Known gap: the policy
+ *   engine's target-default agreement (spec step 3) is not compared.
  * - `DEFAULT_CCVS_DROPPED`: a CCV list without the default placeholder drops the ramps' default CCVs.
  * - `HOOK_CALLER_MISSING`: the lane's hook does not authorize a serving pool.
  * - `UID_MISMATCH`: the additional pool data does not pair: a provider on one side refuses what the
@@ -330,6 +340,8 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'RATE_LIMIT_REFILL',
   'SECURITY_CHANGED',
   'HOOK_CHANGED',
+  'RAMP_NOT_V2',
+  'DEST_BYTES_OVERHEAD_ABOVE_LEGACY',
   'REMOTE_TOKEN_CHANGED',
   'PAUSE_UNSERVED',
   'DEFAULT_CCVS_DROPPED',

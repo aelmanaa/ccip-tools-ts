@@ -41,6 +41,9 @@ export function guardsOf(ctx: PlannerContext, allowDroppingDefaultCCVs?: boolean
       confirmSecurityChanges: ctx.confirmSecurityChanges,
     }),
     ...(ctx.confirmInboundDrained?.length && { confirmInboundDrained: ctx.confirmInboundDrained }),
+    ...(ctx.confirmAllowListChanges?.length && {
+      confirmAllowListChanges: ctx.confirmAllowListChanges,
+    }),
   }
 }
 
