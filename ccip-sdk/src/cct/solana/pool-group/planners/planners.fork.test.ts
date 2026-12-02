@@ -24,6 +24,7 @@ import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
 import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
+import { createMint } from '@solana/spl-token'
 import {
   Keypair,
   LAMPORTS_PER_SOL,
@@ -716,6 +717,104 @@ describe(
         }
       const record = await cct.getPoolGroupChain({ ...g, remoteChainSelector: SEPOLIA })
       assert.notEqual(record.laneMode, 'off')
+    })
+  },
+)
+
+describe(
+  'docs review 2: under Squads, a mint whose token steps the vault signs onboards through the batcher (Devnet fork)',
+  { skip: !isSurfpoolAvailable(), timeout: 1_800_000 },
+  () => {
+    const owner = Keypair.generate()
+    let fx: Awaited<ReturnType<typeof forkFixture>>
+    before(async () => {
+      fx = await forkFixture(18_985, owner.publicKey)
+    })
+    after(() => stopFork(fx.fork))
+
+    it('every vault-signed token step is built for Squads and lands; none is refused by the batcher', async () => {
+      const conn = fx.chain.connection
+      const cct = SolanaTokenManager.fromChain(fx.chain)
+      const [creator, m1, m2, m3] = [0, 1, 2, 3].map(() => Keypair.generate())
+      for (const key of [owner, creator!, m1!, m2!, m3!])
+        await conn.confirmTransaction(
+          await conn.requestAirdrop(key.publicKey, 10 * LAMPORTS_PER_SOL),
+        )
+      const squads = new SquadsHarness(conn)
+      await squads.create(
+        creator!,
+        Keypair.generate(),
+        [m1!.publicKey, m2!.publicKey, m3!.publicKey],
+        2,
+      )
+      const vault = squads.vault.toBase58()
+      await squads.send(
+        'fundVault',
+        [creator!],
+        [
+          SystemProgram.transfer({
+            fromPubkey: creator!.publicKey,
+            toPubkey: squads.vault,
+            lamports: 5 * LAMPORTS_PER_SOL,
+          }),
+        ],
+      )
+      // the vault: mint authority of a fresh mint, the group's roles, the pool program's deployer
+      const mint = await createMint(conn, owner, squads.vault, null, 9)
+      await setGroupRolesOnFork(conn, new PublicKey(G2), allRoles(squads.vault), squads.vault)
+      await surfnetRequest(conn, 'surfnet_setProgramAuthority', [PROGRAM, vault])
+      const landed: string[] = []
+      const tokenStepsLanded: string[] = []
+      const budget = { executor: 'squads-v4' as const }
+      let others = 0
+      for (let wave = 0; wave < 15; wave++) {
+        const plan = await cct.generateUnsignedOnboardMultiTokenPoolTokens({
+          poolProgramAddress: PROGRAM,
+          poolGroupAddress: G2,
+          tokens: [
+            {
+              tokenAddress: mint.toBase58(),
+              // G2's Sepolia record is 'off' on the fork: the token steps are what is under test
+              remoteTokens: [],
+            },
+          ],
+          payer: vault,
+          runId: 'docs-review-2',
+          landedStepIds: landed,
+          // the vault creates the pool's lookup table too (setPool needs one)
+          solana: { budget, lookupTablePayer: vault },
+        })
+        const tokenReady = plan.ready.filter((r) => r.step.name.startsWith('token'))
+        if (!tokenReady.length) break
+        // the batcher takes them (before the fix: "it was not built for Squads")
+        const { batches, otherActorSteps } = toPoolGroupSquadsBatch({
+          ready: tokenReady.map((r) => ({ id: r.step.id, transactions: r.transactions })),
+          vault,
+        })
+        others += otherActorSteps.length
+        for (const b of batches) {
+          const index = await squads.proposeBatch(m1!, b.transactions)
+          await squads.approve(index, m1!, m2!)
+          await squads.executeBatch(m3!, index, b.transactions)
+          landed.push(...b.stepIds)
+          tokenStepsLanded.push(...tokenReady.map((r) => r.step.name))
+        }
+        // the lookup table setPool needs is created by the first tokenSetPool wave; handing its
+        // address to the next call is the caller's (poolLookupTableAddress), outside this case
+        if (!batches.length || tokenStepsLanded.includes('tokenSetPool')) break
+      }
+      assert.equal(others, 0)
+      assert.deepEqual(tokenStepsLanded, [
+        'tokenDeployPool',
+        'tokenRegisterAdmin',
+        'tokenAcceptAdmin',
+        'tokenCreateMintMultisig',
+        'tokenSetMintAuthority',
+        'tokenSetPool',
+      ])
+      // the pool exists, built and executed through the vault
+      const pool = await conn.getAccountInfo(deriveTokenPoolConfigPda(new PublicKey(PROGRAM), mint))
+      assert.ok(pool)
     })
   },
 )
