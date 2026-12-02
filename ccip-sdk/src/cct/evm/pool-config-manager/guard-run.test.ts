@@ -78,6 +78,21 @@ describe('snapshot checks (cct/evm pool-config-manager)', () => {
       migrationWindowChains: [1n, 3n],
     })
   })
+
+  it('M16: seals confirmSecurityChanges and confirmInboundDrained, checksummed and sorted', () => {
+    const lanes = [
+      { tokenAddress: T.toLowerCase(), remoteChainSelector: 2n },
+      { tokenAddress: T, remoteChainSelector: 1n },
+    ]
+    const sorted = [
+      { tokenAddress: T, remoteChainSelector: 1n },
+      { tokenAddress: T, remoteChainSelector: 2n },
+    ]
+    assert.deepEqual(
+      guardOptionsOf({ confirmSecurityChanges: lanes, confirmInboundDrained: lanes }),
+      { confirmInboundDrained: sorted, confirmSecurityChanges: sorted },
+    )
+  })
 })
 
 describe('remote attestations (cct/evm pool-config-manager)', () => {

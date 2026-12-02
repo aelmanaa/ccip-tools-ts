@@ -223,8 +223,9 @@ export async function runMultiTokenPoolGuards(
           ),
         ),
       })
-  // a confirmed inbound provider transition is judged on the remote side's stop, read now (A31)
-  if (judge && input.confirmProviderTransition?.length)
+  // a confirmed inbound provider transition (A31), or an inbound security change on a drained lane
+  // (A32), is judged on the remote side's stop, read now
+  if (judge && (input.confirmProviderTransition?.length || input.confirmInboundDrained?.length))
     facts.transitionInboundStopped = await readTransitionInboundStops(
       chain,
       input,
@@ -501,6 +502,14 @@ export function guardOptionsOf(
     ...(o.minDestGasOverhead !== undefined && { minDestGasOverhead: o.minDestGasOverhead }),
     ...(o.confirmClosing?.length && {
       confirmClosing: [...o.confirmClosing]
+        .map(({ tokenAddress, remoteChainSelector }) => ({
+          tokenAddress: getAddress(tokenAddress),
+          remoteChainSelector,
+        }))
+        .sort((a, b) => guardLaneKey(a).localeCompare(guardLaneKey(b))),
+    }),
+    ...(o.confirmInboundDrained?.length && {
+      confirmInboundDrained: [...o.confirmInboundDrained]
         .map(({ tokenAddress, remoteChainSelector }) => ({
           tokenAddress: getAddress(tokenAddress),
           remoteChainSelector,
@@ -1056,14 +1065,19 @@ export function revertRefusal(
  */
 export async function readTransitionInboundStops(
   chain: EVMChain,
-  input: { getChain?: ChainGetter; confirmProviderTransition?: MultiTokenPoolLaneDirections[] },
+  input: {
+    getChain?: ChainGetter
+    confirmProviderTransition?: MultiTokenPoolLaneDirections[]
+    confirmInboundDrained?: MultiTokenPoolLaneKey[]
+  },
   lanes: readonly ProjectedMultiTokenPoolLane[],
 ): Promise<Map<string, boolean>> {
-  const inbound = new Set(
-    (input.confirmProviderTransition ?? [])
+  const inbound = new Set([
+    ...(input.confirmProviderTransition ?? [])
       .filter((l) => l.directions.includes('inbound'))
       .map(guardLaneKey),
-  )
+    ...(input.confirmInboundDrained ?? []).map(guardLaneKey),
+  ])
   const out = new Map<string, boolean>()
   await Promise.all(
     lanes
