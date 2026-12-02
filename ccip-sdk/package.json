@@ -15,7 +15,9 @@
   "type": "module",
   "sideEffects": [
     "./src/all-chains.ts",
-    "./dist/all-chains.js"
+    "./dist/all-chains.js",
+    "./src/cct/solana/pool-group/register.ts",
+    "./dist/cct/solana/pool-group/register.js"
   ],
   "exports": {
     ".": {
