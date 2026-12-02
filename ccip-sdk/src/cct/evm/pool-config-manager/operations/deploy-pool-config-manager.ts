@@ -24,6 +24,7 @@ import {
 } from '../../multi-token-pool/contracts.ts'
 import { getMultiTokenPoolArtifact } from '../../multi-token-pool/deploy-artifacts.ts'
 import { MultiTokenPoolDeployOperation } from '../../multi-token-pool/deploy-operation.ts'
+import { assertRouterRegistry } from '../../multi-token-pool/router-registries.ts'
 import type { DeployArtifact } from '../../operation.ts'
 import { readContractTypeOrNull } from '../../query.ts'
 import { validateAddress, validateNonZeroAddress } from '../../validate.ts'
@@ -98,15 +99,16 @@ export class DeployPoolConfigManager extends MultiTokenPoolDeployOperation<Deplo
         }
       }),
     )
-    if (params.router !== undefined) {
-      const registry = getAddress(await chain.getTokenAdminRegistryFor(params.router))
-      if (registry !== getAddress(params.tokenAdminRegistry))
-        throw new CCTParamsInvalidError(
-          this.name,
-          'tokenAdminRegistry',
-          `is not the registry ${params.router} uses (${registry}): the ramps would never find this stack's pools`,
-        )
-    }
+    // every ramp the Router uses, each chain's OnRamp and newest OffRamp, reports this registry (C-7)
+    if (params.router !== undefined)
+      await assertRouterRegistry(
+        chain,
+        this.name,
+        'tokenAdminRegistry',
+        params.router,
+        params.tokenAdminRegistry,
+        blockTag,
+      )
     // the registry is immutable too: it must be one (any version)
     const registryType = await readContractTypeOrNull(chain, params.tokenAdminRegistry, blockTag)
     if (registryType !== 'TokenAdminRegistry')

@@ -23,6 +23,7 @@ import {
 } from '../../errors/index.ts'
 import { type EVMChain, isSigner, submitTransaction } from '../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../evm/types.ts'
+import { sleep } from '../../utils.ts'
 import { CCTParamsInvalidError, CCTTxFailedError, CCTTxNotConfirmedError } from '../errors.ts'
 
 /**
@@ -30,6 +31,9 @@ import { CCTParamsInvalidError, CCTTxFailedError, CCTTxNotConfirmedError } from 
  * call overrides it with `confirmTimeoutMs`.
  */
 export const DEFAULT_CONFIRM_TIMEOUT_MS = 60_000
+
+/** The pause before the late receipt's second read: past ethers' default 250 ms request cache. */
+const LATE_RECEIPT_REREAD_MS = 300
 
 /** A signer's provider, with the fresh chain read `AbstractProvider` has but `Provider` omits. */
 type ChainReader = { _detectNetwork?: () => Promise<Network>; getNetwork: () => Promise<Network> }
@@ -140,9 +144,13 @@ export async function submit(
     }
     // the wait gave up: one last look by hash before calling it pending (a slow node can mine
     // between the wait's last poll and its timeout)
-    const late = await Promise.resolve()
-      .then(() => chain.provider.getTransactionReceipt(response.hash))
-      .catch(() => null)
+    const read = () =>
+      Promise.resolve()
+        .then(() => chain.provider.getTransactionReceipt(response.hash))
+        .catch(() => null)
+    // ethers answers a repeated read from its request cache for ~250 ms (`cacheTimeout`): a null
+    // there may be the wait's own last poll, so a null is read once more past that window (m4)
+    const late = (await read()) ?? (await sleep(LATE_RECEIPT_REREAD_MS).then(read))
     if (late?.status === 1) {
       chain.logger.info(`${operation}: confirmed late, tx =`, response.hash)
       return { response, receipt: late, sender, nonce }

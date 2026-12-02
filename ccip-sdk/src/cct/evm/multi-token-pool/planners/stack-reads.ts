@@ -36,6 +36,7 @@ import {
 } from '../contracts.ts'
 import { getMultiTokenPoolArtifact } from '../deploy-artifacts.ts'
 import { GetMultiTokenPoolState } from '../operations/get-multi-token-pool-state.ts'
+import { assertRouterRegistry } from '../router-registries.ts'
 import type { MultiTokenPoolStackAddresses, MultiTokenPoolStackProvider } from './types.ts'
 
 /** Each store type's field of {@link MultiTokenPoolStackAddresses}. @internal */
@@ -425,6 +426,17 @@ export async function readStackState(
     },
     created,
   )
+  // a PCM to deploy fixes its registry for good: every ramp the Router uses must report it (C-7),
+  // refused before any store of the stack is deployed
+  if (!deployed.poolConfigManager)
+    await assertRouterRegistry(
+      chain,
+      'deployMultiTokenPoolStack',
+      parsed.tokenAdminRegistry ? 'tokenAdminRegistry' : 'router',
+      parsed.router,
+      tar,
+      blockTag,
+    )
   const storeCallers: StackState['storeCallers'] = {}
   const ownership: StackState['ownership'] = {}
   for (const type of POLICY_STORE_TYPES) {

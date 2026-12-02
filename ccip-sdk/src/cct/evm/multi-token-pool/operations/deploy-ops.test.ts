@@ -129,7 +129,10 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
     )
     await assert.rejects(
       op.generate(chain, { ...base, tokenAdminRegistry: OTHER, router: ROUTER, sender: OWNER }),
-      refusedAt('tokenAdminRegistry', /is not the registry/),
+      refusedAt(
+        'tokenAdminRegistry',
+        /is not the registry every ramp of Router .*0x7[eE]7[eE].* reports/,
+      ),
     )
     const data = initCode(await op.generate(chain, { ...base, router: ROUTER, sender: OWNER }))
     const { bytecode, iface } = getMultiTokenPoolArtifact('PoolConfigManager')
@@ -137,6 +140,45 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
       data.slice(bytecode.length),
       iface.encodeDeploy([TAR, CPS, FPS, SPS, OWNER]).slice(2),
     )
+  })
+
+  it('C-8: on a zkSync VM chain every MTTP deploy is refused, unsigned or signed', async () => {
+    const { chain } = stackChain()
+    ;(chain.provider as unknown as { send: (m: string) => Promise<unknown> }).send = async (m) =>
+      m === 'zks_L1ChainId' ? '0xaa36a7' : null
+    const params = {
+      type: 'BurnMintMultiTokenPool',
+      router: ROUTER,
+      rmnProxy: RMN,
+      poolConfigManager: PCM,
+    } as const
+    const zk = (e: unknown) =>
+      e instanceof CCTParamsInvalidError &&
+      e.context.param === 'chain' &&
+      /zkSync VM/.test(e.message)
+    await assert.rejects(new DeployMultiTokenPool().generate(chain, params), zk)
+    await assert.rejects(
+      new DeployMultiTokenPool().execute(chain, { ...params, wallet: fakeSigner() }),
+      zk,
+    )
+  })
+
+  it('PX-E1: a deploy built with sender carries its estimate plus the MTTP margin', async () => {
+    const { chain } = stackChain()
+    ;(chain.provider as unknown as { estimateGas: () => Promise<bigint> }).estimateGas = async () =>
+      5_000_000n
+    const params = {
+      type: 'BurnMintMultiTokenPool',
+      router: ROUTER,
+      rmnProxy: RMN,
+      poolConfigManager: PCM,
+    } as const
+    const op = new DeployMultiTokenPool()
+    assert.equal(
+      (await op.generate(chain, { ...params, sender: OWNER })).transactions[0]!.gasLimit,
+      6_000_000n,
+    )
+    assert.equal((await op.generate(chain, params)).transactions[0]!.gasLimit, undefined)
   })
 
   it('deployMultiTokenPool: rmnProxy, router and PCM required, encoded in constructor order', async () => {

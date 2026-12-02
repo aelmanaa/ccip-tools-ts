@@ -270,6 +270,11 @@ export type EVMMultiTokenPoolPlannerExecutionOptions = {
    * here: an inbound CCV or hook change on them is waived (the ops' guard, A32); passed through.
    */
   confirmInboundDrained?: MultiTokenPoolLaneKey[]
+  /**
+   * Connected lanes whose new hook the caller agrees gates senders differently from the old one (a
+   * different allowlist flag, members, or decision on a stranger; C-4): passed through as given.
+   */
+  confirmAllowListChanges?: MultiTokenPoolLaneKey[]
 }
 
 /**

@@ -32,6 +32,8 @@ import {
   sortFindings,
 } from '../../multi-token-pool.ts'
 import { laneFamilyOf, parseUniqueRemoteAddresses } from '../../remote-address.ts'
+import { type HooksAllowlist, allowlistDifferences } from '../multi-token-pool-hooks/allowlist.ts'
+import { type RouterRampVersions, isV2Ramp } from '../multi-token-pool/router-ramps.ts'
 import {
   assertUnique,
   validateAddress,
@@ -109,6 +111,14 @@ export type MultiTokenPoolGuardOptions = {
    */
   confirmInboundDrained?: MultiTokenPoolLaneKey[]
   /**
+   * Connected lanes whose new hook the caller agrees gates senders differently from the old one
+   * (C-4, spec:1502-1506): a different allowlist flag, different members, or a different decision on
+   * a sender in neither list is otherwise refused, paused or not (an unpause does not revisit the
+   * hook). `confirmSecurityChanges` does not waive it: a swap to a hook deployed with `[]` takes
+   * every sender.
+   */
+  confirmAllowListChanges?: MultiTokenPoolLaneKey[]
+  /**
    * Lanes, per direction, the caller agrees this write opens: refused when a lane it opens goes
    * live in a direction not listed. A planner passes its planned lanes.
    */
@@ -182,6 +192,12 @@ export type MultiTokenPoolRemoteLaneFacts = MultiTokenPoolRemoteFact<{
   remoteTokenHasCode?: boolean
   /** The remote pool's outbound bucket toward this chain (read for the lane check), `null` when disabled. */
   remoteOutbound?: RateLimiterState
+  /**
+   * The remote pool's fast-finality outbound bucket toward this chain (read with `remoteOutbound`, EVM
+   * v2 pools): `null` when disabled, absent when the pool has none; fast transfers then use
+   * `remoteOutbound`.
+   */
+  remoteFastOutbound?: RateLimiterState
   /** Decimals of the remote token (read with `remoteOutbound`), to compare the limits in one unit. */
   remoteDecimals?: number
   /** Why the remote outbound bucket could not be read, when it was asked for and the lane back exists. */
@@ -240,6 +256,16 @@ export type MultiTokenPoolGuardFacts = {
   transitionInboundStopped?: ReadonlyMap<string, boolean>
   /** Each hook's policy engine (`ZeroAddress`: none), for hooks a write swaps one for another (D8). */
   hookEngines?: ReadonlyMap<string, string>
+  /**
+   * Each serving pool's Router ramps per chain selector (`String(selector)`), with the version
+   * each ramp reports; absent when no lane needed them. A chain the map lacks is unknown.
+   */
+  rampVersions?: ReadonlyMap<string, readonly RouterRampVersions[]>
+  /**
+   * The allowlist of each hook a write swaps on a connected lane (old and new), by canonical address,
+   * probed with one sender for all; absent when no lane's hook moves. A hook the map lacks is unknown.
+   */
+  hookAllowlists?: ReadonlyMap<string, HooksAllowlist>
 }
 
 /** The facts to read for a set of projected lanes. @internal */
@@ -254,6 +280,10 @@ export type MultiTokenPoolGuardFactRequests = {
   providerLanes: MultiTokenPoolLaneKey[]
   /** Remote pools a write adds to an open lane: whether each serves the lane's remote token (O-E2). */
   poolServes?: { remoteChainSelector: bigint; address: string; remoteToken: string }[]
+  /** Chains of open lanes: the serving pools' Routers' ramps for each (C-1). */
+  rampChains?: bigint[]
+  /** Hooks a write swaps on a connected lane, old and new: their allowlists (C-4). */
+  allowlistHooks?: string[]
 }
 
 /**
@@ -465,6 +495,19 @@ export function requiredMultiTokenPoolGuardFacts(
           }))
       })
     : []
+  // the hooks swapped on a connected lane, both sides: their allowlists are compared (C-4)
+  const swapped = [
+    ...new Set(
+      (before ?? []).flatMap((b) => {
+        const l = after.find(
+          (a) =>
+            a.tokenAddress === b.tokenAddress && a.remoteChainSelector === b.remoteChainSelector,
+        )
+        if (!l || !hookSwapped(b, l)) return []
+        return [b.verification.hook, l.verification.hook].flatMap((h) => (h ? [getAddress(h)] : []))
+      }),
+    ),
+  ].sort()
   const pools = new Map<string, { remoteChainSelector: bigint; address: string }>()
   for (const l of open)
     for (const p of l.connection.remotePools)
@@ -482,7 +525,88 @@ export function requiredMultiTokenPoolGuardFacts(
       remoteChainSelector,
     })),
     ...(poolServes.length && { poolServes }),
+    ...(open.length && {
+      rampChains: [...new Set(open.map((l) => l.remoteChainSelector))],
+    }),
+    ...(swapped.length && { allowlistHooks: swapped }),
   }
+}
+
+/**
+ * C-1 (spec:1314): each direction in `directions` needs v2 ramps on every serving pool's Router: an
+ * OnRamp 2.x to the chain outbound, and an OffRamp 2.x from it inbound (earlier OffRamps the Router
+ * keeps for messages already sent through them may stay listed beside it). A pre-v2 ramp is an
+ * error; no ramp at all is a warning (the Router reverts every transfer, nothing unguarded goes
+ * through, and a staged order stays possible). A pre-v2
+ * ramp prices and verifies the lane without the PoolConfigManager's records. Writes judge the
+ * directions a lane goes live in; the lane check, those it is live in. Not judged when the ramps
+ * were not read (`facts.rampVersions` absent); a chain they lack is a fact failure.
+ * @internal
+ */
+export function multiTokenPoolRampFindings(
+  key: MultiTokenPoolLaneKey,
+  directions: readonly TransferDirection[],
+  facts: Pick<MultiTokenPoolGuardFacts, 'rampVersions'>,
+): { findings: MultiTokenPoolLaneFinding[]; failures: MultiTokenPoolGuardFactFailure[] } {
+  const findings: MultiTokenPoolLaneFinding[] = []
+  const failures: MultiTokenPoolGuardFactFailure[] = []
+  if (!directions.length || !facts.rampVersions) return { findings, failures }
+  const routers = facts.rampVersions.get(String(key.remoteChainSelector))
+  if (!routers) {
+    failures.push({
+      ...key,
+      status: 'unknown',
+      scope: 'local',
+      reason: `the Router ramps for chain ${key.remoteChainSelector} were not read`,
+    })
+    return { findings, failures }
+  }
+  const named = (r: { address: string; version: string | undefined }) =>
+    `${r.address} (${r.version ? `v${r.version}` : 'no version'})`
+  for (const { router, onRamp, offRamps } of routers) {
+    // a pre-v2 ramp is the risk (an error); a missing one only means no transfer goes through yet
+    // (the Router reverts it), a warning that keeps a staged order (unpause, then the Router swap)
+    const pre: string[] = []
+    const none: string[] = []
+    if (directions.includes('outbound')) {
+      if (!onRamp) none.push(`no OnRamp to chain ${key.remoteChainSelector}`)
+      else if (!isV2Ramp(onRamp.version)) pre.push(`the OnRamp ${named(onRamp)} is not v2`)
+    }
+    // a Router keeps its earlier OffRamps for messages already sent through them (the live
+    // Sepolia Router lists 1.2, 1.5 and 2.0 from Fuji): inbound needs one v2 OffRamp, not only v2
+    if (directions.includes('inbound') && !offRamps.some((o) => isV2Ramp(o.version))) {
+      if (offRamps.length)
+        pre.push(
+          `no v2 OffRamp from chain ${key.remoteChainSelector} (it lists ${offRamps.map(named).join(', ')})`,
+        )
+      else none.push(`no OffRamp from chain ${key.remoteChainSelector}`)
+    }
+    if (pre.length)
+      findings.push({
+        check: 'RAMP_NOT_V2',
+        severity: 'error',
+        ...key,
+        reason: `Router ${router}: ${pre.join('; ')}. A multi-token pool lane needs v2 ramps both ways: a pre-v2 ramp prices and verifies it without this PoolConfigManager's fee and CCV records; open the lane once the Router routes the chain through v2 ramps`,
+      })
+    if (none.length)
+      findings.push({
+        check: 'RAMP_NOT_V2',
+        severity: 'warning',
+        ...key,
+        reason: `Router ${router}: ${none.join('; ')}: no transfer goes through in that direction until the Router lists a v2 ramp for the chain`,
+      })
+  }
+  return { findings, failures }
+}
+
+/** A connected lane whose resolved hook the write changes (C-4). */
+function hookSwapped(before: ProjectedMultiTokenPoolLane, after: ProjectedMultiTokenPoolLane) {
+  return (
+    before.connection.hasConnection &&
+    after.connection.hasConnection &&
+    (before.verification.hook ?? ZeroAddress).toLowerCase() !==
+      (after.verification.hook ?? ZeroAddress).toLowerCase()
+  )
 }
 
 /** The key of a pool-serves fact: `chain:pool:remoteToken`, lowercase. @internal */
@@ -555,6 +679,7 @@ export function evaluateMultiTokenPoolGuards({
   )
   const securityConfirmed = new Set((options.confirmSecurityChanges ?? []).map(guardLaneKey))
   const inboundDrained = new Set((options.confirmInboundDrained ?? []).map(guardLaneKey))
+  const allowListConfirmed = new Set((options.confirmAllowListChanges ?? []).map(guardLaneKey))
   const serving = facts.servingPools.map((p) => getAddress(p))
 
   for (const { before, after: lane } of lanes) {
@@ -566,6 +691,14 @@ export function evaluateMultiTokenPoolGuards({
       recordType?: LaneRecordType,
     ) => findings.push({ check, severity, ...key, ...(recordType && { recordType }), reason })
     const c = lane.connection
+
+    // ramps: a direction going live needs v2 ramps on every serving pool's Router (C-1)
+    {
+      const newly = DIRECTIONS.filter((d) => liveIn(lane, d) && !liveIn(before, d))
+      const ramps = multiTokenPoolRampFindings(key, newly, facts)
+      findings.push(...ramps.findings)
+      factFailures.push(...ramps.failures)
+    }
 
     // a change of the CCVs or the hook a lane resolves (D1, the EVM side of A23, amended by A32):
     // outbound, refused while the lane sends here (a local outbound pause or stop waives it);
@@ -651,6 +784,40 @@ export function evaluateMultiTokenPoolGuards({
       }
     }
 
+    // the sender gate of a swapped hook (C-4, spec:1502-1506): the old and new allowlists must gate
+    // alike, on any connected lane (a paused one goes live later with the hook it has now); not read
+    // when the write was judged without the allowlists
+    if (hookSwapped(before, lane) && facts.hookAllowlists) {
+      const [was, now] = [before.verification.hook, lane.verification.hook]
+      const read = (h: string | null | undefined) =>
+        h ? facts.hookAllowlists!.get(getAddress(h)) : null
+      const [a, b] = [read(was), read(now)]
+      const unread = [...(a === undefined ? [was] : []), ...(b === undefined ? [now] : [])]
+      if (unread.length)
+        factFailures.push({
+          ...key,
+          status: 'unknown',
+          scope: 'local',
+          reason: `the allowlist of hook ${unread.join(', ')} was not read`,
+        })
+      else {
+        const diffs = allowlistDifferences(a!, b!)
+        if (diffs.length) {
+          const ok = allowListConfirmed.has(guardLaneKey(key))
+          add(
+            'HOOK_CHANGED',
+            ok ? 'warning' : 'error',
+            `the new hook ${now ?? 'none'} gates senders differently from ${was ?? 'none'}: ${diffs.join('; ')}${
+              ok
+                ? ' (confirmed in confirmAllowListChanges)'
+                : '; give the new hook the same allowlist (applyMultiTokenPoolHooksAllowlistUpdates), or list the lane in confirmAllowListChanges'
+            }`,
+            'security',
+          )
+        }
+      }
+    }
+
     // the remote token of a connected lane (D2): inbound long-format messages name their source
     // token, so those the old one sent revert until the mapping is restored; a pause does not help
     // (a remote token set where there was none is no change: nothing was in flight from one; A32)
@@ -719,6 +886,21 @@ export function evaluateMultiTokenPoolGuards({
           'DEST_BYTES_OVERHEAD_TOO_LOW',
           'error',
           `destBytesOverhead ${fee.destBytesOverhead} is below the ${short.needed} bytes of ${c.poolDataFormat} pool data this lane sends: every send reverts`,
+          'destOverhead',
+        )
+      // toward a non-MTTP pool exactly 32 bytes, so the size check refuses an accidental long send
+      // before the burn (spec:526, spec:2025; C-2)
+      const toward = facts.remoteLanes.get(guardLaneKey(key))
+      if (
+        c.poolDataFormat === 'legacy' &&
+        toward?.status === 'known' &&
+        !toward.readsLongData &&
+        fee.destBytesOverhead > LEGACY_POOL_DATA_BYTES
+      )
+        add(
+          'DEST_BYTES_OVERHEAD_ABOVE_LEGACY',
+          'warning',
+          `destBytesOverhead ${fee.destBytesOverhead} is above the ${LEGACY_POOL_DATA_BYTES} bytes of legacy pool data toward ${toward.registryPool ?? 'the remote pool'}, which reads no long pool data: set it to ${LEGACY_POOL_DATA_BYTES} so the size check refuses an accidental long-format send before the burn`,
           'destOverhead',
         )
       // too little gas for the destination releaseOrMint: it runs on the remote chain, with the
@@ -1146,6 +1328,8 @@ export function validateMultiTokenPoolGuardOptions(
     validateLaneKeys(operation, at('confirmSecurityChanges'), o.confirmSecurityChanges, 0)
   if (o.confirmInboundDrained !== undefined)
     validateLaneKeys(operation, at('confirmInboundDrained'), o.confirmInboundDrained, 0)
+  if (o.confirmAllowListChanges !== undefined)
+    validateLaneKeys(operation, at('confirmAllowListChanges'), o.confirmAllowListChanges, 0)
   if (o.confirmOpening !== undefined) {
     validateLaneKeys(operation, at('confirmOpening'), o.confirmOpening, 0)
     o.confirmOpening.forEach((l, i) => {
