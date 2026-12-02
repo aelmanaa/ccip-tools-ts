@@ -21,7 +21,7 @@ import {
   deriveTokenPoolChainConfigOverridePda,
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../../solana/token-pool.ts'
-import { convertRateLimiter, getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
+import { type convertRateLimiter, getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../../errors.ts'
 import { decodeRemoteAddress } from '../../../remote-address.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
@@ -34,10 +34,11 @@ import {
   type PolicyChainRecordAccount,
   type PoolGroupLaneExt,
   MAX_POOL_GROUP_CHAINS,
+  decodePoolGroupIdlAccount,
   poolGroupPdas,
 } from '../accounts.ts'
 import { decodeClassBits, decodeSections, toBigInt } from '../decode.ts'
-import { type PoolGroupLaneState, isUnread, laneRateLimiters } from '../lane.ts'
+import { type PoolGroupLaneState, isUnread, laneSectionsFor } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
 import {
@@ -1001,7 +1002,10 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       ref.program,
       mints.map((mint) => ({ mint, selector })),
     )
-    const [stateInfos, v2Infos] = await Promise.all([
+    const overrideAddresses = mints.map((m) =>
+      deriveTokenPoolChainConfigOverridePda(ref.program, selector, m),
+    )
+    const [stateInfos, v2Infos, overrideInfos] = await Promise.all([
       getMultipleAccountsInfoPaged(
         chain.connection,
         mints.map((m) => deriveTokenPoolConfigPda(ref.program, m)),
@@ -1010,6 +1014,8 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
         chain.connection,
         mints.map((m) => deriveTokenPoolChainConfigV2Pda(ref.program, selector, m)),
       ),
+      // the fast-finality overrides: their buckets settle on a RATE_LIMIT switch too (PX-S1)
+      getMultipleAccountsInfoPaged(chain.connection, overrideAddresses),
     ])
     // the CONNECTION record a source byte names after the assignment (`section_of`)
     const newConnection = (): IdlFinality | undefined => {
@@ -1097,7 +1103,20 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
         rateLimitAfter !== undefined &&
         sourceByte(s.ext.classSource.rateLimit) !== sources.classSource[2]
       )
-        warnLowBuckets(chain, this.name, where, s, rateLimitAfter)
+        warnLowBuckets(
+          chain,
+          this.name,
+          where,
+          s,
+          rateLimitAfter,
+          overrideInfos[i]?.owner.equals(ref.program)
+            ? decodePoolGroupIdlAccount(
+                'chainConfigOverride',
+                overrideInfos[i]!.data,
+                overrideAddresses[i]!.toBase58(),
+              ).base
+            : null,
+        )
       // records the lane references now: their counts move, so they are passed too
       const refs = s.ext.policySlots.flatMap((p) =>
         p ? [poolGroupPdas.policyChain(ref.program, new PublicKey(p), selector).toBase58()] : [],
@@ -1454,10 +1473,33 @@ export const POOL_GROUP_POLICY_OPERATIONS = {
   resetPoolGroupLaneBuckets: new ResetPoolGroupLaneBuckets(),
 }
 
+/** A stored bucket: tokens, last update, config (BN fields, as decoded). */
+type StoredBucket = Parameters<typeof convertRateLimiter>[0]
+/** A bucket config, as decoded. */
+type BucketCfg = StoredBucket['cfg']
+
 /**
- * Warns, per direction, when a lane's buckets come out of a RATE_LIMIT source switch below their
- * new capacity (live PX-S1, EVM's RATE_LIMIT_REFILL): the switch carries the tokens over, refilled
- * to now under the old configs and capped at the new capacity, and never refills.
+ * What a bucket holds right after a RATE_LIMIT source switch (`settle_config_switch`): its tokens
+ * refilled to now under the old config, capped at the old capacity (0 under a disabled old config,
+ * which `adopt_config_without_refill` caps at capacity 0), then capped at the new capacity.
+ */
+function heldAfterSwitch(stored: StoredBucket, before: BucketCfg, after: BucketCfg): bigint {
+  const newCapacity = BigInt(after.capacity.toString())
+  if (!before.enabled) return 0n
+  const oldCapacity = BigInt(before.capacity.toString())
+  const elapsed = BigInt(
+    Math.max(0, Math.floor(Date.now() / 1000) - Number(stored.lastUpdated.toString())),
+  )
+  const refilled = BigInt(stored.tokens.toString()) + BigInt(before.rate.toString()) * elapsed
+  const underOld = refilled < oldCapacity ? refilled : oldCapacity
+  return underOld < newCapacity ? underOld : newCapacity
+}
+
+/**
+ * Warns, per bucket, when a lane's buckets come out of a RATE_LIMIT source switch below their new
+ * capacity (live PX-S1, EVM's RATE_LIMIT_REFILL): the switch carries the tokens over (see
+ * {@link heldAfterSwitch}) and never refills. The fast-finality override's buckets settle the same
+ * way (`settle_lane_buckets`).
  */
 function warnLowBuckets(
   chain: SolanaChain,
@@ -1465,22 +1507,43 @@ function warnLowBuckets(
   where: string,
   state: PoolGroupLaneState,
   after: IdlRateLimitSection | null,
+  override: { inboundRateLimit: StoredBucket; outboundRateLimit: StoredBucket } | null,
 ): void {
-  const before = laneRateLimiters(state, null)
+  const record = laneSectionsFor(state, 'rateLimit')
+  if (isUnread(record)) return
+  const before = record ? record.rateLimit : null
   const { base } = state.chainConfig
-  for (const direction of ['outbound', 'inbound'] as const) {
-    const stored = direction === 'outbound' ? base.outboundRateLimit : base.inboundRateLimit
-    const cfg = after ? after[direction] : stored.cfg
-    if (!cfg.enabled) continue
-    const capacity = BigInt(cfg.capacity.toString())
-    const rate = BigInt(cfg.rate.toString())
-    const now = before && !isUnread(before) ? before[direction] : convertRateLimiter(stored)
-    const held = now ? now.tokens : BigInt(stored.tokens.toString())
-    const kept = held < capacity ? held : capacity
-    if (kept >= capacity) continue
-    const seconds = rate > 0n ? (capacity - kept + rate - 1n) / rate : undefined
+  const buckets = [
+    { name: 'outbound', key: 'outbound', stored: base.outboundRateLimit },
+    { name: 'inbound', key: 'inbound', stored: base.inboundRateLimit },
+    ...(override
+      ? ([
+          {
+            name: 'fast-finality outbound',
+            key: 'ftfOutbound',
+            stored: override.outboundRateLimit,
+          },
+          { name: 'fast-finality inbound', key: 'ftfInbound', stored: override.inboundRateLimit },
+        ] as const)
+      : []),
+  ] as const
+  for (const { name, key, stored } of buckets) {
+    const oldCfg = before ? before[key] : stored.cfg
+    const newCfg = after ? after[key] : stored.cfg
+    if (!newCfg.enabled) continue
+    const capacity = BigInt(newCfg.capacity.toString())
+    const held = heldAfterSwitch(stored, oldCfg, newCfg)
+    if (held >= capacity) continue
+    const rate = BigInt(newCfg.rate.toString())
+    const seconds = rate > 0n ? (capacity - held + rate - 1n) / rate : undefined
+    const fast = key.startsWith('ftf')
+    const refill = after
+      ? 'reset the buckets (resetPoolGroupLaneBuckets)'
+      : fast
+        ? 'write its inline fast-finality limits (setPoolGroupMemberLaneInline, fastFinalityRateLimits), which refills both fast-finality buckets'
+        : 'write its inline limits (setPoolGroupMemberLaneInline, rateLimits), which refills both buckets'
     chain.logger.warn(
-      `${operation}: after the assignment, ${where}'s ${direction} bucket holds ${kept} of ${capacity} (a RATE_LIMIT source switch never refills)${seconds !== undefined ? `; it refills at ${rate}/s, full in about ${seconds} s` : ''}. Transfers above what it holds are refused until then. To refill now, ${after ? 'reset the buckets (resetPoolGroupLaneBuckets)' : 'write its inline limits (setPoolGroupMemberLaneInline, rateLimits), which refills both buckets'}`,
+      `${operation}: after the assignment, ${where}'s ${name} bucket holds ${held} of ${capacity} (a RATE_LIMIT source switch never refills)${seconds !== undefined ? `; it refills at ${rate}/s, full in about ${seconds} s` : ''}. Transfers above what it holds are refused until then. To refill now, ${refill}`,
     )
   }
 }

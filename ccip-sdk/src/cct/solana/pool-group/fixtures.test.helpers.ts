@@ -207,6 +207,10 @@ export function chainConfigV2Data(tail?: Tail, mint = MINT): Buffer {
 }
 
 export type GroupChainOpts = {
+  /** The record's outbound RATE_LIMIT config disabled. */
+  outboundDisabled?: boolean
+  /** The record's inbound RATE_LIMIT config (default: disabled). */
+  inbound?: { capacity: number; rate: number }
   format?: 0 | 1
   laneMode?: 'off' | 'allMembers' | 'subset'
   drivenLanesPaused?: boolean
@@ -258,12 +262,22 @@ export function groupChainData(opts: GroupChainOpts = {}): Buffer {
       )
     const policy = v.policy as {
       connection: Record<string, unknown>
-      rateLimit: { outbound: Record<string, unknown>; ftfOutbound: Record<string, unknown> }
+      rateLimit: {
+        outbound: Record<string, unknown>
+        inbound: Record<string, unknown>
+        ftfOutbound: Record<string, unknown>
+      }
       security: { current: Record<string, unknown> }
     }
     // the record's RATE_LIMIT: capacity 100, rate 1
+    if (opts.inbound)
+      Object.assign(policy.rateLimit.inbound, {
+        enabled: true,
+        capacity: bn(opts.inbound.capacity),
+        rate: bn(opts.inbound.rate),
+      })
     Object.assign(policy.rateLimit.outbound, {
-      enabled: true,
+      enabled: !opts.outboundDisabled,
       capacity: bn(opts.outboundCapacity ?? 100),
       rate: bn(opts.outboundRate ?? 1),
     })

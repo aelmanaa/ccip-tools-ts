@@ -285,14 +285,17 @@ describe('onboarding goldens', () => {
     const ms = mints(1)
     const bare = stateOf(undefined, [], [], ms)
     const state = { ...bare, group: null }
-    const sectionsOf = (order: 'connection-first' | 'fee-first') => {
+    const sectionsOf = (
+      order: 'connection-first' | 'fee-first',
+      format: 'long' | 'legacy' = 'long',
+    ) => {
       const connection = {
         policyClass: 'connection' as const,
-        connection: { poolDataFormat: 'long' as const },
+        connection: { poolDataFormat: format },
       }
       const fee = {
         policyClass: 'fee' as const,
-        tokenTransferFeeConfig: { destBytesOverhead: 300 },
+        tokenTransferFeeConfig: { destBytesOverhead: format === 'long' ? 300 : 0 },
       }
       const x = expandOnboardingFrom(
         ctxOf(),
@@ -321,6 +324,9 @@ describe('onboarding goldens', () => {
     // whatever the input order, FEE (its dest bytes overhead) is written before CONNECTION
     assert.deepEqual(sectionsOf('connection-first'), ['fee', 'connection'])
     assert.deepEqual(sectionsOf('fee-first'), ['fee', 'connection'])
+    // review S4: CONNECTION moving to legacy data goes first, so FEE may then lower the overhead
+    assert.deepEqual(sectionsOf('fee-first', 'legacy'), ['connection', 'fee'])
+    assert.deepEqual(sectionsOf('connection-first', 'legacy'), ['connection', 'fee'])
   })
 
   it('N1: no fee recipient blocks the joins, naming FEE_COLLECTOR_ROLE and setPoolGroupFeeRecipient', () => {

@@ -331,20 +331,20 @@ function finalityChanges(next: FinalityAllowed, current: FinalityAllowed | undef
 }
 
 /**
- * The order a chain record's sections are written in, dependencies first: FEE (its dest bytes
- * overhead) before CONNECTION, which refuses a long pool-data format without one
- * (`LongPoolDataNeedsDestBytesOverhead`). RATE_LIMIT depends on neither.
+ * The order a chain record's sections are written in, dependencies first. The program validates
+ * the whole record after each section write (`validate_pool_data_fee`): a long pool-data format
+ * needs FEE's dest bytes overhead. So FEE goes before CONNECTION, unless CONNECTION moves to legacy
+ * data, which then goes first so a FEE write that lowers the overhead is valid (review S4).
+ * RATE_LIMIT depends on neither. The order is stable within a rank.
  * @internal
  */
-const SECTION_WRITE_ORDER = { fee: 0, rateLimit: 1, connection: 2 } as const
-
-/** The sections in {@link SECTION_WRITE_ORDER}, whatever the input order (stable). @internal */
-export function orderSections<S extends { policyClass: keyof typeof SECTION_WRITE_ORDER }>(
-  sections: readonly S[],
-): S[] {
-  return [...sections].sort(
-    (a, b) => SECTION_WRITE_ORDER[a.policyClass] - SECTION_WRITE_ORDER[b.policyClass],
+export function orderSections<S extends PoolGroupSectionUpdate>(sections: readonly S[]): S[] {
+  const toLegacy = sections.some(
+    (x) => x.policyClass === 'connection' && x.connection.poolDataFormat === 'legacy',
   )
+  const rank = (x: S) =>
+    x.policyClass === 'connection' ? (toLegacy ? 0 : 3) : x.policyClass === 'fee' ? 1 : 2
+  return [...sections].sort((a, b) => rank(a) - rank(b))
 }
 
 /**
