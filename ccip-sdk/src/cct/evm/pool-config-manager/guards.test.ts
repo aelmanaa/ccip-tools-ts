@@ -432,6 +432,36 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.match(r[0]!.reason, /now from policy-default:p/)
   })
 
+  it('C7 (minor 9): a fast-finality bucket switched on starts full beside the default one', () => {
+    const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const ftfOn: MultiTokenPoolRecordChange = {
+      kind: 'setInline',
+      type: 'rateLimit',
+      record: {
+        tokenAddress: T1,
+        remoteChainSelector: C1,
+        rateLimits: {
+          outbound: { enabled: true, capacity: 100n, rate: 1n },
+          inbound: { enabled: true, capacity: 100n, rate: 1n },
+          fastFinalityOutbound: { enabled: true, capacity: 40n, rate: 1n },
+          fastFinalityInbound: { enabled: false, capacity: 0n, rate: 0n },
+        },
+      },
+    }
+    const after = applyMultiTokenPoolRecordChanges(base, [ftfOn])
+    const r = multiTokenPoolRefillFindings(
+      multiTokenPoolAffectedLanes(base, after),
+      { before: base, after },
+      new Map([[lane, { outbound: 10n }]]),
+    )
+    assert.equal(r.length, 1)
+    assert.match(
+      r[0]!.reason,
+      /fastFinalityOutbound bucket is switched on: .*outbound bucket, which holds 10 now, and gets 40/,
+    )
+  })
+
   it('C7 (M13): the bucket read keeps all four buckets, the fast-finality ones included', () => {
     const t = (tokens: bigint) => ({ tokens })
     const m = bucketTokensOf([

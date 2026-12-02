@@ -307,11 +307,12 @@ export function multiTokenPoolRefills(
   return RATE_LIMIT_BUCKETS.filter((b) => {
     const was = l.before.rateLimits?.[b]
     const now = l.after.rateLimits?.[b]
-    return (
-      !!was?.enabled &&
-      !!now?.enabled &&
-      (moved || was.capacity !== now.capacity || was.rate !== now.rate)
-    )
+    if (!now?.enabled) return false
+    // a fast-finality bucket switched on starts full beside the default bucket its traffic drew on
+    // until now (P1 review minor 9: the effective bucket changes)
+    if (!was?.enabled)
+      return b in FAST_DEFAULT && !!l.before.rateLimits?.[FAST_DEFAULT[b as FastBucket]].enabled
+    return moved || was.capacity !== now.capacity || was.rate !== now.rate
   })
 }
 
@@ -331,9 +332,12 @@ export function multiTokenPoolRefillFindings(
 ): MultiTokenPoolLaneFinding[] {
   return lanes.flatMap((l) =>
     multiTokenPoolRefills(l, states).flatMap((bucket): MultiTokenPoolLaneFinding[] => {
-      const was = l.before.rateLimits![bucket]!
+      const switchedOn = !l.before.rateLimits?.[bucket].enabled
+      // a bucket switched on: its traffic drew on the default bucket until now
+      const from = switchedOn ? FAST_DEFAULT[bucket as FastBucket] : bucket
+      const was = l.before.rateLimits![from]!
       const now = l.after.rateLimits![bucket]!
-      const held = bucketTokens.get(guardLaneKey(l.after))?.[bucket]
+      const held = bucketTokens.get(guardLaneKey(l.after))?.[from]
       if (held === undefined || (now.capacity ?? 0n) <= held) return []
       const source = rateLimitSourceOf(states.after, l.after)
       return [
@@ -343,11 +347,18 @@ export function multiTokenPoolRefillFindings(
           tokenAddress: l.after.tokenAddress,
           remoteChainSelector: l.after.remoteChainSelector,
           recordType: 'rateLimit',
-          reason: `the ${bucket} bucket holds ${held} now and ${now.capacity} after this write (capacity ${was.capacity} → ${now.capacity}, rate ${was.rate} → ${now.rate}${source !== rateLimitSourceOf(states.before, l.before) ? `; now from ${source}` : ''}): a bucket started afresh is full, so more can move at once than before`,
+          reason: `${switchedOn ? `the ${bucket} bucket is switched on: its traffic drew on the ${from} bucket, which holds ${held} now, and gets ${now.capacity} of its own` : `the ${bucket} bucket holds ${held} now and ${now.capacity} after this write`} (capacity ${was.capacity} → ${now.capacity}, rate ${was.rate} → ${now.rate}${source !== rateLimitSourceOf(states.before, l.before) ? `; now from ${source}` : ''}): a bucket started afresh is full, so more can move at once than before`,
         },
       ]
     }),
   )
+}
+
+type FastBucket = 'fastFinalityOutbound' | 'fastFinalityInbound'
+/** The default bucket each fast-finality bucket stands beside. */
+const FAST_DEFAULT: Record<FastBucket, 'outbound' | 'inbound'> = {
+  fastFinalityOutbound: 'outbound',
+  fastFinalityInbound: 'inbound',
 }
 
 /** The four buckets of a lane. @internal */
