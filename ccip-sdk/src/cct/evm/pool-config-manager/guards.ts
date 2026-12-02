@@ -888,6 +888,21 @@ export function evaluateMultiTokenPoolGuards({
           `destBytesOverhead ${fee.destBytesOverhead} is below the ${short.needed} bytes of ${c.poolDataFormat} pool data this lane sends: every send reverts`,
           'destOverhead',
         )
+      // toward a non-MTTP pool exactly 32 bytes, so the size check refuses an accidental long send
+      // before the burn (spec:526, spec:2025; C-2)
+      const toward = facts.remoteLanes.get(guardLaneKey(key))
+      if (
+        c.poolDataFormat === 'legacy' &&
+        toward?.status === 'known' &&
+        !toward.readsLongData &&
+        fee.destBytesOverhead > LEGACY_POOL_DATA_BYTES
+      )
+        add(
+          'DEST_BYTES_OVERHEAD_ABOVE_LEGACY',
+          'warning',
+          `destBytesOverhead ${fee.destBytesOverhead} is above the ${LEGACY_POOL_DATA_BYTES} bytes of legacy pool data toward ${toward.registryPool ?? 'the remote pool'}, which reads no long pool data: set it to ${LEGACY_POOL_DATA_BYTES} so the size check refuses an accidental long-format send before the burn`,
+          'destOverhead',
+        )
       // too little gas for the destination releaseOrMint: it runs on the remote chain, with the
       // remote lane's hook (A26), never this lane's (that one runs in sends and local releases).
       // EVM destinations only (A27): toward another family destGasOverhead is not EVM gas (the

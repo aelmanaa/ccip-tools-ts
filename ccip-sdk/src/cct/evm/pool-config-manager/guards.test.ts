@@ -1861,3 +1861,42 @@ describe('HOOK_CHANGED: a swapped hook must gate senders alike (C-4, spec:1502-1
     )
   })
 })
+
+describe('DEST_BYTES_OVERHEAD_ABOVE_LEGACY: exactly 32 toward a non-MTTP pool (C-2, spec:526)', () => {
+  const toward = (readsLongData: boolean) =>
+    goodFacts({
+      remoteLanes: new Map([
+        [
+          guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 }),
+          knownRemote({ readsLongData }),
+        ],
+      ]),
+    })
+  const above = (r: ReturnType<typeof judge>) =>
+    r.findings.filter((f) => f.check === 'DEST_BYTES_OVERHEAD_ABOVE_LEGACY')
+
+  it('warns on a legacy lane above 32 bytes toward a pool that reads no long data', () => {
+    const f = above(
+      judge(inlineLane(T1, { format: 'legacy', bytes: 64 }), { facts: toward(false) }),
+    )
+    assert.equal(f.length, 1)
+    assert.equal(f[0]!.severity, 'warning')
+    assert.match(f[0]!.reason, /destBytesOverhead 64 is above the 32 bytes .* set it to 32/)
+  })
+
+  it('passes exactly 32; a remote MTTP, or a long lane, is not judged', () => {
+    assert.deepEqual(
+      above(judge(inlineLane(T1, { format: 'legacy', bytes: 32 }), { facts: toward(false) })),
+      [],
+    )
+    assert.deepEqual(
+      above(judge(inlineLane(T1, { format: 'legacy', bytes: 64 }), { facts: toward(true) })),
+      [],
+    )
+    assert.deepEqual(above(judge(inlineLane(T1, { bytes: 128 }), { facts: toward(true) })), [])
+    // a long lane toward a non-MTTP is the long-data error's, not this warning's
+    const long = judge(inlineLane(T1, { bytes: 128 }), { facts: toward(false) })
+    assert.deepEqual(above(long), [])
+    assert.ok(long.errors.length > 0)
+  })
+})
