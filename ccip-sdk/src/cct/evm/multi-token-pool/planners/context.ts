@@ -273,7 +273,8 @@ export type LandedStep = {
 /** How a step is built (unsigned, as `sender`) and landed (signed, with `wallet`). @internal */
 export type StepRun = {
   generate(sender: string | undefined): Promise<BuiltStep>
-  execute(wallet: unknown): Promise<LandedStep>
+  /** Signs and submits; `confirmTimeoutMs` bounds each transaction's confirmation wait. */
+  execute(wallet: unknown, opts?: { confirmTimeoutMs?: number }): Promise<LandedStep>
 }
 
 /** A plan step and how it runs; `run` is absent on a virtual step (`checkLanes`, the awaits). @internal */
@@ -391,10 +392,11 @@ export function bindDeploy<P extends { sender?: string }>(
   const run = bindOp(chain, op, params)
   return {
     generate: (sender) => run.generate(sender),
-    execute: async (wallet) => {
+    execute: async (wallet, opts) => {
       const r = (await op.execute(chain, {
         ...params,
         wallet,
+        ...opts,
       } as EVMExecuteParams<P>)) as unknown as DeployResult
       return {
         hashes: [r.hash],
@@ -424,10 +426,11 @@ export function bindOp<P extends { sender?: string }>(
         ...(tx.followUps?.length && { followUps: tx.followUps }),
       }
     },
-    execute: async (wallet) => {
+    execute: async (wallet, opts) => {
       const r = (await op.execute(chain, {
         ...params,
         wallet,
+        ...opts,
       } as EVMExecuteParams<P>)) as { hash: string } & ImpactOf
       return {
         hashes: [r.hash],

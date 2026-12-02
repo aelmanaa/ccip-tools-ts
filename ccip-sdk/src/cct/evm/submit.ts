@@ -23,10 +23,13 @@ import {
 } from '../../errors/index.ts'
 import { type EVMChain, isSigner, submitTransaction } from '../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../evm/types.ts'
-import { CCTTxFailedError, CCTTxNotConfirmedError } from '../errors.ts'
+import { CCTParamsInvalidError, CCTTxFailedError, CCTTxNotConfirmedError } from '../errors.ts'
 
-/** Max ms to wait for one confirmation before throwing {@link CCTTxNotConfirmedError}. */
-const CONFIRM_TIMEOUT_MS = 60_000
+/**
+ * Default ms to wait for one confirmation before throwing {@link CCTTxNotConfirmedError}; a signed
+ * call overrides it with `confirmTimeoutMs`.
+ */
+export const DEFAULT_CONFIRM_TIMEOUT_MS = 60_000
 
 /** A signer's provider, with the fresh chain read `AbstractProvider` has but `Provider` omits. */
 type ChainReader = { _detectNetwork?: () => Promise<Network>; getNetwork: () => Promise<Network> }
@@ -76,6 +79,7 @@ export async function submit(
   wallet: unknown,
   unsigned: UnsignedEVMTx,
   operation: string,
+  opts: { confirmTimeoutMs?: number } = {},
 ): Promise<{
   response: TransactionResponse
   receipt: TransactionReceipt
@@ -83,6 +87,13 @@ export async function submit(
   nonce: number
 }> {
   if (!isSigner(wallet)) throw new CCIPWalletInvalidError(wallet)
+  const confirmTimeoutMs = opts.confirmTimeoutMs ?? DEFAULT_CONFIRM_TIMEOUT_MS
+  if (!Number.isSafeInteger(confirmTimeoutMs) || confirmTimeoutMs <= 0)
+    throw new CCTParamsInvalidError(
+      operation,
+      'confirmTimeoutMs',
+      'must be a positive integer (ms)',
+    )
   // Outside the try on purpose: surfaces as itself, not wrapped in CCTTxFailedError, and
   // reaches neither `nextNonce` nor the signer below.
   await assertWalletChain(chain, wallet)
@@ -120,17 +131,32 @@ export async function submit(
 
   let receipt: TransactionReceipt | null
   try {
-    receipt = await response.wait(1, CONFIRM_TIMEOUT_MS)
+    receipt = await response.wait(1, confirmTimeoutMs)
   } catch (error) {
     if (isError(error, 'CALL_EXCEPTION')) {
       // mined revert — permanent; reuse the core revert error so consumers catch
       // one type across core `execute` and CCT ops.
       throw new CCIPExecTxRevertedError(response.hash, { cause: error, context: { operation } })
     }
+    // the wait gave up: one last look by hash before calling it pending (a slow node can mine
+    // between the wait's last poll and its timeout)
+    const late = await Promise.resolve()
+      .then(() => chain.provider.getTransactionReceipt(response.hash))
+      .catch(() => null)
+    if (late?.status === 1) {
+      chain.logger.info(`${operation}: confirmed late, tx =`, response.hash)
+      return { response, receipt: late, sender, nonce }
+    }
+    if (late?.status === 0)
+      throw new CCIPExecTxRevertedError(response.hash, {
+        ...(error instanceof Error && { cause: error }),
+        context: { operation },
+      })
     // broadcast already succeeded; any non-revert error leaves the tx in an unknown state
     if (reservedNonce != null) chain.rollbackNonce(sender, reservedNonce, error)
     throw new CCTTxNotConfirmedError(operation, response.hash, {
       cause: error instanceof Error ? error : undefined,
+      context: { sender, nonce, confirmTimeoutMs },
     })
   }
 
