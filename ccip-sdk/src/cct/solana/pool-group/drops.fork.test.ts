@@ -1,9 +1,10 @@
 /**
  * Live P5-S4 on a Surfpool fork of Solana Devnet: the A21 refusal names every lane that drops a
- * trusted remote pool. The P3/P4 group 7MsUX86t… has three driven lanes toward Sepolia that take
- * CONNECTION from the chain record; one of them (S2) takes RATE_LIMIT inline and FEE from a named
- * policy, as in the live run. A second pool is added to the record, then its removal is built
- * without `confirmDropped`.
+ * trusted remote pool. The test builds its own pool group on the fork (live campaigns keep changing
+ * the Devnet groups): three fresh mints with pools, a group created with a Sepolia chain record that
+ * trusts one remote pool, and three driven lanes that take CONNECTION from the record; one of them
+ * (S2) takes RATE_LIMIT inline and FEE from a named policy, as in the live run. A second pool is
+ * added to the record, then its removal is built without `confirmDropped`.
  *
  * Run: `with-private-rpcs.sh node --test src/cct/solana/pool-group/drops.fork.test.ts`
  */
@@ -12,7 +13,7 @@ import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
 import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
-import { Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
+import { Keypair, LAMPORTS_PER_SOL } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { reachableRpcEndpoint, rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
@@ -24,32 +25,29 @@ import {
   isSurfpoolAvailable,
   startFork,
   stopFork,
+  surfnetRequest,
 } from '../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
-import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
+import { POOL_GROUP_ROLES } from './types.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
-const GROUP = '7MsUX86t1XDNjKdc9HvsLwUXp9QUuQr4Li24jmXm8Uge'
-const MINTS = [
-  'MUAnj6dbi7yodkPb4SdbKuXNSJ4oNsEnqzhefERpEfh',
-  'JCMg8XvZdnXogvzRX8V13Knk4xTjetJbd4aypGYfiHrF',
-  'HsUNbCpweDtLPfbnFuGok2TYEFe8kJA39dKUcWMGxB7e',
-]
+const POOL = '0x8a8b3f1c2d4e5f60718293a4b5c6d7e8f9012345'
 const EXTRA_POOL = '0x91b33bfc6B7E4ee5511BB654e9f93b6d3e72671b'
 const SEPOLIA = networkInfo('ethereum-testnet-sepolia').chainSelector
 const PORT = 18_979
 
 describe(
-  'live P5-S4: the A21 refusal names every dropping lane (Devnet fork)',
-  { skip: !isSurfpoolAvailable(), timeout: 900_000 },
+  'live P5-S4: the A21 refusal names every dropping lane (Devnet fork, own pool group)',
+  { skip: !isSurfpoolAvailable(), timeout: 1_800_000 },
   () => {
     const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
     const admin = Keypair.generate()
+    const MINTS: string[] = []
     let cct: SolanaTokenManager
     let getChain: ChainGetter
-    const ref = { poolProgramAddress: PROGRAM, poolGroupAddress: GROUP }
+    let ref: { poolProgramAddress: string; poolGroupAddress: string }
     before(async () => {
       const started = await startFork({ upstreamUrl: rpcEndpoint('RPC_SOLANA_DEVNET'), port: PORT })
       Object.assign(fork, started)
@@ -57,20 +55,86 @@ describe(
         apiClient: null,
       })
       cct = SolanaTokenManager.fromChain(chain)
-      const sig = await started.connection.requestAirdrop(admin.publicKey, 10 * LAMPORTS_PER_SOL)
+      const sig = await started.connection.requestAirdrop(admin.publicKey, 50 * LAMPORTS_PER_SOL)
       await started.connection.confirmTransaction(sig)
-      const owner = (await cct.getPoolGroup(ref)).owner
-      await setGroupRolesOnFork(
-        started.connection,
-        new PublicKey(GROUP),
-        allRoles(admin.publicKey),
-        new PublicKey(owner),
-      )
       const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
       getChain = async (selector) => {
         if (selector === SEPOLIA) return sepolia
         throw new CCTParamsInvalidError('test', 'getChain', `no RPC for ${selector}`)
       }
+      const wallet = new AnchorWallet(admin)
+      // 22P6h4 allows no self-served pools: on the fork, the admin deploys them as its authority
+      await surfnetRequest(started.connection, 'surfnet_setProgramAuthority', [
+        PROGRAM,
+        admin.publicKey.toBase58(),
+      ])
+      for (let i = 0; i < 3; i++) {
+        const { tokenAddress } = await cct.deployToken({ decimals: 9, withMetaplex: false, wallet })
+        await cct.onboardToken({
+          tokenAddress,
+          poolType: 'burn-mint',
+          poolProgramAddress: PROGRAM,
+          remoteChains: [],
+          wallet,
+        })
+        MINTS.push(tokenAddress)
+      }
+      // a new group whose Sepolia record trusts POOL; the admin holds every role
+      const poolGroupId = Keypair.generate().publicKey.toBase58()
+      const params = {
+        poolProgramAddress: PROGRAM,
+        poolGroupId,
+        tokens: MINTS.map((tokenAddress, i) => ({
+          tokenAddress,
+          remoteTokens: [
+            {
+              remoteChainSelector: SEPOLIA,
+              remoteTokenAddress: `0x${(0xd000 + i).toString(16).padStart(40, '0')}`,
+              remoteTokenDecimals: 18,
+            },
+          ],
+        })),
+        getChain,
+        wallet,
+        solana: {
+          create: {
+            initialRoles: Object.fromEntries(
+              POOL_GROUP_ROLES.map((r) => [r, [admin.publicKey.toBase58()]]),
+            ),
+            chains: [
+              {
+                remoteChainSelector: SEPOLIA,
+                laneMode: 'all-members' as const,
+                sections: [
+                  {
+                    policyClass: 'connection' as const,
+                    connection: { remotePools: [{ address: POOL, allowLegacyPoolData: false }] },
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      }
+      // the first run creates the group; joins wait for a fee recipient (N1)
+      let run = await cct.onboardMultiTokenPoolTokens(params)
+      const { poolGroupAddress } = run
+      assert.ok(poolGroupAddress, 'the run created the group')
+      ref = { poolProgramAddress: PROGRAM, poolGroupAddress }
+      await cct.setPoolGroupFeeRecipient({
+        ...ref,
+        feeRecipient: admin.publicKey.toBase58(),
+        wallet,
+      })
+      const landed = run.steps.map((st) => st.id)
+      run = await cct.onboardMultiTokenPoolTokens({
+        ...params,
+        runId: run.runId,
+        landedStepIds: landed,
+      })
+      // the lanes exist (behind the chain pause); the lane check may refuse fresh mints
+      const lanes = await cct.getPoolGroupLanes({ ...ref, remoteChainSelector: SEPOLIA })
+      assert.equal(lanes.length, 3, run.blockedBy?.reason ?? '')
     })
     after(() => stopFork(fork))
 
