@@ -402,7 +402,9 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     const other = Wallet.createRandom().address
     const oWallet = await impersonate(F.provider, other)
     const [storeStep] = deploys
-    const foreign = await oWallet.sendTransaction(storeStep!.transaction.transactions[0]!)
+    // the same deploy, sent by another account (its own sender)
+    const { from: _deployer, ...deployTx } = storeStep!.transaction.transactions[0]!
+    const foreign = await oWallet.sendTransaction(deployTx)
     assert.equal(await mined(F.provider, Promise.resolve(foreign)), 1)
     const fresh = Wallet.createRandom().address
     await impersonate(F.provider, fresh)
