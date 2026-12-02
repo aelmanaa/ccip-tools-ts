@@ -34,7 +34,7 @@ function rpcErrorOf(err: unknown): { code?: number; message: string } {
 }
 
 /**
- * Whether `chain` runs the zkSync VM: its node answers `zks_L1ChainId`. A "no such method" answer
+ * Whether `chain` runs the zkSync VM: its node answers `zks_L1ChainId` with a chain id. A "no such method" answer
  * is an EVM node; any other failure propagates (fail closed: a deploy never goes out on an unknown
  * VM). One probe per provider.
  * @internal
@@ -43,7 +43,8 @@ export function isZkSyncVM(chain: Pick<EVMChain, 'provider'>): Promise<boolean> 
   let p = probed.get(chain.provider)
   if (!p) {
     p = chain.provider.send('zks_L1ChainId', []).then(
-      () => true,
+      // a zkSync VM node answers its L1 chain id; any other answer is not one
+      (answer: unknown) => typeof answer === 'string' && /^0x[0-9a-f]+$/i.test(answer),
       (err: unknown) => {
         const { code, message } = rpcErrorOf(err)
         if ((code !== undefined && NO_SUCH_METHOD_CODES.has(code)) || NO_SUCH_METHOD.test(message))

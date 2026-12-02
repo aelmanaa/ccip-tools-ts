@@ -53,6 +53,11 @@ describe('zkSync VM detection (C-8)', () => {
     }
   })
 
+  it('only a chain id answer is a zkSync VM node (a node or stub answering null is not)', async () => {
+    assert.equal(await isZkSyncVM(chainAnswering(async () => null).chain), false)
+    assert.equal(await isZkSyncVM(chainAnswering(async () => '0x').chain), false)
+  })
+
   it('fails closed: any other failure propagates, and is probed again next time', async () => {
     let fail = true
     const { chain, calls } = chainAnswering(async () => {
