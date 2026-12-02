@@ -11,6 +11,7 @@ import { getAddress, isError } from 'ethers'
 
 import { CCIPError, CCIPWalletInvalidError } from '../../../../errors/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
+import { CCTTxNotConfirmedError } from '../../../errors.ts'
 import { evaluateExpansion, runSignedPlan } from '../../../multi-token-pool-plan-engine.ts'
 import type {
   MultiTokenPoolExecutedStep,
@@ -194,8 +195,12 @@ export async function executeFlow<Name extends string>(
     // `pendingTxHash`: once it is mined, add it to landedTxHashes and resume
     if (CCIPError.isCCIPError(err)) {
       const executed = (err.context.executedSteps ?? []) as { id: string; hashes?: string[] }[]
+      // only a transaction that may still land is pending: a revert, or a failure before the
+      // broadcast, has no landing to wait for (M2)
       const pendingTxHash =
-        err.context.pendingStepId !== undefined && typeof err.context.txHash === 'string'
+        err instanceof CCTTxNotConfirmedError &&
+        err.context.pendingStepId !== undefined &&
+        typeof err.context.txHash === 'string'
           ? err.context.txHash
           : undefined
       Object.assign(err.context, {
