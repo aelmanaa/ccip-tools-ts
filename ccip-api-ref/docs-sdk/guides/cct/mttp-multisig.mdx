@@ -50,7 +50,7 @@ for (const batch of batches) console.log(batch.stepIds, batch.calls.length, batc
 console.log('for other signers:', otherActorSteps)
 ```
 
-Each batch's `calls` are MultiSend calls (`to`, `value`, `data`, `operation: 0`), the shape Safe's own SDKs take. Propose each batch as one Safe transaction, for example with the Safe{Core} SDK:
+Each batch's `calls` are MultiSend calls (`to`, `value`, `data`, `operation: 0`), the shape Safe's own SDKs take. Propose each batch as one Safe transaction, for example with Safe's protocol kit (`@safe-global/protocol-kit`):
 
 ```typescript no-check
 import Safe from '@safe-global/protocol-kit'
