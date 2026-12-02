@@ -83,7 +83,11 @@ const wave2 = await cct.generateUnsignedDeployMultiTokenPoolStack({
 console.log(wave2.deployed, wave2.ready.map((r) => r.step.name))
 ```
 
-Deploy step ids belong to their run, so the transactions of one stack never stand for another stack of the same deployer.
+Deploy step ids belong to their run, so the transactions of one stack never stand for another stack of the same deployer. A hash the node does not know (a typo, or another chain's transaction) is refused; a known transaction that is not mined yet ends the plan `blockedBy` until it is.
+
+:::warning
+Keying another run's transactions under this run's step ids, or reusing another stack's `runId`, adopts that stack's contracts, exactly as naming them in `deployed` does. They are still checked against your request, but make sure it is the stack you mean.
+:::
 
 ## Reading a stack back
 
