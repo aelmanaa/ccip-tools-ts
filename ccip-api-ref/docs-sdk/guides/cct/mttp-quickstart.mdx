@@ -117,6 +117,8 @@ for (const [side, other] of [
 
 Rate limits are off here to keep the walkthrough short. Set them for any real token.
 
+Each signed call waits up to 60 seconds for each transaction's confirmation. On a slow RPC or a busy testnet, pass `confirmTimeoutMs` (for example `confirmTimeoutMs: 300_000`) to every call; see [a transaction not confirmed in time](./mttp-plan-model#a-transaction-not-confirmed-in-time-evm).
+
 ## 3. Onboard the token on both chains
 
 Onboarding grants the pool mint and burn on the token, registers you as the token's CCIP admin, writes its profile and policy assignments, connects it to the other chain's token, and points the TokenAdminRegistry at the pool. It then checks each lane before it lifts the token's pause.

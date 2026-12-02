@@ -95,6 +95,47 @@ Common blocks, on both families:
 
 Every plan also carries `findings`: warnings to read before you sign.
 
+### A transaction not confirmed in time (EVM)
+
+A signed call waits for each transaction's confirmation for `confirmTimeoutMs` (default 60,000 ms; every signed operation and planner takes it). On a slow RPC or a congested chain, raise it. When the wait runs out, the SDK reads the receipt by hash once more; if the transaction is still not mined, the call throws `CCTTxNotConfirmedError`, which is retryable. The transaction was sent and may still land, so never send it again: check it, then resume.
+
+A planner's error carries what to resume from, in `error.context`:
+
+| Field | Meaning |
+| --- | --- |
+| `runId` | The run to resume. |
+| `landedTxHashes` | The steps that landed, by id, with their transactions. |
+| `pendingStepId`, `pendingTxHash` | The step whose transaction was sent but not confirmed, and its hash. |
+| `executedSteps` | The landed steps, as the signed result would list them. |
+
+```typescript
+import { CCTTxNotConfirmedError } from '@chainlink/ccip-sdk'
+
+async function onboardPatiently(params: OnboardMultiTokenPoolTokensParams, wallet: unknown) {
+  try {
+    return await cct.onboardMultiTokenPoolTokens({ ...params, wallet, confirmTimeoutMs: 300_000 })
+  } catch (err) {
+    if (!(err instanceof CCTTxNotConfirmedError)) throw err
+    const { runId, landedTxHashes, pendingStepId, pendingTxHash } = err.context as {
+      runId: string
+      landedTxHashes: Record<string, string>
+      pendingStepId?: string
+      pendingTxHash?: string
+    }
+    // wait for the pending transaction by its hash, never resend it
+    const receipt = pendingTxHash ? await chain.provider.waitForTransaction(pendingTxHash) : null
+    const landed = { ...landedTxHashes, ...(pendingStepId && receipt?.status === 1 && { [pendingStepId]: pendingTxHash! }) }
+    return cct.onboardMultiTokenPoolTokens({
+      ...params,
+      wallet,
+      runId,
+      landedStepIds: Object.keys(landed),
+      landedTxHashes: landed,
+    })
+  }
+}
+```
+
 ## Remote facts and attestations
 
 The planners and guards read the remote side of each lane: its pool, what it trusts, whether it still sends. Give them a `getChain` that returns a chain object for any remote selector.
