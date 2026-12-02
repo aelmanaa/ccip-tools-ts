@@ -586,6 +586,15 @@ async function squadsTokenTx(
   return transactions
 }
 
+/**
+ * Why a Squads onboarding waits for the pool's lookup table (review R3-M1): the table must exist
+ * before the vault batch that sets the pool, and is created outside it.
+ * @internal
+ */
+export function squadsLookupTableReason(mint: string): string {
+  return `${mint}'s pool needs its lookup table before setPool, and a Squads vault batch cannot create it: create_lookup_table takes a recent slot, valid for about 3 minutes, and the batch executes only after the multisig approves. Create it first from any fee payer, outside the vault (createLookupTable({ tokenAddress: '${mint}', wallet }) creates and fills it, and freezeLookupTable then removes its authority, which could otherwise deactivate and close it; or create it empty with mode 'createEmpty' and authority: the vault, and fill it from the vault with generateUnsignedAppendToLookupTable, which takes no recent slot), and pass its address as tokens[i].poolLookupTableAddress`
+}
+
 /** The chains a create adds and the sections per chain. */
 const createChains = (create?: PoolGroupOnboardingCreate) =>
   new Map((create?.chains ?? []).map((c) => [c.remoteChainSelector, c]))
@@ -788,6 +797,20 @@ export function expandOnboardingFrom(
     const ts = tokenSpecs(ctx, token, names, [])
     specs.push(...ts)
     lastTokenStep.set(token.mint, ts.at(-1)!.step.id)
+    // review R3-M1: under Squads the pool's lookup table is never created in the vault batch:
+    // create_lookup_table takes a recent slot, valid for about 3 minutes, and a multisig approval
+    // can take longer (the execute then fails, and the planned table address goes stale)
+    if (ctx.squads && names.includes('setPool') && !token.poolLookupTableAddress)
+      blocks.push({
+        reason: squadsLookupTableReason(token.mint),
+        steps: [
+          stepId(
+            ctx,
+            names.includes('createLookupTable') ? 'createLookupTable' : 'setPool',
+            token.mint,
+          ),
+        ],
+      })
   }
   const afterToken = (mint: string) => [
     ...afterCreate,

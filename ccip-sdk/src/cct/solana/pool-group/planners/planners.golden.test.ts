@@ -17,6 +17,7 @@ import { networkInfo } from '../../../../networks.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { selectReady } from '../../../multi-token-pool-plan-engine.ts'
+import type { TokenOnboardingStepName } from '../../onboarding/onboard-token.ts'
 import { deriveTokenPoolFeeVaultPda } from '../../programs/token-pool.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { emptyPoolGroupRoles } from '../roles.ts'
@@ -239,6 +240,45 @@ describe('onboarding goldens', () => {
       other,
     )
     assert.equal(membershipApproverOf(ctx, { created: { openMembership: true } }), undefined)
+  })
+
+  it('review R3-M1: under Squads, setPool waits for a lookup table created outside the vault batch', () => {
+    const ms = mints(1)
+    const state = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const withSteps = (names: TokenOnboardingStepName[]): OnboardingInputs => ({
+      ...inputs(state),
+      tokenSteps: new Map([[ms[0]!, names]]),
+    })
+    const plan = (squads: boolean, names: TokenOnboardingStepName[], extra = {}) =>
+      expandOnboardingFrom(
+        ctxOf([pauseId()], 'r1', squads),
+        onboardParams(ms, extra),
+        withSteps(names),
+      )
+    // the table would be created in the vault batch: blocked on its creation, naming the way out
+    const creating = plan(true, ['createLookupTable', 'setPool'])
+    assert.ok(creating.blockedBy?.steps?.includes(id('createLookupTable', ms[0]!)))
+    assert.match(String(creating.blockedBy?.reason), /poolLookupTableAddress/)
+    // no table at all: setPool itself is blocked
+    assert.ok(plan(true, ['setPool']).blockedBy?.steps?.includes(id('setPool', ms[0]!)))
+    // a wallet run, or a table given: no block
+    assert.equal(plan(false, ['createLookupTable', 'setPool']).blockedBy, undefined)
+    const given = plan(true, ['setPool'], {
+      tokens: [
+        {
+          tokenAddress: ms[0]!,
+          remoteTokens: [
+            {
+              remoteChainSelector: SEPOLIA,
+              remoteTokenAddress: remoteOf(0),
+              remoteTokenDecimals: 18,
+            },
+          ],
+          solana: { poolLookupTableAddress: Keypair.generate().publicKey.toBase58() },
+        },
+      ],
+    })
+    assert.equal(given.blockedBy, undefined)
   })
 
   it('N1: no fee recipient blocks the joins, naming FEE_COLLECTOR_ROLE and setPoolGroupFeeRecipient', () => {

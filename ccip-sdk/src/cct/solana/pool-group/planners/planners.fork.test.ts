@@ -763,6 +763,8 @@ describe(
       const mint = await createMint(conn, owner, squads.vault, null, 9)
       await setGroupRolesOnFork(conn, new PublicKey(G2), allRoles(squads.vault), squads.vault)
       await surfnetRequest(conn, 'surfnet_setProgramAuthority', [PROGRAM, vault])
+      let lookupTableAddress: string | undefined
+      let blockedOnTable = false
       const landed: string[] = []
       const tokenStepsLanded: string[] = []
       const budget = { executor: 'squads-v4' as const }
@@ -776,15 +778,29 @@ describe(
               tokenAddress: mint.toBase58(),
               // G2's Sepolia record is 'off' on the fork: the token steps are what is under test
               remoteTokens: [],
+              ...(lookupTableAddress && { solana: { poolLookupTableAddress: lookupTableAddress } }),
             },
           ],
           payer: vault,
           runId: 'docs-review-2',
           landedStepIds: landed,
-          // the vault creates the pool's lookup table too (setPool needs one)
-          solana: { budget, lookupTablePayer: vault },
+          solana: { budget },
         })
         const tokenReady = plan.ready.filter((r) => r.step.name.startsWith('token'))
+        // review R3-M1: setPool waits for a table made outside the vault batch, by a plain wallet
+        if (
+          !tokenReady.length &&
+          !lookupTableAddress &&
+          /poolLookupTableAddress/.test(plan.blockedBy?.reason ?? '')
+        ) {
+          blockedOnTable = true
+          ;({ lookupTableAddress } = await cct.createLookupTable({
+            tokenAddress: mint.toBase58(),
+            poolProgramAddress: PROGRAM,
+            wallet: new AnchorWallet(owner),
+          }))
+          continue
+        }
         if (!tokenReady.length) break
         // the batcher takes them (before the fix: "it was not built for Squads")
         const { batches, otherActorSteps } = toPoolGroupSquadsBatch({
@@ -799,11 +815,10 @@ describe(
           landed.push(...b.stepIds)
           tokenStepsLanded.push(...tokenReady.map((r) => r.step.name))
         }
-        // the lookup table setPool needs is created by the first tokenSetPool wave; handing its
-        // address to the next call is the caller's (poolLookupTableAddress), outside this case
-        if (!batches.length || tokenStepsLanded.includes('tokenSetPool')) break
+        if (!batches.length) break
       }
       assert.equal(others, 0)
+      assert.ok(blockedOnTable)
       assert.deepEqual(tokenStepsLanded, [
         'tokenDeployPool',
         'tokenRegisterAdmin',
@@ -811,6 +826,7 @@ describe(
         'tokenCreateMintMultisig',
         'tokenSetMintAuthority',
         'tokenSetPool',
+        'tokenSetPoolInterface',
       ])
       // the pool exists, built and executed through the vault
       const pool = await conn.getAccountInfo(deriveTokenPoolConfigPda(new PublicKey(PROGRAM), mint))
