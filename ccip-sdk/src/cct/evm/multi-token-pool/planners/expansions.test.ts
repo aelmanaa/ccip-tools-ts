@@ -455,17 +455,78 @@ describe('enable-chain expansion goldens', () => {
       ],
       [T1],
     )
-    const plan = (confirm: boolean) => {
+    const plan = (confirm: boolean, drained = false) => {
       const ctx = ctxOf(state, { getChain: mttpRemote })
       if (confirm) ctx.confirmSecurityChanges = [{ tokenAddress: T1, remoteChainSelector: C1 }]
+      if (drained) ctx.confirmInboundDrained = [{ tokenAddress: T1, remoteChainSelector: C1 }]
       return expandEnablement(ctx, parseEnablement('op', enableParams()))
     }
     const blocked = await plan(false)
     assert.deepEqual(blocked.specs, [])
-    assert.match(blocked.blockedBy?.reason ?? '', /live lane\(s\).*evm\.confirmSecurityChanges/)
+    assert.match(
+      blocked.blockedBy?.reason ?? '',
+      /CCVs or hook of .*evm\.confirmInboundDrained.*evm\.confirmSecurityChanges/,
+    )
+    assert.doesNotMatch(blocked.blockedBy?.reason ?? '', /stop those lanes first/)
     const confirmed = await plan(true)
     assert.ok(confirmed.specs.length > 0)
+    // drained (the guard reads the remote side's stop at the write): not blocked here
+    assert.ok((await plan(false, true)).specs.length > 0)
     assert.doesNotMatch(confirmed.blockedBy?.reason ?? '', /confirmSecurityChanges/)
+  })
+
+  it("A32 (P1 re-check): a provider change that moves another token's live remote token blocks up front", async () => {
+    const PROV_A = getAddress('0x' + 'a1'.repeat(20))
+    const PROV_B = getAddress('0x' + 'b2'.repeat(20))
+    const R_B = getAddress('0x' + 'e9'.repeat(20))
+    const state = stateOf(
+      [
+        ...inlineLane(T1, { skip: ['connection'] }),
+        { kind: 'assignPolicy', type: 'connection', tokenAddress: T1, policyName: 'p' },
+      ],
+      [T1],
+    )
+    state.policies.connection.push({
+      policyName: 'p',
+      remoteChainSelector: C1,
+      onlySubsetTokens: false,
+      subsetTokens: [],
+    })
+    state.policies.remoteTokenAddressProviders.push({ policyName: 'p', provider: PROV_A })
+    state.providerAnswers.push({
+      provider: PROV_A,
+      tokenAddress: T1,
+      remoteChainSelector: C1,
+      remoteToken: REMOTE_A,
+    })
+    const plan = (confirm: boolean) => {
+      const ctx = ctxOf(state, { getChain: mttpRemote })
+      ctx.reads = {
+        ...ctx.reads,
+        // the new provider answers another remote token for T1
+        fillProviderAnswers: async (_c, s) => {
+          if (!s.providerAnswers.some((a) => a.provider === PROV_B))
+            s.providerAnswers.push({
+              provider: PROV_B,
+              tokenAddress: T1,
+              remoteChainSelector: C1,
+              remoteToken: R_B,
+            })
+        },
+      }
+      if (confirm) ctx.confirmSecurityChanges = [{ tokenAddress: T1, remoteChainSelector: C1 }]
+      return expandEnablement(
+        ctx,
+        parseEnablement(
+          'op',
+          enableParams({ evm: { rateLimitDecimals: 18, remoteTokenAddressProvider: PROV_B } }),
+        ),
+      )
+    }
+    const blocked = await plan(false)
+    assert.deepEqual(blocked.specs, [])
+    assert.match(blocked.blockedBy?.reason ?? '', /the remote token of .*connection's provider/)
+    assert.ok((await plan(true)).specs.length > 0)
   })
 
   it("A32: the caller's confirmations pass to every op as given; a planner never sets them", () => {
