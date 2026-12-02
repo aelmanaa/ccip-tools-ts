@@ -35,11 +35,20 @@ function spy(): Spy {
   return { nonces: 0, rollbacks: 0, signed: 0, sent: 0 }
 }
 
-function stubChain(s: Spy = spy(), late?: { status: number } | null): EVMChain {
+type Late = { status: number } | null
+/** `late`: the receipt each late read answers (an array: one per read, the last repeated). */
+function stubChain(s: Spy = spy(), late?: Late | readonly Late[], reads: Late[] = []): EVMChain {
+  const answers = Array.isArray(late) ? late : [late as Late]
   return {
     provider: (late === undefined
       ? {}
-      : { getTransactionReceipt: () => Promise.resolve(late) }) as never,
+      : {
+          getTransactionReceipt: () => {
+            const r = answers[Math.min(reads.length, answers.length - 1)]!
+            reads.push(r)
+            return Promise.resolve(r)
+          },
+        }) as never,
     logger: { debug() {}, info() {}, warn() {}, error() {} },
     network: { chainId: CHAIN_ID, name: 'base-sepolia' },
     nextNonce: async () => {
@@ -212,6 +221,20 @@ describe('submit (sign-and-confirm pipeline)', () => {
       )
       assert.equal(r.receipt.status, 1)
       // mined: the nonce is used, releasing it would reuse it
+      assert.equal(s.rollbacks, 0)
+    })
+
+    it("m4: a first late read of null (ethers' ~250 ms cached reply) is read once more past the cache", async () => {
+      const s = spy()
+      const reads: Late[] = []
+      const r = await submit(
+        stubChain(s, [null, { status: 1 }], reads),
+        fakeSigner({ waitError: timeout() }),
+        UNSIGNED,
+        'op',
+      )
+      assert.equal(r.receipt.status, 1)
+      assert.equal(reads.length, 2)
       assert.equal(s.rollbacks, 0)
     })
 
