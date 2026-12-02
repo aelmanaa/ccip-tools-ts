@@ -53,6 +53,11 @@ The deployer signs every deploy and the wiring. When `newOwner` is set, the run 
 
 Providers are `'SameAddressRemoteTokenAddressProvider'` or `{ type: 'FactoryTokenWithUIDPoolDataProvider', tokenFactory }`.
 
+Two checks run before anything is deployed:
+
+- **The registry.** The PoolConfigManager's TokenAdminRegistry is fixed at its deploy. Each chain's OnRamp and newest OffRamp on the Router must report it (earlier OffRamps kept for older messages are not checked), or the plan is refused on `tokenAdminRegistry` naming the ramps that disagree.
+- **The chain.** On a zkSync VM chain every multi-token pool deploy is refused: the SDK's artifacts are EVM bytecode. Deploy zkSync-compiled contracts with zkSync tooling, then pass their addresses to adopt them.
+
 ## Resuming a deployment
 
 A deployment can span calls: a signer that is not the deployer, a multisig round, or a timeout. Each call plans from chain state, and it never deploys a contract twice:

@@ -9,6 +9,8 @@ sidebar_label: Single operations
 
 The planners cover the multi-step jobs. Everything else is a single operation: one write to the PoolConfigManager, a policy store, the pool, the hooks or a provider. Each one has a signed form (with `wallet`) and an unsigned form (`generateUnsigned…`, with `sender`), checks the signer's [role](./mttp-roles), simulates the write, and runs the [guards](./reference/mttp-findings) on every lane it affects before it is built. A refused write throws `CCTParamsInvalidError` naming the reason; a built one returns its `warnings` and the `affectedLanes` it judged.
 
+An unsigned form built with `sender` carries a `gasLimit` on each transaction: the estimate from `sender` on current state, plus a 20% margin, as the signed form and the planners use. Without `sender`, or when the estimate fails (the call would revert as built), the SDK sets no `gasLimit` rather than guess, and the signer estimates.
+
 ```typescript
 import { EVMChain, type ChainGetter } from '@chainlink/ccip-sdk'
 import { EVMTokenManager } from '@chainlink/ccip-sdk/cct/evm'
@@ -113,3 +115,40 @@ The lane reads take a list of lanes and return one entry per lane, in order: `ge
 const [connection] = await cct.getMultiTokenPoolLaneConnections({ poolAddress: POOL, lanes: [lane] })
 console.log(connection?.remoteToken, connection?.isOutboundPaused)
 ```
+
+## A compromised remote pool
+
+When a pool on a remote chain X is compromised, it must be trusted nowhere before inbound transfers from X resume. `findMultiTokenPoolRemotePoolTrust` runs the four scans the containment runbook calls for, at one block: the remote pool policy records, the inline remote pool records, the lanes as they resolve (policy pools brought in by `trustPolicyRemotePools` too), and, with `administrator`, the issuer's legacy pools in this chain's registry. A reverted read fails the scan. `clear` is `true` when the pool appears in none of them.
+
+With `getChain`, it also lists this pool's tokens whose registry pool on X is the compromised one: they must not send there. It never reads the compromised pool itself; X's registry is `remoteTokenAdminRegistry`, or found from another pool the lanes trust. The issuer scan reads every token of this chain's registry, so it can take minutes on a busy chain.
+
+```typescript
+const COMPROMISED = process.env.COMPROMISED_POOL!
+// 1. hold every inbound transfer from X while the records are cleaned
+await (
+  await cct.pauseMultiTokenPoolChains({
+    poolAddress: POOL,
+    remoteChainSelectors: [lane.remoteChainSelector],
+    direction: 'inbound',
+    wallet,
+  })
+).hash
+// 2. where the pool is still trusted
+const scan = await cct.findMultiTokenPoolRemotePoolTrust({
+  poolAddress: POOL,
+  remoteChainSelector: lane.remoteChainSelector,
+  remotePool: COMPROMISED,
+  getChain,
+})
+for (const { policyName } of scan.policyRecords) console.log('remote pool policy', policyName)
+for (const { tokenAddress } of scan.inlineRecords) console.log('inline record', tokenAddress)
+for (const { tokenAddress } of scan.resolvedLanes) console.log('resolves to it', tokenAddress)
+if (scan.remoteRegistry && 'tokens' in scan.remoteRegistry)
+  for (const t of scan.remoteRegistry.tokens) console.log('pooled at it on X', t.tokenAddress)
+// 3. remove it from each record (applyMultiTokenPoolRemotePoolPolicyConfigUpdates,
+//    applyMultiTokenPoolInlineRemotePoolConfigUpdates), scan again, and unpause inbound only once
+console.log(scan.clear ? 'clear: unpause inbound from X' : 'still trusted: keep inbound paused')
+```
+
+Then stop the tokens listed under `remoteRegistry` outbound toward X (`stopMultiTokenPoolLanes`) before unpausing outbound: their release on X would run in the compromised pool.
+
