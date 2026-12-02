@@ -259,7 +259,9 @@ export class SetPool extends EVMOperation<SetPoolParams, SetPoolParams, SetPoolU
           { context: { changed } },
         )
     }
-    const { response, receipt } = await submit(chain, params.wallet, unsigned, this.name)
+    const { response, receipt } = await submit(chain, params.wallet, unsigned, this.name, {
+      ...(params.confirmTimeoutMs !== undefined && { confirmTimeoutMs: params.confirmTimeoutMs }),
+    })
     if (!unsigned.snapshot) return { hash: response.hash }
     noteMinedBlock(chain, receipt.blockNumber)
     const { family: _, transactions: __, ...impact } = unsigned

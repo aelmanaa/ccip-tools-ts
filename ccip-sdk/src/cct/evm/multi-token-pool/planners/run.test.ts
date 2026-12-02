@@ -4,7 +4,7 @@ import { describe, it } from 'node:test'
 import { getAddress, makeError } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
-import { CCTParamsInvalidError } from '../../../errors.ts'
+import { CCTParamsInvalidError, CCTTxNotConfirmedError } from '../../../errors.ts'
 import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-engine.ts'
 import { MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT } from '../write-operation.ts'
 import { type Expansion, type PlannerContext, type StepSpec, specOf, stepId } from './context.ts'
@@ -163,6 +163,43 @@ describe('EVM planners: the runner on the shared engine', () => {
     assert.ok(ctx.landed.has(stepId(ctx, 'mine')))
     assert.equal(result.blockedBy?.actor?.address, SAFE)
     await assert.rejects(executeFlow(ctx, expand, {}, {}), /wallet/i)
+  })
+
+  it('a step not confirmed in time ends the run with what to resume from; each step gets the confirm timeout', async () => {
+    const ctx = context(EOA)
+    const log: string[] = []
+    const seen: (number | undefined)[] = []
+    const H1 = '0x' + 'a1'.repeat(32)
+    const H2 = '0x' + 'b2'.repeat(32)
+    const a = writeStep(ctx, 'a', 'k1', {}, log)
+    const b = writeStep(ctx, 'b', 'k2', { dependsOn: [a.step.id] }, log)
+    a.run!.execute = async (_w, opts) => {
+      seen.push(opts?.confirmTimeoutMs)
+      log.push(a.step.id)
+      return { hashes: [H1], findings: [] }
+    }
+    b.run!.execute = async (_w, opts) => {
+      seen.push(opts?.confirmTimeoutMs)
+      throw new CCTTxNotConfirmedError('b', H2)
+    }
+    const expand = async (): Promise<Expansion<string>> => ({
+      specs: [a, b].filter((s) => !log.includes(s.step.id)),
+      findings: [],
+      observedAt: 1n,
+    })
+    const wallet = { getAddress: async () => EOA }
+    await assert.rejects(
+      executeFlow(ctx, expand, { confirmTimeoutMs: 300_000 }, wallet),
+      (e: unknown) => {
+        assert.ok(e instanceof CCTTxNotConfirmedError && e.isTransient)
+        assert.equal(e.context.runId, ctx.runId)
+        assert.deepEqual(e.context.landedTxHashes, { [a.step.id]: H1 })
+        assert.equal(e.context.pendingStepId, b.step.id)
+        assert.equal(e.context.pendingTxHash, H2)
+        return true
+      },
+    )
+    assert.deepEqual(seen, [300_000, 300_000])
   })
 })
 

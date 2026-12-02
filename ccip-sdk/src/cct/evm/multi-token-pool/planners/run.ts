@@ -34,6 +34,8 @@ export type RunOptions = {
   maxReadySteps?: number
   onStep?: (step: MultiTokenPoolExecutedStep) => void | Promise<void>
   signal?: AbortSignal
+  /** Each step's confirmation wait, in ms (signed path); the operations' default otherwise. */
+  confirmTimeoutMs?: number
 }
 
 /** One evaluated plan: the remaining specs, the ready ones and the block. @internal */
@@ -164,7 +166,12 @@ export async function executeFlow<Name extends string>(
     // EVM reads pin to the read-after-write floor every landed write sets: nothing to drop
     refresh: () => {},
     land: async (spec) => {
-      const landed = await spec.run!.execute(wallet)
+      const landed = await spec.run!.execute(
+        wallet,
+        options.confirmTimeoutMs !== undefined
+          ? { confirmTimeoutMs: options.confirmTimeoutMs }
+          : {},
+      )
       return { ...landed, followUps: landed.followUps ?? [] }
     },
     landed: ctx.landed,
@@ -182,8 +189,23 @@ export async function executeFlow<Name extends string>(
     ...(options.signal && { signal: options.signal }),
   })
   const { steps, blockedBy } = await run.catch((err: unknown) => {
-    // the run to resume: pass this runId, and the landed ids, on the next call
-    if (CCIPError.isCCIPError(err)) Object.assign(err.context, { runId: ctx.runId })
+    // the run to resume: pass this runId, and the landed steps' transactions, on the next call; a
+    // step whose transaction was sent but not confirmed in time is `pendingStepId`, its hash
+    // `pendingTxHash`: once it is mined, add it to landedTxHashes and resume
+    if (CCIPError.isCCIPError(err)) {
+      const executed = (err.context.executedSteps ?? []) as { id: string; hashes?: string[] }[]
+      const pendingTxHash =
+        err.context.pendingStepId !== undefined && typeof err.context.txHash === 'string'
+          ? err.context.txHash
+          : undefined
+      Object.assign(err.context, {
+        runId: ctx.runId,
+        landedTxHashes: Object.fromEntries(
+          executed.flatMap((st) => (st.hashes?.[0] ? [[st.id, st.hashes[0]]] : [])),
+        ),
+        ...(pendingTxHash && { pendingTxHash }),
+      })
+    }
     throw err
   })
   return {
