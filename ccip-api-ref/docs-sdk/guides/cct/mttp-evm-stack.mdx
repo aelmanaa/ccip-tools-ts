@@ -1,0 +1,112 @@
+---
+id: mttp-evm-stack
+title: 'Deploy a multi-token pool stack (EVM)'
+description: 'Deploy the pool, PoolConfigManager, policy stores and providers with deployMultiTokenPoolStack, hand it over, and read it back.'
+sidebar_label: EVM stack
+---
+
+# Deploy a multi-token pool stack (EVM)
+
+A stack is one multi-token pool with its PoolConfigManager (PCM), the three policy stores and, optionally, providers. `deployMultiTokenPoolStack` deploys and wires all of it in order: the stores, the PCM over them, the pool over the PCM, the providers, then it authorizes the PCM on each store and grants the roles you ask for. With `newOwner` it also hands the stack over: ownership of the pool and stores, and the PCM's default admin. See the [overview](./mttp-overview) for what each contract does.
+
+```typescript
+import { EVMChain } from '@chainlink/ccip-sdk'
+import { EVMTokenManager } from '@chainlink/ccip-sdk/cct/evm'
+import { Wallet } from 'ethers'
+
+const chain = await EVMChain.fromUrl(process.env.RPC_URL!)
+const cct = EVMTokenManager.fromChain(chain)
+const wallet = new Wallet(process.env.PRIVATE_KEY!, chain.provider)
+
+const ROUTER = process.env.ROUTER! // the CCIP Router of the chain (CCIP Directory)
+const SAFE = process.env.SAFE! // the account that will own the stack
+```
+
+The Router is the only address you must pass. The RMN proxy and the TokenAdminRegistry are read through it; pass `rmnProxy` or `tokenAdminRegistry` only to pin them.
+
+## Plan, build, or run
+
+Every planner has three forms. They share one plan: the steps that remain from chain state, in dependency order.
+
+| Form | Method | Returns |
+| --- | --- | --- |
+| Plan | `getMultiTokenPoolStackDeploymentPlan` | The remaining steps, `blockedBy` and the findings. Builds nothing. |
+| Unsigned | `generateUnsignedDeployMultiTokenPoolStack` | The ready steps, each with its transaction, for an external signer. |
+| Signed | `deployMultiTokenPoolStack` | Runs the steps the wallet can sign, in order, and returns what landed. |
+
+```typescript
+const params = {
+  router: ROUTER,
+  providers: ['SameAddressRemoteTokenAddressProvider' as const],
+  roleGrants: [{ role: 'CONFIG_ROLE' as const, account: SAFE }],
+  newOwner: SAFE,
+}
+
+const plan = await cct.getMultiTokenPoolStackDeploymentPlan({ ...params, sender: wallet.address })
+console.log(plan.steps.map((s) => s.name), plan.blockedBy?.reason)
+
+const run = await cct.deployMultiTokenPoolStack({ ...params, wallet })
+console.log(run.deployed.pool, run.deployed.poolConfigManager, run.runId)
+```
+
+The deployer signs every deploy and the wiring. When `newOwner` is set, the run ends `blockedBy` the accept steps, which belong to `newOwner`. Run the same call again as `newOwner` (pass `deployer` so the stack's addresses and step ids are found), then once more as the deployer to renounce the deployer's roles. A PCM admin transfer with a delay waits until it can be accepted; the plan says when.
+
+Providers are `'SameAddressRemoteTokenAddressProvider'` or `{ type: 'FactoryTokenWithUIDPoolDataProvider', tokenFactory }`.
+
+## Resuming a deployment
+
+A deployment can span calls: a signer that is not the deployer, a multisig round, or a timeout. Each call plans from chain state, and it never deploys a contract twice:
+
+- **Same run, signed.** The signed form tracks what it deployed in memory. If a call fails part-way (`CCTTxNotConfirmedError`), its `context.executedSteps` list what landed, each with its transaction `hashes`.
+- **Same run, any form.** Pass the run's `runId` and `landedTxHashes`: the transaction that landed each deploy step. The SDK reads each receipt, requires it to come from the deployer, and checks the contract it created exactly as it checks `deployed` (type, code, wiring, owner).
+- **Known addresses.** Pass `deployed` with the addresses: `{ pool, poolConfigManager, connectionPolicyStore, feePolicyStore, securityPolicyStore, providers }`. Each one is checked against its type, the SDK's vendored bytecode, its wiring and the request.
+- **Search.** `resume: true` searches the deployer's last `nonceWindow` (default 64) contract creations for a stack that matches the request. It refuses when two match; then name the one you mean in `deployed`.
+
+A deploy step that is listed as landed but whose address the call cannot place ends the plan `blockedBy`, naming these options.
+
+```typescript
+// a later wave of an unsigned deployment: the deploys of the first wave, by their transactions
+const wave1 = await cct.generateUnsignedDeployMultiTokenPoolStack({ ...params, sender: wallet.address })
+const landed: Record<string, string> = {}
+for (const { step, transaction } of wave1.ready)
+  for (const tx of transaction.transactions) {
+    const sent = await wallet.sendTransaction(tx)
+    await sent.wait()
+    landed[step.id] = sent.hash
+  }
+const wave2 = await cct.generateUnsignedDeployMultiTokenPoolStack({
+  ...params,
+  sender: wallet.address,
+  runId: wave1.runId,
+  landedTxHashes: landed,
+})
+console.log(wave2.deployed, wave2.ready.map((r) => r.step.name))
+```
+
+Deploy step ids belong to their run, so the transactions of one stack never stand for another stack of the same deployer.
+
+## Reading a stack back
+
+The result of every form carries `deployed`, the stack's addresses, and `stackFindings`, the audit of `getMultiTokenPoolStack` once the pool exists. If that read fails after a signed run, the run's result still comes back, with `stackAuditError` instead of findings.
+
+```typescript
+const stack = await cct.getMultiTokenPoolStack({ poolAddress: run.deployed.pool! })
+for (const f of stack.findings) console.log(f.severity, f.check, f.reason)
+```
+
+| Stack finding | Meaning |
+| --- | --- |
+| `PCM_NOT_ON_STORE` | A store does not authorize the PCM; every write through it reverts. |
+| `STALE_PCM_AUTHORIZED` | A store still authorizes another PoolConfigManager, which can write it. |
+| `EXTRA_STORE_CALLER` | A store authorizes a contract that is not a PoolConfigManager. |
+| `OWNER_MISMATCH` | The pool owner, the store owners and the PCM default admin differ. |
+| `PENDING_OWNERSHIP` | An ownership or default-admin transfer is pending. |
+| `TAR_MISMATCH` | The PCM's TokenAdminRegistry is not the one the pool's Router uses. |
+| `REGISTRATION_DIVERGED` | A token the PCM registers is served by a pool that does not use this PCM. |
+| `ZERO_ADMIN_DELAY` | PCM governance changes are instant: set a default admin delay. |
+
+## Next
+
+- [EVM planners](./mttp-evm-planners): onboard tokens and enable remote chains on the new stack.
+- [Roles](./mttp-roles): which role each planner step needs.
+- [Multisig](./mttp-multisig): run the accept and configuration steps from a Safe. Deploys are always signed by the deployer, never batched into a Safe.

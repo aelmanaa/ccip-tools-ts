@@ -47,6 +47,19 @@ const sidebars: SidebarsConfig = {
             'guides/cct/canton',
             {
               type: 'category',
+              label: 'Multi-token pools',
+              collapsed: false,
+              items: [
+                'guides/cct/mttp-overview',
+                'guides/cct/mttp-evm-stack',
+                'guides/cct/mttp-evm-planners',
+                'guides/cct/mttp-roles',
+                'guides/cct/mttp-multisig',
+                'guides/cct/mttp-browser-wallets',
+              ],
+            },
+            {
+              type: 'category',
               label: 'Reference',
               collapsed: false,
               items: [
@@ -56,6 +69,7 @@ const sidebars: SidebarsConfig = {
                 'guides/cct/reference/inspecting-tokens',
                 'guides/cct/reference/verify-your-setup',
                 'guides/cct/reference/advanced-pool-hooks',
+                'guides/cct/reference/mttp-findings',
               ],
             },
           ],

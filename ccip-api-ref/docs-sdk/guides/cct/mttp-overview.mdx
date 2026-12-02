@@ -1,0 +1,67 @@
+---
+id: mttp-overview
+title: 'Multi-token pools (MTTP)'
+description: 'What a multi-token pool is, its components, and how the SDK deploys and administers one.'
+sidebar_label: MTTP overview
+---
+
+# Multi-token pools (MTTP)
+
+A multi-token pool serves many tokens through one pool contract. Each token keeps its own per-chain settings (its remote token, remote pools, rate limits, fees, gas budget and security), but those settings live in shared configuration contracts instead of one pool per token. A token issuer who runs many tokens, or who wants the same lane settings for a family of tokens, configures them once as a policy and assigns tokens to it.
+
+The contracts and their rules are specified by Chainlink in the [multi-token pool specification](https://github.com/smartcontractkit/chainlink-ccip/blob/fafa17caebe4ddb0b36248c7eb52e817cced31df/chains/evm/multi-token-pool-spec.md). This guide covers how the SDK works with them; read the specification for the contract-level behaviour.
+
+## Components
+
+| Component | What it holds or does |
+| --- | --- |
+| Multi-token pool | The CCIP pool contract the TokenAdminRegistry names for each token. Locks or burns on send and releases or mints on receive. It names one PoolConfigManager. |
+| PoolConfigManager (PCM) | The configuration entry point and the role holder. Every write goes through it, gated by [roles](./mttp-roles). It forwards record writes to the three policy stores. |
+| ConnectionPolicyStore | Each token's connection per chain (its remote token and trusted remote pools), the remote token address providers, and the pause flags. |
+| FeePolicyStore | Transfer fees and the destination gas and bytes budgets. |
+| SecurityPolicyStore | Rate limits, the CCVs each direction requires, and the hook. It also enforces the rate limits on every transfer. |
+| Hooks (`MultiTokenPoolHooks`) | Optional allowlist and policy-engine checks a lane's security record can name. |
+| Providers | Optional contracts: a remote token address provider answers a policy lane's remote token; a pool data provider (for example a token-UID provider) adds data to each transfer and validates it on the other side. |
+
+A token's settings for a remote chain come from six record types, each resolved in a fixed order:
+
+- **Rate limit, fee, destination overhead and security:** the token's inline record, else its policy's record for that chain, else the policy's default record.
+- **Connection:** the token's inline record, else its connection policy's record for that chain, when the token passes the policy's subset. There is no default: a chain no record names is closed.
+- **Remote pools:** the token's inline pools, plus its policy's pools when the inline record trusts them; the policy's pools alone when there is no inline record. There is no default.
+
+A lane is a token on one remote chain. The SDK's guards judge every lane a write affects.
+
+## Where it sits in CCIP v2
+
+A multi-token pool is a CCIP v2 token pool. Transfers go through the Router, the OnRamp and the OffRamp as for any pool, and the CCVs (cross-chain verifiers) a lane requires come from its security record. Two pool data formats travel between pools: long pool data, which names the source token and may carry provider data, and the 32-byte legacy format, which a lane accepts only from remote pools trusted for it.
+
+## What the SDK gives you
+
+All MTTP methods are on `EVMTokenManager` from `@chainlink/ccip-sdk/cct/evm`.
+
+- **Single operations** for every PCM, store, hook and provider write, each in a signed and an unsigned form, each checked by the [guards](./reference/mttp-findings) before it is built.
+- **Planners** for the multi-step jobs: [deploying a stack](./mttp-evm-stack), onboarding tokens, enabling a remote chain, removing a token, closing a lane, migrating from a single-token pool, and changing a token's data provider. See [EVM planners](./mttp-evm-planners).
+- **Reads** of the pool, the PCM, the stores, lanes and the whole stack, with an audit (`getMultiTokenPoolStack`).
+- **Multisig and browser wallet support**: the unsigned planners return ready steps you can batch into Safe transactions or sign one by one. See [Multisig](./mttp-multisig) and [Browser wallets](./mttp-browser-wallets).
+
+```typescript
+import { EVMChain } from '@chainlink/ccip-sdk'
+import { EVMTokenManager } from '@chainlink/ccip-sdk/cct/evm'
+
+const chain = await EVMChain.fromUrl(process.env.RPC_URL!)
+const cct = EVMTokenManager.fromChain(chain)
+
+// the whole stack behind a pool, and what the audit finds
+const stack = await cct.getMultiTokenPoolStack({ poolAddress: process.env.MTTP_POOL! })
+console.log(stack.poolConfigManager, stack.findings)
+```
+
+## Guides
+
+- [EVM stack](./mttp-evm-stack): deploy the pool, PCM, stores and providers, and read them back.
+- [EVM planners](./mttp-evm-planners): onboarding, chain enablement, removal, closing a lane, migration and data provider changes.
+- [Roles](./mttp-roles): the PCM roles and what each one can write.
+- [Multisig](./mttp-multisig): Safe batches from the unsigned planners.
+- [Browser wallets](./mttp-browser-wallets): signing planner steps with MetaMask.
+- [Guards and findings](./reference/mttp-findings): every finding code, what it means, and how to clear it.
+- Solana: multi-token pool guides for Solana are coming. <!-- TODO(solana): link the Solana MTTP guides -->

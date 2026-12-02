@@ -1,0 +1,75 @@
+---
+id: mttp-roles
+title: 'Multi-token pool roles'
+description: 'The PoolConfigManager roles, what each one can write, and how to grant, read and hand them over.'
+sidebar_label: Roles
+---
+
+# Multi-token pool roles
+
+Every multi-token pool write goes through the PoolConfigManager (PCM), and each one needs a role. The default admin manages the roles; twelve named roles split the configuration work, so an operator can hold exactly what a job needs. The role names are the same on EVM and Solana: a holder of a role on one family holds the same-named role, with the same powers, on the other.
+
+## The roles
+
+"Token records" are a token's own (inline) records and its policy assignments; "policy records" are a policy's records, shared by every token assigned to it.
+
+| Role (EVM and Solana) | What it can write |
+| --- | --- |
+| `DEFAULT_ADMIN_ROLE` | Grants and revokes every role; transfers the default admin (with the admin delay); pauses and unpauses in an emergency without holding the pause roles. On Solana, the pool group's owner. |
+| `CONFIG_ROLE` | All configuration: token profiles, every token record and policy record of every type. |
+| `TOKEN_MANAGER_ROLE` | Token profiles, and every type of token record (inline records and policy assignments). |
+| `POLICY_ROLE` | Every type of policy record, connection subsets, and remote token address providers. |
+| `CONNECTION_ROLE` | Connections: inline connections, connection policy records, subset membership and remote token address providers. |
+| `REMOTE_POOL_ROLE` | Trusted remote pools, inline and in policies. |
+| `RATE_LIMIT_ROLE` | Rate limit records and their buckets, inline and in policies (including stopping and lifting a lane). |
+| `FEE_ROLE` | Transfer fee records, inline and in policies. |
+| `DEST_OVERHEAD_ROLE` | Destination gas and bytes budgets, inline and in policies. |
+| `SECURITY_ROLE` | CCVs and hooks, inline and in policies. |
+| `PAUSER_ROLE` | Pauses: global, per token and per chain. |
+| `UNPAUSER_ROLE` | Unpauses: global, per token and per chain. |
+| `FEE_COLLECTOR_ROLE` | Withdraws the fees the pool collected to a recipient. |
+
+A type role (connection, remote pool, rate limit, fee, destination overhead, security) writes its type at both levels: a token's inline record and a policy's record. `CONFIG_ROLE` covers them all; `TOKEN_MANAGER_ROLE` covers the token level and `POLICY_ROLE` the policy level of every type.
+
+Pausing and unpausing are split on purpose: give `PAUSER_ROLE` to your incident responders and keep `UNPAUSER_ROLE` with the accounts that decide a lane is safe again. The planners lift only a pause their own run set.
+
+## Grant, read and revoke
+
+```typescript
+import { EVMChain } from '@chainlink/ccip-sdk'
+import { EVMTokenManager } from '@chainlink/ccip-sdk/cct/evm'
+import { Wallet } from 'ethers'
+
+const chain = await EVMChain.fromUrl(process.env.RPC_URL!)
+const cct = EVMTokenManager.fromChain(chain)
+const admin = new Wallet(process.env.PRIVATE_KEY!, chain.provider) // the PCM's default admin
+const POOL = process.env.MTTP_POOL!
+const OPERATOR = process.env.OPERATOR!
+
+await cct.grantMultiTokenPoolRole({ poolAddress: POOL, role: 'RATE_LIMIT_ROLE', account: OPERATOR, wallet: admin })
+
+// the roles one account holds
+const roles = await cct.getMultiTokenPoolRoles({ poolAddress: POOL, accounts: [OPERATOR] })
+console.log(roles)
+
+// every holder, from the PCM's role events (pass fromBlock unless your RPC keeps history)
+const holders = await cct.getMultiTokenPoolRoleHolders({ poolAddress: POOL })
+console.log(holders)
+
+await cct.revokeMultiTokenPoolRole({ poolAddress: POOL, role: 'RATE_LIMIT_ROLE', account: OPERATOR, wallet: admin })
+```
+
+Every operation checks the gate before it builds anything: a signed call refuses when its wallet lacks the role, and an unsigned call refuses when its `sender` lacks it. The planners pick the signer of each step from `sender`, or from `actors` when different accounts hold different roles.
+
+## Handing over the default admin
+
+The default admin moves in two steps: the current admin begins the transfer, and the new admin accepts it after the admin delay. Set a delay on a production PCM: with none, governance changes take effect at once, and the stack audit reports `ZERO_ADMIN_DELAY`.
+
+```typescript
+const SAFE = process.env.SAFE!
+await cct.changeMultiTokenPoolDefaultAdminDelay({ poolAddress: POOL, newDelay: 86_400, wallet: admin })
+await cct.beginMultiTokenPoolDefaultAdminTransfer({ poolAddress: POOL, newAdmin: SAFE, wallet: admin })
+// once the delay has passed, SAFE signs acceptMultiTokenPoolDefaultAdminTransfer
+```
+
+`deployMultiTokenPoolStack` with `newOwner` does this hand-over for you, together with the ownership of the pool and stores. See [EVM stack](./mttp-evm-stack).

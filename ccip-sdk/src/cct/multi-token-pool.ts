@@ -263,7 +263,11 @@ export type MultiTokenPoolLane = {
  *   token, from a remote multi-token pool.
  * - `DEST_BYTES_OVERHEAD_TOO_LOW` / `DEST_GAS_OVERHEAD_TOO_LOW`: the destination overheads cannot carry
  *   the pool data, or fall below the SDK's safety minimum for the release (200,000 gas, +100,000 when
- *   a hook resolves; a margin, not the release's need, A27). The release runs on the receiving side, with that side's hook: a
+ *   a hook resolves, +30,000 when the token has a pool data provider, on the releasing side; a margin,
+ *   not the release's need, A27). The gas floor is an error when the write sets the lane's gas, takes
+ *   the lane live, or raises the floor (a hook or provider it sets), and a warning on a lane that
+ *   already missed it under a write that leaves its gas alone (A32). The release runs on the
+ *   receiving side, with that side's hook: a
  *   lane's `destGasOverhead` must carry the remote lane's hook, and the remote lane's record must
  *   carry this lane's hook (A26). Both sides judge both, so a record is fixed in order: the side
  *   whose record is too low raises it first (its own rule checks it against the other side's hook),
