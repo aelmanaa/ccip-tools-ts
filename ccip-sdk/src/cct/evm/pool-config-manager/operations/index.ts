@@ -23,6 +23,12 @@ export {
   GetMultiTokenPoolConfiguredTokens,
 } from './get-multi-token-pool-configured-tokens.ts'
 export {
+  type FindMultiTokenPoolRemotePoolTrustParams,
+  type FindMultiTokenPoolRemotePoolTrustResult,
+  type RemotePoolTrustTokenPool,
+  FindMultiTokenPoolRemotePoolTrust,
+} from './find-multi-token-pool-remote-pool-trust.ts'
+export {
   type GetMultiTokenPoolLaneConnectionsResult,
   type MultiTokenPoolLaneConnection,
   GetMultiTokenPoolLaneConnections,

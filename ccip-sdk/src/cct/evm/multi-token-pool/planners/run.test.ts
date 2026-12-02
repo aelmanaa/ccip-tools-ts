@@ -3,11 +3,20 @@ import { describe, it } from 'node:test'
 
 import { getAddress, makeError } from 'ethers'
 
+import { CCIPExecTxRevertedError } from '../../../../errors/index.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError, CCTTxNotConfirmedError } from '../../../errors.ts'
 import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-engine.ts'
 import { MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT } from '../write-operation.ts'
-import { type Expansion, type PlannerContext, type StepSpec, specOf, stepId } from './context.ts'
+import {
+  type Expansion,
+  type PlannerContext,
+  type StepSpec,
+  bindDeploy,
+  bindOp,
+  specOf,
+  stepId,
+} from './context.ts'
 import { executeFlow, generateFlow, planFlow } from './run.ts'
 import { toSafeTransactions } from './safe.ts'
 
@@ -165,6 +174,28 @@ describe('EVM planners: the runner on the shared engine', () => {
     await assert.rejects(executeFlow(ctx, expand, {}, {}), /wallet/i)
   })
 
+  it('M2: a step whose transaction reverted is never reported as pending', async () => {
+    const ctx = context(EOA)
+    const a = writeStep(ctx, 'a', 'k1')
+    a.run!.execute = async () => {
+      throw new CCIPExecTxRevertedError('0x' + 'd4'.repeat(32))
+    }
+    const expand = async (): Promise<Expansion<string>> => ({
+      specs: [a],
+      findings: [],
+      observedAt: 1n,
+    })
+    await assert.rejects(
+      executeFlow(ctx, expand, {}, { getAddress: async () => EOA }),
+      (e: unknown) => {
+        assert.ok(e instanceof CCIPExecTxRevertedError)
+        assert.equal(e.context.pendingStepId, a.step.id)
+        assert.equal(e.context.pendingTxHash, undefined)
+        return true
+      },
+    )
+  })
+
   it('a step not confirmed in time ends the run with what to resume from; each step gets the confirm timeout', async () => {
     const ctx = context(EOA)
     const log: string[] = []
@@ -188,12 +219,15 @@ describe('EVM planners: the runner on the shared engine', () => {
       observedAt: 1n,
     })
     const wallet = { getAddress: async () => EOA }
+    // an earlier call of this run landed another step: its hash stays in the map (M1)
+    const H0 = '0x' + 'c3'.repeat(32)
+    ctx.landedTx = new Map([['earlier/step', H0]])
     await assert.rejects(
       executeFlow(ctx, expand, { confirmTimeoutMs: 300_000 }, wallet),
       (e: unknown) => {
         assert.ok(e instanceof CCTTxNotConfirmedError && e.isTransient)
         assert.equal(e.context.runId, ctx.runId)
-        assert.deepEqual(e.context.landedTxHashes, { [a.step.id]: H1 })
+        assert.deepEqual(e.context.landedTxHashes, { 'earlier/step': H0, [a.step.id]: H1 })
         assert.equal(e.context.pendingStepId, b.step.id)
         assert.equal(e.context.pendingTxHash, H2)
         return true
@@ -225,6 +259,35 @@ describe('toSafeTransactions', () => {
       ],
     )
     assert.deepEqual(otherActorSteps, [{ address: EOA, stepIds: [stepId(ctx, 'd')] }])
+  })
+
+  it('PX-E1: never sizes a batch with a guessed limit: a call with no gasLimit and no step estimate is refused', async () => {
+    const [ready] = await built([writeStep(ctx, 'a', 'k1')])
+    const bare = {
+      ...ready!,
+      step: { ...ready!.step, estimate: undefined },
+      transaction: {
+        ...ready!.transaction,
+        transactions: ready!.transaction.transactions.map(({ gasLimit: _, ...tx }) => tx),
+      },
+    }
+    assert.throws(
+      () => toSafeTransactions({ ready: [bare], safe: SAFE }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        /has no gasLimit and the step no estimate.*sender set to the Safe/.test(
+          String(e.context.reason),
+        ),
+    )
+    // a call's own limit sizes it
+    const limited = {
+      ...bare,
+      transaction: {
+        ...bare.transaction,
+        transactions: bare.transaction.transactions.map((tx) => ({ ...tx, gasLimit: 300_000n })),
+      },
+    }
+    assert.equal(toSafeTransactions({ ready: [limited], safe: SAFE }).batches[0]!.gas, 405_000n)
   })
 
   it('refuses a deploy step: a CREATE belongs to the deployer, never a Safe batch', async () => {
@@ -270,5 +333,85 @@ describe('toSafeTransactions', () => {
     assert.equal(b!.gasLimit, (b!.gas * 120n) / 100n)
     const [many] = toSafeTransactions({ ready, safe: SAFE, batchOverheadGas: 400_000n }).batches
     assert.equal(many!.gas - b!.gas, 300_000n)
+  })
+})
+
+describe('step binders forward the run options to the op (confirm-timeout review M5)', () => {
+  const chain = {} as EVMChain
+  const recorder = () => {
+    const seen: Record<string, unknown>[] = []
+    const op = {
+      generate: async () => ({ family: 'EVM', transactions: [] }) as never,
+      execute: async (_c: EVMChain, params: Record<string, unknown>) => {
+        seen.push(params)
+        return { hash: '0x' + 'e5'.repeat(32), contractAddress: '0x' + '11'.repeat(20) }
+      },
+    }
+    return { seen, op }
+  }
+
+  it('bindOp passes confirmTimeoutMs with the params and the wallet', async () => {
+    const { seen, op } = recorder()
+    await bindOp(chain, op, { poolAddress: 'p' } as never).execute('w' as never, {
+      confirmTimeoutMs: 123_000,
+    })
+    assert.equal(seen[0]!.confirmTimeoutMs, 123_000)
+    assert.equal(seen[0]!.poolAddress, 'p')
+    assert.equal(seen[0]!.wallet, 'w')
+  })
+
+  it('bindDeploy passes confirmTimeoutMs with the params and the wallet', async () => {
+    const { seen, op } = recorder()
+    await bindDeploy(chain, op, { name: 'n' } as never, 'pool').execute('w' as never, {
+      confirmTimeoutMs: 456_000,
+    })
+    assert.equal(seen[0]!.confirmTimeoutMs, 456_000)
+    assert.equal(seen[0]!.name, 'n')
+    assert.equal(seen[0]!.wallet, 'w')
+  })
+})
+
+describe('a step refused on a defaulted actor names actors as the remedy (PX-O2)', () => {
+  const refuse = (spec: StepSpec<string>) => {
+    spec.run!.generate = () =>
+      Promise.reject(
+        new CCTParamsInvalidError(
+          'grantMintAndBurnRoles',
+          'sender',
+          'must hold the mint-role admin',
+        ),
+      )
+    return spec
+  }
+  const expand = (spec: StepSpec<string>) => async (): Promise<Expansion<string>> => ({
+    specs: [spec],
+    findings: [],
+    observedAt: 1n,
+  })
+
+  it('a signer that defaulted to sender: the refusal says to name it in actors', async () => {
+    const ctx = context()
+    await assert.rejects(
+      generateFlow(ctx, expand(refuse(writeStep(ctx, 'grant', 'k'))), {}),
+      (e: unknown) => {
+        assert.ok(e instanceof CCTParamsInvalidError)
+        assert.equal(e.context.param, 'sender')
+        assert.equal(e.context.operation, 'grantMintAndBurnRoles')
+        assert.match(
+          String(e.context.reason),
+          /must hold the mint-role admin\. Step grant is signed by the pcm-role actor, which defaulted to sender .*name the account that holds it in actors/,
+        )
+        return true
+      },
+    )
+  })
+
+  it('a named actor, or another refusal, is passed through as is', async () => {
+    const ctx = context()
+    await assert.rejects(
+      generateFlow(ctx, expand(refuse(writeStep(ctx, 'grant', 'k', { actor: EOA }))), {}),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && e.context.reason === 'must hold the mint-role admin',
+    )
   })
 })

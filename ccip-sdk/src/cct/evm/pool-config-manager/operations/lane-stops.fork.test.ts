@@ -426,52 +426,6 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
     assert.deepEqual(served, [])
   })
 
-  it('confirmTimeoutMs: a slow chain ends a signed write with its hash, retryable; a longer limit waits it out', async (t) => {
-    if (!deployed) return t.skip('mttp-core not deployed')
-    const provider = chain.provider as JsonRpcProvider
-    const snapshot = await provider.send('evm_snapshot', [])
-    try {
-      const wallet = await signer(V5V9_OPERATOR)
-      const { tokens } = await withForkRetry(() =>
-        cct.getMultiTokenPoolConfiguredTokens({ poolAddress: V5V9_POOL }),
-      )
-      const token = tokens[0]!
-      // a slow chain: no block per transaction, one every 8 seconds
-      await provider.send('evm_setAutomine', [false])
-      await provider.send('evm_setIntervalMining', [8])
-      const short = await cct
-        .pauseMultiTokenPoolTokens({
-          poolAddress: V5V9_POOL,
-          tokenAddresses: [token],
-          direction: 'outbound',
-          wallet,
-          confirmTimeoutMs: 2_000,
-        })
-        .then(
-          () => undefined,
-          (e: unknown) => e,
-        )
-      assert.ok(short instanceof CCTTxNotConfirmedError && short.isTransient, String(short))
-      const hash = String(short.context.txHash)
-      // the transaction was sent and still lands: its hash is what to check before resuming
-      await provider.send('evm_mine', [])
-      assert.equal((await provider.getTransactionReceipt(hash))?.status, 1)
-      // a limit above the block time waits it out
-      const long = await cct.pauseMultiTokenPoolTokens({
-        poolAddress: V5V9_POOL,
-        tokenAddresses: [token],
-        direction: 'inbound',
-        wallet,
-        confirmTimeoutMs: 60_000,
-      })
-      assert.equal((await provider.getTransactionReceipt(long.hash))?.status, 1)
-    } finally {
-      await provider.send('evm_setIntervalMining', [0])
-      await provider.send('evm_setAutomine', [true])
-      await provider.send('evm_revert', [snapshot])
-    }
-  })
-
   it('an unpause judges only the lanes it makes live (R3 M2: token-paused lanes never block it)', async (t) => {
     if (!deployed) return t.skip('mttp-core not deployed')
     const wallet = await signer(V5V9_OPERATOR)

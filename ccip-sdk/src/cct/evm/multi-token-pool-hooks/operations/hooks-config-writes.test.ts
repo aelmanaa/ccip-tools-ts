@@ -67,6 +67,30 @@ describe('MTTP hook settings', () => {
       assert.equal(tx.transactions[0]!.to, HOOKS)
     })
 
+    it('PX-E1: with sender, the call carries the estimate from it plus the MTTP margin; without, none', async () => {
+      const { chain } = hooksStack()
+      const from: string[] = []
+      ;(
+        chain.provider as unknown as { estimateGas: (tx: { from: string }) => Promise<bigint> }
+      ).estimateGas = async (tx) => {
+        from.push(tx.from)
+        return 100_000n
+      }
+      const params = { hooks: HOOKS, adds: [B] }
+      const withSender = await op.generate(chain, { ...params, sender: OWNER })
+      assert.equal(withSender.transactions[0]!.gasLimit, 120_000n)
+      assert.deepEqual(from, [OWNER])
+      const without = await op.generate(chain, params)
+      assert.equal(without.transactions[0]!.gasLimit, undefined)
+      // an estimate that fails (the call would revert) leaves it unset: a guess is worse than none
+      ;(chain.provider as unknown as { estimateGas: () => Promise<bigint> }).estimateGas = () =>
+        Promise.reject(new Error('execution reverted'))
+      assert.equal(
+        (await op.generate(chain, { ...params, sender: OWNER })).transactions[0]!.gasLimit,
+        undefined,
+      )
+    })
+
     it("refuses before any RPC as main's applyAllowlistUpdates: empty, duplicate, overlap, zero", async () => {
       const { chain, calls } = hooksStack()
       await assert.rejects(op.generate(chain, { hooks: HOOKS }), refusedAt('adds', /at least one/))

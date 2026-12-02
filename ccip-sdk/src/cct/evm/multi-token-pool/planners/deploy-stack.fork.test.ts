@@ -65,6 +65,19 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     const plan0 = await cct.getMultiTokenPoolStackDeploymentPlan({ ...params, sender: deployer })
     assert.deepEqual(plan0.deployed, {})
     assert.deepEqual(plan0.stackFindings, [])
+    // C-7: a registry some ramp of the Router does not report is refused before any store deploys
+    // (the live Router's OnRamps and newest OffRamps all report `tar`)
+    await assert.rejects(
+      cct.getMultiTokenPoolStackDeploymentPlan({
+        ...params,
+        tokenAdminRegistry: Wallet.createRandom().address,
+        sender: deployer,
+      }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        e.context.param === 'tokenAdminRegistry' &&
+        /is not the registry every ramp of Router .* reports 0x/i.test(String(e.context.reason)),
+    )
     const names0 = new Set<string>(plan0.steps.map((s) => s.name))
     for (const n of [
       'deployConnectionPolicyStore',

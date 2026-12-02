@@ -20,18 +20,18 @@
  * @packageDocumentation
  */
 
-import { type Result, Contract, ZeroAddress, getAddress } from 'ethers'
-import type { TypedContract } from 'ethers-abitype'
+import { type Result, ZeroAddress, getAddress } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
-import type Router_ABI from '../../../../evm/abi/Router.ts'
-import { interfaces } from '../../../../evm/const.ts'
 import type { EVMChain } from '../../../../evm/index.ts'
 import { resultToObject } from '../../../../evm/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneFinding, MultiTokenPoolLaneKey } from '../../../multi-token-pool.ts'
 import type { MultiTokenPoolLaneDirections } from '../../pool-config-manager/contracts.ts'
-import { validateMultiTokenPoolGuardOptions } from '../../pool-config-manager/guards.ts'
+import {
+  multiTokenPoolRampFindings,
+  validateMultiTokenPoolGuardOptions,
+} from '../../pool-config-manager/guards.ts'
 import { CheckMultiTokenPoolLane } from '../../pool-config-manager/operations/check-multi-token-pool-lane.ts'
 import { laneKey } from '../../pool-config-manager/projection.ts'
 import { readMultiTokenPoolRecordState } from '../../pool-config-manager/record-state.ts'
@@ -55,6 +55,8 @@ import {
   MultiTokenPoolOwnedWriteOperation,
   ownedTargetInterface,
 } from '../owned-write-operation.ts'
+import { type RouterRampVersions, readRampVersions, readRouterRamps } from '../router-ramps.ts'
+import { assertRouterRegistry } from '../router-registries.ts'
 import type { MultiTokenPoolUnsignedTx } from '../write-operation.ts'
 
 /** `setMultiTokenPoolRouter`. Pool owner. */
@@ -82,7 +84,23 @@ const PATHS = {
   served: 'lanes.served',
   holds: 'lanes.holds',
   ramps: (chain: bigint) => `ramps.${chain}`,
+  /** The new Router's ramps for the chain, with the versions they report (C-1, review B1). */
+  versions: (chain: bigint) => `rampVersions.${chain}`,
 } as const
+
+/** The new Router's sealed ramps for a chain, back as the C-1 rule reads them. */
+const rampVersionsOf = (facts: Record<string, unknown>, c: bigint): RouterRampVersions[] =>
+  (
+    facts[PATHS.versions(c)] as {
+      router: string
+      onRamp: { address: string; version: string | null } | null
+      offRamps: { address: string; version: string | null }[]
+    }[]
+  ).map((r) => ({
+    router: r.router,
+    onRamp: r.onRamp && { address: r.onRamp.address, version: r.onRamp.version ?? undefined },
+    offRamps: r.offRamps.map((o) => ({ address: o.address, version: o.version ?? undefined })),
+  }))
 
 /** The sealed served lane keys, back as lanes. */
 const lanesOf = (keys: readonly string[]): MultiTokenPoolLaneKey[] =>
@@ -141,6 +159,15 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
       pcm.version,
       { blockTag },
     )
+    // the PCM's registry is immutable: every ramp the new Router uses must report it (C-7, review M4)
+    await assertRouterRegistry(
+      chain,
+      this.name,
+      'router',
+      router,
+      getAddress(staticConfig.tokenAdminRegistry),
+      blockTag,
+    )
     const served = await multiTokenPoolLanesServedBy(chain, {
       poolConfigManager: pcmAddress,
       version: pcm.version,
@@ -152,10 +179,11 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
     const chains = [...new Set(served.map((l) => l.remoteChainSelector))].sort((a, b) =>
       a < b ? -1 : a > b ? 1 : 0,
     )
-    const [holds, before, after] = await Promise.all([
+    const [holds, before, after, versions] = await Promise.all([
       multiTokenPoolLaneHolds(chain, state, served, blockTag),
-      this.#ramps(chain, current, chains, blockTag),
-      this.#ramps(chain, router, chains, blockTag),
+      readRouterRamps(chain, current, chains, blockTag),
+      readRouterRamps(chain, router, chains, blockTag),
+      readRampVersions(chain, [router], chains, blockTag),
     ])
     return {
       [PATHS.router]: current,
@@ -169,6 +197,17 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
             onRamp: [before[i]!.onRamp, after[i]!.onRamp],
             offRamps: [before[i]!.offRamps, after[i]!.offRamps],
           },
+        ]),
+      ),
+      // sealed: a version that moves before the send is a state change
+      ...Object.fromEntries(
+        chains.map((c) => [
+          PATHS.versions(c),
+          (versions.get(String(c)) ?? []).map((r) => ({
+            router: r.router,
+            onRamp: r.onRamp && { address: r.onRamp.address, version: r.onRamp.version ?? null },
+            offRamps: r.offRamps.map((o) => ({ address: o.address, version: o.version ?? null })),
+          })),
         ]),
       ),
     }
@@ -195,31 +234,6 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
         'router',
         `${router} is not a Router: it reports ${type}`,
       )
-  }
-
-  /** A Router's OnRamp and sorted OffRamps per chain, at `blockTag`: one `getOffRamps` per Router. */
-  async #ramps(
-    chain: EVMChain,
-    router: string,
-    chains: readonly bigint[],
-    blockTag: number,
-  ): Promise<{ onRamp: string; offRamps: string[] }[]> {
-    const contract = new Contract(
-      router,
-      interfaces.Router,
-      chain.provider,
-    ) as unknown as TypedContract<typeof Router_ABI>
-    const [offRamps, onRamps] = await Promise.all([
-      chains.length ? contract.getOffRamps({ blockTag }) : [],
-      Promise.all(chains.map((c) => contract.getOnRamp(c, { blockTag }))),
-    ])
-    return chains.map((c, i) => ({
-      onRamp: getAddress(onRamps[i] as string),
-      offRamps: offRamps
-        .filter((o) => o.sourceChainSelector === c)
-        .map((o) => getAddress(o.offRamp as string))
-        .sort(),
-    }))
   }
 
   /**
@@ -313,8 +327,41 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
           what: 'the new Router',
         })
       : []
+    // C-1 on the new Router (review B1): every direction the records keep live after the swap,
+    // already live or going live, needs v2 ramps there; a pre-v2 ramp refuses the swap
+    const ramps = new Map(
+      rampsOf(ctx.facts).map(([c]) => [String(c), rampVersionsOf(ctx.facts, c)] as const),
+    )
+    const rampFindings = served.flatMap((l) => {
+      const hold = (ctx.facts[PATHS.holds] as MultiTokenPoolLaneHolds)[
+        laneKey(l.tokenAddress, l.remoteChainSelector)
+      ]
+      const live = (['outbound', 'inbound'] as const).filter((d) => hold?.[d] === 'live')
+      const r = multiTokenPoolRampFindings(l, live, { rampVersions: ramps })
+      return [
+        ...r.findings,
+        ...r.failures.map((f): MultiTokenPoolLaneFinding => ({
+          check: 'RAMP_NOT_V2',
+          severity: 'error',
+          tokenAddress: f.tokenAddress,
+          remoteChainSelector: f.remoteChainSelector,
+          reason: f.reason,
+        })),
+      ]
+    })
+    const rampErrors = rampFindings.filter((f) => f.severity === 'error')
+    if (rampErrors.length)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'router',
+        `the new Router routes live lanes through pre-v2 ramps: ${rampErrors
+          .map((f) => `${f.tokenAddress} → ${f.remoteChainSelector}: ${f.reason}`)
+          .join('; ')}`,
+        { context: { findings: rampErrors } },
+      )
     const closing = this.#closing(ctx.facts)
     const reported: MultiTokenPoolLaneFinding[] = [
+      ...rampFindings,
       ...closing.map((l): MultiTokenPoolLaneFinding => ({
         check: 'LANE_CLOSED',
         severity: 'warning',
