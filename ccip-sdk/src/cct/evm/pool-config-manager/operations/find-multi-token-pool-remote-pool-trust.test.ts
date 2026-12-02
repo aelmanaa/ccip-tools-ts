@@ -19,6 +19,7 @@ import {
   scanRecordState,
   scanRemoteRegistry,
   scanResolvedLanes,
+  trustVerdict,
 } from './find-multi-token-pool-remote-pool-trust.ts'
 
 const addr = (n: number) => getAddress('0x' + n.toString(16).padStart(40, '0'))
@@ -173,5 +174,48 @@ describe('findMultiTokenPoolRemotePoolTrust scans (C-5, spec:2140-2152)', () => 
       ((await scanRemoteRegistry(remote, addr(0x7b), onlyP, isP)) as { registry: string }).registry,
       addr(0x7b),
     )
+  })
+})
+
+describe('clear only when the four scans ran in full (review M2)', () => {
+  const none = { policyRecords: [], inlineRecords: [], resolvedLanes: [] }
+  const legacy = (o: object = {}) => ({
+    legacyPools: { trusting: [], otherMultiTokenPools: [], ...o },
+  })
+
+  it('all four ran and P is nowhere: clear', () => {
+    assert.deepEqual(trustVerdict({ ...none, ...legacy() }), { incomplete: [], clear: true })
+  })
+
+  it('without administrator the legacy scan is skipped: incomplete, never clear', () => {
+    const v = trustVerdict(none)
+    assert.equal(v.clear, false)
+    assert.match(v.incomplete[0]!, /legacy pools were not scanned: pass administrator/)
+  })
+
+  it('a legacy pool trusting P, or another MTTP left unscanned, is not clear', () => {
+    assert.equal(
+      trustVerdict({ ...none, ...legacy({ trusting: [{ tokenAddress: T1, pool: addr(0x15) }] }) })
+        .clear,
+      false,
+    )
+    const other = trustVerdict({
+      ...none,
+      ...legacy({ otherMultiTokenPools: [{ tokenAddress: T2, pool: addr(0x16) }] }),
+    })
+    assert.equal(other.clear, false)
+    assert.match(
+      other.incomplete[0]!,
+      /other multi-token pools were not scanned: .*run this scan on each/,
+    )
+  })
+
+  it('anything found in the PCM scans is not clear', () => {
+    for (const found of [
+      { policyRecords: [{ policyName: 'p' }] },
+      { inlineRecords: [{ tokenAddress: T1, entry: { address: P, allowLegacyPoolData: false } }] },
+      { resolvedLanes: [{ tokenAddress: T1, remoteToken: null }] },
+    ])
+      assert.equal(trustVerdict({ ...none, ...legacy(), ...found }).clear, false)
   })
 })
