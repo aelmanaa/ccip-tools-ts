@@ -202,26 +202,26 @@ describe('submit (sign-and-confirm pipeline)', () => {
       assert.equal(s.signed + s.sent, 0)
     })
 
-    it('a receipt that arrives after the wait gave up is the result, not an error', async () => {
+    it('a receipt that arrives after the wait gave up is the result, not an error; its nonce is kept', async () => {
+      const s = spy()
       const r = await submit(
-        stubChain(spy(), { status: 1 }),
+        stubChain(s, { status: 1 }),
         fakeSigner({ waitError: timeout() }),
         UNSIGNED,
         'op',
       )
       assert.equal(r.receipt.status, 1)
+      // mined: the nonce is used, releasing it would reuse it
+      assert.equal(s.rollbacks, 0)
     })
 
-    it('a late receipt that reverted is the revert', async () => {
+    it('a late receipt that reverted is the revert; its nonce is kept', async () => {
+      const s = spy()
       await assert.rejects(
-        submit(
-          stubChain(spy(), { status: 0 }),
-          fakeSigner({ waitError: timeout() }),
-          UNSIGNED,
-          'op',
-        ),
+        submit(stubChain(s, { status: 0 }), fakeSigner({ waitError: timeout() }), UNSIGNED, 'op'),
         (e: unknown) => e instanceof CCIPExecTxRevertedError && e.context.txHash === HASH,
       )
+      assert.equal(s.rollbacks, 0)
     })
 
     it('still pending: a retryable error with the hash, the sender, the nonce and the limit', async () => {
