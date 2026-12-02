@@ -330,6 +330,76 @@ function finalityChanges(next: FinalityAllowed, current: FinalityAllowed | undef
   return a!.flags !== b!.flags || a!.blockDepth !== b!.blockDepth
 }
 
+/**
+ * The order a chain record's sections are written in, dependencies first: FEE (its dest bytes
+ * overhead) before CONNECTION, which refuses a long pool-data format without one
+ * (`LongPoolDataNeedsDestBytesOverhead`). RATE_LIMIT depends on neither.
+ * @internal
+ */
+const SECTION_WRITE_ORDER = { fee: 0, rateLimit: 1, connection: 2 } as const
+
+/** The sections in {@link SECTION_WRITE_ORDER}, whatever the input order (stable). @internal */
+export function orderSections<S extends { policyClass: keyof typeof SECTION_WRITE_ORDER }>(
+  sections: readonly S[],
+): S[] {
+  return [...sections].sort(
+    (a, b) => SECTION_WRITE_ORDER[a.policyClass] - SECTION_WRITE_ORDER[b.policyClass],
+  )
+}
+
+/**
+ * The co-signer of a membership write on a closed pool group (`group_approver`: a `CONFIG_ROLE` or
+ * `TOKEN_MANAGER_ROLE` holder; live P4-S1), or `undefined` with open membership. The actors decide
+ * first; otherwise a holder from the group's role table (the run's actor when it holds one). A
+ * group this run creates: a holder among the `initialRoles` the create step grants (the caller's,
+ * or the `CONFIG_ROLE` the run grants the creator). `null` when the group is closed and no one
+ * holds either role: no one can co-sign, so the membership writes are blocked, never sent to fail
+ * (review minor 3).
+ * @internal
+ */
+export function membershipApproverOf(
+  ctx: PlannerContext,
+  group:
+    | Pick<GetPoolGroupResult, 'openMembership' | 'roles'>
+    | { created: { openMembership?: boolean; initialRoles?: Partial<Record<string, string[]>> } }
+    | null,
+): string | undefined | null {
+  if (!group) return undefined
+  const resolved = resolvedAddress(ctx, groupSigner(ctx, { kind: 'members' }))
+  if ('created' in group) {
+    if (group.created.openMembership) return undefined
+    const roles = group.created.initialRoles ?? {}
+    const holders = [...(roles.TOKEN_MANAGER_ROLE ?? []), ...(roles.CONFIG_ROLE ?? [])]
+    return holders.includes(resolved) ? resolved : (holders[0] ?? null)
+  }
+  if (group.openMembership) return undefined
+  const holders = [...group.roles.TOKEN_MANAGER_ROLE, ...group.roles.CONFIG_ROLE]
+  return holders.includes(resolved) ? resolved : (holders[0] ?? null)
+}
+
+/**
+ * The signer and `authority` of a membership write (join, init or link lanes): the pool owner
+ * signs as `authority`; a separate approver co-signs. The step is the approver's when the pool
+ * owner is the run's actor but the approver is not (so the engine hands it to the approver,
+ * never failing at send); otherwise the pool owner's.
+ * @internal
+ */
+export function membershipStepSigner(
+  ctx: PlannerContext,
+  owner: string,
+  approver: string | undefined,
+): { signer: MultiTokenPoolStepSigner; authority: string } {
+  const ownerSigner = poolOwnerSigner(ctx, owner)
+  const authority = resolvedAddress(ctx, ownerSigner)
+  if (!approver || approver === authority) return { signer: ownerSigner, authority }
+  if (authority === ctx.actor)
+    return {
+      signer: { ...groupSigner(ctx, { kind: 'members' }), address: approver },
+      authority,
+    }
+  return { signer: ownerSigner, authority }
+}
+
 /** The signer of a lane owner's write. @internal */
 export function poolOwnerSigner(
   ctx: PlannerContext,
@@ -417,9 +487,11 @@ export function opStep<Name extends string, P extends { authority?: string }>(
   options: {
     crank?: boolean
     created?: (r: PoolGroupUnsignedResult | PoolGroupExecuteResult) => Record<string, string>
+    /** The op's `authority` when it is not the step's signer (a co-signed membership write). */
+    authority?: string
   } = {},
 ): StepSpec<Name> {
-  const authority = resolvedAddress(ctx, fields.signer, options.crank)
+  const authority = options.authority ?? resolvedAddress(ctx, fields.signer, options.crank)
   const full = { ...params, authority }
   return specOf(
     ctx,

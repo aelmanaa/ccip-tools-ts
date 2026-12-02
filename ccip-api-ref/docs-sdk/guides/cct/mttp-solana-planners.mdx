@@ -1,0 +1,299 @@
+---
+id: mttp-solana-planners
+title: 'Planners on Solana'
+description: 'Onboard tokens into a Solana pool group, enable a remote chain for its members, and remove a token: the Solana steps, options, blocks and attestations of the MTTP planners.'
+sidebar_label: Solana planners
+---
+
+# Planners on Solana
+
+Three planners run the multi-step flows of a pool group:
+
+| Planner | Does |
+| --- | --- |
+| `enableMultiTokenPoolChain` | Adds a remote chain to the group, writes its chain record, and opens driven lanes for all members or a list of them. |
+| `onboardMultiTokenPoolTokens` | Takes N mints from no pool to members of the group with live lanes. It can create the group. |
+| `removeMultiTokenPoolToken` | Drops a token's lanes on some chains, or takes it out of the group, after its lanes drained. |
+
+Each has a plan form (`getMultiTokenPool…Plan`), an unsigned form (`generateUnsigned…`) and a signed form, and they share the plan model of the EVM planners: steps, `runId`, `landedStepIds`, `pendingStepHashes`, `blockedBy` and `findings`. [The plan model](./mttp-plan-model) explains them, with resume and the troubleshooting of common blocks. This page covers what is specific to Solana; [Pool groups on Solana](./mttp-solana-pool-groups#how-the-solana-api-differs-from-evm) lists how the parameters and transaction shapes differ from EVM.
+
+## Setup
+
+The examples use keypair wallets, one per role, the pool program with pool-group support, and a `getChain` that resolves the remote EVM chain. The planners read the remote side of every lane through `getChain`: the remote pool, what it trusts, and whether it still sends.
+
+```typescript
+import { readFileSync } from 'node:fs'
+
+import { type ChainGetter, EVMChain, SolanaChain, networkInfo } from '@chainlink/ccip-sdk'
+import {
+  type MultiTokenPoolActorMatcher,
+  type SolanaMultiTokenPoolRemoteChainConfig,
+  SolanaTokenManager,
+} from '@chainlink/ccip-sdk/cct/solana'
+import { Wallet } from '@coral-xyz/anchor'
+import { Keypair } from '@solana/web3.js'
+
+const sol = SolanaTokenManager.fromChain(await SolanaChain.fromUrl(process.env.SOLANA_RPC!))
+const sepoliaChain = await EVMChain.fromUrl(process.env.SEPOLIA_RPC!)
+const sepolia = networkInfo('ethereum-testnet-sepolia').chainSelector
+const getChain: ChainGetter = async (id) => {
+  if (BigInt(networkInfo(id).chainSelector) !== sepolia) throw new Error(`no RPC for ${id}`)
+  return sepoliaChain
+}
+
+const wallet = (file: string) =>
+  new Wallet(Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(file, 'utf8')))))
+const owner = wallet('group-owner.json') // DEFAULT_ADMIN_ROLE, and the mints' authority here
+const config = wallet('config.json') // CONFIG_ROLE
+const connection = wallet('connection.json') // CONNECTION_ROLE
+const unpauser = wallet('unpauser.json') // UNPAUSER_ROLE
+
+// a burn-mint pool program with pool-group support (see Requirements)
+const poolProgramAddress = process.env.POOL_GROUP_PROGRAM!
+const poolGroupId = process.env.POOL_GROUP_ID!
+```
+
+## Enable a chain
+
+`enableMultiTokenPoolChain` writes the chain's shared values into the group's chain record, or into a named policy's record when you pass `policy`, and opens driven lanes for the members you name.
+
+```typescript
+const off = { enabled: false } as const
+const remoteChain: SolanaMultiTokenPoolRemoteChainConfig = {
+  remoteChainSelector: sepolia,
+  remotePools: [{ address: process.env.SEPOLIA_MTTP!, allowLegacyPoolData: false }],
+  poolDataFormat: 'long', // what an EVM multi-token pool reads
+  rateLimits: { outbound: off, inbound: off, fastFinalityOutbound: off, fastFinalityInbound: off },
+  tokenTransferFeeConfig: {
+    destGasOverhead: 300_000, // a placeholder: use the gas your remote release measures
+    destBytesOverhead: 192, // long pool data
+    finalityFeeUSDCents: 0,
+    fastFinalityFeeUSDCents: 0,
+    finalityTransferFeeBps: 0,
+    fastFinalityTransferFeeBps: 0,
+    isEnabled: true,
+  },
+}
+
+const enable = {
+  poolProgramAddress,
+  poolGroupId,
+  remoteChain,
+  tokenAddresses: 'all-members' as const, // or a list of member mints: a subset
+  getChain,
+  unpause: true,
+  solana: { allowedFinality: { finalityDepth: 5 } }, // allow FTF transfers at depth 5
+}
+const plan = await sol.getMultiTokenPoolChainEnablementPlan({
+  ...enable,
+  payer: config.publicKey.toBase58(),
+})
+for (const step of plan.steps) console.log(step.name, step.summary, step.signer.anyOf)
+```
+
+The steps, in order (each runs only when the state needs it):
+
+1. `addPoolGroupChain`: the chain record, when the group has none for the chain.
+2. `setPoolGroupChainPolicy`: one write per class, CONNECTION, FEE and RATE_LIMIT.
+3. `initPoolGroupPolicyChainRecord`, `editPoolGroupPolicyChainRecord`: the named policy's record, with `policy`.
+4. `appendToChainRecordLookupTable`.
+5. `addMemberRemoteTokens`: the `remoteTokens` you pass, for admitted members.
+6. `pausePoolGroupChainLanes`: on a record in `off` only. It moves the record into its lane mode with the driven lanes paused, as the program requires.
+7. `admitPoolGroupMembers`, `materializePoolGroupLanes`, `assignPoolGroupLanePolicies`, `syncPoolGroupCCVs`.
+8. `checkLanes`: `checkMultiTokenPoolLane` on every admitted lane, both directions.
+9. `unpausePoolGroupChainLanes`, `unpausePoolGroupLanes`: with `unpause: true`, after the check passed.
+
+The `solana` options and rules:
+
+- **`allowedFinality`.** A chain record the plan creates allows finalized transfers only unless you pass it. The plan logs a warning when it configures FTF buckets or fees on such a record, because those sends would be refused. See [Sending through a pool group](./mttp-solana-sending).
+- **`detachFromPoolGroupDefault`.** Writing a class of an existing record that still inherits the group default detaches it: later default writes no longer reach that chain. The plan refuses this until you pass `true`. A record the run created detaches on its own.
+- **`acknowledgeLiveAdmission`.** A live chain is never paused. On a chain whose lanes already run, the steps that open a new lane create it paused in the same transaction, and lift that lane's pause after its check. Admitting lanes there needs this flag; without it the plan is blocked.
+- **`remoteTokens` cannot widen admission.** They are accepted for admitted members only.
+
+## Onboard tokens
+
+`onboardMultiTokenPoolTokens` takes each mint through the per-token setup the Router needs, then into the group:
+
+| Steps | What they do |
+| --- | --- |
+| `createPoolGroup`, `setPoolGroupDefaults` | With `solana.create`: create the group when absent, grant the initial roles, add chains and write their sections. |
+| `tokenDeployPool` … `tokenSetMintAuthority` | `onboardToken`'s steps, per mint: the pool, token admin registration, the lookup table, `setPool`, the 2.0 interface, the mint-authority multisig. See [Onboard a token on Solana](./solana-onboarding). |
+| `pausePoolGroupChainLanes` | Only for a chain `solana.create` moves out of `off`. |
+| `joinPoolGroup` | The mints join, with their remote tokens. |
+| `initPoolGroupLanes` / `materializePoolGroupLanes` | Linked lanes (`solana.laneKind: 'linked'`) or driven lanes (the default). |
+| `admitPausedLanes` | On a live chain: list the token, create its lane and pause it, in one transaction. |
+| `assignPoolGroupLanePolicies` | With a token's `policy`: the lane takes every class the policy carries. |
+| `checkLanes`, `unpausePoolGroupChainLanes`, `unpausePoolGroupLanes` | The lane check, then the run's own pauses are lifted. |
+
+The `checkLanes` step reads the remote side: the plan stays blocked there (for example with `REMOTE_LANE_MISMATCH`) until the remote pool trusts this token's pool, so configure the remote side too; the [quickstart](./mttp-quickstart) does both sides in order.
+
+A token's `remoteTokens` is its **exact lane set**: a lane exists only on chains listed there, and each must already have a chain record that is not `off`. So enable the chain first, or create it in the same run with `solana.create.chains[].laneMode`. The pool is deployed in the pool program you pass; the token's mint authority signs the per-token steps.
+
+```typescript
+const mints = ['MINT_1', 'MINT_2', 'MINT_3'].map((name) => process.env[name]!)
+
+const onboard = {
+  poolProgramAddress,
+  poolGroupId,
+  tokens: mints.map((tokenAddress) => ({
+    tokenAddress,
+    remoteTokens: [
+      {
+        remoteChainSelector: sepolia,
+        remoteTokenAddress: process.env[`SEPOLIA_TOKEN_${tokenAddress}`]!, // 0x… on Sepolia
+        remoteTokenDecimals: 18, // the decimals on Sepolia
+      },
+    ],
+  })),
+  getChain,
+  unpause: true,
+  // the chain was enabled first, so its lanes are already live: admit them knowingly
+  solana: { acknowledgeLiveAdmission: true },
+}
+const onboarded = await sol.onboardMultiTokenPoolTokens({ ...onboard, wallet: owner })
+console.log(onboarded.steps.map((s) => s.name), onboarded.blockedBy?.reason)
+```
+
+### Create the group in the same run
+
+Pass `solana.create`. A new group's owner holds no role. When you pass no `initialRoles`, the planner grants the creator `CONFIG_ROLE` if the group is created with chains. When you pass `initialRoles`, it sets every initial role holder, and the creator gets only the roles it is listed for:
+
+```typescript
+const create = {
+  maxBpsFee: 100,
+  initialRoles: {
+    CONFIG_ROLE: [owner.publicKey.toBase58()], // listed, or the creator holds no role
+    UNPAUSER_ROLE: [unpauser.publicKey.toBase58()],
+    FEE_COLLECTOR_ROLE: [owner.publicKey.toBase58()],
+  },
+  chains: [{ remoteChainSelector: sepolia, laneMode: 'all-members' as const }],
+}
+// the unsigned and plan forms need the id up front: any fresh base58 key, the same on every call
+const newGroup = {
+  ...onboard,
+  poolGroupId: Keypair.generate().publicKey.toBase58(),
+  solana: { create },
+}
+const firstPlan = await sol.getMultiTokenPoolTokenOnboardingPlan({
+  ...newGroup,
+  payer: owner.publicKey.toBase58(),
+})
+console.log(firstPlan.steps.map((s) => s.name))
+```
+
+A join needs the group to have a fee recipient, and the planner does not set one: until a `FEE_COLLECTOR_ROLE` holder sets it with `setPoolGroupFeeRecipient`, the plan is blocked before the joins.
+
+### Closed groups: the approver
+
+In a group without open membership, a join (and a linked-lane write) needs two signatures: the pool owner's consent, and a `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder's approval. The planner finds the approver in `actors`, or else in the group's role table (the run's actor first when it holds one), or, for a group the run creates, in the initial roles. When the pool owner runs the flow and the approver is someone else, the join step is the approver's: the signed form stops there with `blockedBy.actor` naming the approver. When no one holds either role, the plan is blocked before anything is sent; grant one of the roles, or open membership with `setPoolGroupSettings`.
+
+## Run it with several keys
+
+Steps are signed by the roles the [Roles on Solana](./mttp-solana-roles) table names. Tell the planner who holds what with `actors`; on Solana the role steps have the kind `pool-group-role`, and the owner's steps `pool-group-owner`. A signed call lands only its own wallet's steps and stops with `blockedBy.actor` at the first step for another key:
+
+```typescript
+const actors: MultiTokenPoolActorMatcher[] = [
+  { kind: 'pool-group-role', role: 'CONFIG_ROLE', address: config.publicKey.toBase58() },
+  { kind: 'pool-group-role', role: 'CONNECTION_ROLE', address: connection.publicKey.toBase58() },
+  { kind: 'pool-group-role', role: 'UNPAUSER_ROLE', address: unpauser.publicKey.toBase58() },
+]
+const byAddress = new Map(
+  [owner, config, connection, unpauser].map((w) => [w.publicKey.toBase58(), w]),
+)
+
+let runId: string | undefined
+const landedStepIds: string[] = []
+for (let signer = config; ; ) {
+  const result = await sol.enableMultiTokenPoolChain({
+    ...enable,
+    actors,
+    wallet: signer,
+    landedStepIds,
+    ...(runId && { runId }),
+  })
+  runId = result.runId
+  landedStepIds.push(...result.steps.map((s) => s.id))
+  if (!result.blockedBy) break // the plan is empty: done
+  const next = result.blockedBy.actor?.address
+  const nextWallet = next && byAddress.get(next)
+  if (!nextWallet) throw new Error(result.blockedBy.reason) // not a key switch: read the reason
+  signer = nextWallet
+}
+```
+
+## Solana blocks
+
+Besides the blocks of [the plan model](./mttp-plan-model), a Solana plan can be blocked by:
+
+| `blockedBy.reason` names | What to do |
+| --- | --- |
+| A live chain without `acknowledgeLiveAdmission` | Check the lanes, then pass the flag. |
+| No fee recipient (`join_group` would be refused) | A `FEE_COLLECTOR_ROLE` holder calls `setPoolGroupFeeRecipient`. |
+| A closed group with no approver | Grant `TOKEN_MANAGER_ROLE` or `CONFIG_ROLE`, or open membership. |
+| A pool lookup table under Squads | Create the table outside the vault; see [Wallets and multisig on Solana](./mttp-solana-wallets-multisig#lookup-tables-and-cranks). |
+| `awaitRemoteOutboundStop`, `awaitDrain` | A removal waits for the remote side; see below. |
+
+## Remove a token
+
+`removeMultiTokenPoolToken` takes a token's lanes down, on some chains (`solana.remoteChainSelectors`) or all of them, and on all of them closes its membership. It is destructive: closing a lane strands any inbound message still in flight to it, so the planner closes a lane only after it drained.
+
+| Step | Signer | Does |
+| --- | --- | --- |
+| `withdrawMemberFeeTokens` | `FEE_COLLECTOR_ROLE` | Sweeps the fee tokens the Router bills in to the group's fee recipient. Best effort: no step waits on it. |
+| `pauseLaneOutbound` | owner or `PAUSER_ROLE` | Pauses the lane outbound. |
+| `awaitRemoteOutboundStop` | none | Waits until the remote side no longer sends toward this chain. |
+| `awaitDrain` | none | Waits until you confirm inbound messages drained. |
+| `unlinkPoolGroupLanes`, `raiseOwnFee` | pool owner | Linked lanes only. |
+| `dropChainsAndCloseLanes` | `CONNECTION_ROLE`, or the pool owner | Drops the chains from the member and closes the lanes. |
+| `closePoolGroupMembers` | the pool owner, or `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` | The token leaves; its fees in the token itself move to the fee recipient. |
+
+The two `await` steps never build a transaction. They hold the plan in `blockedBy` until their condition holds:
+
+- **The remote stop is read, not attested.** For an EVM remote side the SDK can read (a multi-token pool or a standard pool), the planner reads whether it still sends: paused, stopped (an outbound rate limit of 0/0) or delisted. Stop the remote side with the EVM planners first. `solana.confirmRemoteOutboundStopped` is accepted only where the SDK cannot read the remote side: a family it does not read, a pool that answers no CCIP read, or a chain `getChain` could not serve.
+- **The drain is attested.** No chain read proves that no message is in flight, so you list each lane in `solana.confirmInFlightDrained` once its inbound messages executed. That attests the drain only, never the remote stop.
+
+```typescript
+const mint = mints[0]!
+const removal = {
+  poolProgramAddress,
+  poolGroupId,
+  tokenAddress: mint,
+  getChain,
+  actors,
+  // only once inbound messages to the lane executed
+  solana: { confirmInFlightDrained: [{ tokenAddress: mint, remoteChainSelector: sepolia }] },
+}
+const leave = await sol.getMultiTokenPoolTokenRemovalPlan({
+  ...removal,
+  payer: owner.publicKey.toBase58(),
+})
+console.log(leave.blockedBy?.reason) // e.g. the Sepolia pool still sends this token
+```
+
+To take several tokens out together, add them in `solana.tokenAddresses`: their pauses, closes and member closes share the plan's waves, so a multisig approves once per wave, not once per token.
+
+After the member closes, the token's pool is a standalone pool again, with the same owner. Its group lanes are gone; the pool owner sets up standard lanes if it needs them.
+
+### Remove a chain
+
+Once no member has a lane on a chain, remove the chain record with `removePoolGroupChain`; it is refused with `GroupChainHasMembers` while lanes remain. Closed lanes return their rent to whoever paid for them, closed members to their rent receiver, and the chain record to the group owner. The `Group` account itself has no close instruction, so its rent stays locked.
+
+```typescript
+await sol.removePoolGroupChain({
+  poolProgramAddress,
+  poolGroupId,
+  remoteChainSelector: sepolia,
+  wallet: config,
+})
+```
+
+## What it costs
+
+On a public testnet, onboarding 3 new mints into a group with 2 remote chains took 36 transactions: 24 for the per-token setup the Router needs (8 per mint), 4 for the joins and lane creation, and 8 to enable the 2 chains. The same 3 mints as standard pools need 36 too: the same 24, plus 12 lane configs. Each further mint costs about 9 transactions in a group, against 8 + 2R as a standard pool with R remote chains, so the gap grows with the number of mints and chains. A fee, rate-limit, pause or remote-pool change takes 1 write for the whole group.
+
+## Related
+
+- [The plan model](./mttp-plan-model)
+- [Wallets and multisig on Solana](./mttp-solana-wallets-multisig)
+- [Roles on Solana](./mttp-solana-roles)
+- [Pool groups on Solana](./mttp-solana-pool-groups)

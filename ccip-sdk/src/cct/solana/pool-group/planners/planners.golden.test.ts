@@ -17,8 +17,10 @@ import { networkInfo } from '../../../../networks.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { selectReady } from '../../../multi-token-pool-plan-engine.ts'
+import type { TokenOnboardingStepName } from '../../onboarding/onboard-token.ts'
 import { deriveTokenPoolFeeVaultPda } from '../../programs/token-pool.ts'
 import type { PoolState } from '../remote-lane.ts'
+import { emptyPoolGroupRoles } from '../roles.ts'
 import type {
   GetPoolGroupChainResult,
   GetPoolGroupLaneResult,
@@ -27,7 +29,7 @@ import type {
 } from '../types.ts'
 import type { PlannerContext } from './context.ts'
 import { type EnablementInputs, expandEnablementFrom, parseEnablement } from './enable-chain.ts'
-import type { PlanState } from './flow-common.ts'
+import { type PlanState, membershipApproverOf } from './flow-common.ts'
 import {
   type OnboardingInputs,
   expandOnboardingFrom,
@@ -89,6 +91,8 @@ const group = {
   poolGroupId: 'gid',
   remoteChainSelectors: [SEPOLIA],
   admin: { delay: 0n, pendingDelay: null, transferSchedule: null, feeRecipient: OWNER },
+  openMembership: false,
+  roles: { ...emptyPoolGroupRoles(), CONFIG_ROLE: [OWNER] },
 }
 function record(over: Partial<GetPoolGroupChainResult> = {}): GetPoolGroupChainResult {
   return {
@@ -189,6 +193,134 @@ describe('onboarding goldens', () => {
     ])
     assert.equal(x.specs[3]!.step.id, id('unpausePoolGroupChainLanes', SEPOLIA, 'run-r1'))
     assert.deepEqual(x.specs[3]!.step.dependsOn, [id('checkLanes')])
+  })
+
+  it('live P4-S1: a closed group with a separate approver: the join is co-signed by it, and is its step', () => {
+    const ms = mints(1)
+    const APPROVER = Keypair.generate().publicKey.toBase58()
+    const base = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const withRoles = (over: object) => ({ ...base, group: { ...base.group!, ...over } })
+    const joinOf = (state: PlanState) =>
+      expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), inputs(state)).specs.find(
+        (sp) => sp.step.operation === 'joinPoolGroup',
+      )!.step
+    // the actor (pool owner) holds no approving role: the TOKEN_MANAGER holder co-signs
+    const separated = joinOf(
+      withRoles({ roles: { ...emptyPoolGroupRoles(), TOKEN_MANAGER_ROLE: [APPROVER] } }),
+    )
+    assert.equal(separated.inputs.groupApprover, APPROVER)
+    assert.equal(separated.inputs.authority, OWNER)
+    assert.equal(separated.signer.address, APPROVER)
+    assert.deepEqual(separated.signer.anyOf, ['CONFIG_ROLE', 'TOKEN_MANAGER_ROLE'])
+    // the actor approves itself: its own step, co-signer = itself
+    const self = joinOf(base)
+    assert.equal(self.inputs.groupApprover, OWNER)
+    assert.equal(self.signer.kind, 'pool-owner')
+    // open membership: no co-signer
+    assert.equal(joinOf(withRoles({ openMembership: true })).inputs.groupApprover, undefined)
+  })
+
+  it('review minor 3: a closed group no one can approve for blocks its joins instead of failing at send', () => {
+    const ms = mints(1)
+    const base = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const none = { ...base, group: { ...base.group!, roles: emptyPoolGroupRoles() } }
+    const x = expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), inputs(none))
+    assert.match(String(x.blockedBy?.reason), /no one holds CONFIG_ROLE or TOKEN_MANAGER_ROLE/)
+    assert.ok(x.blockedBy?.steps?.includes(id('joinPoolGroup', ms[0]!)))
+    // a group this run creates: the grants the create step makes decide
+    const ctx = ctxOf()
+    const other = Keypair.generate().publicKey.toBase58()
+    assert.equal(membershipApproverOf(ctx, { created: { initialRoles: {} } }), null)
+    assert.equal(
+      membershipApproverOf(ctx, { created: { initialRoles: { FEE_ROLE: [other] } } }),
+      null,
+    )
+    assert.equal(
+      membershipApproverOf(ctx, { created: { initialRoles: { CONFIG_ROLE: [other] } } }),
+      other,
+    )
+    assert.equal(membershipApproverOf(ctx, { created: { openMembership: true } }), undefined)
+  })
+
+  it('review R3-M1: under Squads, setPool waits for a lookup table created outside the vault batch', () => {
+    const ms = mints(1)
+    const state = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const withSteps = (names: TokenOnboardingStepName[]): OnboardingInputs => ({
+      ...inputs(state),
+      tokenSteps: new Map([[ms[0]!, names]]),
+    })
+    const plan = (squads: boolean, names: TokenOnboardingStepName[], extra = {}) =>
+      expandOnboardingFrom(
+        ctxOf([pauseId()], 'r1', squads),
+        onboardParams(ms, extra),
+        withSteps(names),
+      )
+    // the table would be created in the vault batch: blocked on its creation, naming the way out
+    const creating = plan(true, ['createLookupTable', 'setPool'])
+    assert.ok(creating.blockedBy?.steps?.includes(id('createLookupTable', ms[0]!)))
+    assert.match(String(creating.blockedBy?.reason), /poolLookupTableAddress/)
+    // no table at all: setPool itself is blocked
+    assert.ok(plan(true, ['setPool']).blockedBy?.steps?.includes(id('setPool', ms[0]!)))
+    // a wallet run, or a table given: no block
+    assert.equal(plan(false, ['createLookupTable', 'setPool']).blockedBy, undefined)
+    const given = plan(true, ['setPool'], {
+      tokens: [
+        {
+          tokenAddress: ms[0]!,
+          remoteTokens: [
+            {
+              remoteChainSelector: SEPOLIA,
+              remoteTokenAddress: remoteOf(0),
+              remoteTokenDecimals: 18,
+            },
+          ],
+          solana: { poolLookupTableAddress: Keypair.generate().publicKey.toBase58() },
+        },
+      ],
+    })
+    assert.equal(given.blockedBy, undefined)
+  })
+
+  it('a created chain record takes its sections dependencies first: FEE before a long CONNECTION', () => {
+    const ms = mints(1)
+    const bare = stateOf(undefined, [], [], ms)
+    const state = { ...bare, group: null }
+    const sectionsOf = (order: 'connection-first' | 'fee-first') => {
+      const connection = {
+        policyClass: 'connection' as const,
+        connection: { poolDataFormat: 'long' as const },
+      }
+      const fee = {
+        policyClass: 'fee' as const,
+        tokenTransferFeeConfig: { destBytesOverhead: 300 },
+      }
+      const x = expandOnboardingFrom(
+        ctxOf(),
+        parseOnboarding({
+          poolProgramAddress: PROGRAM.toBase58(),
+          poolGroupId: Keypair.generate().publicKey.toBase58(),
+          tokens: ms.map((tokenAddress) => ({ tokenAddress, remoteTokens: [] })),
+          payer: OWNER,
+          solana: {
+            create: {
+              chains: [
+                {
+                  remoteChainSelector: SEPOLIA,
+                  sections: order === 'fee-first' ? [fee, connection] : [connection, fee],
+                },
+              ],
+            },
+          },
+        }).parsed,
+        inputs(state),
+      )
+      return x.specs
+        .filter((sp) => sp.step.name === 'setPoolGroupDefaults')
+        .map((sp) => sp.step.id.split('/').at(-1))
+    }
+    // whatever the input order, FEE (its dest bytes overhead) is written before CONNECTION
+    assert.deepEqual(sectionsOf('connection-first'), ['fee', 'connection'])
+    assert.deepEqual(sectionsOf('fee-first'), ['fee', 'connection'])
   })
 
   it('N1: no fee recipient blocks the joins, naming FEE_COLLECTOR_ROLE and setPoolGroupFeeRecipient', () => {
@@ -427,6 +559,74 @@ describe('enablement goldens', () => {
     state,
     mints: ms,
     lookupTables: [],
+  })
+
+  it('P7-O5: a new record left at finality depth 0 warns when the plan configures FTF limits', () => {
+    const ms = mints(1)
+    const warnings: string[] = []
+    const ctx = {
+      ...ctxOf(),
+      chain: {
+        network: networkInfo('solana-devnet'),
+        logger: { warn: (m: unknown) => void warnings.push(String(m)) },
+      } as unknown as SolanaChain,
+    }
+    const ftf = {
+      ...BUCKETS,
+      fastFinalityOutbound: { enabled: true, capacity: 100n, rate: 1n },
+    }
+    const bare = stateOf(
+      undefined,
+      ms.map((m, i) => member(m, i)),
+      [],
+      ms,
+    )
+    // a new record copies the group default policy
+    const state = { ...bare, group: { ...bare.group!, defaultPolicy: record().policy } }
+    expandEnablementFrom(
+      ctx,
+      enable({ remoteChain: { ...remoteChain, rateLimits: ftf } }),
+      enableInputs(state, ms),
+    )
+    assert.match(warnings.join('\n'), /allows finalized transfers only/)
+    // no FTF configured: no warning
+    warnings.length = 0
+    expandEnablementFrom(ctx, enable({}), enableInputs(state, ms))
+    assert.deepEqual(warnings, [])
+  })
+
+  it('live P7-S2: a record this run added needs no detach on the next call', () => {
+    const ms = mints(1)
+    const noDetach = enable({ solana: {} })
+    // the record exists, inheriting every class, as a fresh addPoolGroupChain leaves it
+    const state = stateOf(
+      record({
+        laneMode: 'off',
+        inheritsDefault: ['connection', 'fee', 'rateLimit', 'security'],
+        // another remote pool than the plan's: the connection section must be written
+        policy: {
+          ...record().policy,
+          connection: { ...record().policy.connection, remotePools: [] },
+        },
+      }),
+      ms.map((m, i) => member(m, i)),
+      [],
+      ms,
+    )
+    // somebody else's record: writing it detaches it, so the caller must agree
+    assert.throws(
+      () => expandEnablementFrom(ctxOf(), noDetach, enableInputs(state, ms)),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        e.context.param === 'solana.detachFromPoolGroupDefault',
+    )
+    // this run's own add landed: its sections detach on their own, as on the first call
+    const ours = expandEnablementFrom(
+      ctxOf([id('addPoolGroupChain', SEPOLIA)]),
+      noDetach,
+      enableInputs(state, ms),
+    )
+    assert.ok(names(ours.specs).includes('setPoolGroupChainPolicy'))
   })
 
   it("from 'off': pause (run-scoped), materialize, check, unpause", () => {

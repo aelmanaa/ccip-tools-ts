@@ -128,6 +128,15 @@ describe(
         }),
         (e: unknown) => isParam('poolGroupMembers')(e) && /REMOTE_TOKEN_SHARED/.test(String(e)),
       )
+      // review M2: no listed chain runs its driven lanes, so the indices are not sealed and joins
+      // of one wave may land in either order without a stale re-check
+      const unsigned = await cct.generateUnsignedJoinPoolGroup({
+        ...g,
+        poolGroupMembers: [{ tokenAddress: D, remoteTokens: remote(TKD) }],
+        payer: owner.publicKey.toBase58(),
+      })
+      assert.ok(unsigned.snapshot)
+      assert.ok(!('registry.nextMemberIndex' in unsigned.snapshot.expected))
       const before = await cct.getPoolGroupMembers(g)
       const r = await cct.joinPoolGroup({
         ...g,

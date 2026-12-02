@@ -20,7 +20,7 @@ import type { RateLimitConfig } from '../../rate-limit.ts'
  * Pool-group features a pool program may have, probed per instruction: `groups` (pool groups and
  * policies), `hooks` (allowlists, blocklists and policy engines), `drivenLanes` (group-driven lanes),
  * `drivenLanesV2Layout` (the current `close_group_lanes` layout) and `roles` (the EVM-parity role
- * table, stage 2g: `grant_role`, `migrate_group`, the admin delay and the fee recipient).
+ * table: `grant_role`, `migrate_group`, the admin delay and the fee recipient).
  */
 export const POOL_GROUP_FEATURES = [
   'groups',
@@ -39,7 +39,10 @@ export type PoolGroupPolicyClass = (typeof POOL_GROUP_POLICY_CLASSES)[number]
 
 /** The pool program of a pool-group read. */
 export type PoolGroupProgramRef = {
-  /** Pool program; defaults to the canonical burn-mint program. */
+  /**
+   * The pool program. Defaults to the canonical burn-mint program, which has no pool groups: pass
+   * the burn-mint program built with pool-group support (check it with `getPoolGroupFeatures`).
+   */
   poolProgramAddress?: string
 }
 
@@ -166,7 +169,7 @@ export type PoolGroupSections = {
 }
 
 /**
- * The 12 pool-group roles, the shared `MULTI_TOKEN_POOL_ROLES` names (A26: a holder of a role on one
+ * The 12 pool-group roles, the shared `MULTI_TOKEN_POOL_ROLES` names (a holder of a role on one
  * family holds the same-named role, with the same powers, on the other), in the program's
  * `GroupRole` index order. The group owner is `DEFAULT_ADMIN_ROLE` ({@link POOL_GROUP_OWNER_ROLE}):
  * it grants and revokes every role and pauses, but makes no configuration write unless it grants
@@ -195,7 +198,7 @@ export const POOL_GROUP_OWNER_ROLE = 'DEFAULT_ADMIN_ROLE' satisfies MultiTokenPo
 export type PoolGroupRoles = Record<PoolGroupRole, string[]>
 
 /**
- * The seven 2a-2f keys of a version-1 group, which `migratePoolGroup` maps onto the role table
+ * The seven single keys of a version-1 group (created before the role table), which `migratePoolGroup` maps onto the role table
  * (`GroupRoleTable::migrated`) and clears; `null` = unset.
  */
 export type PoolGroupLegacyRoles = {
@@ -251,11 +254,11 @@ export type GetPoolGroupResult = {
   owner: string
   /** Proposed owner, if a transfer is pending. */
   proposedOwner: string | null
-  /** The account layout: 1 (2a-2f, holds no role until `migratePoolGroup`) or 2 (the role table). */
+  /** The account layout: 1 (before the role table; holds no role until `migratePoolGroup`) or 2 (the role table). */
   version: number
   /** Role holders (empty on version 1). */
   roles: PoolGroupRoles
-  /** The 2a-2f keys `migratePoolGroup` maps (version 1 only; `null` once migrated). */
+  /** The single keys `migratePoolGroup` maps (version 1 only; `null` once migrated). */
   legacyRoles: PoolGroupLegacyRoles | null
   /** Admin delay, pending transfer and fee recipient (all unset on version 1). */
   admin: PoolGroupAdminRules
@@ -280,7 +283,7 @@ export type GetPoolGroupResult = {
   ccvEpochCounter: bigint
   /** Next named policy id. */
   nextPolicyId: number
-  /** Bumped by a 2f ownership acceptance (named SECURITY records then need `resetPoolGroupPolicySecurity`); a 2g acceptance leaves it. */
+  /** Bumped by an ownership acceptance under the program before the role table (named SECURITY records then need `resetPoolGroupPolicySecurity`); an acceptance now leaves it. */
   securityGeneration: number
   /** Lookup table of hook accounts, if set. */
   hookLookupTable: string | null

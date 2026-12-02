@@ -24,7 +24,17 @@ import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
 import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
-import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from '@solana/web3.js'
+import { createMint } from '@solana/spl-token'
+import {
+  Keypair,
+  LAMPORTS_PER_SOL,
+  NONCE_ACCOUNT_LENGTH,
+  PACKET_DATA_SIZE,
+  PublicKey,
+  SystemProgram,
+  TransactionMessage,
+  VersionedTransaction,
+} from '@solana/web3.js'
 
 import '../../../../index.ts'
 import { reachableRpcEndpoint, rpcEndpoint } from '../../../../../../scripts/test-endpoints.ts'
@@ -42,7 +52,8 @@ import { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
-import { allRoles, setGroupRolesOnFork } from '../roles.test.helpers.ts'
+import { withPoolGroupDurableNonce } from '../packer.ts'
+import { allRoles, patchGroupData, roleTable, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
 import { toPoolGroupSquadsBatch } from '../squads.ts'
 import type { GeneratePoolGroupPlanResult, SolanaMultiTokenPoolRemoteChainConfig } from './types.ts'
@@ -530,6 +541,296 @@ describe(
       // the SDK's outer limit covers what each execute consumed (the calibrated overhead)
       if (!process.env.CALIBRATE)
         for (const x of squads.executeCU) assert.ok(x.consumed <= x.limit, JSON.stringify(x))
+    })
+  },
+)
+
+describe(
+  'live P4-S1: a closed pool group with a separate approver (Devnet fork)',
+  { skip: !isSurfpoolAvailable(), timeout: 1_200_000 },
+  () => {
+    const owner = Keypair.generate()
+    const approver = Keypair.generate()
+    let fx: Awaited<ReturnType<typeof forkFixture>>
+    let cct: SolanaTokenManager
+    let getChain: ChainGetter
+    before(async () => {
+      fx = await forkFixture(18_975, owner.publicKey)
+      cct = SolanaTokenManager.fromChain(fx.chain)
+      for (const key of [owner, approver]) {
+        const sig = await fx.chain.connection.requestAirdrop(key.publicKey, 20 * LAMPORTS_PER_SOL)
+        await fx.chain.connection.confirmTransaction(sig)
+      }
+      // closed membership; the pool owner holds every role but CONFIG and TOKEN_MANAGER, which a
+      // separate key holds (one write: owner, roles and the setting together)
+      const info = (await fx.chain.connection.getAccountInfo(new PublicKey(G2)))!
+      const { CONFIG_ROLE: _c, TOKEN_MANAGER_ROLE: _t, ...ownerRoles } = allRoles(owner.publicKey)
+      const data = patchGroupData(Buffer.from(info.data), (v) =>
+        Object.assign(v, {
+          owner: owner.publicKey,
+          openMembership: false,
+          roles: roleTable({ ...ownerRoles, TOKEN_MANAGER_ROLE: [approver.publicKey] }),
+        }),
+      )
+      await surfnetRequest(fx.chain.connection, 'surfnet_setAccount', [
+        G2,
+        {
+          data: data.toString('hex'),
+          lamports: info.lamports,
+          owner: info.owner.toBase58(),
+          executable: false,
+        },
+      ])
+      const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
+      getChain = async (selector) => {
+        if (selector === SEPOLIA) return sepolia
+        throw new CCTParamsInvalidError('test', 'getChain', `no RPC for ${selector}`)
+      }
+    })
+    after(() => stopFork(fx.fork))
+
+    it('the join is the approver step: never refused at send; co-signed, it lands', async () => {
+      const wallet = new AnchorWallet(owner)
+      const remoteChain = await sepoliaConfig(cct)
+      const enable = await cct.enableMultiTokenPoolChain({
+        ...g,
+        remoteChain,
+        tokenAddresses: 'all-members',
+        getChain,
+        wallet,
+      })
+      assert.equal(enable.blockedBy, undefined, enable.blockedBy?.reason ?? '')
+      const tokens = onboardingTokens.slice(0, 1)
+      const params = {
+        ...g,
+        tokens,
+        runId: enable.runId,
+        landedStepIds: enable.steps.map((s) => s.id),
+        getChain,
+      }
+      // signed by the pool owner: the join waits for the approver instead of failing at send
+      const signed = await cct.onboardMultiTokenPoolTokens({ ...params, wallet })
+      assert.ok(!signed.steps.some((st) => st.name === 'joinPoolGroup'))
+      assert.equal(signed.blockedBy?.actor?.address, approver.publicKey.toBase58())
+      // unsigned: the join names both signers; signed by both, it lands
+      const unsigned = await cct.generateUnsignedOnboardMultiTokenPoolTokens({
+        ...params,
+        payer: owner.publicKey.toBase58(),
+      })
+      const join = unsigned.ready.find((r) => r.step.name === 'joinPoolGroup')
+      assert.ok(join, JSON.stringify(unsigned.blockedBy?.reason ?? ''))
+      assert.equal(join.step.inputs.groupApprover, approver.publicKey.toBase58())
+      for (const tx of join.transactions) {
+        assert.deepEqual(
+          tx.requiredSigners.map((r) => r.address).sort(),
+          [owner.publicKey.toBase58(), approver.publicKey.toBase58()].sort(),
+        )
+        const { blockhash } = await fx.chain.connection.getLatestBlockhash()
+        const vtx = new VersionedTransaction(
+          new TransactionMessage({
+            payerKey: owner.publicKey,
+            recentBlockhash: blockhash,
+            instructions: tx.instructions,
+          }).compileToV0Message(tx.lookupTables),
+        )
+        vtx.sign([owner, approver])
+        await fx.chain.connection.confirmTransaction(await fx.chain.connection.sendTransaction(vtx))
+      }
+      const members = await cct.getPoolGroupMembers({ ...g })
+      assert.ok(members.poolGroupMembers.some((m) => m.tokenAddress === tokens[0]!.tokenAddress))
+    })
+  },
+)
+
+describe(
+  'live P6-S1: an unsigned planner wave built with room for a durable nonce (Devnet fork)',
+  { skip: !isSurfpoolAvailable(), timeout: 1_200_000 },
+  () => {
+    const owner = Keypair.generate()
+    const nonceAccount = Keypair.generate()
+    let fx: Awaited<ReturnType<typeof forkFixture>>
+    let cct: SolanaTokenManager
+    let getChain: ChainGetter
+    before(async () => {
+      fx = await forkFixture(18_981, owner.publicKey)
+      cct = SolanaTokenManager.fromChain(fx.chain)
+      const sig = await fx.chain.connection.requestAirdrop(owner.publicKey, 20 * LAMPORTS_PER_SOL)
+      await fx.chain.connection.confirmTransaction(sig)
+      const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
+      getChain = async (selector) => {
+        if (selector === SEPOLIA) return sepolia
+        throw new CCTParamsInvalidError('test', 'getChain', `no RPC for ${selector}`)
+      }
+      // a nonce account the owner advances
+      const rent = await fx.chain.connection.getMinimumBalanceForRentExemption(NONCE_ACCOUNT_LENGTH)
+      const { blockhash } = await fx.chain.connection.getLatestBlockhash()
+      const create = new VersionedTransaction(
+        new TransactionMessage({
+          payerKey: owner.publicKey,
+          recentBlockhash: blockhash,
+          instructions: SystemProgram.createNonceAccount({
+            fromPubkey: owner.publicKey,
+            noncePubkey: nonceAccount.publicKey,
+            authorizedPubkey: owner.publicKey,
+            lamports: rent,
+          }).instructions,
+        }).compileToV0Message(),
+      )
+      create.sign([owner, nonceAccount])
+      await fx.chain.connection.confirmTransaction(
+        await fx.chain.connection.sendTransaction(create),
+      )
+    })
+    after(() => stopFork(fx.fork))
+
+    it('each ready transaction takes its nonce as instruction 0, fits, and lands', async () => {
+      const remoteChain = await sepoliaConfig(cct)
+      const plan = await cct.generateUnsignedEnableMultiTokenPoolChain({
+        ...g,
+        remoteChain,
+        tokenAddresses: 'all-members',
+        getChain,
+        payer: owner.publicKey.toBase58(),
+        solana: { budget: { reserveDurableNonce: true } },
+      })
+      assert.ok(plan.ready.length > 0, plan.blockedBy?.reason ?? '')
+      const durableNonce = {
+        nonceAccount: nonceAccount.publicKey.toBase58(),
+        nonceAuthority: owner.publicKey.toBase58(),
+      }
+      for (const step of plan.ready)
+        for (const tx of step.transactions) {
+          const placed = withPoolGroupDurableNonce(tx, durableNonce)
+          const nonce = (await fx.chain.connection.getNonce(nonceAccount.publicKey))!.nonce
+          const vtx = new VersionedTransaction(
+            new TransactionMessage({
+              payerKey: owner.publicKey,
+              recentBlockhash: nonce,
+              instructions: placed.instructions,
+            }).compileToV0Message(placed.lookupTables),
+          )
+          vtx.sign([owner])
+          assert.ok(vtx.serialize().length <= PACKET_DATA_SIZE)
+          await fx.chain.connection.confirmTransaction(
+            await fx.chain.connection.sendTransaction(vtx),
+          )
+        }
+      const record = await cct.getPoolGroupChain({ ...g, remoteChainSelector: SEPOLIA })
+      assert.notEqual(record.laneMode, 'off')
+    })
+  },
+)
+
+describe(
+  'docs review 2: under Squads, a mint whose token steps the vault signs onboards through the batcher (Devnet fork)',
+  { skip: !isSurfpoolAvailable(), timeout: 1_800_000 },
+  () => {
+    const owner = Keypair.generate()
+    let fx: Awaited<ReturnType<typeof forkFixture>>
+    before(async () => {
+      fx = await forkFixture(18_985, owner.publicKey)
+    })
+    after(() => stopFork(fx.fork))
+
+    it('every vault-signed token step is built for Squads and lands; none is refused by the batcher', async () => {
+      const conn = fx.chain.connection
+      const cct = SolanaTokenManager.fromChain(fx.chain)
+      const [creator, m1, m2, m3] = [0, 1, 2, 3].map(() => Keypair.generate())
+      for (const key of [owner, creator!, m1!, m2!, m3!])
+        await conn.confirmTransaction(
+          await conn.requestAirdrop(key.publicKey, 10 * LAMPORTS_PER_SOL),
+        )
+      const squads = new SquadsHarness(conn)
+      await squads.create(
+        creator!,
+        Keypair.generate(),
+        [m1!.publicKey, m2!.publicKey, m3!.publicKey],
+        2,
+      )
+      const vault = squads.vault.toBase58()
+      await squads.send(
+        'fundVault',
+        [creator!],
+        [
+          SystemProgram.transfer({
+            fromPubkey: creator!.publicKey,
+            toPubkey: squads.vault,
+            lamports: 5 * LAMPORTS_PER_SOL,
+          }),
+        ],
+      )
+      // the vault: mint authority of a fresh mint, the group's roles, the pool program's deployer
+      const mint = await createMint(conn, owner, squads.vault, null, 9)
+      await setGroupRolesOnFork(conn, new PublicKey(G2), allRoles(squads.vault), squads.vault)
+      await surfnetRequest(conn, 'surfnet_setProgramAuthority', [PROGRAM, vault])
+      let lookupTableAddress: string | undefined
+      let blockedOnTable = false
+      const landed: string[] = []
+      const tokenStepsLanded: string[] = []
+      const budget = { executor: 'squads-v4' as const }
+      let others = 0
+      for (let wave = 0; wave < 15; wave++) {
+        const plan = await cct.generateUnsignedOnboardMultiTokenPoolTokens({
+          poolProgramAddress: PROGRAM,
+          poolGroupAddress: G2,
+          tokens: [
+            {
+              tokenAddress: mint.toBase58(),
+              // G2's Sepolia record is 'off' on the fork: the token steps are what is under test
+              remoteTokens: [],
+              ...(lookupTableAddress && { solana: { poolLookupTableAddress: lookupTableAddress } }),
+            },
+          ],
+          payer: vault,
+          runId: 'docs-review-2',
+          landedStepIds: landed,
+          solana: { budget },
+        })
+        const tokenReady = plan.ready.filter((r) => r.step.name.startsWith('token'))
+        // review R3-M1: setPool waits for a table made outside the vault batch, by a plain wallet
+        if (
+          !tokenReady.length &&
+          !lookupTableAddress &&
+          /poolLookupTableAddress/.test(plan.blockedBy?.reason ?? '')
+        ) {
+          blockedOnTable = true
+          ;({ lookupTableAddress } = await cct.createLookupTable({
+            tokenAddress: mint.toBase58(),
+            poolProgramAddress: PROGRAM,
+            wallet: new AnchorWallet(owner),
+          }))
+          continue
+        }
+        if (!tokenReady.length) break
+        // the batcher takes them (before the fix: "it was not built for Squads")
+        const { batches, otherActorSteps } = toPoolGroupSquadsBatch({
+          ready: tokenReady.map((r) => ({ id: r.step.id, transactions: r.transactions })),
+          vault,
+        })
+        others += otherActorSteps.length
+        for (const b of batches) {
+          const index = await squads.proposeBatch(m1!, b.transactions)
+          await squads.approve(index, m1!, m2!)
+          await squads.executeBatch(m3!, index, b.transactions)
+          landed.push(...b.stepIds)
+          tokenStepsLanded.push(...tokenReady.map((r) => r.step.name))
+        }
+        if (!batches.length) break
+      }
+      assert.equal(others, 0)
+      assert.ok(blockedOnTable)
+      assert.deepEqual(tokenStepsLanded, [
+        'tokenDeployPool',
+        'tokenRegisterAdmin',
+        'tokenAcceptAdmin',
+        'tokenCreateMintMultisig',
+        'tokenSetMintAuthority',
+        'tokenSetPool',
+        'tokenSetPoolInterface',
+      ])
+      // the pool exists, built and executed through the vault
+      const pool = await conn.getAccountInfo(deriveTokenPoolConfigPda(new PublicKey(PROGRAM), mint))
+      assert.ok(pool)
     })
   },
 )
