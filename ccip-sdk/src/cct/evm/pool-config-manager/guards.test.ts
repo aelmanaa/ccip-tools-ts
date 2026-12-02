@@ -470,12 +470,13 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
       ])
     const severity = (
       changes: MultiTokenPoolRecordChange[],
-      o: { facts?: object; providerChanged?: Set<string> } = {},
+      o: { facts?: object; providerChanged?: Set<string>; from?: typeof base } = {},
     ) => {
-      const after = applyMultiTokenPoolRecordChanges(base, changes)
+      const from = o.from ?? base
+      const after = applyMultiTokenPoolRecordChanges(from, changes)
       return evaluateMultiTokenPoolGuards({
         after,
-        lanes: multiTokenPoolAffectedLanes(base, after),
+        lanes: multiTokenPoolAffectedLanes(from, after),
         chainLanes: multiTokenPoolChainLanes(after, [C1]),
         facts: goodFacts(o.facts),
         ...(o.providerChanged && { providerChanged: o.providerChanged }),
@@ -512,6 +513,22 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     }
     const lifted = gas(260_000)
     assert.deepEqual(severity([lifted], { facts: reverse }), ['warning'])
+    // going live counts as setting it (A32 ruling): an unpause of a short lane is an error, both
+    // ways; a write that leaves it paused, its gas alone, stays a warning
+    const pause = (outbound: boolean, inbound: boolean): MultiTokenPoolRecordChange => ({
+      kind: 'setTokenPause',
+      tokenAddress: T1,
+      outbound,
+      inbound,
+    })
+    const paused = applyMultiTokenPoolRecordChanges(base, [pause(true, true)])
+    assert.deepEqual(severity([pause(false, true)], { facts: forward, from: paused }), ['error'])
+    assert.deepEqual(severity([rateOnly], { facts: forward, from: paused }), ['warning'])
+    const pausedLifted = applyMultiTokenPoolRecordChanges(paused, [lifted])
+    assert.deepEqual(severity([pause(true, false)], { facts: reverse, from: pausedLifted }), [
+      'error',
+    ])
+    assert.deepEqual(severity([rateOnly], { facts: reverse, from: pausedLifted }), ['warning'])
     assert.deepEqual(
       severity([lifted], { facts: reverse, providerChanged: new Set([getAddress(T1)]) }),
       ['error'],

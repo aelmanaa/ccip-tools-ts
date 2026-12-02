@@ -727,10 +727,12 @@ export function evaluateMultiTokenPoolGuards({
         { hook: remoteHook, provider: remoteProvider },
         options.minDestGasOverhead,
       )
-      // the write's to meet when it sets this lane's gas config or opens the lane; a floor an
-      // existing lane already missed, under a write that leaves its gas alone, is a warning (A32)
+      // the write's to meet when it sets this lane's gas config, or takes the lane live outbound
+      // (an unpause, a lift, an open, an admission: a short lane never goes live on a warning); a
+      // floor a lane already missed, under a write that leaves its gas alone and the lane held or
+      // as live as before, is a warning (A32)
       const gasSet =
-        !before.connection.hasConnection ||
+        (!liveIn(before, 'outbound') && liveIn(lane, 'outbound')) ||
         !before.tokenTransferFeeConfig.isEnabled ||
         before.levels.destOverhead !== lane.levels.destOverhead ||
         before.tokenTransferFeeConfig.destGasOverhead !== fee.destGasOverhead
@@ -884,10 +886,11 @@ export function evaluateMultiTokenPoolGuards({
     const localProvider =
       facts.additionalPoolData?.has(guardLaneKey(key)) === true ||
       facts.providerDataRefused?.has(guardLaneKey(key)) === true
-    // the write's to meet when it raises this floor (a hook or a provider it sets) or opens the lane;
-    // a floor the lane already missed is a warning (A32): only the remote side can raise its gas
+    // the write's to meet when it raises this floor (a hook or a provider it sets) or takes the lane
+    // live inbound; a floor the lane already missed is a warning (A32): only the remote side can
+    // raise its gas
     const floorRaised =
-      !before.connection.hasConnection ||
+      (!liveIn(before, 'inbound') && liveIn(lane, 'inbound')) ||
       (before.verification.hook ?? ZeroAddress).toLowerCase() !==
         (lane.verification.hook ?? ZeroAddress).toLowerCase() ||
       !!providerChanged?.has(getAddress(key.tokenAddress))
