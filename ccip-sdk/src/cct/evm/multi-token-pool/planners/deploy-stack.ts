@@ -202,26 +202,48 @@ export async function expandStack(
   const specs: StepSpec<Name>[] = []
   const blocks: MultiTokenPoolPlanBlock[] = []
   const findings: MultiTokenPoolLaneFinding[] = []
-  // a later round of the unsigned form (E12 re-check N1): the caller names one of this stack's
-  // deploys as landed or pending, so the stack exists or is on its way; the ids anchor on the
-  // deployer (M2), so a match is this stack's. Discovery then resumes from the deployer's CREATE
-  // addresses, never deploying a second set
-  const deployIds = [
-    ...POLICY_STORE_TYPES.map((t) => stepId(ctx, 'deployPolicyStore', t)),
-    stepId(ctx, 'deployPoolConfigManager'),
-    stepId(ctx, 'deployMultiTokenPool'),
-    ...parsed.providers.map((p) =>
-      stepId(ctx, 'deployMultiTokenPoolProvider', typeof p === 'string' ? p : p.type),
-    ),
+  // a later round of the unsigned form (E12 re-check N1): its deploys are known exactly, never
+  // guessed. A pending deploy's transaction names the contract it created (its receipt); a landed
+  // deploy whose address this call does not know blocks, naming resume and deployed. A deployer
+  // scan would adopt another stack of the same deployer (B1), so it stays the caller's opt-in
+  const deployTypes: [id: string, type: string][] = [
+    ...POLICY_STORE_TYPES.map((t): [string, string] => [stepId(ctx, 'deployPolicyStore', t), t]),
+    [stepId(ctx, 'deployPoolConfigManager'), POOL_CONFIG_MANAGER_TYPE],
+    [stepId(ctx, 'deployMultiTokenPool'), MULTI_TOKEN_POOL_TYPES[0]],
+    ...parsed.providers.map((p): [string, string] => {
+      const type = typeof p === 'string' ? p : p.type
+      return [stepId(ctx, 'deployMultiTokenPoolProvider', type), type]
+    }),
   ]
-  const continuing = deployIds.some((id) => ctx.landed.has(id) || !!ctx.pending?.has(id))
-  const state = await readsOf(ctx).stackState(
-    chain,
-    continuing && !parsed.resume ? { ...parsed, resume: true } : parsed,
-    deployer,
-    blockTag,
-    ctx.created,
-  )
+  const created: Record<string, string> = { ...ctx.created }
+  for (const [id, type] of deployTypes) {
+    const hash = ctx.pending?.get(id)
+    if (!hash || created[type]) continue
+    const address = await readsOf(ctx).deployedBy(chain, hash)
+    if (address) created[type] = address
+  }
+  const state = await readsOf(ctx).stackState(chain, parsed, deployer, blockTag, created)
+  if (!parsed.resume) {
+    const found = (type: string) =>
+      type === POOL_CONFIG_MANAGER_TYPE
+        ? !!state.deployed.poolConfigManager
+        : type === MULTI_TOKEN_POOL_TYPES[0]
+          ? !!state.deployed.pool
+          : type in STORE_FIELD
+            ? !!state.deployed[STORE_FIELD[type as PolicyStoreType]]
+            : !!state.deployed.providers?.some((x) => x.type === type)
+    const lost = deployTypes.filter(([id, type]) => ctx.landed.has(id) && !found(type))
+    if (lost.length)
+      return {
+        specs: [],
+        blockedBy: {
+          reason: `${lost.map(([, t]) => t).join(', ')} landed (${lost.map(([id]) => id).join(', ')}), but this call does not know where: pass deployed with their addresses, or resume: true to find them among the deployer's CREATE addresses; never deployed twice`,
+        },
+        findings,
+        observedAt: BigInt(blockTag),
+        deployed: state.deployed,
+      }
+  }
   const { rmnProxy, deployed: s0 } = state
   const tar = state.tar
   const s = s0
