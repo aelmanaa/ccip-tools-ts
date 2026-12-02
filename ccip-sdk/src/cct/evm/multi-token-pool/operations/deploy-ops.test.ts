@@ -129,7 +129,10 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
     )
     await assert.rejects(
       op.generate(chain, { ...base, tokenAdminRegistry: OTHER, router: ROUTER, sender: OWNER }),
-      refusedAt('tokenAdminRegistry', /is not the registry/),
+      refusedAt(
+        'tokenAdminRegistry',
+        /is not the registry every ramp of Router .*0x7[eE]7[eE].* reports/,
+      ),
     )
     const data = initCode(await op.generate(chain, { ...base, router: ROUTER, sender: OWNER }))
     const { bytecode, iface } = getMultiTokenPoolArtifact('PoolConfigManager')
