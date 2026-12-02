@@ -93,7 +93,10 @@ import {
   readMultiTokenPoolRecordState,
 } from './record-state.ts'
 import { readRemoteOutboundStop } from './remote-stop.ts'
-import { readPoolsServingPoolConfigManager } from './serving-pools.ts'
+import {
+  type PoolConfigManagerServingPools,
+  readPoolsServingPoolConfigManager,
+} from './serving-pools.ts'
 
 /** Inputs of {@link runMultiTokenPoolGuards}. @internal */
 export type RunMultiTokenPoolGuardsInput = MultiTokenPoolGuardOptions & {
@@ -384,21 +387,7 @@ export async function runMultiTokenPoolGuards(
           blockTag: blockNumber,
         }).catch(() => undefined)
       : undefined
-    for (const token of served ? [...served.entries.keys()] : []) {
-      const pool = served!.entries.get(token)?.pool ?? null
-      const other = served!.diverged.find((d) => getAddress(d.token) === token)
-      if (pool !== null && !other) continue
-      findings.push({
-        check: 'PAUSE_UNSERVED',
-        severity: 'warning',
-        tokenAddress: token,
-        remoteChainSelector: 0n,
-        reason:
-          pool === null
-            ? `the TokenAdminRegistry names no pool for ${token}: this pause stops none of its transfers`
-            : `${token}'s registry pool ${pool} does not call PCM ${getAddress(poolConfigManager)} (another PCM, or not a multi-token pool): this pause stops none of its transfers; pause that pool's own PCM or pool`,
-      })
-    }
+    findings.push(...unservedPauseFindings(poolConfigManager, tokens, served))
   }
   findings.push(...multiTokenPoolRefillFindings(refilling, { before, after }, bucketTokens))
   const errors = findings.filter((f) => f.severity === 'error')
@@ -1049,6 +1038,48 @@ export function bucketTokensOf(
  */
 export function noPolicyEngine(err: unknown): boolean {
   return isError(err, 'CALL_EXCEPTION') || isError(err, 'BAD_DATA')
+}
+
+/**
+ * `PAUSE_UNSERVED` warnings (D7): each paused token whose registry pool does not call this PCM, or
+ * that the registry routes nowhere; and a pause with no token to cover at all (a global or chain
+ * pause on a PCM that stores none: P1 review minor 10) stops nothing either. `served` undefined: the
+ * read failed, and a pause is never held back by it. @internal
+ */
+export function unservedPauseFindings(
+  poolConfigManager: string,
+  tokens: readonly string[],
+  served: Pick<PoolConfigManagerServingPools, 'entries' | 'diverged'> | undefined,
+): MultiTokenPoolLaneFinding[] {
+  if (!tokens.length)
+    return [
+      {
+        check: 'PAUSE_UNSERVED',
+        severity: 'warning',
+        tokenAddress: ZeroAddress,
+        remoteChainSelector: 0n,
+        reason: `PCM ${getAddress(poolConfigManager)} stores no token: this pause stops no transfer; pause the PCM a pool actually calls`,
+      },
+    ]
+  return (served ? [...served.entries.keys()] : []).flatMap(
+    (token): MultiTokenPoolLaneFinding[] => {
+      const pool = served!.entries.get(token)?.pool ?? null
+      const other = served!.diverged.find((d) => getAddress(d.token) === token)
+      if (pool !== null && !other) return []
+      return [
+        {
+          check: 'PAUSE_UNSERVED',
+          severity: 'warning',
+          tokenAddress: token,
+          remoteChainSelector: 0n,
+          reason:
+            pool === null
+              ? `the TokenAdminRegistry names no pool for ${token}: this pause stops none of its transfers`
+              : `${token}'s registry pool ${pool} does not call PCM ${getAddress(poolConfigManager)} (another PCM, or not a multi-token pool): this pause stops none of its transfers; pause that pool's own PCM or pool`,
+        },
+      ]
+    },
+  )
 }
 
 /** A change that sets a pause flag (an unpause, or a flag cleared, is not one). @internal */
