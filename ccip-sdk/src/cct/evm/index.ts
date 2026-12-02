@@ -9133,9 +9133,10 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *   threshold CCVs move into the base lists outbound first, then per lane, once the remote side
    *   folded its outbound and its earlier messages drained (`evm.confirmThresholdFoldDrained`; the
    *   messages in flight requested only the base CCVs), inbound, then the threshold clears. A fold
-   *   the SDK cannot prove from the remote chain needs `evm.confirmRemoteThresholdFolded` too: always
-   *   for a legacy 2.0 side, whose hooks refuse a base list that repeats a threshold CCV
-   *   (`_assertNoDuplicatedBetweenLists`), so a folded side reads like a cleared one. The
+   *   the SDK cannot prove from the remote chain needs `evm.confirmRemoteThresholdFolded` too: a
+   *   legacy 2.0 side's hooks refuse a base list that repeats a threshold CCV
+   *   (`_assertNoDuplicatedBetweenLists`), so a folded side reads like a cleared one, unless its
+   *   hooks logged the former threshold list in about the last 50,000 blocks (`CCVConfigUpdated`). The
    *   profile and every record are copied from the legacy pool or taken from `records` (nothing is
    *   copied silently; `destOverhead` is measured, never copied). A pre-2.0 allowlist moves to
    *   `hooks`, which must enforce the same list. The legacy pool trusts each remote multi-token pool,
