@@ -343,6 +343,31 @@ describe('MTTP lane stops (Sepolia fork)', { skip, timeout: 600_000 }, () => {
     assert.ok(check.changed.some((c) => c.path === 'guardInputsHash'))
   })
 
+  it('D7: a pause of a token whose registry pool calls another PCM (or none) warns PAUSE_UNSERVED', async (t) => {
+    if (!deployed) return t.skip('mttp-core not deployed')
+    // CCIP-BnM: registered on a v1.x burn-mint pool, which calls no PCM
+    const BNM = '0xFd57b4ddBf88a4e07fF4e34C487b99af2Fe82a05'
+    const { tokens } = await withForkRetry(() =>
+      cct.getMultiTokenPoolConfiguredTokens({ poolAddress: V5V9_POOL }),
+    )
+    const build = (tokenAddresses: string[]) =>
+      withForkRetry(() =>
+        cct.generateUnsignedPauseMultiTokenPoolTokens({
+          poolAddress: V5V9_POOL,
+          sender: V5V9_OPERATOR,
+          tokenAddresses,
+          direction: 'both',
+        }),
+      )
+    const unserved = (await build([BNM])).warnings.filter((w) => w.check === 'PAUSE_UNSERVED')
+    assert.equal(unserved.length, 1)
+    assert.equal(unserved[0]!.tokenAddress, BNM)
+    assert.match(unserved[0]!.reason, /does not call PCM .*stops none of its transfers/)
+    // a token this PCM serves: nothing to warn
+    const served = (await build([tokens[0]!])).warnings.filter((w) => w.check === 'PAUSE_UNSERVED')
+    assert.deepEqual(served, [])
+  })
+
   it('an unpause judges only the lanes it makes live (R3 M2: token-paused lanes never block it)', async (t) => {
     if (!deployed) return t.skip('mttp-core not deployed')
     const wallet = await signer(V5V9_OPERATOR)

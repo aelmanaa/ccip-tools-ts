@@ -276,6 +276,8 @@ export type MultiTokenPoolLane = {
  *   full: a lowered capacity, a policy switch, an inline record removed, a stop lifted).
  * - `SECURITY_CHANGED`: the write changes the CCVs a live lane resolves (pending messages that lack
  *   the new CCVs revert; transfers skip a CCV removed).
+ * - `PAUSE_UNSERVED`: a pause names a token whose registry pool does not call this PCM (another PCM,
+ *   another pool type, or none): the pause stops none of its transfers.
  * - `REMOTE_TOKEN_CHANGED`: the write changes a connected lane's remote token; inbound messages sent
  *   by the old one revert (`SourceTokenMismatch`) until the mapping is restored.
  * - `HOOK_CHANGED`: the write changes the hook a live lane resolves (its allowlist and policy checks),
@@ -323,6 +325,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'SECURITY_CHANGED',
   'HOOK_CHANGED',
   'REMOTE_TOKEN_CHANGED',
+  'PAUSE_UNSERVED',
   'DEFAULT_CCVS_DROPPED',
   'HOOK_CALLER_MISSING',
   'UID_MISMATCH',
