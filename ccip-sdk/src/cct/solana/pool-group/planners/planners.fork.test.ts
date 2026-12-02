@@ -37,18 +37,14 @@ import {
 } from '@solana/web3.js'
 
 import '../../../../index.ts'
-import { reachableRpcEndpoint, rpcEndpoint } from '../../../../../../scripts/test-endpoints.ts'
+import { reachableRpcEndpoint } from '../../../../../../scripts/test-endpoints.ts'
 import type { ChainGetter } from '../../../../chain.ts'
 import { EVMChain } from '../../../../evm/index.ts'
-import { networkInfo } from '../../../../networks.ts'
 import {
-  type SurfpoolInstance,
   isSurfpoolAvailable,
-  startFork,
   stopFork,
   surfnetRequest,
 } from '../../../../solana/__tests__/surfpool.ts'
-import { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
@@ -56,82 +52,39 @@ import { withPoolGroupDurableNonce } from '../packer.ts'
 import { allRoles, patchGroupData, roleTable, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
 import { toPoolGroupSquadsBatch } from '../squads.ts'
-import type { GeneratePoolGroupPlanResult, SolanaMultiTokenPoolRemoteChainConfig } from './types.ts'
-
-const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
-const G2 = 'AgaDKRcgS8HhC3ZxphuKGouFqHUgx6yyj2z3vaX31nmY'
-const D = '9f8hfytiF6aiEgVuvPyGLEztWjipruyeF2H3JZmMBQEh'
-const E = 'E1hE7Kxs6AuURHA9MmK9te8Yr7up8gcnUdNqQgvetKu8'
-const TKD = '0xcd686cd10978a16d0a93375ac8de9aa141eed2f1'
-const TKE = '0x347453eb3cadc615b97cbca1f6f57383678566d5'
-const SEPOLIA = networkInfo('ethereum-testnet-sepolia').chainSelector
-const STATE_OWNER_OFFSET = 8 + 1 + 32 + 32 + 1 + 32 + 32
-/** Fork Router artifacts (see the header). */
-
-/** A fork of Devnet with G2, D and E handed to `owner`. */
-async function forkFixture(port: number, owner: PublicKey) {
-  const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
-  const started = await startFork({ upstreamUrl: rpcEndpoint('RPC_SOLANA_DEVNET'), port })
-  Object.assign(fork, started)
-  const chain = new SolanaChain(started.connection, networkInfo('solana-devnet'), {
-    apiClient: null,
-  })
-  const rewrite = async (address: string, offset: number) => {
-    const info = await started.connection.getAccountInfo(new PublicKey(address))
-    assert.ok(info, `${address} exists`)
-    const data = Buffer.from(info.data)
-    owner.toBuffer().copy(data, offset)
-    await surfnetRequest(started.connection, 'surfnet_setAccount', [
-      address,
-      {
-        data: data.toString('hex'),
-        lamports: info.lamports,
-        owner: info.owner.toBase58(),
-        executable: false,
-      },
-    ])
-  }
-  // 2g: the owner holds no configuration role until granted; the planner's actor holds every role
-  if (!owner.equals(PublicKey.default))
-    await setGroupRolesOnFork(started.connection, new PublicKey(G2), allRoles(owner), owner)
-  for (const mint of [D, E])
-    await rewrite(
-      deriveTokenPoolConfigPda(new PublicKey(PROGRAM), new PublicKey(mint)).toBase58(),
-      STATE_OWNER_OFFSET,
-    )
-  return { fork, chain }
-}
-
-/** The shared chain values, as G2's Sepolia record holds them (so no section is rewritten). */
-async function sepoliaConfig(
-  cct: SolanaTokenManager,
-): Promise<SolanaMultiTokenPoolRemoteChainConfig> {
-  const record = await cct.getPoolGroupChain({
-    poolProgramAddress: PROGRAM,
-    poolGroupAddress: G2,
-    remoteChainSelector: SEPOLIA,
-  })
-  const { connection, fee, rateLimit } = record.policy
-  return {
-    remoteChainSelector: SEPOLIA,
-    remotePools: connection.remotePools,
-    poolDataFormat: connection.poolDataFormat,
-    rateLimits: rateLimit,
-    tokenTransferFeeConfig: fee.tokenTransferFeeConfig,
-  }
-}
+import {
+  D,
+  E,
+  G2,
+  PROGRAM,
+  SEPOLIA,
+  STATE_OWNER_OFFSET,
+  TKD,
+  TKE,
+  forkFixture,
+  sepoliaConfig,
+} from './__tests__/devnet-fork.ts'
+import type { GeneratePoolGroupPlanResult } from './types.ts'
 
 const onboardingTokens = [
   {
     tokenAddress: D,
     remoteTokens: [
-      { remoteChainSelector: SEPOLIA, remoteTokenAddress: TKD, remoteTokenDecimals: 18 },
+      {
+        remoteChainSelector: SEPOLIA,
+        remoteTokenAddress: TKD,
+        remoteTokenDecimals: 18,
+      },
     ],
   },
   {
     tokenAddress: E,
     remoteTokens: [
-      { remoteChainSelector: SEPOLIA, remoteTokenAddress: TKE, remoteTokenDecimals: 18 },
+      {
+        remoteChainSelector: SEPOLIA,
+        remoteTokenAddress: TKE,
+        remoteTokenDecimals: 18,
+      },
     ],
   },
 ]
@@ -167,7 +120,11 @@ describe(
     const tally = (name: string, steps: { hashes: string[] }[]) => {
       const transactions = steps.reduce((n, s) => n + s.hashes.length, 0)
       // a wallet signs every transaction once
-      counts[name] = { steps: steps.length, transactions, approvals: transactions }
+      counts[name] = {
+        steps: steps.length,
+        transactions,
+        approvals: transactions,
+      }
     }
 
     it('onboarding before the chain is enabled is refused: remoteTokens is the exact lane set', async () => {
@@ -185,8 +142,16 @@ describe(
     let pauseId = ''
     it("enable Sepolia: the record leaves off behind this run's pause; a re-plan never lifts it without the landed id", async () => {
       const remoteChain = await sepoliaConfig(cct)
-      const base = { ...g, remoteChain, tokenAddresses: 'all-members' as const }
-      const r = await cct.enableMultiTokenPoolChain({ ...base, getChain, wallet: wallet() })
+      const base = {
+        ...g,
+        remoteChain,
+        tokenAddresses: 'all-members' as const,
+      }
+      const r = await cct.enableMultiTokenPoolChain({
+        ...base,
+        getChain,
+        wallet: wallet(),
+      })
       assert.equal(r.blockedBy, undefined, r.blockedBy?.reason ?? '')
       assert.deepEqual(
         r.steps.map((s) => s.name),
@@ -196,7 +161,10 @@ describe(
       pauseId = r.steps[0]!.id
       runId = r.runId
       assert.ok(pauseId.endsWith(`/run-${runId}`), pauseId)
-      const record = await cct.getPoolGroupChain({ ...g, remoteChainSelector: SEPOLIA })
+      const record = await cct.getPoolGroupChain({
+        ...g,
+        remoteChainSelector: SEPOLIA,
+      })
       assert.equal(record.laneMode, 'all-members')
       assert.equal(record.drivenLanesPaused, true)
       // another run (a new runId) never lifts it, even with the old landed id (M2)
@@ -275,7 +243,10 @@ describe(
       const noGetChain = await cct.getMultiTokenPoolTokenRemovalPlan({
         ...g,
         tokenAddress: D,
-        solana: { confirmRemoteOutboundStopped: [lane], confirmInFlightDrained: [lane] },
+        solana: {
+          confirmRemoteOutboundStopped: [lane],
+          confirmInFlightDrained: [lane],
+        },
         payer: owner.publicKey.toBase58(),
       })
       assert.match(noGetChain.blockedBy?.reason ?? '', /pass getChain/)
@@ -286,7 +257,10 @@ describe(
         ...g,
         tokenAddress: D,
         getChain: unreachable,
-        solana: { confirmRemoteOutboundStopped: [lane], confirmInFlightDrained: [lane] },
+        solana: {
+          confirmRemoteOutboundStopped: [lane],
+          confirmInFlightDrained: [lane],
+        },
         wallet: wallet(),
       })
       assert.equal(r.blockedBy, undefined, r.blockedBy?.reason ?? '')
@@ -301,7 +275,10 @@ describe(
     })
 
     it('onboard D onto the live Sepolia: refused without the acknowledgement; with it, created paused in one tx, checked, lifted (M6)', async () => {
-      const record = await cct.getPoolGroupChain({ ...g, remoteChainSelector: SEPOLIA })
+      const record = await cct.getPoolGroupChain({
+        ...g,
+        remoteChainSelector: SEPOLIA,
+      })
       assert.equal(record.drivenLanesPaused, false, 'Sepolia is live')
       const tokens = [onboardingTokens[0]!]
       const refused = await cct.onboardMultiTokenPoolTokens({
@@ -438,7 +415,10 @@ describe(
         last = await build()
         if (!last.ready.length) break
         const { batches, otherActorSteps } = toPoolGroupSquadsBatch({
-          ready: last.ready.map((r) => ({ id: r.step.id, transactions: r.transactions })),
+          ready: last.ready.map((r) => ({
+            id: r.step.id,
+            transactions: r.transactions,
+          })),
           vault,
           snapshots: Object.fromEntries(
             last.ready.flatMap((r) => (r.snapshot ? [[r.step.id, r.snapshot]] : [])),
