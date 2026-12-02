@@ -26,6 +26,7 @@ import {
 import { assertDropsConfirmed, sealConfirmDropped } from '../../multi-token-pool-drops.ts'
 import type {
   MultiTokenPoolLaneFinding,
+  MultiTokenPoolRateLimits,
   MultiTokenPoolRemoteAttestation,
   MultiTokenPoolSnapshot,
 } from '../../multi-token-pool.ts'
@@ -68,6 +69,8 @@ import {
   multiTokenPoolMakesLive,
   multiTokenPoolPcmCheckedLanes,
   multiTokenPoolPcmLaneCheck,
+  multiTokenPoolRefillFindings,
+  multiTokenPoolRefills,
   requiredMultiTokenPoolGuardFacts,
 } from './guards.ts'
 import { GetMultiTokenPoolLaneRateLimiterStates } from './operations/get-multi-token-pool-lane-rate-limiter-states.ts'
@@ -231,19 +234,12 @@ export async function runMultiTokenPoolGuards(
       input,
       judged.map((l) => l.after),
     )
-  // what each bucket holds now, where the write changes an enabled bucket's config (C7: the refill)
-  const refilling = judged.filter((l) =>
-    RATE_LIMIT_BUCKETS.some((b) => {
-      const was = l.before.rateLimits?.[b]
-      const now = l.after.rateLimits?.[b]
-      return (
-        was?.enabled && now?.enabled && (was.capacity !== now.capacity || was.rate !== now.rate)
-      )
-    }),
-  )
-  if (refilling.length)
-    facts.bucketTokens = new Map(
-      (
+  // what each bucket holds now, on every affected lane a write starts a bucket afresh on (C7; the
+  // refill is reported whatever lanes the op judges: a lowered capacity, a bucket write, a policy
+  // switch and an inline record removed all refill)
+  const refilling = lanes.filter((l) => multiTokenPoolRefills(l, { before, after }).length > 0)
+  const bucketTokens = refilling.length
+    ? bucketTokensOf(
         await new GetMultiTokenPoolLaneRateLimiterStates().query(chain, {
           poolConfigManager,
           lanes: refilling.map((l) => ({
@@ -251,12 +247,9 @@ export async function runMultiTokenPoolGuards(
             remoteChainSelector: l.after.remoteChainSelector,
           })),
           blockTag: blockNumber,
-        })
-      ).map((r) => [
-        guardLaneKey(r),
-        Object.fromEntries(RATE_LIMIT_BUCKETS.map((b) => [b, r[b].tokens])),
-      ]),
-    )
+        }),
+      )
+    : new Map<string, Partial<Record<keyof MultiTokenPoolRateLimits, bigint>>>()
   // the policy engines of hooks a write swaps one for another (D8: its policies are keyed by hook)
   const swaps = judged.filter(
     (l) =>
@@ -392,6 +385,7 @@ export async function runMultiTokenPoolGuards(
       })
     }
   }
+  findings.push(...multiTokenPoolRefillFindings(refilling, { before, after }, bucketTokens))
   const errors = findings.filter((f) => f.severity === 'error')
   if (errors.length && !input.reportFindings)
     throw new CCTParamsInvalidError(
@@ -1018,6 +1012,19 @@ const LANE_JUDGING: Readonly<Record<string, 'loosened' | 'goingLive' | 'none'>> 
   [multiTokenPoolFunctionOf('applyMultiTokenPoolRateLimitPolicyConfigUpdates')]: 'loosened',
   [multiTokenPoolFunctionOf('applyMultiTokenPoolInlineRateLimitBucketUpdates')]: 'loosened',
   [multiTokenPoolFunctionOf('applyMultiTokenPoolRateLimitPolicyBucketUpdates')]: 'loosened',
+}
+
+/** What each bucket holds, per lane key, from the rate limiter state read (all four buckets). @internal */
+export function bucketTokensOf(
+  rows: readonly (MultiTokenPoolLaneKey &
+    Record<keyof MultiTokenPoolRateLimits, { tokens: bigint }>)[],
+): Map<string, Partial<Record<keyof MultiTokenPoolRateLimits, bigint>>> {
+  return new Map(
+    rows.map((r) => [
+      guardLaneKey(r),
+      Object.fromEntries(RATE_LIMIT_BUCKETS.map((b) => [b, r[b].tokens])),
+    ]),
+  )
 }
 
 /** A change that sets a pause flag (an unpause, or a flag cleared, is not one). */

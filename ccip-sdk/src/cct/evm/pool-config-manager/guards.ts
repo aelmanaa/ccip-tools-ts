@@ -238,11 +238,6 @@ export type MultiTokenPoolGuardFacts = {
    * a provider transition confirms or `confirmInboundDrained` lists (`true` only when read stopped).
    */
   transitionInboundStopped?: ReadonlyMap<string, boolean>
-  /**
-   * The tokens each bucket holds now, per lane key, for lanes whose bucket config the write changes
-   * (C7: the refill report).
-   */
-  bucketTokens?: ReadonlyMap<string, Partial<Record<keyof MultiTokenPoolRateLimits, bigint>>>
   /** Each hook's policy engine (`ZeroAddress`: none), for hooks a write swaps one for another (D8). */
   hookEngines?: ReadonlyMap<string, string>
 }
@@ -281,6 +276,79 @@ export function shortBytesOverhead(
 /** How the spec sizes destGasOverhead (chainlink-ccip spec, "Setting transfer budgets"; C5). */
 const DEST_GAS_RECIPE =
   'Measure the release as the spec\'s "Setting transfer budgets" says: in OffRamp.executeSingleMessage, the full releaseOrMint with both TokenAdminRegistry lookups, the ERC-165 checks, getRequiredCCVs and the two balanceOf reads, for each pool data format the lane uses, from a first-transfer state with representative provider data, and take the highest'
+
+/** Where a lane's buckets live: inline, or a policy's (each policy keeps its own). @internal */
+export function rateLimitSourceOf(
+  state: Pick<MultiTokenPoolRecordState, 'tokens'>,
+  lane: ProjectedMultiTokenPoolLane,
+): string {
+  const level = lane.levels.rateLimit
+  if (level === 'policy-chain' || level === 'policy-default')
+    return `${level}:${tokenRecordsOf(state, lane.tokenAddress)?.policies.rateLimit ?? ''}`
+  return level
+}
+
+/**
+ * The buckets a write starts afresh on a lane (C7, A25 amended): an enabled bucket whose config
+ * changes (a lowered capacity or a new rate included), or whose source changes (an inline record
+ * removed for a policy's, a policy switched: each keeps its own bucket, so even an equal config
+ * starts full). A bucket off before or after is no refill.
+ * @internal
+ */
+export function multiTokenPoolRefills(
+  l: { before: ProjectedMultiTokenPoolLane; after: ProjectedMultiTokenPoolLane },
+  states: {
+    before: Pick<MultiTokenPoolRecordState, 'tokens'>
+    after: Pick<MultiTokenPoolRecordState, 'tokens'>
+  },
+): (keyof MultiTokenPoolRateLimits)[] {
+  const moved =
+    rateLimitSourceOf(states.before, l.before) !== rateLimitSourceOf(states.after, l.after)
+  return RATE_LIMIT_BUCKETS.filter((b) => {
+    const was = l.before.rateLimits?.[b]
+    const now = l.after.rateLimits?.[b]
+    return (
+      !!was?.enabled &&
+      !!now?.enabled &&
+      (moved || was.capacity !== now.capacity || was.rate !== now.rate)
+    )
+  })
+}
+
+/**
+ * `RATE_LIMIT_REFILL` warnings over every lane a write affects (whatever the op judges): a bucket
+ * started afresh that will hold more than it does now (chainlink-ccip spec, rate limits: "a changed
+ * config refills").
+ * @internal
+ */
+export function multiTokenPoolRefillFindings(
+  lanes: readonly { before: ProjectedMultiTokenPoolLane; after: ProjectedMultiTokenPoolLane }[],
+  states: {
+    before: Pick<MultiTokenPoolRecordState, 'tokens'>
+    after: Pick<MultiTokenPoolRecordState, 'tokens'>
+  },
+  bucketTokens: ReadonlyMap<string, Partial<Record<keyof MultiTokenPoolRateLimits, bigint>>>,
+): MultiTokenPoolLaneFinding[] {
+  return lanes.flatMap((l) =>
+    multiTokenPoolRefills(l, states).flatMap((bucket): MultiTokenPoolLaneFinding[] => {
+      const was = l.before.rateLimits![bucket]!
+      const now = l.after.rateLimits![bucket]!
+      const held = bucketTokens.get(guardLaneKey(l.after))?.[bucket]
+      if (held === undefined || (now.capacity ?? 0n) <= held) return []
+      const source = rateLimitSourceOf(states.after, l.after)
+      return [
+        {
+          check: 'RATE_LIMIT_REFILL',
+          severity: 'warning',
+          tokenAddress: l.after.tokenAddress,
+          remoteChainSelector: l.after.remoteChainSelector,
+          recordType: 'rateLimit',
+          reason: `the ${bucket} bucket holds ${held} now and ${now.capacity} after this write (capacity ${was.capacity} → ${now.capacity}, rate ${was.rate} → ${now.rate}${source !== rateLimitSourceOf(states.before, l.before) ? `; now from ${source}` : ''}): a bucket started afresh is full, so more can move at once than before`,
+        },
+      ]
+    }),
+  )
+}
 
 /** The four buckets of a lane. @internal */
 export const RATE_LIMIT_BUCKETS = [
@@ -579,23 +647,6 @@ export function evaluateMultiTokenPoolGuards({
         ok ? 'warning' : 'error',
         `the write changes this lane's remote token ${before.connection.remoteToken} → ${c.remoteToken}: inbound messages the old remote token sent revert (SourceTokenMismatch) until the mapping is restored${ok ? ' (confirmed in confirmSecurityChanges)' : '; pause the lane inbound on both sides, wait until nothing the old remote token sent is pending, then list the lane in confirmSecurityChanges'}`,
         'connection',
-      )
-    }
-
-    // a changed bucket config starts full (chainlink-ccip spec, rate limits: "a changed config
-    // refills"; A25 amended by C7): reported when the refill exceeds what the bucket holds now
-    for (const bucket of RATE_LIMIT_BUCKETS) {
-      const was = before.rateLimits?.[bucket]
-      const now = lane.rateLimits?.[bucket]
-      if (!now?.enabled || !was?.enabled) continue
-      if (was.capacity === now.capacity && was.rate === now.rate) continue
-      const held = facts.bucketTokens?.get(guardLaneKey(key))?.[bucket]
-      if (held === undefined || now.capacity <= held) continue
-      add(
-        'RATE_LIMIT_REFILL',
-        'warning',
-        `the ${bucket} bucket holds ${held} now and ${now.capacity} after this write (capacity ${was.capacity} → ${now.capacity}, rate ${was.rate} → ${now.rate}): a changed config starts full, so more can move at once than before`,
-        'rateLimit',
       )
     }
 
