@@ -416,6 +416,13 @@ export type EvaluateMultiTokenPoolGuardsInput = {
 /**
  * Evaluates the post-state rules on the affected lanes.
  *
+ * @remarks Known gaps (chainlink-ccip spec at fafa17ca, not judged yet): a raised transfer-fee bps
+ * on a live lane is not reported below `maxTransferFeeBps` (D4); a trusted legacy remote pool that
+ * sends empty pool data (1.5.0) with decimals other than the local token's is not refused (D5); and
+ * the provider rules ask with `ANY_FINALITY_CONFIG` and empty token args, so a custom provider that
+ * answers per finality or token args can pass here and refuse a send of another finality (D9; the
+ * factory UID provider ignores both).
+ *
  * @returns Findings (errors refuse the write; warnings are reported) and fact failures (the framework
  *   refuses with `CCTParamsInvalidError`: a guard never passes on a fact it could not read).
  * @internal

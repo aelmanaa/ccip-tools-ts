@@ -24,6 +24,11 @@
  * and `execute` rebuilds before it sends and refuses if anything moved. Its signed result carries
  * `affectedLanes`, `warnings` and `snapshot`.
  *
+ * Known gap (D6): a switch away from a multi-token pool (a rollback to a legacy pool after a failed
+ * migration) is main's calldata, unjudged: pending long-format inbound messages then fail on the
+ * legacy pool, and remote multi-token pools keep sending long data. Follow the spec's rollback steps
+ * (drain, switch the remote sides back to legacy data) before the switch.
+ *
  * @packageDocumentation
  */
 
