@@ -56,6 +56,7 @@ import {
   ownedTargetInterface,
 } from '../owned-write-operation.ts'
 import { type RouterRampVersions, readRampVersions, readRouterRamps } from '../router-ramps.ts'
+import { assertRouterRegistry } from '../router-registries.ts'
 import type { MultiTokenPoolUnsignedTx } from '../write-operation.ts'
 
 /** `setMultiTokenPoolRouter`. Pool owner. */
@@ -157,6 +158,15 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
       pcmAddress,
       pcm.version,
       { blockTag },
+    )
+    // the PCM's registry is immutable: every ramp the new Router uses must report it (C-7, review M4)
+    await assertRouterRegistry(
+      chain,
+      this.name,
+      'router',
+      router,
+      getAddress(staticConfig.tokenAdminRegistry),
+      blockTag,
     )
     const served = await multiTokenPoolLanesServedBy(chain, {
       poolConfigManager: pcmAddress,
