@@ -8,7 +8,15 @@ import type { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError, CCTTxNotConfirmedError } from '../../../errors.ts'
 import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-engine.ts'
 import { MULTI_TOKEN_POOL_GAS_MARGIN_PERCENT } from '../write-operation.ts'
-import { type Expansion, type PlannerContext, type StepSpec, specOf, stepId } from './context.ts'
+import {
+  type Expansion,
+  type PlannerContext,
+  type StepSpec,
+  bindDeploy,
+  bindOp,
+  specOf,
+  stepId,
+} from './context.ts'
 import { executeFlow, generateFlow, planFlow } from './run.ts'
 import { toSafeTransactions } from './safe.ts'
 
@@ -296,5 +304,40 @@ describe('toSafeTransactions', () => {
     assert.equal(b!.gasLimit, (b!.gas * 120n) / 100n)
     const [many] = toSafeTransactions({ ready, safe: SAFE, batchOverheadGas: 400_000n }).batches
     assert.equal(many!.gas - b!.gas, 300_000n)
+  })
+})
+
+describe('step binders forward the run options to the op (confirm-timeout review M5)', () => {
+  const chain = {} as EVMChain
+  const recorder = () => {
+    const seen: Record<string, unknown>[] = []
+    const op = {
+      generate: async () => ({ family: 'EVM', transactions: [] }) as never,
+      execute: async (_c: EVMChain, params: Record<string, unknown>) => {
+        seen.push(params)
+        return { hash: '0x' + 'e5'.repeat(32), contractAddress: '0x' + '11'.repeat(20) }
+      },
+    }
+    return { seen, op }
+  }
+
+  it('bindOp passes confirmTimeoutMs with the params and the wallet', async () => {
+    const { seen, op } = recorder()
+    await bindOp(chain, op, { poolAddress: 'p' } as never).execute('w' as never, {
+      confirmTimeoutMs: 123_000,
+    })
+    assert.equal(seen[0]!.confirmTimeoutMs, 123_000)
+    assert.equal(seen[0]!.poolAddress, 'p')
+    assert.equal(seen[0]!.wallet, 'w')
+  })
+
+  it('bindDeploy passes confirmTimeoutMs with the params and the wallet', async () => {
+    const { seen, op } = recorder()
+    await bindDeploy(chain, op, { name: 'n' } as never, 'pool').execute('w' as never, {
+      confirmTimeoutMs: 456_000,
+    })
+    assert.equal(seen[0]!.confirmTimeoutMs, 456_000)
+    assert.equal(seen[0]!.name, 'n')
+    assert.equal(seen[0]!.wallet, 'w')
   })
 })
