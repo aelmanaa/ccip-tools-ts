@@ -217,7 +217,8 @@ export type PoolGroupOnboardingCreateChain = {
   /**
    * Sections written into the chain record (`set_group_chain_policy`, detached from the group
    * default) in the `setPoolGroupDefaults` step. CONNECTION needs remote pools before the record can
-   * leave `'off'`.
+   * leave `'off'`. Any order: the planner writes FEE first, then RATE_LIMIT, then CONNECTION (a long
+   * pool-data format needs FEE's dest bytes overhead).
    */
   sections?: PoolGroupSectionUpdate[]
   /**

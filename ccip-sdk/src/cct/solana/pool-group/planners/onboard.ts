@@ -84,6 +84,7 @@ import {
   membershipStepSigner,
   opBase,
   opStep,
+  orderSections,
   readPlanState,
   recordAdmits,
   recordRuns,
@@ -768,7 +769,8 @@ export function expandOnboardingFrom(
   // ── chain record sections of the chains create adds ──
   const sectionIds = new Map<bigint, string[]>()
   for (const [selector, chainInput] of created)
-    for (const section of chainInput.sections ?? []) {
+    // written dependencies first, whatever the input order (FEE before a long CONNECTION)
+    for (const section of orderSections(chainInput.sections ?? [])) {
       const record = state.records.get(selector)
       if (record && sectionHolds(record.policy, section)) continue
       const id = stepId(ctx, 'setPoolGroupChainPolicy', selector, section.policyClass)
