@@ -56,7 +56,7 @@ On a public testnet, a lane at a 20 BPS fee quoted a net of 998,000,000 for 1,00
 
 ## What the send pre-flight checks
 
-Before it builds the transaction, `sendMessage` checks each token against its source pool, so a send the pool would refuse fails before you sign. For a lane in a group, it resolves each class as a transfer does:
+Before it builds the transaction, `sendMessage` checks each token against its source pool, so a send the pool would refuse fails before you sign. For a lane in a group, it resolves each class as a transfer does, once `@chainlink/ccip-sdk/cct/solana` has been imported in the process:
 
 1. **Pauses.** A group, chain, driven-lanes or lane pause on the outbound side refuses with `CCIPTokenTransferPausedError`.
 2. **Allowed finality**, from the CONNECTION class of the chain record or named policy the lane reads. A requested depth the record does not allow refuses with `CCIPFinalityNotAllowedError`, before any simulation.
@@ -64,6 +64,12 @@ Before it builds the transaction, `sendMessage` checks each token against its so
 4. **The pool's own checks.** It simulates the pool's `lockOrBurn` with your address. What the program checks on the send path, such as admission of a driven lane (`GroupLaneNotEnabled`), the BPS fee cap and the hooks of the lane's SECURITY source, then refuses before signing as `CCIPSourcePoolRevertError`.
 
 A lane whose accounts were closed has no remote config anymore: the send fails because the token's remote chain is not configured.
+
+Import `@chainlink/ccip-sdk/cct/solana` before you send over a lane in a group, even when you only send. The core `SolanaChain` does not include the pool-group code: the import registers it. Without the import, the pre-flight reads such a lane as a standard one, from the lane's own accounts. It then checks the lane's own buckets, fee and allowed finality, not the record's, and skips the pause and finality checks above. The pool's own simulation (step 4) still refuses what the program refuses.
+
+```ts
+import '@chainlink/ccip-sdk/cct/solana' // registers the pool-group lane reads for the send pre-flight
+```
 
 ## Faster-than-finality depth
 
