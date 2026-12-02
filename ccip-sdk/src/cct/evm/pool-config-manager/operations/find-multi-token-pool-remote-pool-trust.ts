@@ -50,6 +50,14 @@ export type FindMultiTokenPoolRemotePoolTrustParams = {
   remoteTokenAdminRegistry?: string
 }
 
+/** A token and the pool its registry names, as the scans report it. */
+export type RemotePoolTrustTokenPool = {
+  /** The token, on this chain. */
+  tokenAddress: string
+  /** The pool this chain's registry names for it. */
+  pool: string
+}
+
 /** Every place P appears (spec:2140-2152); `clear` when the four scans find it nowhere. */
 export type FindMultiTokenPoolRemotePoolTrustResult = {
   /** The block the PoolConfigManager and registry scans read at. */
@@ -57,26 +65,51 @@ export type FindMultiTokenPoolRemotePoolTrustResult = {
   /** P, in X's canonical address format. */
   remotePool: string
   /** Remote pool policy records for X that list P. */
-  policyRecords: { policyName: string }[]
-  /** Inline remote pool records for X that list P, with the entry. */
-  inlineRecords: { tokenAddress: string; entry: InlineRemotePool }[]
+  policyRecords: {
+    /** The remote pool policy whose record for X lists P. */
+    policyName: string
+  }[]
+  /** Inline remote pool records for X that list P. */
+  inlineRecords: {
+    /** The token whose inline record lists P. */
+    tokenAddress: string
+    /** The record's entry for P, with its `allowLegacyPoolData` flag. */
+    entry: InlineRemotePool
+  }[]
   /** Lanes to X whose resolved connection trusts P (`getLaneConnectionBatch`, policy pools included). */
-  resolvedLanes: { tokenAddress: string; remoteToken: string | null }[]
-  /**
-   * The issuer's tokens whose registry pool here is a non-MTTP pool trusting P on X. Absent without
-   * `administrator`. `otherMultiTokenPools`: the issuer's tokens on another MTTP (scan its PCM too).
-   */
+  resolvedLanes: {
+    /** The token of the lane. */
+    tokenAddress: string
+    /** Its remote token on X (`null`: none resolves). */
+    remoteToken: string | null
+  }[]
+  /** The issuer's tokens in this chain's registry, scanned for P. Absent without `administrator`. */
   legacyPools?: {
-    trusting: { tokenAddress: string; pool: string }[]
-    otherMultiTokenPools: { tokenAddress: string; pool: string }[]
+    /** Tokens whose registry pool is a non-MTTP pool that trusts P on X. */
+    trusting: RemotePoolTrustTokenPool[]
+    /** Tokens on another multi-token pool: scan its PoolConfigManager too. */
+    otherMultiTokenPools: RemotePoolTrustTokenPool[]
   }
   /**
    * This pool's tokens whose registry pool on X is P (they must not send there: step 7). Absent
-   * without `getChain`; `unlocated` when X's registry could not be found.
+   * without `getChain`.
    */
   remoteRegistry?:
-    | { registry: string; tokens: { tokenAddress: string; remoteToken: string }[] }
-    | { unlocated: string }
+    | {
+        /** X's TokenAdminRegistry. */
+        registry: string
+        /** This pool's tokens pooled at P on X. */
+        tokens: {
+          /** The token, on this chain. */
+          tokenAddress: string
+          /** Its remote token on X. */
+          remoteToken: string
+        }[]
+      }
+    | {
+        /** Why X's registry could not be found (pass `remoteTokenAdminRegistry`). */
+        unlocated: string
+      }
   /** P appears in no policy record, inline record, legacy pool or resolved lane. */
   clear: boolean
 }
@@ -275,8 +308,8 @@ export async function scanLegacyPools(
   X: bigint,
   isP: (a: string) => boolean,
 ): Promise<NonNullable<FindMultiTokenPoolRemotePoolTrustResult['legacyPools']>> {
-  const trusting: { tokenAddress: string; pool: string }[] = []
-  const otherMultiTokenPools: { tokenAddress: string; pool: string }[] = []
+  const trusting: RemotePoolTrustTokenPool[] = []
+  const otherMultiTokenPools: RemotePoolTrustTokenPool[] = []
   for (const tokenAddress of await registry.tokens()) {
     const config = await registry.config(tokenAddress)
     if (getAddress(config.administrator) !== getAddress(administrator)) continue
