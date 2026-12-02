@@ -17,6 +17,7 @@ import {
   isPauseOn,
   noPolicyEngine,
   readTransitionInboundStops,
+  unservedPauseFindings,
 } from './guard-run.ts'
 
 const OP = 'applyMultiTokenPoolInlineFeeConfigUpdates'
@@ -222,5 +223,33 @@ describe('D8 (P1 review minor 4): a hook with no engine', () => {
     assert.equal(noPolicyEngine(makeError('could not decode result data', 'BAD_DATA')), true)
     assert.equal(noPolicyEngine(makeError('timeout', 'TIMEOUT')), false)
     assert.equal(noPolicyEngine(new Error('boom')), false)
+  })
+})
+
+describe('D7 (P1 review minor 10): what a pause stops', () => {
+  const PCM = getAddress('0x' + 'aa'.repeat(20))
+  const T = getAddress('0x' + '7a'.repeat(20))
+  const OTHER_POOL = getAddress('0x' + 'bb'.repeat(20))
+  it('a pause on a PCM that stores no token warns once', () => {
+    const r = unservedPauseFindings(PCM, [], undefined)
+    assert.equal(r.length, 1)
+    assert.match(r[0]!.reason, /stores no token/)
+  })
+  it('a token routed to another PCM or nowhere warns; a served one does not; a failed read is silent', () => {
+    const entries = new Map([
+      [T, { pool: OTHER_POOL, administrator: null, pendingAdministrator: null }],
+    ])
+    assert.equal(
+      unservedPauseFindings(PCM, [T], { entries, diverged: [{ token: T, pool: OTHER_POOL }] })
+        .length,
+      1,
+    )
+    assert.deepEqual(unservedPauseFindings(PCM, [T], { entries, diverged: [] }), [])
+    const nowhere = new Map([[T, { pool: null, administrator: null, pendingAdministrator: null }]])
+    assert.match(
+      unservedPauseFindings(PCM, [T], { entries: nowhere, diverged: [] })[0]!.reason,
+      /names no pool/,
+    )
+    assert.deepEqual(unservedPauseFindings(PCM, [T], undefined), [])
   })
 })
