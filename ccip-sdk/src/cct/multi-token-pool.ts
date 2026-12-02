@@ -276,6 +276,8 @@ export type MultiTokenPoolLane = {
  *   full: a lowered capacity, a policy switch, an inline record removed, a stop lifted).
  * - `SECURITY_CHANGED`: the write changes the CCVs a live lane resolves (pending messages that lack
  *   the new CCVs revert; transfers skip a CCV removed).
+ * - `REMOTE_TOKEN_CHANGED`: the write changes a connected lane's remote token; inbound messages sent
+ *   by the old one revert (`SourceTokenMismatch`) until the mapping is restored.
  * - `HOOK_CHANGED`: the write changes the hook a live lane resolves (its allowlist and policy checks),
  *   or moves it to a hook that shares the policy engine (whose policies are keyed by the old hook).
  * - `DEFAULT_CCVS_DROPPED`: a CCV list without the default placeholder drops the ramps' default CCVs.
@@ -320,6 +322,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'RATE_LIMIT_REFILL',
   'SECURITY_CHANGED',
   'HOOK_CHANGED',
+  'REMOTE_TOKEN_CHANGED',
   'DEFAULT_CCVS_DROPPED',
   'HOOK_CALLER_MISSING',
   'UID_MISMATCH',
