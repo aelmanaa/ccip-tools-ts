@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { getAddress } from 'ethers'
+import { AbiCoder, Interface, getAddress, toBeHex, zeroPadValue } from 'ethers'
 
 import type { EVMChain } from '../../../../evm/index.ts'
+import { getEvmLogs } from '../../../../evm/logs.ts'
 import { formerThresholdFromLogs, judgeRemoteFold } from './remote-reads.ts'
 
 const X = getAddress('0x' + '7c'.repeat(20))
@@ -111,12 +112,74 @@ describe('judgeRemoteFold (E11 re-check N-B1: never a false fold)', () => {
 
   it('logs follow-up: a log read that fails (range limit) never throws: undeterminable', async () => {
     const remote = {
-      provider: { getBlockNumber: async () => 1_000_000 },
+      provider: { getBlock: async () => ({ number: 1_000_000 }) },
       // oxlint-disable-next-line require-yield
       getLogs: async function* () {
         throw new Error('query exceeds max block range 10000')
       },
     } as unknown as EVMChain
     assert.equal(await formerThresholdFromLogs(remote, HOOKS, 1n), undefined)
+  })
+
+  describe('the logs, through the real getEvmLogs (E11 re-check N2-B1, Z6)', () => {
+    const event = new Interface([
+      'event CCVConfigUpdated(uint64 indexed remoteChainSelector, address[] outboundCCVs, address[] thresholdOutboundCCVs, address[] inboundCCVs, address[] thresholdInboundCCVs)',
+    ]).getEvent('CCVConfigUpdated')!
+    const SELF = 14767482510784806043n
+    const OTHER = 16015286601757825753n
+    const Z = getAddress('0x' + 'bb'.repeat(20))
+    const log = (selector: bigint, threshold: string[], block: number) => ({
+      address: HOOKS,
+      blockNumber: block,
+      index: 0,
+      transactionHash: '0x' + '00'.repeat(32),
+      blockHash: '0x' + '00'.repeat(32),
+      topics: [event.topicHash, zeroPadValue(toBeHex(selector), 32)],
+      data: AbiCoder.defaultAbiCoder().encode(
+        ['address[]', 'address[]', 'address[]', 'address[]'],
+        [[X], threshold, [], []],
+      ),
+    })
+    // a node that ignores the topic filter: every log of the hooks comes back
+    const remoteWith = (logs: ReturnType<typeof log>[]) => {
+      const provider = {
+        getBlock: async () => ({ number: 1_000, timestamp: 1 }),
+        getBlockNumber: async () => 1_000,
+        getLogs: async () => logs,
+        _getConnection: () => ({ url: 'unit' }),
+      }
+      const quiet = { debug() {}, info() {}, warn() {}, error() {} }
+      return {
+        provider,
+        getLogs: (f: never) =>
+          getEvmLogs(f, {
+            provider: provider as never,
+            getBlockInfo: async () => ({ number: 0, timestamp: 1 }),
+            logger: quiet as never,
+          }),
+      } as unknown as EVMChain
+    }
+
+    it("another lane's logged list never proves this lane's fold", async () => {
+      const remote = remoteWith([log(SELF, [Z], 100), log(SELF, [], 101), log(OTHER, [X], 103)])
+      const former = await formerThresholdFromLogs(remote, HOOKS, SELF)
+      assert.deepEqual(former, [Z])
+      const verdict = judgeRemoteFold({
+        multiTokenPool: false,
+        legacy: legacy([X], [], 0n),
+        formerThreshold: former!,
+      })
+      assert.equal('folded' in verdict && verdict.folded, false)
+    })
+
+    it('Z6: a threshold re-set after a fold: the newest logged list is the one used, in any order', async () => {
+      const remote = remoteWith([
+        log(SELF, [], 103),
+        log(SELF, [Z], 102),
+        log(SELF, [], 101),
+        log(SELF, [Y], 100),
+      ])
+      assert.deepEqual(await formerThresholdFromLogs(remote, HOOKS, SELF), [Z])
+    })
   })
 })
