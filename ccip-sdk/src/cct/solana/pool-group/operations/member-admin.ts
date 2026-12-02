@@ -522,6 +522,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
     // a rate-limit write that sets the configs already there: the program would still refill the
     // bucket to capacity (set_token_bucket_config starts full; live P5-S1), so it is skipped
     let unchanged = false
+    let refillOnly = ''
     const at = `lane.${mint.toBase58()}.${selector}`
     if (kind === 'remote') {
       if (s.kind === 'driven')
@@ -600,10 +601,10 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
         expected[`${at}.rateLimits`] = stored
         // equal configs build nothing only when both buckets are already full: the write refills
         // them, which is how a user tops up buckets a source switch left low (live PX-S1)
-        unchanged =
-          rateKey(pair.inbound) === stored[0] &&
-          rateKey(pair.outbound) === stored[1] &&
-          bucketsFull(base.inboundRateLimit, base.outboundRateLimit)
+        const equal = rateKey(pair.inbound) === stored[0] && rateKey(pair.outbound) === stored[1]
+        unchanged = equal && bucketsFull(base.inboundRateLimit, base.outboundRateLimit)
+        if (equal && !unchanged)
+          refillOnly = describeRefill(base.inboundRateLimit, base.outboundRateLimit)
       } else {
         const override =
           overrideInfo?.owner.equals(ref.program) &&
@@ -627,13 +628,19 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
         remaining.push(meta(overrideAddress, true))
         idl = { ftfRateLimits: pair }
         expected[`${at}.ftfOverride`] = override ? override.version : null
-        unchanged =
+        const equal =
           !!override &&
           rateKey(pair.inbound) ===
             rateKey(toIdlRateLimit(bucketCfg(override.base.inboundRateLimit))) &&
           rateKey(pair.outbound) ===
-            rateKey(toIdlRateLimit(bucketCfg(override.base.outboundRateLimit))) &&
-          bucketsFull(override.base.inboundRateLimit, override.base.outboundRateLimit)
+            rateKey(toIdlRateLimit(bucketCfg(override.base.outboundRateLimit)))
+        unchanged =
+          equal && bucketsFull(override.base.inboundRateLimit, override.base.outboundRateLimit)
+        if (override && equal && !unchanged)
+          refillOnly = describeRefill(
+            override.base.inboundRateLimit,
+            override.base.outboundRateLimit,
+          )
       }
     } else {
       const current = await readTokenPoolChainConfigV2(chain, ref.program, mint, selector)
@@ -688,6 +695,10 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       { kind: 'token', needed: needed === 0 ? { any: ALL_CLASS_ROLES } : { all: needed } },
       `set_member_lane_inline (${kind})`,
     )
+    if (refillOnly && !unchanged)
+      chain.logger.info(
+        `${this.name}: ${where}'s ${kind} configs are unchanged; this write only refills the buckets (${refillOnly})`,
+      )
     if (unchanged && request.kind !== 'exact') {
       // not silent (review minor 2): the caller sees why no transaction came back
       chain.logger.warn(
@@ -775,6 +786,18 @@ function bucketsFull(...buckets: Parameters<typeof convertRateLimiter>[0][]): bo
     const state = convertRateLimiter(b)
     return !state || state.tokens >= state.capacity
   })
+}
+
+/** Each enabled bucket's refill as `held → capacity`, as of now (for the refill-only log). */
+function describeRefill(...buckets: Parameters<typeof convertRateLimiter>[0][]): string {
+  return buckets
+    .map((b) => convertRateLimiter(b))
+    .flatMap((st, i) =>
+      st && st.tokens < st.capacity
+        ? [`${i === 0 ? 'inbound' : 'outbound'} ${st.tokens} → ${st.capacity}`]
+        : [],
+    )
+    .join(', ')
 }
 
 /** A decoded bucket's config, for comparison. */

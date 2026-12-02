@@ -92,6 +92,8 @@ function linkedChain(
     override?: Buffer
     /** The lane's ChainConfig data (default: linked or driven marker, disabled buckets). */
     cc?: Buffer
+    /** The group chain record's data (default: `groupChainData()`). */
+    gcp?: Buffer
   } = {},
 ) {
   const v2 = chainConfigV2Data({
@@ -103,7 +105,7 @@ function linkedChain(
   const accounts: Accounts = lane({
     cc: opts.cc ?? chainConfigData(opts.driven ? LANE_DRIVEN_MARKER : LANE_LINKED_MARKER),
     v2,
-    extra: [[GCP, groupChainData()]],
+    extra: [[GCP, opts.gcp ?? groupChainData()]],
   })
   const roles = Object.fromEntries(
     POOL_GROUP_ROLES.map((r) => [r, [...(holders[r] ?? []), ...(opts.extraHolders?.[r] ?? [])]]),
@@ -122,10 +124,10 @@ function linkedChain(
 }
 
 /** An FTF override (not group-governed) whose two buckets carry these configs. */
-const overrideData = (cfgs: typeof limits) => {
+const overrideData = (cfgs: typeof limits, tokens?: bigint) => {
   const bucket = (c: (typeof limits)['inbound']) => ({
-    tokens: bn(c.capacity),
-    lastUpdated: bn(0n),
+    tokens: bn(tokens ?? c.capacity),
+    lastUpdated: bn(tokens === undefined ? 0n : BigInt(Math.floor(Date.now() / 1000))),
     cfg: { enabled: c.enabled, capacity: bn(c.capacity), rate: bn(c.rate) },
   })
   return poolGroupsCoder.accounts.encode('chainConfigOverride', {
@@ -393,8 +395,13 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     type Update = Parameters<typeof inline.generate>[1]['update']
     const run = async (chain: ReturnType<typeof linkedChain>, update: Update) => {
       const warnings: string[] = []
+      const infos: string[] = []
       Object.assign(chain, {
-        logger: { ...chain.logger, warn: (m: unknown) => void warnings.push(String(m)) },
+        logger: {
+          ...chain.logger,
+          warn: (m: unknown) => void warnings.push(String(m)),
+          info: (m: unknown) => void infos.push(String(m)),
+        },
       })
       // a write goes on to the write guard's simulation, which this mock chain has none of
       const count = await inline
@@ -406,7 +413,7 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
             throw e
           },
         )
-      return { count, warnings }
+      return { count, warnings, infos }
     }
     // default buckets: one direction differs (either one) -> written
     for (const update of [
@@ -428,6 +435,17 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     assert.equal((await ftf(limits.inbound, limits.outbound)).count, 0)
     assert.equal((await ftf(other, limits.outbound)).count, 1)
     assert.equal((await ftf(limits.inbound, other)).count, 1)
+    // review M8: equal FTF configs over a low override bucket are built (the write refills), logged
+    const low = await run(linkedChain({ override: await overrideData(limits, 5n) }), {
+      kind: 'fastFinalityRateLimits',
+      inbound: limits.inbound,
+      outbound: limits.outbound,
+    })
+    assert.equal(low.count, 1)
+    assert.match(
+      low.infos.join('\n'),
+      /only refills the buckets \(inbound 5 → 100, outbound 5 → 100\)/,
+    )
   })
 
   it('live PX-S1: equal configs over a low bucket are written (the write refills); over a full one, skipped', async () => {
@@ -522,6 +540,86 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     assert.deepEqual(await warningsFor(1_000, 'default', 0), [])
     // no switch: no warning
     assert.deepEqual(await warningsFor(10, 'default'), [])
+  })
+
+  it('review S2, S3, M6, M9: disabled old configs, the new capacity, inbound and the FTF override', async () => {
+    const assign = POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies
+    const now = Math.floor(Date.now() / 1000)
+    const run = async (opts: {
+      from: 0 | 1
+      to: 'inline' | 'default'
+      tokens: number
+      gcp?: Parameters<typeof groupChainData>[0]
+      override?: Buffer
+    }) => {
+      const chain = linkedChain({
+        sources: [0, 0, opts.from, 0],
+        gcp: groupChainData(opts.gcp),
+        ...(opts.override && { override: opts.override }),
+        cc: chainConfigData(
+          LANE_LINKED_MARKER,
+          undefined,
+          undefined,
+          { tokens: opts.tokens, lastUpdated: now },
+          { enabled: true, capacity: 1_000, rate: 1 },
+        ),
+      })
+      const warnings: string[] = []
+      Object.assign(chain, {
+        logger: { ...chain.logger, warn: (m: unknown) => void warnings.push(String(m)) },
+      })
+      await assign
+        .generate(chain, {
+          ...asAuthority(holder('CONFIG_ROLE')),
+          remoteChainSelector: SEPOLIA,
+          tokenAddresses: [MINT.toBase58()],
+          classSource: {
+            connection: { kind: 'default' },
+            fee: { kind: 'default' },
+            rateLimit: { kind: opts.to },
+            security: { kind: 'default' },
+          },
+        })
+        .catch((e: unknown) => {
+          if (!(e instanceof TypeError && /simulateTransaction/.test(e.message))) throw e
+        })
+      return warnings.filter((w) => /never refills/.test(w)).join('\n')
+    }
+    // S2: a disabled old (record) config settles the bucket at 0, whatever it stored
+    assert.match(
+      await run({ from: 1, to: 'inline', tokens: 1_000, gcp: { outboundDisabled: true } }),
+      /outbound bucket holds 0 of 1000/,
+    )
+    // M6: to a record, the new capacity is the record's (100), not the lane's own (1,000)
+    assert.match(
+      await run({ from: 0, to: 'default', tokens: 10 }),
+      /outbound bucket holds 10 of 100\b/,
+    )
+    // M9: the inbound bucket too (its old, inline config disabled: 0 of the record's 50)
+    assert.match(
+      await run({
+        from: 0,
+        to: 'default',
+        tokens: 1_000,
+        gcp: { inbound: { capacity: 50, rate: 1 } },
+      }),
+      /inbound bucket holds 0 of 50/,
+    )
+    // S3: the fast-finality override's buckets, with the fast-finality refill hint
+    const ftf = await run({
+      from: 0,
+      to: 'default',
+      tokens: 1_000,
+      gcp: { ftfOutbound: { capacity: 300, rate: 1 } },
+      override: await overrideData(
+        {
+          inbound: { enabled: false, capacity: 0n, rate: 0n },
+          outbound: { enabled: true, capacity: 500n, rate: 1n },
+        },
+        5n,
+      ),
+    })
+    assert.match(ftf, /fast-finality outbound bucket holds 5 of 300/)
   })
 
   it('refuses rate limits from a policy, a remote write on a driven lane and an unlinked lane', async () => {

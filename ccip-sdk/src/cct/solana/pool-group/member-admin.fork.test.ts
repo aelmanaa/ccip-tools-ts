@@ -283,6 +283,14 @@ describe(
           executable: false,
         },
       ])
+      // a fork read can trail a write: wait until the rewritten bucket is served
+      for (let i = 0; i < 20; i++) {
+        const served = decodeTokenPoolChainConfig(
+          Buffer.from((await connection.getAccountInfo(address))!.data),
+        ).outboundRateLimit
+        if (served.cfg.capacity.toString() === '1000000' && served.tokens.toString() === '0') break
+        await new Promise((r) => setTimeout(r, 500))
+      }
       const current = await cct.getPoolGroupLane({ ...ref, ...lane })
       const src = current.classSource
       assert.ok(src, 'a linked lane has class sources')
@@ -315,8 +323,12 @@ describe(
         },
         wallet,
       })
+      // a bucket comes out below its new capacity (which one depends on the record's rates: under
+      // a fast old config the outbound refills within a second, the inbound does not)
       assert.ok(
-        warnings.some((w) => /outbound bucket holds \d+ of 1000000/.test(w)),
+        warnings.some((w) =>
+          /bucket holds \d+ of \d+ \(a RATE_LIMIT source switch never refills\)/.test(w),
+        ),
         warnings.join('\n'),
       )
       // the inline limits the operator wants equal the stored ones: built anyway (the bucket is low)
