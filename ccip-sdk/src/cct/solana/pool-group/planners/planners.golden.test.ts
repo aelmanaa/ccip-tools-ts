@@ -28,7 +28,7 @@ import type {
 } from '../types.ts'
 import type { PlannerContext } from './context.ts'
 import { type EnablementInputs, expandEnablementFrom, parseEnablement } from './enable-chain.ts'
-import type { PlanState } from './flow-common.ts'
+import { type PlanState, membershipApproverOf } from './flow-common.ts'
 import {
   type OnboardingInputs,
   expandOnboardingFrom,
@@ -217,6 +217,28 @@ describe('onboarding goldens', () => {
     assert.equal(self.signer.kind, 'pool-owner')
     // open membership: no co-signer
     assert.equal(joinOf(withRoles({ openMembership: true })).inputs.groupApprover, undefined)
+  })
+
+  it('review minor 3: a closed group no one can approve for blocks its joins instead of failing at send', () => {
+    const ms = mints(1)
+    const base = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const none = { ...base, group: { ...base.group!, roles: emptyPoolGroupRoles() } }
+    const x = expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), inputs(none))
+    assert.match(String(x.blockedBy?.reason), /no one holds CONFIG_ROLE or TOKEN_MANAGER_ROLE/)
+    assert.ok(x.blockedBy?.steps?.includes(id('joinPoolGroup', ms[0]!)))
+    // a group this run creates: the grants the create step makes decide
+    const ctx = ctxOf()
+    const other = Keypair.generate().publicKey.toBase58()
+    assert.equal(membershipApproverOf(ctx, { created: { initialRoles: {} } }), null)
+    assert.equal(
+      membershipApproverOf(ctx, { created: { initialRoles: { FEE_ROLE: [other] } } }),
+      null,
+    )
+    assert.equal(
+      membershipApproverOf(ctx, { created: { initialRoles: { CONFIG_ROLE: [other] } } }),
+      other,
+    )
+    assert.equal(membershipApproverOf(ctx, { created: { openMembership: true } }), undefined)
   })
 
   it('N1: no fee recipient blocks the joins, naming FEE_COLLECTOR_ROLE and setPoolGroupFeeRecipient', () => {

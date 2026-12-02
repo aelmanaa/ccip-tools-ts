@@ -622,6 +622,17 @@ export function expandOnboardingFrom(
   { state, tokenSteps, policies }: OnboardingInputs,
 ): Expansion<Name> {
   const created = createChains(parsed.create)
+  // the initial roles the create step passes (one source for the step and the approver): the
+  // caller's, or CONFIG_ROLE for the creator of a NEW group, which a new group's owner lacks (2g)
+  const creatorRoles: Partial<Record<string, string[]>> | undefined = parsed.create?.initialRoles
+    ? parsed.create.initialRoles
+    : created.size > 0 && !state.group
+      ? {
+          CONFIG_ROLE: [
+            resolvedAddress(ctx, { kind: 'pool-group-owner', on: ctx.ref.group.toBase58() }),
+          ],
+        }
+      : undefined
   const selectors = onboardingSelectors(parsed)
   const g = ctx.ref.group
   const specs: StepSpec<Name>[] = []
@@ -675,16 +686,7 @@ export function expandOnboardingFrom(
           // a new group's owner holds no role (2g): the chains it adds need CONFIG_ROLE, which the
           // run grants the creator of a NEW group unless the caller passes initialRoles; an existing
           // group's owner may have revoked it on purpose, so a resume grants nothing (review S7 m6)
-          ...(c.initialRoles
-            ? { initialRoles: c.initialRoles }
-            : created.size > 0 &&
-              !state.group && {
-                initialRoles: {
-                  CONFIG_ROLE: [
-                    resolvedAddress(ctx, { kind: 'pool-group-owner', on: g.toBase58() }),
-                  ],
-                },
-              }),
+          ...(creatorRoles && { initialRoles: creatorRoles }),
           ...(created.size && { initialChains: [...created.keys()] }),
           ...(ctx.budget && { budget: ctx.budget }),
         },
@@ -822,7 +824,7 @@ export function expandOnboardingFrom(
     ).chunkKeyOf)
       admitIdOf.set(t.mint, runScopedId(ctx, 'admitPausedLanes', key))
   // live P4-S1: a closed group's membership writes are co-signed by a CONFIG/TOKEN_MANAGER holder
-  const approver = membershipApproverOf(
+  const approverOrNone = membershipApproverOf(
     ctx,
     state.group ??
       (parsed.create
@@ -831,11 +833,13 @@ export function expandOnboardingFrom(
               ...(parsed.create.openMembership !== undefined && {
                 openMembership: parsed.create.openMembership,
               }),
-              ...(parsed.create.initialRoles && { initialRoles: parsed.create.initialRoles }),
+              // the roles the create step grants: the caller's, or CONFIG_ROLE for the creator
+              ...(creatorRoles && { initialRoles: creatorRoles }),
             },
           }
         : null),
   )
+  const approver = approverOrNone ?? undefined
   if (parsed.laneKind === 'driven') {
     const joinIdOf = new Map<string, string>()
     for (const [i, token] of parsed.tokens.entries()) {
@@ -1191,6 +1195,17 @@ export function expandOnboardingFrom(
       }
   }
 
+  // review minor 3: a closed group no one can approve for blocks its membership writes
+  const membership = specs
+    .filter((sp) => ['joinPoolGroup', 'initPoolGroupLanes'].includes(sp.step.name))
+    .map((sp) => sp.step.id)
+  if (approverOrNone === null && membership.length)
+    blocks.push({
+      reason:
+        'the pool group is closed and no one holds CONFIG_ROLE or TOKEN_MANAGER_ROLE, so no one can co-sign its membership writes (group_approver): grant one of them (grantPoolGroupRole), or open membership',
+      actor: groupSigner(ctx, { kind: 'role', role: 'CONFIG_ROLE' }),
+      steps: membership,
+    })
   const blockedBy = mergeBlocks(blocks)
   return {
     specs,
