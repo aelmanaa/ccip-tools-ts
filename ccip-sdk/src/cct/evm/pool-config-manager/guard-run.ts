@@ -277,8 +277,7 @@ export async function runMultiTokenPoolGuards(
                 .then(
                   (e) => getAddress(e as string),
                   (err: unknown) => {
-                    // a hook without the getter has no engine to share
-                    if (isError(err, 'CALL_EXCEPTION')) return ZeroAddress
+                    if (noPolicyEngine(err)) return ZeroAddress
                     throw err
                   },
                 ),
@@ -1041,6 +1040,15 @@ export function bucketTokensOf(
       Object.fromEntries(RATE_LIMIT_BUCKETS.map((b) => [b, r[b].tokens])),
     ]),
   )
+}
+
+/**
+ * Whether a `getPolicyEngine` failure means the hook has no engine to share: no such getter
+ * (`CALL_EXCEPTION`), or no code at all, whose `0x` answer ethers cannot decode (`BAD_DATA`; P1
+ * review minor 4). Any other failure propagates. @internal
+ */
+export function noPolicyEngine(err: unknown): boolean {
+  return isError(err, 'CALL_EXCEPTION') || isError(err, 'BAD_DATA')
 }
 
 /** A change that sets a pause flag (an unpause, or a flag cleared, is not one). @internal */

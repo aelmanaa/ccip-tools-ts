@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { getAddress, isError } from 'ethers'
+import { getAddress, isError, makeError } from 'ethers'
 
 import { sealMultiTokenPoolSnapshot } from '../../canonical.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
@@ -15,6 +15,7 @@ import {
   assertSnapshotHolds,
   guardOptionsOf,
   isPauseOn,
+  noPolicyEngine,
   readTransitionInboundStops,
 } from './guard-run.ts'
 
@@ -212,5 +213,14 @@ describe('D7 (M15): only a pause set is a pause', () => {
       isPauseOn({ kind: 'setChainPause', remoteChainSelector: 1n, outbound: false }),
       false,
     )
+  })
+})
+
+describe('D8 (P1 review minor 4): a hook with no engine', () => {
+  it('a missing getter or no code means no engine; any other failure propagates', () => {
+    assert.equal(noPolicyEngine(makeError('reverted', 'CALL_EXCEPTION')), true)
+    assert.equal(noPolicyEngine(makeError('could not decode result data', 'BAD_DATA')), true)
+    assert.equal(noPolicyEngine(makeError('timeout', 'TIMEOUT')), false)
+    assert.equal(noPolicyEngine(new Error('boom')), false)
   })
 })
