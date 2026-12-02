@@ -301,6 +301,50 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
     )
   })
 
+  it('N1 (E12 re-check): the unsigned form over two waves resumes; it never deploys a second stack', async () => {
+    const F = f!
+    const cct = EVMTokenManager.fromChain(F.chain)
+    const live = await withForkRetry(() =>
+      new GetMultiTokenPoolState().query(F.chain, { poolAddress: SEPOLIA_POOL }),
+    )
+    const deployer = Wallet.createRandom().address
+    const dWallet = await impersonate(F.provider, deployer)
+    const base = {
+      router: live.router,
+      providers: ['SameAddressRemoteTokenAddressProvider' as const],
+      sender: deployer,
+    }
+    // wave 1: the deploys, sent as the caller would
+    const w1 = await cct.generateUnsignedDeployMultiTokenPoolStack(base)
+    const deploys = w1.ready.filter((r) => r.step.operation.startsWith('deploy'))
+    assert.ok(deploys.length >= 4, w1.ready.map((r) => r.step.id).join())
+    const hashes: Record<string, string> = {}
+    for (const r of w1.ready)
+      for (const tx of r.transaction.transactions) {
+        const sent = await dWallet.sendTransaction(tx)
+        hashes[r.step.id] = sent.hash
+        assert.equal(await mined(F.provider, Promise.resolve(sent)), 1)
+      }
+    // wave 2, as the interface loop calls it (no resume, no deployed): the same deploys never
+    // come back; the stores are found from the deployer's CREATE addresses
+    const w2 = await cct.generateUnsignedDeployMultiTokenPoolStack({
+      ...base,
+      pendingStepHashes: hashes,
+    })
+    const again = w2.ready.filter((r) => deploys.some((d) => d.step.id === r.step.id))
+    assert.deepEqual(
+      again.map((r) => r.step.id),
+      [],
+    )
+    assert.ok(
+      w2.deployed.connectionPolicyStore &&
+        w2.deployed.feePolicyStore &&
+        w2.deployed.securityPolicyStore,
+      JSON.stringify(w2.deployed),
+    )
+    assert.ok(w2.ready.some((r) => r.step.operation === 'deployPoolConfigManager'))
+  })
+
   it('M1/M4 (E12 review): vendored code only; unsigned placeholders never ready; a real renounce after a non-zero admin delay', async () => {
     const F = f!
     const cct = EVMTokenManager.fromChain(F.chain)

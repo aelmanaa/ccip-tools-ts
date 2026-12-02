@@ -78,6 +78,37 @@ const byName = (specs: StepSpec<string>[], name: string) =>
 const idsOf = (specs: StepSpec<string>[], name: string) => byName(specs, name).map((s) => s.step.id)
 
 describe('stack deployment expansion goldens (E12 review M4)', () => {
+  it("N1: a later unsigned round that names this stack's deploys (landed or pending) resumes discovery", async () => {
+    const scratch = deployedState({
+      deployed: {},
+      storeCallers: {},
+      ownership: {},
+      admin: undefined as never,
+    })
+    const resumedWith = async (o: { landed?: string[]; pending?: string[] }) => {
+      let resume: boolean | undefined
+      const ctx = ctxOf(scratch)
+      ctx.reads = {
+        ...ctx.reads,
+        stackState: async (_c, parsed) => {
+          resume = parsed.resume
+          return structuredClone(scratch)
+        },
+      }
+      // round 1 gives the deploy ids, anchored on the deployer
+      const r1 = await expandStack(ctx, parseStack('deployMultiTokenPoolStack', { router: ROUTER }))
+      const store = r1.specs.find((x) => x.step.operation === 'deployPolicyStore')?.step.id
+      assert.ok(store, 'round 1 deploys the stores')
+      ctx.landed = new Set(o.landed ? [store!] : [])
+      if (o.pending) ctx.pending = new Set([store!])
+      await expandStack(ctx, parseStack('deployMultiTokenPoolStack', { router: ROUTER }))
+      return resume
+    }
+    assert.equal(await resumedWith({}), false)
+    assert.equal(await resumedWith({ landed: [] }), true)
+    assert.equal(await resumedWith({ pending: [] }), true)
+  })
+
   it('M1/M6: the transfers wait for every wiring step; the admin begin waits for the transfers', async () => {
     const r = await plan(
       deployedState({ storeCallers: { ConnectionPolicyStore: [], FeePolicyStore: [PCM] } }),

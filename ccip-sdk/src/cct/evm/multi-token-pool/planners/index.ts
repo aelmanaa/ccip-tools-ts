@@ -118,6 +118,7 @@ async function contextOf(
         }),
       },
       landed: parseLandedStepIds(operation, params.landedStepIds),
+      ...(params.pendingStepHashes && { pending: new Set(Object.keys(params.pendingStepHashes)) }),
       runId: parseRunId(operation, params.runId),
     },
     options: {
