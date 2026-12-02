@@ -308,6 +308,31 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.equal(security(run([sec([], [], HOOK)])).length, 0)
   })
 
+  it('D2 (A32): a remote token set where the connected lane had none is no change', () => {
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
+    const after = applyMultiTokenPoolRecordChanges(base, [
+      inlineLane(T1, { remoteToken: REMOTE_B }).find(
+        (c) => c.kind === 'setInline' && c.type === 'connection',
+      )!,
+    ])
+    const [l] = multiTokenPoolAffectedLanes(base, after)
+    type Lane = NonNullable<typeof l>['before']
+    // a connection policy without a provider answer yet: connected, no remote token
+    const unset: Lane = {
+      ...l!.before,
+      connection: { ...l!.before.connection, remoteToken: null },
+    }
+    const check = (before: Lane) =>
+      evaluateMultiTokenPoolGuards({
+        after,
+        lanes: [{ before, after: l!.after }],
+        chainLanes: multiTokenPoolChainLanes(after, [C1]),
+        facts: goodFacts(),
+      }).findings.filter((f) => f.check === 'REMOTE_TOKEN_CHANGED')
+    assert.deepEqual(check(unset), [])
+    assert.equal(check(l!.before).length, 1)
+  })
+
   it('D2: a connected lane whose remote token changes is refused unless confirmed, paused or not', () => {
     const lane = { tokenAddress: T1, remoteChainSelector: C1 }
     const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))

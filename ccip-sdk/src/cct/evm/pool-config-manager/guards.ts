@@ -636,9 +636,11 @@ export function evaluateMultiTokenPoolGuards({
 
     // the remote token of a connected lane (D2): inbound long-format messages name their source
     // token, so those the old one sent revert until the mapping is restored; a pause does not help
+    // (a remote token set where there was none is no change: nothing was in flight from one; A32)
     if (
       before.connection.hasConnection &&
       c.hasConnection &&
+      before.connection.remoteToken !== null &&
       before.connection.remoteToken !== c.remoteToken
     ) {
       const ok = securityConfirmed.has(guardLaneKey(key))
