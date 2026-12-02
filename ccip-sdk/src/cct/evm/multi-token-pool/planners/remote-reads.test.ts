@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+
+import { getAddress } from 'ethers'
+
+import { judgeRemoteFold } from './remote-reads.ts'
+
+const X = getAddress('0x' + '7c'.repeat(20))
+const Y = getAddress('0x' + '7d'.repeat(20))
+const HOOKS = getAddress('0x' + 'ab'.repeat(20))
+const MTTP = getAddress('0x' + 'cd'.repeat(20))
+
+const legacy = (base: string[], thresholdCCVs: string[], threshold = 1n) => ({
+  hooks: HOOKS,
+  threshold,
+  base,
+  thresholdCCVs,
+})
+
+describe('judgeRemoteFold (E11 re-check N-B1: never a false fold)', () => {
+  it('a legacy remote whose threshold was cleared without folding is undeterminable, never folded', () => {
+    // threshold 0, base [X], no threshold list: reads like a fold, cannot be told apart
+    const r = judgeRemoteFold({ multiTokenPool: false, legacy: legacy([X], [], 0n) })
+    assert.ok('unread' in r && r.attestable, JSON.stringify(r))
+    assert.match((r as { unread: string }).unread, /_assertNoDuplicatedBetweenLists/)
+  })
+
+  it('a remote with no CCV config toward this chain is undeterminable, never folded', () => {
+    const r = judgeRemoteFold({
+      multiTokenPool: false,
+      legacy: { none: 'its hooks have no CCV config toward this chain' },
+    })
+    assert.deepEqual(r, {
+      unread: 'its hooks have no CCV config toward this chain',
+      attestable: true,
+    })
+  })
+
+  it('a remote multi-token pool missing a former threshold CCV is not folded; one with all of them is', () => {
+    const was = legacy([X], [Y])
+    const missing = judgeRemoteFold({
+      multiTokenPool: true,
+      pool: MTTP,
+      legacy: was,
+      outboundCCVs: [X],
+    })
+    assert.equal('folded' in missing && missing.folded, false)
+    assert.match((missing as { why: string }).why, /not all of/)
+    assert.deepEqual(
+      judgeRemoteFold({ multiTokenPool: true, pool: MTTP, legacy: was, outboundCCVs: [X, Y] }),
+      { folded: true },
+    )
+    // compared case-insensitively, in the remote's own address space
+    assert.deepEqual(
+      judgeRemoteFold({
+        multiTokenPool: true,
+        pool: MTTP,
+        legacy: was,
+        outboundCCVs: [X.toLowerCase(), Y.toLowerCase()],
+      }),
+      { folded: true },
+    )
+  })
+
+  it('a remote multi-token pool without a readable former threshold list is undeterminable', () => {
+    for (const read of [
+      { multiTokenPool: true as const, pool: MTTP },
+      {
+        multiTokenPool: true as const,
+        pool: MTTP,
+        legacy: legacy([X, Y], []),
+        outboundCCVs: [X, Y],
+      },
+      {
+        multiTokenPool: true as const,
+        pool: MTTP,
+        legacy: { none: 'no hooks' },
+        outboundCCVs: [X],
+      },
+    ])
+      assert.ok('unread' in judgeRemoteFold(read), Object.keys(read).join(','))
+  })
+
+  it('a legacy remote still requesting threshold CCVs above an amount is not folded', () => {
+    const r = judgeRemoteFold({ multiTokenPool: false, legacy: legacy([X], [Y], 5n) })
+    assert.equal('folded' in r && r.folded, false)
+    assert.match((r as { why: string }).why, /only above 5/)
+  })
+})

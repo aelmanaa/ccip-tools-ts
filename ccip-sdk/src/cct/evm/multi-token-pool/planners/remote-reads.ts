@@ -20,6 +20,7 @@ import type { MultiTokenPoolLane } from '../../../multi-token-pool.ts'
 import { decodeRemoteAddress, laneFamilyOf } from '../../../remote-address.ts'
 import { GetAllCCVConfigs, GetThresholdAmount } from '../../advanced-pool-hooks/operations/index.ts'
 import { locateRemoteRegistry, remoteChainOf } from '../../pool-config-manager/guard-facts.ts'
+import { GetMultiTokenPoolLaneVerifications } from '../../pool-config-manager/operations/index.ts'
 import { readRegistryPool } from '../../pool-config-manager/serving-pools.ts'
 import { GetAdvancedPoolHooks } from '../../token-pool/operations/index.ts'
 import { reportsMultiTokenPool } from '../contracts.ts'
@@ -182,13 +183,102 @@ export type RemoteOutboundFold =
   | { folded: false; why: string }
   | { unread: string; attestable: boolean }
 
+/** `a` ⊇ `b`, addresses compared in one chain's own address space. */
+const covers = (a: readonly unknown[], b: readonly unknown[]) => {
+  const have = new Set(a.map((x) => getAddress(String(x))))
+  return b.every((x) => have.has(getAddress(String(x))))
+}
+
+/** A legacy 2.0 pool's hooks and their CCV config toward this chain, or why there is none. @internal */
+export type LegacyThreshold =
+  | { hooks: string; threshold: bigint; base: unknown[]; thresholdCCVs: unknown[] }
+  | { none: string }
+
 /**
- * Whether a remote side's outbound toward this chain carries no amount threshold any more
- * (chainlink-ccip spec, prerequisites "Hook owner" and the failure row "Make threshold CCVs
- * mandatory during migration": the remote pools first require the extra outbound CCVs for every
- * amount). A remote multi-token pool has no threshold; a legacy 2.0 pool's hooks have folded when
- * their threshold is 0 or no threshold CCV is left on the lane; a pool without hooks requests no
- * CCVs, so it cannot. Transport errors propagate.
+ * The fold verdict from what was read on the remote chain (N-B1; see
+ * {@link readRemoteOutboundFold}): never `folded` without proof.
+ * @internal
+ */
+export function judgeRemoteFold(
+  read:
+    | { multiTokenPool: false; legacy: LegacyThreshold }
+    | {
+        multiTokenPool: true
+        pool: string
+        /** The trusted legacy pool's config; absent when the lane trusts the MTTP only. */
+        legacy?: LegacyThreshold
+        /** The MTTP's resolved outbound CCVs toward this chain. */
+        outboundCCVs?: readonly unknown[]
+      },
+): RemoteOutboundFold {
+  if (read.multiTokenPool) {
+    const { legacy, pool, outboundCCVs } = read
+    if (!legacy || 'none' in legacy || !legacy.thresholdCCVs.length || !outboundCCVs)
+      return {
+        unread: `the remote multi-token pool ${pool} cannot be compared: the former threshold CCVs of its legacy pool are not readable (${legacy && 'none' in legacy ? legacy.none : 'no threshold list left'})`,
+        attestable: true,
+      }
+    if (covers(outboundCCVs, legacy.thresholdCCVs)) return { folded: true }
+    return {
+      folded: false,
+      why: `the remote multi-token pool ${pool} requests ${outboundCCVs.join(', ') || 'no CCVs'} toward this chain, not all of ${legacy.thresholdCCVs.join(', ')}`,
+    }
+  }
+  const { legacy } = read
+  if ('none' in legacy) return { unread: legacy.none, attestable: true }
+  if (legacy.thresholdCCVs.length)
+    return {
+      folded: false,
+      why: `its hooks ${legacy.hooks} still request ${legacy.thresholdCCVs.join(', ')} only above ${legacy.threshold}`,
+    }
+  return {
+    unread: `its hooks ${legacy.hooks} have no threshold CCVs toward this chain, which reads the same whether they were folded into ${legacy.base.join(', ') || 'an empty base list'} or cleared (the hooks refuse a base list that repeats a threshold CCV: _assertNoDuplicatedBetweenLists)`,
+    attestable: true,
+  }
+}
+
+/** A legacy 2.0 pool's hooks and their CCV config toward `self`, or why there is none. */
+async function legacyThresholdOf(
+  remote: EVMChain,
+  pool: string,
+  self: bigint,
+): Promise<LegacyThreshold> {
+  const [type, version] = await remote.typeAndVersion(pool)
+  if (reportsMultiTokenPool(type)) return { none: `${pool} is a multi-token pool` }
+  if (version < CCIPVersion.V2_0)
+    return { none: `its ${type} ${version} requests no CCVs: upgrade it to 2.0 with hooks first` }
+  const hooks = await new GetAdvancedPoolHooks().query(remote, { poolAddress: pool })
+  if (hooks === ZeroAddress)
+    return { none: `its pool ${pool} has no hooks, so it requests no CCVs` }
+  const [threshold, configs] = await Promise.all([
+    new GetThresholdAmount().query(remote, { advancedPoolHooks: hooks }),
+    new GetAllCCVConfigs().query(remote, { advancedPoolHooks: hooks }),
+  ])
+  const lane = configs.find((x) => x.remoteChainSelector === self)
+  if (!lane) return { none: `its hooks ${hooks} have no CCV config toward this chain` }
+  return {
+    hooks,
+    threshold,
+    base: [...lane.outboundCCVs],
+    thresholdCCVs: [...lane.thresholdOutboundCCVs],
+  }
+}
+
+/**
+ * Whether a remote side's outbound toward this chain requests this chain's threshold CCVs for every
+ * amount (chainlink-ccip spec, prerequisites "Hook owner" and the failure row "Make threshold CCVs
+ * mandatory during migration"; E11 re-check N-B1). CCVs are compared in the remote chain's own
+ * address space, never across chains:
+ * - a legacy 2.0 remote with hooks: its threshold outbound list toward this chain is not empty, so
+ *   those CCVs are still requested only above the threshold: not folded. The hooks refuse a base
+ *   list that repeats a threshold CCV, so a folded side has an empty threshold list, and an empty
+ *   list cannot tell a fold from a threshold cleared without one: undeterminable;
+ * - a remote multi-token pool: its resolved outbound CCVs for this lane must cover the threshold
+ *   outbound list of the legacy remote pool the lane still trusts, while that list is readable;
+ *   otherwise undeterminable;
+ * - no CCV config, a pool without hooks or before 2.0: undeterminable (it requests no CCVs).
+ * An undeterminable side is never `folded`: the caller attests it (`evm.confirmRemoteThresholdFolded`,
+ * with the drain). Transport errors propagate.
  * @internal
  */
 export async function readRemoteOutboundFold(
@@ -207,25 +297,31 @@ export async function readRemoteOutboundFold(
   const registry = await locateRemoteRegistry(remote, input.remotePool)
   if (typeof registry !== 'string') return { unread: registry.reason, attestable: true }
   const pool = await readRegistryPool(remote, registry, token)
-  if (!pool) return { folded: false, why: `the remote registry names no pool for ${token}` }
-  const [type, version] = await remote.typeAndVersion(pool)
-  if (reportsMultiTokenPool(type)) return { folded: true }
-  if (version < CCIPVersion.V2_0)
-    return {
-      folded: false,
-      why: `its ${type} ${version} requests no CCVs: upgrade it to 2.0 with hooks first`,
-    }
-  const hooks = await new GetAdvancedPoolHooks().query(remote, { poolAddress: pool })
-  if (hooks === ZeroAddress)
-    return { folded: false, why: `its pool ${pool} has no hooks, so it requests no CCVs` }
-  const [threshold, configs] = await Promise.all([
-    new GetThresholdAmount().query(remote, { advancedPoolHooks: hooks }),
-    new GetAllCCVConfigs().query(remote, { advancedPoolHooks: hooks }),
-  ])
-  const lane = configs.find((x) => x.remoteChainSelector === self)
-  if (threshold === 0n || !lane?.thresholdOutboundCCVs.length) return { folded: true }
-  return {
-    folded: false,
-    why: `its hooks ${hooks} still request ${lane.thresholdOutboundCCVs.join(', ')} only above ${threshold}`,
+  if (!pool) return { unread: `the remote registry names no pool for ${token}`, attestable: true }
+  const [type] = await remote.typeAndVersion(pool)
+  if (reportsMultiTokenPool(type)) {
+    // the legacy remote pool this lane trusts, if it is another pool: its threshold list, still set
+    const trusted = getAddress(decodeRemoteAddress(input.remotePool, c))
+    const legacy =
+      trusted === getAddress(pool) ? undefined : await legacyThresholdOf(remote, trusted, self)
+    const comparable = !!legacy && !('none' in legacy) && legacy.thresholdCCVs.length > 0
+    const lane = comparable
+      ? (
+          await new GetMultiTokenPoolLaneVerifications().query(remote, {
+            poolAddress: pool,
+            lanes: [{ tokenAddress: token, remoteChainSelector: self }],
+          })
+        )[0]
+      : undefined
+    return judgeRemoteFold({
+      multiTokenPool: true,
+      pool,
+      ...(legacy && { legacy }),
+      ...(lane && { outboundCCVs: lane.outboundCCVs }),
+    })
   }
+  return judgeRemoteFold({
+    multiTokenPool: false,
+    legacy: await legacyThresholdOf(remote, pool, self),
+  })
 }
