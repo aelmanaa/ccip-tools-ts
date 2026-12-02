@@ -24,6 +24,7 @@ import {
 } from '../../pool-config-manager/projection.ts'
 import type { PlannerContext, StepSpec } from './context.ts'
 import { expandEnablement, parseEnablement } from './enable-chain.ts'
+import { guardsOf } from './flow-common.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
 import { expandRemoval, parseRemoval } from './remove-token.ts'
 import { expandDataProvider, parseDataProvider } from './set-provider.ts'
@@ -430,6 +431,48 @@ describe('enable-chain expansion goldens', () => {
     assert.deepEqual(byName(live.specs, 'pauseNewChain'), [])
     const fresh = await enable(stateOf([]))
     assert.equal(byName(fresh.specs, 'pauseNewChain').length, 1)
+  })
+
+  it("A32: a chain security record that moves another token's live lane blocks up front, unless confirmed", async () => {
+    const X = getAddress('0x' + '7c'.repeat(20))
+    const state = stateOf(
+      [
+        ...inlineLane(T1, { skip: ['security'] }),
+        {
+          kind: 'setPolicyRecord',
+          type: 'security',
+          record: {
+            policyName: 'p',
+            remoteChainSelector: 0n,
+            securityConfig: { outboundCCVs: [X], inboundCCVs: [X], hook: null },
+          },
+        },
+        { kind: 'assignPolicy', type: 'security', tokenAddress: T1, policyName: 'p' },
+      ],
+      [T1],
+    )
+    const plan = (confirm: boolean) => {
+      const ctx = ctxOf(state, { getChain: mttpRemote })
+      if (confirm) ctx.confirmSecurityChanges = [{ tokenAddress: T1, remoteChainSelector: C1 }]
+      return expandEnablement(ctx, parseEnablement('op', enableParams()))
+    }
+    const blocked = await plan(false)
+    assert.deepEqual(blocked.specs, [])
+    assert.match(blocked.blockedBy?.reason ?? '', /live lane\(s\).*evm\.confirmSecurityChanges/)
+    const confirmed = await plan(true)
+    assert.ok(confirmed.specs.length > 0)
+    assert.doesNotMatch(confirmed.blockedBy?.reason ?? '', /confirmSecurityChanges/)
+  })
+
+  it("A32: the caller's confirmations pass to every op as given; a planner never sets them", () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const ctx = ctxOf(stateOf([]))
+    assert.equal('confirmSecurityChanges' in guardsOf(ctx), false)
+    assert.equal('confirmInboundDrained' in guardsOf(ctx), false)
+    ctx.confirmSecurityChanges = [lane]
+    ctx.confirmInboundDrained = [lane]
+    assert.deepEqual(guardsOf(ctx).confirmSecurityChanges, [lane])
+    assert.deepEqual(guardsOf(ctx).confirmInboundDrained, [lane])
   })
 
   it('N2: no unpause without this run landing the pause; a chain paused by someone stays paused', async () => {
