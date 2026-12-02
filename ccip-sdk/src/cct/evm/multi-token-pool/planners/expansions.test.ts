@@ -101,6 +101,8 @@ function ctxOf(
     providerRefused?: string
     /** C5: the remote side's destGasOverhead toward this chain. */
     remoteGas?: number
+    /** Minor 7: the remote side's budget cannot be read. */
+    remoteGasUnread?: string
   } = {},
 ): PlannerContext {
   const chain = {
@@ -133,9 +135,11 @@ function ctxOf(
           ? o.peer
           : { registryPool: RPOOL, ...(o.peer ?? { sends: '0x', acceptsOurs: true }) },
       providerAccepts: async () => o.accepts ?? true,
-      ...(o.remoteGas !== undefined && {
-        remoteGasBudget: async () => ({ gas: o.remoteGas!, source: 'pool' as const }),
-      }),
+      // a readable budget unless the case sets one (300,000 covers every floor here)
+      remoteGasBudget: async () =>
+        o.remoteGasUnread
+          ? { unread: o.remoteGasUnread, attestable: true }
+          : { gas: o.remoteGas ?? 300_000, source: 'pool' as const },
       ...(o.peerStopped !== undefined && {
         remoteStop: async () =>
           o.peerStopped
@@ -732,6 +736,15 @@ describe('data provider change expansion goldens (A31)', () => {
       parseDataProvider('op', { poolAddress: POOL, tokenAddress: T1, provider: UID, ...drained }),
     )
     assert.match(hooked.blockedBy?.reason ?? '', /below 330000/)
+    // an unreadable budget is never enough (minor 7): blocked unless attested
+    const unread = await change({ remoteGasUnread: 'Solana' })
+    assert.deepEqual(byName(unread.specs, 'setProvider'), [])
+    assert.match(unread.blockedBy?.reason ?? '', /evm\.confirmRemoteGasBudget/)
+    const attested = await change(
+      { remoteGasUnread: 'Solana' },
+      { evm: { ...drained.evm, confirmRemoteGasBudget: [C1] } },
+    )
+    assert.equal(byName(attested.specs, 'setProvider').length, 1)
   })
 
   it('A18: a UID provider the factory does not map the token to is refused first, before any step', async () => {

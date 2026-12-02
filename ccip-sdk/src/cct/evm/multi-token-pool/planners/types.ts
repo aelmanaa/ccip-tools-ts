@@ -820,6 +820,11 @@ export type SetMultiTokenPoolTokenDataProviderParams = MultiTokenPoolPlanOptions
      * whose validation the change affects, before the set.
      */
     confirmInFlightDrained?: MultiTokenPoolLaneKey[]
+    /**
+     * Remote chains whose gas budget toward this chain the SDK cannot read, which the caller attests
+     * covers the release with the provider validating (P1 review minor 7, as the migration's).
+     */
+    confirmRemoteGasBudget?: bigint[]
   }
   /** Not taken on EVM. */
   solana?: never
