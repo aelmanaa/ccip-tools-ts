@@ -103,9 +103,10 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       assert.deepEqual(Object.values(st.created ?? {}), [st.contractAddress])
     }
     // m7 (E12 review): the stack's audit reaches the caller (a fresh PCM has a zero admin delay)
+    assert.equal(r1.stackAuditError, undefined)
     assert.ok(
-      r1.stackFindings.some((x) => x.check === 'ZERO_ADMIN_DELAY'),
-      r1.stackFindings.map((x) => x.check).join(),
+      r1.stackFindings?.some((x) => x.check === 'ZERO_ADMIN_DELAY') === true,
+      r1.stackFindings?.map((x) => x.check).join() ?? 'no audit',
     )
     const ops1 = opsOf(r1.steps)
     assert.ok(ops1.includes('beginMultiTokenPoolDefaultAdminTransfer'))

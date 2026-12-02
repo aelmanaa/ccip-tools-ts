@@ -15,7 +15,10 @@ import type { EVMExecuteParams } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
 import { validateAddress } from '../../validate.ts'
 import { MultiTokenPoolVersion } from '../contracts.ts'
-import { GetMultiTokenPoolStack } from '../operations/get-multi-token-pool-stack.ts'
+import {
+  type MultiTokenPoolStackFinding,
+  GetMultiTokenPoolStack,
+} from '../operations/get-multi-token-pool-stack.ts'
 import { expandLaneClosure, parseLaneClosure } from './close-lane.ts'
 import type { Expansion, PlannerContext } from './context.ts'
 import { expandStack, parseStack } from './deploy-stack.ts'
@@ -235,6 +238,26 @@ const stackDeployment: Flow<
 }
 
 /**
+ * The stack's audit once its pool exists (`getMultiTokenPoolStack`). A failed read after a run never
+ * loses the run's result (E12 re-check N2): the steps, the run id and the addresses come back, and
+ * the audit is reported unread.
+ * @internal
+ */
+export async function stackAudit(
+  deployed: MultiTokenPoolStackAddresses,
+  read: (pool: string) => Promise<MultiTokenPoolStackFinding[]>,
+): Promise<{ stackFindings?: MultiTokenPoolStackFinding[]; stackAuditError?: string }> {
+  if (!deployed.pool) return { stackFindings: [] }
+  try {
+    return { stackFindings: await read(deployed.pool) }
+  } catch (err) {
+    return {
+      stackAuditError: `the stack audit (getMultiTokenPoolStack on ${deployed.pool}) could not be read: ${err instanceof Error ? err.message : String(err)}; read it again with getMultiTokenPoolStack`,
+    }
+  }
+}
+
+/**
  * The stack deployment's three forms, each result carrying the stack's addresses as the last
  * expansion found them (E12 review m4: one discovery, at the plan's block).
  */
@@ -259,19 +282,17 @@ function stackForms() {
    * The stack's audit once its pool exists (`getMultiTokenPoolStack`: e.g. ZERO_ADMIN_DELAY,
    * OWNER_MISMATCH), so the caller sees it with the plan (E12 review m7).
    */
-  const audit = async (chain: EVMChain, deployed: MultiTokenPoolStackAddresses) =>
-    deployed.pool
-      ? (await new GetMultiTokenPoolStack().query(chain, { poolAddress: deployed.pool })).findings
-      : []
+  const audit = (chain: EVMChain, deployed: MultiTokenPoolStackAddresses) =>
+    stackAudit(
+      deployed,
+      async (pool) =>
+        (await new GetMultiTokenPoolStack().query(chain, { poolAddress: pool })).findings,
+    )
   const finish = async <R extends object>(
     chain: EVMChain,
     r: R,
     deployed: MultiTokenPoolStackAddresses,
-  ) => ({
-    ...r,
-    deployed,
-    stackFindings: await audit(chain, deployed),
-  })
+  ) => ({ ...r, deployed, ...(await audit(chain, deployed)) })
   return {
     async plan(chain: EVMChain, params: DeployMultiTokenPoolStackParams) {
       const c = call()

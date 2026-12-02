@@ -9304,8 +9304,11 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     EVMMultiTokenPoolPlan<MultiTokenPoolStackDeploymentStepName> & {
       /** The stack's addresses as deployed so far. */
       deployed: MultiTokenPoolStackAddresses
-      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it. */
-      stackFindings: MultiTokenPoolStackFinding[]
+      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it;
+       * `undefined` when that read failed (see `stackAuditError`). */
+      stackFindings?: MultiTokenPoolStackFinding[]
+      /** Why the audit could not be read; the run's own result is complete. */
+      stackAuditError?: string
     }
   > {
     return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.plan(this.chain, opts)
@@ -9332,8 +9335,11 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     GenerateMultiTokenPoolPlanResult<MultiTokenPoolStackDeploymentStepName> & {
       /** The stack's addresses as deployed so far. */
       deployed: MultiTokenPoolStackAddresses
-      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it. */
-      stackFindings: MultiTokenPoolStackFinding[]
+      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it;
+       * `undefined` when that read failed (see `stackAuditError`). */
+      stackFindings?: MultiTokenPoolStackFinding[]
+      /** Why the audit could not be read; the run's own result is complete. */
+      stackAuditError?: string
     }
   > {
     return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.generate(this.chain, opts)
@@ -9356,8 +9362,11 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
     ExecuteMultiTokenPoolPlanResult<MultiTokenPoolStackDeploymentStepName> & {
       /** The stack's addresses as deployed so far. */
       deployed: MultiTokenPoolStackAddresses
-      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it. */
-      stackFindings: MultiTokenPoolStackFinding[]
+      /** The stack's audit once its pool exists, as {@link getMultiTokenPoolStack} reports it;
+       * `undefined` when that read failed (see `stackAuditError`). */
+      stackFindings?: MultiTokenPoolStackFinding[]
+      /** Why the audit could not be read; the run's own result is complete. */
+      stackAuditError?: string
     }
   > {
     return EVM_ONLY_MULTI_TOKEN_POOL_PLANNERS.stackDeployment.execute(this.chain, opts)
