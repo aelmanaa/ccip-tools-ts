@@ -191,6 +191,63 @@ describe('MTTP post-state rules (cct/evm pool-config-manager)', () => {
     assert.equal(gasFindings(judge(inlineLane(T1, { gas: 250_000 })))[0]?.severity, 'warning')
   })
 
+  it('D1/D8: a CCV or hook change on a live lane is refused unless paused, stopped or confirmed; a shared engine is warned', () => {
+    const lane = { tokenAddress: T1, remoteChainSelector: C1 }
+    const X = getAddress('0x' + '7c'.repeat(20))
+    const H2 = getAddress('0x' + 'ce'.repeat(20))
+    const engine = getAddress('0x' + 'ee'.repeat(20))
+    const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1, { hook: HOOK }))
+    const security = (ccvs: string[], hook: string | null): MultiTokenPoolRecordChange =>
+      inlineLane(T1, { ccvs, hook }).find((c) => c.kind === 'setInline' && c.type === 'security')!
+    const callers = new Map([
+      [HOOK, [POOL, OTHER_POOL]],
+      [H2, [POOL, OTHER_POOL]],
+    ])
+    const run = (
+      changes: MultiTokenPoolRecordChange[],
+      o: { confirmed?: boolean; facts?: object } = {},
+    ) =>
+      judge(changes, {
+        base,
+        facts: goodFacts({ hookCallers: callers, ...o.facts }),
+        ...(o.confirmed && { options: { confirmSecurityChanges: [lane] } }),
+      })
+    // the CCVs change on a live lane: refused; confirmed: a warning
+    const ccvs = security([ZeroAddress, X], HOOK)
+    assert.ok(run([ccvs]).errors.includes('SECURITY_CHANGED'))
+    const confirmed = run([ccvs], { confirmed: true })
+    assert.ok(!confirmed.errors.includes('SECURITY_CHANGED'))
+    assert.ok(
+      confirmed.findings.some((f) => f.check === 'SECURITY_CHANGED' && f.severity === 'warning'),
+    )
+    // the hook changes: refused; both hooks on one engine: also warned (policies keyed by hook)
+    const swapped = run([security([ZeroAddress], H2)], {
+      facts: {
+        hookEngines: new Map([
+          [getAddress(HOOK), engine],
+          [H2, engine],
+        ]),
+      },
+    })
+    assert.ok(swapped.errors.includes('HOOK_CHANGED'))
+    assert.ok(
+      swapped.findings.some(
+        (f) =>
+          f.check === 'HOOK_CHANGED' &&
+          f.severity === 'warning' &&
+          /share policy engine/.test(f.reason),
+      ),
+    )
+    // a paused lane: nothing is in flight to judge
+    const paused: MultiTokenPoolRecordChange = {
+      kind: 'setTokenPause',
+      tokenAddress: T1,
+      outbound: true,
+      inbound: true,
+    }
+    assert.ok(!run([ccvs, paused]).errors.includes('SECURITY_CHANGED'))
+  })
+
   it('C7: a changed bucket config refills it; reported when it ends above what the bucket holds', () => {
     const lane = guardLaneKey({ tokenAddress: T1, remoteChainSelector: C1 })
     const base = applyMultiTokenPoolRecordChanges(empty(), inlineLane(T1))
