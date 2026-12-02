@@ -102,9 +102,14 @@ describe('findMultiTokenPoolRemotePoolTrust scans (C-5, spec:2140-2152)', () => 
     }) satisfies RegistryReader
   const LEGACY = addr(0x15)
   const MTTP = addr(0x16)
+  const OWN = addr(0x18)
   const chainWith = (remotes: Record<string, string[] | Error>) => ({
     typeAndVersion: async (pool: string) =>
-      [pool === MTTP ? 'BurnMintMultiTokenPool' : 'BurnMintTokenPool', '1.6.0', ''] as never,
+      [
+        pool === MTTP || pool === OWN ? 'BurnMintMultiTokenPool' : 'BurnMintTokenPool',
+        '1.6.0',
+        '',
+      ] as never,
     getTokenPoolRemotes: async (pool: string) => {
       const r = remotes[pool]!
       if (r instanceof Error) throw r
@@ -123,11 +128,31 @@ describe('findMultiTokenPoolRemotePoolTrust scans (C-5, spec:2140-2152)', () => 
         [addr(0xa5)]: { administrator: ISSUER, tokenPool: addr(0x17) },
       }),
       ISSUER,
+      OWN,
       C1,
       isP,
     )
     assert.deepEqual(r.trusting, [{ tokenAddress: T1, pool: LEGACY }])
     assert.deepEqual(r.otherMultiTokenPools, [{ tokenAddress: T2, pool: MTTP }])
+  })
+
+  it("scan 3: the scanned pool's own tokens are not another MTTP, so the scan can be clear", async () => {
+    const legacyPools = await scanLegacyPools(
+      chainWith({}),
+      registry({
+        [T1]: { administrator: ISSUER, tokenPool: OWN },
+        [T2]: { administrator: ISSUER, tokenPool: OWN.toLowerCase() },
+      }),
+      ISSUER,
+      OWN.toLowerCase(),
+      C1,
+      isP,
+    )
+    assert.deepEqual(legacyPools, { trusting: [], otherMultiTokenPools: [] })
+    assert.deepEqual(
+      trustVerdict({ policyRecords: [], inlineRecords: [], resolvedLanes: [], legacyPools }),
+      { incomplete: [], clear: true },
+    )
   })
 
   it('scan 3: an unsupported chain trusts nothing; any other failed read fails the scan', async () => {
@@ -136,12 +161,13 @@ describe('findMultiTokenPoolRemotePoolTrust scans (C-5, spec:2140-2152)', () => 
       chainWith({ [LEGACY]: new CCIPTokenPoolChainConfigNotFoundError(LEGACY, LEGACY, 'X') }),
       reg,
       ISSUER,
+      OWN,
       C1,
       isP,
     )
     assert.deepEqual(unsupported.trusting, [])
     await assert.rejects(
-      scanLegacyPools(chainWith({ [LEGACY]: new Error('reverted') }), reg, ISSUER, C1, isP),
+      scanLegacyPools(chainWith({ [LEGACY]: new Error('reverted') }), reg, ISSUER, OWN, C1, isP),
       /reverted/,
     )
   })
