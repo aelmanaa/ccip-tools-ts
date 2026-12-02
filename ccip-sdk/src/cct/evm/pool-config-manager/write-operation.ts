@@ -379,6 +379,7 @@ const WRITE_GUARD_KEYS: Record<keyof MultiTokenPoolWriteGuards, true> = {
   maxTransferFeeBps: true,
   minDestGasOverhead: true,
   confirmClosing: true,
+  confirmSecurityChanges: true,
   confirmOpening: true,
   confirmDropped: true,
   migrationWindowChains: true,

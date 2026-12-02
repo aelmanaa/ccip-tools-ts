@@ -272,6 +272,16 @@ export type MultiTokenPoolLane = {
  * - `NO_FEE_RECORD`: no fee record resolves; a send reverts.
  * - `TRANSFER_FEE_ABOVE_CAP`: the resolved basis-point fee is above the caller's cap.
  * - `INBOUND_BELOW_REMOTE_OUTBOUND`: the inbound rate limit is below the remote outbound one.
+ * - `RATE_LIMIT_REFILL`: the write refills a bucket above what it holds now (a changed config starts
+ *   full: a lowered capacity, a policy switch, an inline record removed, a stop lifted).
+ * - `SECURITY_CHANGED`: the write changes the CCVs a live lane resolves (pending messages that lack
+ *   the new CCVs revert; transfers skip a CCV removed).
+ * - `PAUSE_UNSERVED`: a pause names a token whose registry pool does not call this PCM (another PCM,
+ *   another pool type, or none): the pause stops none of its transfers.
+ * - `REMOTE_TOKEN_CHANGED`: the write changes a connected lane's remote token; inbound messages sent
+ *   by the old one revert (`SourceTokenMismatch`) until the mapping is restored.
+ * - `HOOK_CHANGED`: the write changes the hook a live lane resolves (its allowlist and policy checks),
+ *   or moves it to a hook that shares the policy engine (whose policies are keyed by the old hook).
  * - `DEFAULT_CCVS_DROPPED`: a CCV list without the default placeholder drops the ramps' default CCVs.
  * - `HOOK_CALLER_MISSING`: the lane's hook does not authorize a serving pool.
  * - `UID_MISMATCH`: the additional pool data does not pair: a provider on one side refuses what the
@@ -311,6 +321,11 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'NO_FEE_RECORD',
   'TRANSFER_FEE_ABOVE_CAP',
   'INBOUND_BELOW_REMOTE_OUTBOUND',
+  'RATE_LIMIT_REFILL',
+  'SECURITY_CHANGED',
+  'HOOK_CHANGED',
+  'REMOTE_TOKEN_CHANGED',
+  'PAUSE_UNSERVED',
   'DEFAULT_CCVS_DROPPED',
   'HOOK_CALLER_MISSING',
   'UID_MISMATCH',
@@ -915,6 +930,14 @@ export const DEFAULT_MAX_TRANSFER_FEE_BPS = 1_000
 export const DEFAULT_MIN_DEST_GAS_OVERHEAD = 200_000
 /** Gas a resolved hook adds to the default minimum destination gas. @internal */
 export const HOOK_DEST_GAS_OVERHEAD = 100_000
+/**
+ * Gas a token's additional pool data provider adds to the default minimum destination gas (C5): the
+ * receiving store validates the data in the release (`isAdditionalPoolDataValid`). Measured at about
+ * 12,900 for the `FactoryTokenWithUIDPoolDataProvider` on Sepolia (a cold call and the factory
+ * lookup), doubled for a margin. A backstop like the rest of the floor, not a measurement of a lane.
+ * @internal
+ */
+export const PROVIDER_DEST_GAS_OVERHEAD = 30_000
 /** Long pool data without additional data: decimals, source token and two offsets/lengths. @internal */
 export const LONG_POOL_DATA_BYTES = 192
 /** Legacy pool data: the decimals word. @internal */

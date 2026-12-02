@@ -4,8 +4,12 @@
  *
  * @remarks An authorized caller writes the store directly and can consume its rate limit buckets
  * (F5), so only a PoolConfigManager whose static config names this store is ever added. Removing a
- * PCM that serves a pool the registry routes a token to stops every transfer of that pool and fails
- * its in-flight inbound messages, so it needs `confirmRemovingServingCallers`. A pool that calls the
+ * PCM that serves a pool the registry routes a token to needs `confirmRemovingServingCallers`; what
+ * it breaks depends on the store (C10; chainlink-ccip fafa17ca `onlyAuthorizedCallers`): on a
+ * `SecurityPolicyStore` every transfer of that pool stops and its in-flight inbound messages fail
+ * (`validateLockOrBurn`/`validateReleaseOrMint`); on a `ConnectionPolicyStore` transfers continue but
+ * the PCM's pauses and connection writes revert; on a `FeePolicyStore` transfers continue but its fee
+ * and gas writes revert. The last two are worse in an incident: the pause is gone. A pool that calls the
  * PCM but that no registered token routes to (mid-migration, or before `setPool`) cannot be found
  * this way. A caller both removed and added stays authorized (removes run first). Validation of the lists is main's
  * (`parseAuthorizedCallerUpdates`). The callers, and the pools each removed PCM serves, are sealed:
@@ -43,6 +47,15 @@ import { readPoolsServingPoolConfigManager } from '../../pool-config-manager/ser
 import { assertUnique, validateArray, validateNonZeroAddress } from '../../validate.ts'
 
 /** `updatePolicyStoreAuthorizedCallers`. Store owner. */
+/** What deauthorizing a serving PCM breaks, per store (C10; chainlink-ccip fafa17ca). */
+const DEAUTH_EFFECT = {
+  SecurityPolicyStore:
+    'stops every transfer of those pools and fails their in-flight inbound messages (validateLockOrBurn and validateReleaseOrMint need an authorized caller)',
+  ConnectionPolicyStore:
+    'leaves transfers running, but every pause (global, token, chain) and connection write through it reverts: in an incident it can no longer stop them',
+  FeePolicyStore: 'leaves transfers running, but every fee and gas write through it reverts',
+} as const
+
 export type UpdatePolicyStoreAuthorizedCallersParams = {
   /** The policy store (connection, fee or security). */
   policyStore: string
@@ -51,8 +64,8 @@ export type UpdatePolicyStoreAuthorizedCallersParams = {
   /** Callers to deauthorize (removed before the additions, as on chain). */
   removedCallers?: string[]
   /**
-   * Removing a PCM that a pool still names stops every transfer of that pool and fails its
-   * in-flight inbound messages; refused unless this lists it.
+   * Removing a PCM that a pool still names is refused unless this lists it: on a security store it
+   * stops that pool's transfers; on a connection store its pauses revert; on a fee store its writes do.
    */
   confirmRemovingServingCallers?: string[]
   /** The store owner; optional when generating an unsigned transaction. */
@@ -191,7 +204,7 @@ export class UpdatePolicyStoreAuthorizedCallers extends MultiTokenPoolOwnedWrite
       if (serving.length && !confirmed.has(c) && !readded.has(c))
         throw this.refuse(
           `removedCallers[${i}]`,
-          `${c} is the PoolConfigManager of pools still named by the registry (${serving.join(', ')}): removing it stops every transfer of those pools and fails their in-flight inbound messages. List it in confirmRemovingServingCallers to proceed`,
+          `${c} is the PoolConfigManager of pools still named by the registry (${serving.join(', ')}): removing it from this ${ctx.type} ${DEAUTH_EFFECT[ctx.type as keyof typeof DEAUTH_EFFECT]}. List it in confirmRemovingServingCallers to proceed`,
         )
     })
     return ownedTargetInterface(ctx).encodeFunctionData(multiTokenPoolFunctionOf(this.name), [
