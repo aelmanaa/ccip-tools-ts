@@ -44,18 +44,6 @@ const sidebars: SidebarsConfig = {
             'guides/cct/evm',
             'guides/cct/solana',
             'guides/cct/solana-onboarding',
-            {
-              type: 'category',
-              label: 'Pool Groups (Solana MTTP)',
-              collapsed: true,
-              items: [
-                'guides/cct/mttp-solana-pool-groups',
-                'guides/cct/mttp-solana-planners',
-                'guides/cct/mttp-solana-roles',
-                'guides/cct/mttp-solana-wallets-multisig',
-                'guides/cct/mttp-solana-sending',
-              ],
-            },
             'guides/cct/canton',
             {
               type: 'category',

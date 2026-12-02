@@ -238,9 +238,10 @@ export type PoolGroupOnboardingCreate = {
   /** Minimum notice of a scheduled CCV change, in seconds; defaults to 86,400. */
   minCCVActivationDelay?: number | bigint
   /**
-   * Roles to grant at creation (at most 4 holders each). Defaults to `CONFIG_ROLE` for the actor when
-   * a new group is created with chains (a new group's owner holds no role, and adding chains needs
-   * one); none otherwise, so a resume never re-grants a role the owner revoked.
+   * Roles to grant at creation (at most 4 holders each): every initial holder, the creator included
+   * only where listed. Omitted: `CONFIG_ROLE` for the actor when a new group is created with
+   * chains (a new group's owner holds no role, and adding chains needs one); none otherwise, so a
+   * resume never re-grants a role the owner revoked.
    */
   initialRoles?: Partial<Record<PoolGroupRole, string[]>>
   /** Chains to add; at most 24. */

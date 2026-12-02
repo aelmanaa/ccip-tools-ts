@@ -39,7 +39,10 @@ export type PoolGroupPolicyClass = (typeof POOL_GROUP_POLICY_CLASSES)[number]
 
 /** The pool program of a pool-group read. */
 export type PoolGroupProgramRef = {
-  /** Pool program; defaults to the canonical burn-mint program. */
+  /**
+   * The pool program. Defaults to the canonical burn-mint program, which has no pool groups: pass
+   * the burn-mint program built with pool-group support (check it with `getPoolGroupFeatures`).
+   */
   poolProgramAddress?: string
 }
 
