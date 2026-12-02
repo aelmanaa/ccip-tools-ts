@@ -152,11 +152,11 @@ export async function settled<R extends SignedRun>(
 }
 
 /**
- * The stack planner's recovery: each deploy that landed goes back as a pending step with its hash,
- * so the planner reads the contract it created from the receipt (E12 re-check N1), never guessing.
+ * The stack planner's recovery: each deploy that landed goes back in `landedTxHashes` with its
+ * transaction, so the planner reads and checks the contract it created (E12 re-check N1, N7).
  */
 export const stackRecovery = (all: Recovered[]) => ({
-  pendingStepHashes: Object.fromEntries(
+  landedTxHashes: Object.fromEntries(
     all.flatMap((r) => [
       ...r.executed
         .filter((st) => st.id.split('/')[2]!.startsWith('deploy') && st.hashes?.length)
