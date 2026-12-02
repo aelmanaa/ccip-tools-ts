@@ -331,6 +331,23 @@ function finalityChanges(next: FinalityAllowed, current: FinalityAllowed | undef
 }
 
 /**
+ * The order a chain record's sections are written in, dependencies first: FEE (its dest bytes
+ * overhead) before CONNECTION, which refuses a long pool-data format without one
+ * (`LongPoolDataNeedsDestBytesOverhead`). RATE_LIMIT depends on neither.
+ * @internal
+ */
+const SECTION_WRITE_ORDER = { fee: 0, rateLimit: 1, connection: 2 } as const
+
+/** The sections in {@link SECTION_WRITE_ORDER}, whatever the input order (stable). @internal */
+export function orderSections<S extends { policyClass: keyof typeof SECTION_WRITE_ORDER }>(
+  sections: readonly S[],
+): S[] {
+  return [...sections].sort(
+    (a, b) => SECTION_WRITE_ORDER[a.policyClass] - SECTION_WRITE_ORDER[b.policyClass],
+  )
+}
+
+/**
  * The co-signer of a membership write on a closed pool group (`group_approver`: a `CONFIG_ROLE` or
  * `TOKEN_MANAGER_ROLE` holder; live P4-S1), or `undefined` with open membership. The actors decide
  * first; otherwise a holder from the group's role table (the run's actor when it holds one). A

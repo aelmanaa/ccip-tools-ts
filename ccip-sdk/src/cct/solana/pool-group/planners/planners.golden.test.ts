@@ -281,6 +281,48 @@ describe('onboarding goldens', () => {
     assert.equal(given.blockedBy, undefined)
   })
 
+  it('a created chain record takes its sections dependencies first: FEE before a long CONNECTION', () => {
+    const ms = mints(1)
+    const bare = stateOf(undefined, [], [], ms)
+    const state = { ...bare, group: null }
+    const sectionsOf = (order: 'connection-first' | 'fee-first') => {
+      const connection = {
+        policyClass: 'connection' as const,
+        connection: { poolDataFormat: 'long' as const },
+      }
+      const fee = {
+        policyClass: 'fee' as const,
+        tokenTransferFeeConfig: { destBytesOverhead: 300 },
+      }
+      const x = expandOnboardingFrom(
+        ctxOf(),
+        parseOnboarding({
+          poolProgramAddress: PROGRAM.toBase58(),
+          poolGroupId: Keypair.generate().publicKey.toBase58(),
+          tokens: ms.map((tokenAddress) => ({ tokenAddress, remoteTokens: [] })),
+          payer: OWNER,
+          solana: {
+            create: {
+              chains: [
+                {
+                  remoteChainSelector: SEPOLIA,
+                  sections: order === 'fee-first' ? [fee, connection] : [connection, fee],
+                },
+              ],
+            },
+          },
+        }).parsed,
+        inputs(state),
+      )
+      return x.specs
+        .filter((sp) => sp.step.name === 'setPoolGroupDefaults')
+        .map((sp) => sp.step.id.split('/').at(-1))
+    }
+    // whatever the input order, FEE (its dest bytes overhead) is written before CONNECTION
+    assert.deepEqual(sectionsOf('connection-first'), ['fee', 'connection'])
+    assert.deepEqual(sectionsOf('fee-first'), ['fee', 'connection'])
+  })
+
   it('N1: no fee recipient blocks the joins, naming FEE_COLLECTOR_ROLE and setPoolGroupFeeRecipient', () => {
     const ms = mints(2)
     const state = stateOf(record({ drivenLanesPaused: true }), [], [], ms)

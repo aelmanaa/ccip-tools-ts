@@ -74,6 +74,7 @@ import {
   memberRemoteTokensGate,
   opBase,
   opStep,
+  orderSections,
   readPlanState,
   recordAdmits,
   recordRuns,
@@ -195,7 +196,7 @@ export function parseEnablement(params: GenerateEnableMultiTokenPoolChainParams)
     }
   })
   const rateLimit: Partial<MultiTokenPoolRateLimits> = { ...remote.rateLimits }
-  const sections: PoolGroupSectionUpdate[] = [
+  const sections: PoolGroupSectionUpdate[] = orderSections([
     { policyClass: 'fee', tokenTransferFeeConfig: remote.tokenTransferFeeConfig },
     { policyClass: 'rateLimit', rateLimit },
     {
@@ -206,7 +207,7 @@ export function parseEnablement(params: GenerateEnableMultiTokenPoolChainParams)
         ...(solana.allowedFinality && { allowedFinality: solana.allowedFinality }),
       },
     },
-  ]
+  ])
   const lookupTables = (solana.budget?.lookupTableAddresses ?? []).map((t, i) =>
     parsePublicKey(NAME, `solana.budget.lookupTableAddresses[${i}]`, t).toBase58(),
   )
