@@ -1,0 +1,94 @@
+---
+id: mttp-browser-wallets
+title: 'Multi-token pools with a browser wallet'
+description: 'Sign multi-token pool planner steps with MetaMask or another injected wallet: the unsigned loop, the gas limit the SDK sets, and what to show the signer.'
+sidebar_label: Browser wallets
+---
+
+# Multi-token pools with a browser wallet
+
+A browser wallet such as MetaMask signs one transaction per approval. The unsigned planners fit that model: each call returns the ready steps with their transactions, the wallet signs and sends them, and the next call plans from the new chain state. Nothing needs a private key in the page. For the browser setup itself (bundler, polyfills, providers), see [Browser setup](../browser-setup).
+
+```typescript
+import { EVMChain } from '@chainlink/ccip-sdk'
+import { EVMTokenManager } from '@chainlink/ccip-sdk/cct/evm'
+import { BrowserProvider, type Eip1193Provider } from 'ethers'
+
+// the injected wallet (MetaMask puts it on window.ethereum)
+const injected = (globalThis as { ethereum?: Eip1193Provider }).ethereum!
+const signer = await new BrowserProvider(injected).getSigner()
+const account = await signer.getAddress()
+
+// reads go through your own RPC; the wallet only signs and sends
+const chain = await EVMChain.fromUrl(process.env.RPC_URL!)
+const cct = EVMTokenManager.fromChain(chain)
+const POOL = process.env.MTTP_POOL!
+```
+
+## One operation
+
+Every single operation has an unsigned form: build it with `sender` set to the connected account, and send its transactions through the wallet.
+
+```typescript
+const pause = await cct.generateUnsignedPauseMultiTokenPoolTokens({
+  poolAddress: POOL,
+  tokenAddresses: [process.env.TOKEN!],
+  direction: 'both',
+  sender: account,
+})
+for (const tx of pause.transactions) await (await signer.sendTransaction(tx)).wait()
+```
+
+## The signing loop
+
+A planner run takes several waves. Plan with `sender` set to the connected account, send each ready transaction through the wallet, record what landed, and plan again. Keep `runId` and `landedStepIds` for the whole run (in the page's state or local storage): they decide which pauses this run may lift.
+
+For a planner run, the loop looks like this (here an onboarding run; every planner has the same shape):
+
+```typescript
+import type { OnboardMultiTokenPoolTokensParams } from '@chainlink/ccip-sdk/cct/evm'
+
+async function runInWallet(onboarding: OnboardMultiTokenPoolTokensParams) {
+  let runId: string | undefined
+  const landedStepIds: string[] = []
+  for (;;) {
+    const plan = await cct.generateUnsignedOnboardMultiTokenPoolTokens({
+      ...onboarding,
+      sender: account,
+      maxReadySteps: 8,
+      ...(runId && { runId }),
+      landedStepIds,
+    })
+    runId = plan.runId
+    if (!plan.ready.length) return plan // done, or plan.blockedBy says what is missing
+    for (const { step, transaction } of plan.ready) {
+      // show the signer what this step does: wallets display MTTP calls without a method name
+      console.log(`Step ${step.name}:`, step.summary)
+      for (const tx of transaction.transactions) {
+        const sent = await signer.sendTransaction(tx) // carries the SDK's gasLimit
+        const receipt = await sent.wait()
+        if (receipt?.status !== 1) throw new Error(`${step.id} reverted`)
+      }
+      landedStepIds.push(step.id)
+    }
+  }
+}
+console.log(typeof runInWallet)
+```
+
+`maxReadySteps` bounds how many approvals one wave asks for. A step that reverts, or a wallet that drops a request, costs nothing: plan again and the step comes back, built on the current state.
+
+## The gas limit
+
+Each transaction from an unsigned planner carries a `gasLimit`: the larger of the step's estimate at build time and a fresh estimate, plus a 20% margin (the same margin the signed path uses). Send it as is. Without it a wallet uses its own estimate, which for a PCM write that calls the policy stores can run out of gas: a guarded write is estimated on the state the wallet sees, and the stores' work varies with the records it touches. When the SDK cannot estimate a call, it leaves `gasLimit` unset rather than guess; the wallet then estimates, and the step may need a retry.
+
+## What the signer sees
+
+Wallets decode common methods (an ERC-20 approval, a transfer), but not PoolConfigManager or policy store calls. MetaMask shows a generic "Transaction request" with the contract address and the network fee, and no method name. Show each step's `name`, `summary` and decoded `inputs` next to the approval, so the signer knows what they confirm. The first approval of a browser session also asks for the wallet password.
+
+In live runs on Sepolia with MetaMask, a full set of journeys (taking over a stack, granting roles, enabling a chain, onboarding 2 and 10 tokens, a fee change, a send, a pause and an unpause, removing a token) needed 103 transactions. The wallet showed 108 approval pages: the extra ones were requests its own RPC dropped and two transactions that reverted and were planned and signed again. Signing took about 12 seconds per approval at the median, most of it the wallet's own simulation and fee estimate.
+
+## Related
+
+- [EVM planners](./mttp-evm-planners): the planners, resume and `blockedBy`.
+- [Multisig](./mttp-multisig): the same steps batched for a Safe.
