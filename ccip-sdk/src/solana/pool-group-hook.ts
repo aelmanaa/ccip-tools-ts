@@ -68,10 +68,43 @@ export const LANE_LINKED_MARKER = Buffer.from('9addeb7061135af4', 'hex')
 /** `ChainConfig` marker of a group-driven lane: sha256("ccip_tokenpool:lane_group_driven")[..8]. @internal */
 export const LANE_DRIVEN_MARKER = Buffer.from('081f1f6e7b0e9308', 'hex')
 
-/** Whether a lane's `ChainConfig` data ends with a pool-group marker (no RPC). @internal */
+/**
+ * `ChainConfig::INIT_SPACE`: the remote config (pool vec prefix 4, token address 4 + 64, decimals 1)
+ * and two rate-limit buckets (tokens 8, last updated 8, config: enabled 1, capacity 8, rate 8).
+ */
+const CHAIN_CONFIG_INIT_SPACE = 4 + 4 + 64 + 1 + 2 * (8 + 8 + 17)
+
+/**
+ * The standard length of a `ChainConfig` (`ChainConfig::standard_len`): the discriminator, the init
+ * space and each remote pool address (4 + its length), read from the raw data; `undefined` when
+ * the data is too short to hold the pool list.
+ * @internal
+ */
+export function chainConfigStandardLength(chainConfig: Buffer): number | undefined {
+  let at = 8
+  if (chainConfig.length < at + 4) return undefined
+  const count = chainConfig.readUInt32LE(at)
+  at += 4
+  let pools = 0
+  for (let i = 0; i < count; i++) {
+    if (chainConfig.length < at + 4) return undefined
+    const len = chainConfig.readUInt32LE(at)
+    pools += 4 + len
+    at += 4 + len
+  }
+  return 8 + CHAIN_CONFIG_INIT_SPACE + pools
+}
+
+/**
+ * Whether a lane's `ChainConfig` data carries a pool-group marker where the program reads it
+ * (`ChainConfig::marker`): right after the standard length, the data exactly 8 bytes longer. No RPC.
+ * @internal
+ */
 export function hasPoolGroupMarker(chainConfig: Buffer): boolean {
-  const tail = chainConfig.subarray(chainConfig.length - 8)
-  return tail.equals(LANE_LINKED_MARKER) || tail.equals(LANE_DRIVEN_MARKER)
+  const len = chainConfigStandardLength(chainConfig)
+  if (len === undefined || chainConfig.length !== len + 8) return false
+  const marker = chainConfig.subarray(len)
+  return marker.equals(LANE_LINKED_MARKER) || marker.equals(LANE_DRIVEN_MARKER)
 }
 
 const warned = new Set<string>()
@@ -90,6 +123,6 @@ export function warnUnresolvedPoolGroupLane(
   if (warned.has(key)) return
   warned.add(key)
   logger.warn(
-    `the lane of ${lane.mint} toward ${lane.remoteChainSelector} is a pool-group lane; import @chainlink/ccip-sdk/cct/solana for the full pre-flight (without it the lane is read as a standard one: its own buckets, fee and finality, no pause check)`,
+    `the lane of ${lane.mint} toward ${lane.remoteChainSelector} may be a pool-group lane; import @chainlink/ccip-sdk/cct/solana for the full pre-flight (without it the lane is read as a standard one: its own buckets, fee and finality, no pause check)`,
   )
 }

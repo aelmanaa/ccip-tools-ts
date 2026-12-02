@@ -16,6 +16,8 @@
   "sideEffects": [
     "./src/all-chains.ts",
     "./dist/all-chains.js",
+    "./src/cct/solana/index.ts",
+    "./dist/cct/solana/index.js",
     "./src/cct/solana/pool-group/register.ts",
     "./dist/cct/solana/pool-group/register.js"
   ],
