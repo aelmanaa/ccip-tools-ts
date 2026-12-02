@@ -13,6 +13,7 @@ import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-e
 import type { MultiTokenPoolPlanOptions } from '../../../multi-token-pool.ts'
 import type { EVMExecuteParams } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
+import { validateMultiTokenPoolGuardOptions } from '../../pool-config-manager/guards.ts'
 import { validateAddress } from '../../validate.ts'
 import { MultiTokenPoolVersion } from '../contracts.ts'
 import {
@@ -101,9 +102,26 @@ async function contextOf(
     (!Number.isInteger(params.maxReadySteps) || params.maxReadySteps < 1)
   )
     throw new CCTParamsInvalidError(operation, 'maxReadySteps', 'must be a positive integer')
+  // the caller's security confirmations, passed through to every step's op (A32)
+  const evm = ((params as { evm?: Record<string, unknown> }).evm ?? {}) as Record<string, unknown>
+  const confirmations = {
+    ...(evm.confirmSecurityChanges !== undefined && {
+      confirmSecurityChanges: evm.confirmSecurityChanges,
+    }),
+    ...(evm.confirmInboundDrained !== undefined && {
+      confirmInboundDrained: evm.confirmInboundDrained,
+    }),
+  }
+  validateMultiTokenPoolGuardOptions(operation, 'evm.', confirmations)
   const { pool, pcm } = await target(chain, params, actor)
   return {
     ctx: {
+      ...(confirmations.confirmSecurityChanges?.length && {
+        confirmSecurityChanges: confirmations.confirmSecurityChanges,
+      }),
+      ...(confirmations.confirmInboundDrained?.length && {
+        confirmInboundDrained: confirmations.confirmInboundDrained,
+      }),
       operation,
       chain,
       pool,

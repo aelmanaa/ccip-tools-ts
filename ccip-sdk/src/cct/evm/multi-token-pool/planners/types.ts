@@ -260,6 +260,16 @@ export type EVMMultiTokenPoolPlannerExecutionOptions = {
   allowDroppingDefaultCCVs?: boolean
   /** Lanes the caller agrees a step closes (the ops' guard). */
   confirmClosing?: MultiTokenPoolLaneKey[]
+  /**
+   * Lanes whose resolved CCVs, hook or remote token the caller agrees a step changes (the ops'
+   * guard, A32): passed to every step's op as given; a planner never sets it itself.
+   */
+  confirmSecurityChanges?: MultiTokenPoolLaneKey[]
+  /**
+   * Lanes whose remote side stopped sending and whose earlier messages the caller confirms executed
+   * here: an inbound CCV or hook change on them is waived (the ops' guard, A32); passed through.
+   */
+  confirmInboundDrained?: MultiTokenPoolLaneKey[]
 }
 
 /**

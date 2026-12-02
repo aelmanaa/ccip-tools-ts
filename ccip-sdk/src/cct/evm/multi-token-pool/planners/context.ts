@@ -21,6 +21,7 @@ import type {
   MultiTokenPoolInlineRemotePoolDrop,
   MultiTokenPoolLane,
   MultiTokenPoolLaneFinding,
+  MultiTokenPoolLaneKey,
   MultiTokenPoolPlanBlock,
   MultiTokenPoolRemoteAttestation,
   MultiTokenPoolStepSigner,
@@ -79,6 +80,10 @@ export type PlannerContext = {
    * migration planner, for the legacy receive it turns off once the caller confirmed the drain.
    */
   confirmDropped?: MultiTokenPoolInlineRemotePoolDrop[]
+  /** The caller's `evm.confirmSecurityChanges`, passed to every step's op (never set by a planner). */
+  confirmSecurityChanges?: MultiTokenPoolLaneKey[]
+  /** The caller's `evm.confirmInboundDrained`, passed to every step's op. */
+  confirmInboundDrained?: MultiTokenPoolLaneKey[]
   /** This run's landed step ids (`landedStepIds`, plus what the signed run landed). */
   landed: Set<string>
   /** The steps the caller has pending (`pendingStepHashes`): id → the hash of its transaction. */

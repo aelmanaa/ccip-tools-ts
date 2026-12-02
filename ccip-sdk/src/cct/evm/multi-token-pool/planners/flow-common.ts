@@ -36,6 +36,11 @@ export function guardsOf(ctx: PlannerContext, allowDroppingDefaultCCVs?: boolean
     ...(allowDroppingDefaultCCVs && { allowDroppingDefaultCCVs: true }),
     ...(ctx.migrationWindowChains?.length && { migrationWindowChains: ctx.migrationWindowChains }),
     ...(ctx.confirmDropped?.length && { confirmDropped: ctx.confirmDropped }),
+    // the caller's confirmations, as given: a planner never confirms on the caller's behalf (A32)
+    ...(ctx.confirmSecurityChanges?.length && {
+      confirmSecurityChanges: ctx.confirmSecurityChanges,
+    }),
+    ...(ctx.confirmInboundDrained?.length && { confirmInboundDrained: ctx.confirmInboundDrained }),
   }
 }
 

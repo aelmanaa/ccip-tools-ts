@@ -20,6 +20,7 @@ import type {
 } from '../../../multi-token-pool.ts'
 import { laneFamilyOf, parseRemoteAddress } from '../../../remote-address.ts'
 import { encodePolicyName } from '../../pool-config-manager/contracts.ts'
+import { guardLaneKey } from '../../pool-config-manager/guards.ts'
 import {
   ApplyMultiTokenPoolConnectionPolicyConfigUpdates,
   ApplyMultiTokenPoolDestOverheadPolicyConfigUpdates,
@@ -33,7 +34,12 @@ import {
   PauseMultiTokenPoolChains,
   UnpauseMultiTokenPoolChains,
 } from '../../pool-config-manager/operations/index.ts'
-import { multiTokenPoolSupportedChains } from '../../pool-config-manager/projection.ts'
+import {
+  type MultiTokenPoolRecordState,
+  applyMultiTokenPoolRecordChanges,
+  multiTokenPoolSupportedChains,
+  resolveMultiTokenPoolLanes,
+} from '../../pool-config-manager/projection.ts'
 import type { MultiTokenPoolSecurityConfig } from '../../pool-config-manager/records.ts'
 import { readContractTypeOrNull } from '../../query.ts'
 import { validateArray, validateNonZeroAddress } from '../../validate.ts'
@@ -354,6 +360,16 @@ export async function expandEnablement(
     ).find((r) => r.policyName === P[type] && r.remoteChainSelector === C)
     const record = { policyName: P[type], remoteChainSelector: C, ...desired[type] }
     if (now && canonicalHash(now) === canonicalHash(record)) continue
+    if (type === 'security') {
+      const block = await liveSecurityBlock(
+        ctx,
+        state,
+        { policyName: P.security, remoteChainSelector: C, securityConfig: parsed.security },
+        reached,
+        blockTag,
+      )
+      if (block) return { specs: [], blockedBy: block, findings, observedAt: BigInt(blockTag) }
+    }
     const id = stepId(ctx, OPS[type].name, C)
     const inputs = { ...base, recordsToSet: [record] }
     specs.push(
@@ -662,6 +678,55 @@ export async function expandEnablement(
     ...(blocks.length && { blockedBy: mergeAll(blocks) }),
     findings,
     observedAt: BigInt(blockTag),
+  }
+}
+
+/**
+ * The live lanes of other tokens a chain's security record would move (A32, P1 review 3): a token
+ * already on the chain under the policy resolves its CCVs and hook from that record, so a write
+ * that changes them is the caller's to confirm (`evm.confirmSecurityChanges`), never the
+ * planner's. Blocks before any step, naming the lanes; `undefined` when none moves or all are
+ * confirmed. Compared as the guard does: the effective lists, `[]` as the defaults.
+ */
+async function liveSecurityBlock(
+  ctx: PlannerContext,
+  state: MultiTokenPoolRecordState,
+  record: {
+    policyName: string
+    remoteChainSelector: bigint
+    securityConfig: MultiTokenPoolSecurityConfig
+  },
+  reached: boolean,
+  blockTag: number,
+): Promise<MultiTokenPoolPlanBlock | undefined> {
+  if (!reached) return undefined
+  const C = record.remoteChainSelector
+  const keys = state.tokens
+    .filter((t) => multiTokenPoolSupportedChains(state, t.tokenAddress).includes(C))
+    .map((t) => ({ tokenAddress: t.tokenAddress, remoteChainSelector: C }))
+  await readsOf(ctx).fillProviderAnswers(ctx.chain, state, keys, blockTag)
+  const projected = applyMultiTokenPoolRecordChanges(state, [
+    { kind: 'setPolicyRecord', type: 'security', record },
+  ])
+  const after = resolveMultiTokenPoolLanes(projected, keys)
+  const effective = (l: readonly string[]) =>
+    [...new Set((l.length ? l : [ZeroAddress]).map((a) => a.toLowerCase()))].sort().join()
+  const confirmed = new Set((ctx.confirmSecurityChanges ?? []).map(guardLaneKey))
+  const moved = resolveMultiTokenPoolLanes(state, keys).filter((b, i) => {
+    const a = after[i]!
+    if (!b.connection.hasConnection || !a.connection.hasConnection) return false
+    if (confirmed.has(guardLaneKey(b))) return false
+    return (
+      effective(b.verification.outboundCCVs) !== effective(a.verification.outboundCCVs) ||
+      effective(b.verification.inboundCCVs) !== effective(a.verification.inboundCCVs) ||
+      (b.verification.hook ?? ZeroAddress).toLowerCase() !==
+        (a.verification.hook ?? ZeroAddress).toLowerCase()
+    )
+  })
+  if (!moved.length) return undefined
+  return {
+    reason: `the security record of policy ${record.policyName} for chain ${C} would change the CCVs or hook of ${moved.length} live lane(s) of other tokens (${moved.map((l) => l.tokenAddress).join(', ')}): pending messages that lack the new CCVs revert. Stop those lanes first (stopMultiTokenPoolLanes), or once that is accepted list them in evm.confirmSecurityChanges`,
+    remoteChainSelector: C,
   }
 }
 
