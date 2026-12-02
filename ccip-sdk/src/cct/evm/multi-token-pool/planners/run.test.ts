@@ -261,6 +261,35 @@ describe('toSafeTransactions', () => {
     assert.deepEqual(otherActorSteps, [{ address: EOA, stepIds: [stepId(ctx, 'd')] }])
   })
 
+  it('PX-E1: never sizes a batch with a guessed limit: a call with no gasLimit and no step estimate is refused', async () => {
+    const [ready] = await built([writeStep(ctx, 'a', 'k1')])
+    const bare = {
+      ...ready!,
+      step: { ...ready!.step, estimate: undefined },
+      transaction: {
+        ...ready!.transaction,
+        transactions: ready!.transaction.transactions.map(({ gasLimit: _, ...tx }) => tx),
+      },
+    }
+    assert.throws(
+      () => toSafeTransactions({ ready: [bare], safe: SAFE }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        /has no gasLimit and the step no estimate.*sender set to the Safe/.test(
+          String(e.context.reason),
+        ),
+    )
+    // a call's own limit sizes it
+    const limited = {
+      ...bare,
+      transaction: {
+        ...bare.transaction,
+        transactions: bare.transaction.transactions.map((tx) => ({ ...tx, gasLimit: 300_000n })),
+      },
+    }
+    assert.equal(toSafeTransactions({ ready: [limited], safe: SAFE }).batches[0]!.gas, 405_000n)
+  })
+
   it('refuses a deploy step: a CREATE belongs to the deployer, never a Safe batch', async () => {
     const [ready] = await built([writeStep(ctx, 'a', 'k1')])
     ready!.transaction.transactions[0]!.to = undefined
