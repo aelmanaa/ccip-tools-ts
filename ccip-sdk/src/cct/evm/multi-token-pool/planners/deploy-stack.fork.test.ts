@@ -277,7 +277,23 @@ describe('deployMultiTokenPoolStack (Sepolia fork)', { skip, timeout: 3_600_000 
       }),
       (e: unknown) => e instanceof CCTParamsInvalidError && /token factory is/.test(e.message),
     )
-  }),
+    // N3 (mutants C1, C3): a store anchor whose code has the vendored type and length but other
+    //   bytes (one byte of its metadata hash flipped) is refused as not vendored
+    const real = await F.provider.getCode(a.deployed.connectionPolicyStore!)
+    const meta = real.lastIndexOf('a264697066735822') // CBOR "ipfs": 34-byte multihash follows
+    assert.ok(meta > 0, 'the store code carries an ipfs metadata hash')
+    const flip = meta + 16 + 10
+    const byte = real.slice(flip, flip + 2)
+    const tampered = real.slice(0, flip) + (byte === 'ff' ? '00' : 'ff') + real.slice(flip + 2)
+    assert.equal(tampered.length, real.length)
+    const fake = Wallet.createRandom().address
+    await F.provider.send('anvil_setCode', [fake, tampered])
+    await assert.rejects(
+      cct.getMultiTokenPoolStackDeploymentPlan({
+        ...base,
+        deployed: { ...a.deployed, connectionPolicyStore: fake },
+        sender: deployer,
+      }),
       (e: unknown) =>
         e instanceof CCTParamsInvalidError &&
         e.context.param === 'deployed.connectionPolicyStore' &&
