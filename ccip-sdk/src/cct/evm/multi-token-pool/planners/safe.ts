@@ -130,7 +130,7 @@ export function toSafeTransactions({
       throw new CCTParamsInvalidError(
         'toSafeTransactions',
         'ready',
-        `step ${step.id} call ${unlimited} has no gasLimit and the step no estimate, so the batch cannot be sized: build it with sender set to the Safe (${owner}), which estimates each call`,
+        `step ${step.id} call ${unlimited} has no gasLimit and the step no estimate, so the batch cannot be sized: it was built without sender, or its estimate failed (an RPC error, or a call that reverts as built). Build it with sender set to the Safe (${owner}), retrying a transient RPC failure`,
       )
     const gas =
       MULTISEND_CALL_OVERHEAD_GAS * BigInt(calls.length) +
