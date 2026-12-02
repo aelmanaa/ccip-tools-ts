@@ -139,6 +139,24 @@ describe('MTTP deploys (2.1.0-dev bytecode)', () => {
     )
   })
 
+  it('PX-E1: a deploy built with sender carries its estimate plus the MTTP margin', async () => {
+    const { chain } = stackChain()
+    ;(chain.provider as unknown as { estimateGas: () => Promise<bigint> }).estimateGas = async () =>
+      5_000_000n
+    const params = {
+      type: 'BurnMintMultiTokenPool',
+      router: ROUTER,
+      rmnProxy: RMN,
+      poolConfigManager: PCM,
+    } as const
+    const op = new DeployMultiTokenPool()
+    assert.equal(
+      (await op.generate(chain, { ...params, sender: OWNER })).transactions[0]!.gasLimit,
+      6_000_000n,
+    )
+    assert.equal((await op.generate(chain, params)).transactions[0]!.gasLimit, undefined)
+  })
+
   it('deployMultiTokenPool: rmnProxy, router and PCM required, encoded in constructor order', async () => {
     const { chain, calls } = stackChain()
     const op = new DeployMultiTokenPool()

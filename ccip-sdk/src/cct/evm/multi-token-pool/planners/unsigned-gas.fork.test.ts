@@ -62,7 +62,7 @@ describe(
         for (const r of g.ready) {
           for (const tx of r.transaction.transactions) {
             assert.notEqual(tx.gasLimit, undefined, `${r.step.name} carries no gasLimit`)
-            const from = r.step.signer?.address ?? s.operator
+            const from = r.step.signer.address ?? s.operator
             await sepolia.provider.send('anvil_impersonateAccount', [from])
             await sepolia.provider.send('anvil_setBalance', [from, '0x56BC75E2D63100000'])
             const signer = await sepolia.provider.getSigner(from)
@@ -85,6 +85,38 @@ describe(
       }
       console.log(rows.join('\n'))
       assert.ok(rows.length >= 5, rows.join('\n'))
+    })
+
+    it('PX-E1: a single-op unsigned build with sender carries a gasLimit, and lands sent at exactly it', async () => {
+      const s = await side(sepolia, SEPOLIA_POOL)
+      const token = await s.newToken(1)
+      const built = await withForkRetry(() =>
+        s.cct.generateUnsignedPauseMultiTokenPoolTokens({
+          poolAddress: SEPOLIA_POOL,
+          tokenAddresses: [token],
+          direction: 'outbound',
+          sender: s.operator,
+        }),
+      )
+      const tx = built.transactions[0]!
+      assert.notEqual(tx.gasLimit, undefined, 'carries no gasLimit')
+      const sent = await s.wallet.sendTransaction({
+        to: tx.to!,
+        data: tx.data!,
+        gasLimit: tx.gasLimit!,
+      })
+      const receipt = await sepolia.provider.waitForTransaction(sent.hash)
+      console.log(`pauseMultiTokenPoolTokens: limit ${tx.gasLimit} used ${receipt?.gasUsed}`)
+      assert.equal(receipt?.status, 1, 'reverted at its own gasLimit')
+      // without sender a role-gated call cannot be estimated: no limit, never a guess
+      const bare = await withForkRetry(() =>
+        s.cct.generateUnsignedPauseMultiTokenPoolTokens({
+          poolAddress: SEPOLIA_POOL,
+          tokenAddresses: [token],
+          direction: 'inbound',
+        }),
+      )
+      assert.equal(bare.transactions[0]!.gasLimit, undefined)
     })
   },
 )

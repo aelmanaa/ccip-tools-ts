@@ -7,13 +7,24 @@
  */
 
 import type { EVMChain } from '../../../evm/index.ts'
+import type { UnsignedEVMTx } from '../../../evm/types.ts'
 import { noteMinedBlock } from '../mined-block.ts'
 import { type DeployResult, type EVMExecuteParams, EVMDeployOperation } from '../operation.ts'
+import { withGasMargin } from './write-operation.ts'
 
 /** Base of the multi-token pool deploys. @internal */
 export abstract class MultiTokenPoolDeployOperation<
   P extends { sender?: string },
 > extends EVMDeployOperation<P> {
+  /**
+   * Builds as main's base does; with `sender`, the deploy carries the estimate from it plus the MTTP
+   * margin as its `gasLimit` (PX-E1), else none. `execute` builds through here.
+   */
+  override async generate(chain: EVMChain, params: P): Promise<UnsignedEVMTx> {
+    const built = await super.generate(chain, params)
+    return params.sender ? withGasMargin(chain, params.sender, built) : built
+  }
+
   /**
    * Deploys as main's base does, then records the block it mined in (best effort: the deployment
    * already landed, so a failed receipt read never loses its hash or address).
