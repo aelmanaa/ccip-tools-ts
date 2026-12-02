@@ -9045,6 +9045,11 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * every subset of the policy drops it. The last step verifies the lane resolves no connection.
    * Each step is an existing op with its guards. To take the token out of the pool, use
    * {@link getMultiTokenPoolTokenRemovalPlan}.
+   * Reopening: a close keeps no stop snapshot (its stop is never lifted by the run). Restore the
+   * connection first, then any subset (a subset before the connection is refused `NO_CONNECTION`),
+   * then lift the stop with {@link liftMultiTokenPoolLaneStops} without `restore` (a token on a rate
+   * limit policy goes back to it; otherwise pass `rateLimits`), then unpause; the lane check
+   * confirms the lane is live.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
    * @example
    * ```typescript
