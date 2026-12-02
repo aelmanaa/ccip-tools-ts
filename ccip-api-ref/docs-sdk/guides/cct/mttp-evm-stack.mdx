@@ -53,6 +53,13 @@ The deployer signs every deploy and the wiring. When `newOwner` is set, the run 
 
 Providers are `'SameAddressRemoteTokenAddressProvider'` or `{ type: 'FactoryTokenWithUIDPoolDataProvider', tokenFactory }`.
 
+Two checks run before anything is deployed:
+
+- **The registry.** The PoolConfigManager's TokenAdminRegistry is fixed at its deploy. Each chain's OnRamp on the Router must report it, and so must every OffRamp at the chain's newest major version from 2.0 up (on a chain whose newest OffRamp is below 2.0, only the newest version is checked; OffRamps of an earlier major, kept for older messages, are not). Otherwise the plan is refused on `tokenAdminRegistry`, naming the ramps that disagree.
+- **The chain.** On a zkSync VM chain every multi-token pool deploy is refused: the SDK's artifacts are EVM bytecode. A chain whose name contains `zksync` is refused without a probe; any other is asked `zks_L1ChainId`, and an RPC that refuses that probe refuses the deploy (`CCTParamsInvalidError`) rather than guess. Deploy zkSync-compiled contracts with zkSync tooling, then pass their addresses to adopt them.
+
+Swapping the pool's Router later (`setMultiTokenPoolRouter`) runs the same registry check against the new Router, refused on `router`. It also judges the new Router's ramps for every lane that stays live: a lane it would route through a pre-v2 ramp is refused (`RAMP_NOT_V2`), and a chain it has no ramp for is reported.
+
 ## Resuming a deployment
 
 A deployment can span calls: a signer that is not the deployer, a multisig round, or a timeout. Each call plans from chain state, and it never deploys a contract twice:

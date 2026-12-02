@@ -150,6 +150,8 @@ const closure = await cct.getMultiTokenPoolLaneClosurePlan({
 console.log(closure.steps.map((s) => s.name))
 ```
 
+A close keeps no stop snapshot: its stop is never lifted by the run. To reopen the lane, restore the connection first, then any subset (a subset before the connection is refused `NO_CONNECTION`). Then lift the stop with `liftMultiTokenPoolLaneStops` without `restore`: a token on a rate limit policy goes back to it, otherwise pass `rateLimits`. Unpause last; `checkMultiTokenPoolLane` confirms the lane is live. A close leaves the hook's sender allowlist as it was; compare it with the one before the close, since the reopened lane serves whoever it allows.
+
 ## Migrate from a single-token pool
 
 `migrateTokenPoolToMultiTokenPool` moves one burn-and-mint token from its single-token pool (1.5.1 or later) to a multi-token pool, in the specification's three phases:
