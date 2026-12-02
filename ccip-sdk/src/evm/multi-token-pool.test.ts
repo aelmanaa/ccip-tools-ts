@@ -736,6 +736,22 @@ describe('EVMChain multi-token pool send preflight', () => {
     assert.equal(checked?.sender, ROUTER)
   })
 
+  it('P8-E1: checkExecute of a token the destination registry names no pool for is a typed refusal', async () => {
+    const chain = chainWithRegistry(oneLaneProvider({}))
+    chain.getRegistryTokenConfig = async () => ({ administrator: ROUTER })
+    const message = {
+      sourceChainSelector: DEST.chainSelector,
+      receiver: REMOTE_TOKEN,
+      tokenAmounts: [{ token: TOKEN, amount: 1n }],
+    }
+    await assert.rejects(chain.checkExecute({ offRamp: ONRAMP, message }), (err: unknown) => {
+      assert.ok(err instanceof CCIPTokenNotInRegistryError, String(err))
+      assert.equal(err.context.token, TOKEN)
+      assert.equal(err.context.registry, REGISTRY)
+      return true
+    })
+  })
+
   it('checkExecute blocks a transfer the destination pool pauses inbound', async () => {
     // the source pool may still allow the send: each chain's pool keeps its own pauses
     const chain = chainWithRegistry(oneLaneProvider({ pauses: { isChainInboundPaused: true } }))
