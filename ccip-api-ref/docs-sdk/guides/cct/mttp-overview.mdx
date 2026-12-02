@@ -1,27 +1,35 @@
 ---
 id: mttp-overview
-title: 'Multi-token pools (MTTP)'
-description: 'What a multi-token pool is, its components, and how the SDK deploys and administers one.'
-sidebar_label: MTTP overview
+title: 'Multi-token pools'
+description: 'What a multi-token pool is, its parts on EVM and Solana, and how the SDK deploys and administers one.'
+sidebar_label: Overview
 ---
 
-# Multi-token pools (MTTP)
+# Multi-token pools
 
-A multi-token pool serves many tokens through one pool contract. Each token keeps its own per-chain settings (its remote token, remote pools, rate limits, fees, gas budget and security), but those settings live in shared configuration contracts instead of one pool per token. A token issuer who runs many tokens, or who wants the same lane settings for a family of tokens, configures them once as a policy and assigns tokens to it.
+A multi-token pool serves many tokens through one pool. Each token keeps its own settings for each remote chain (its remote token, the remote pools it trusts, rate limits, fees, gas budget and security), but those settings live in shared configuration instead of one pool per token. An issuer who runs many tokens, or who wants the same lane settings for a family of tokens, configures them once as a policy and assigns tokens to it.
 
-The contracts and their rules are specified by Chainlink in the [multi-token pool specification](https://github.com/smartcontractkit/chainlink-ccip/blob/fafa17caebe4ddb0b36248c7eb52e817cced31df/chains/evm/multi-token-pool-spec.md). This guide covers how the SDK works with them; read the specification for the contract-level behaviour.
+Multi-token pools are burn and mint: the pool burns on send and mints on receive. Lock and release is out of their scope.
 
-## Components
+The contracts and their rules are specified by Chainlink in the [multi-token pool specification](https://github.com/smartcontractkit/chainlink-ccip/blob/fafa17caebe4ddb0b36248c7eb52e817cced31df/chains/evm/multi-token-pool-spec.md). These guides cover how the SDK works with them; read the specification for the contract-level behaviour.
 
-| Component | What it holds or does |
+## The parts
+
+On EVM, a multi-token pool is a set of contracts:
+
+| Contract | What it holds or does |
 | --- | --- |
-| Multi-token pool | The CCIP pool contract the TokenAdminRegistry names for each token. Locks or burns on send and releases or mints on receive. It names one PoolConfigManager. |
+| `BurnMintMultiTokenPool` | The CCIP pool the TokenAdminRegistry names for each token: burns on send, mints on receive, with the burn flavor of each token's profile. It names one PoolConfigManager. |
 | PoolConfigManager (PCM) | The configuration entry point and the role holder. Every write goes through it, gated by [roles](./mttp-roles). It forwards record writes to the three policy stores. |
 | ConnectionPolicyStore | Each token's connection per chain (its remote token and trusted remote pools), the remote token address providers, and the pause flags. |
 | FeePolicyStore | Transfer fees and the destination gas and bytes budgets. |
 | SecurityPolicyStore | Rate limits, the CCVs each direction requires, and the hook. It also enforces the rate limits on every transfer. |
-| Hooks (`MultiTokenPoolHooks`) | Optional allowlist and policy-engine checks a lane's security record can name. |
-| Providers | Optional contracts: a remote token address provider answers a policy lane's remote token; a pool data provider (for example a token-UID provider) adds data to each transfer and validates it on the other side. |
+| Hooks (`MultiTokenPoolHooks`, optional) | Allowlist and policy-engine checks a lane's security record can name. |
+| Providers (optional) | A remote token address provider answers a policy lane's remote token; a pool data provider (for example a token-UID provider) adds data to each transfer and validates it on the other side. |
+
+On Solana, the same model is a **pool group** of the pool program: one group, its roles, chain records and policies, with each token joining as a member. See [Pool groups on Solana](./mttp-solana-pool-groups).
+
+## Settings, policies and lanes
 
 A token's settings for a remote chain come from six record types, each resolved in a fixed order:
 
@@ -29,7 +37,7 @@ A token's settings for a remote chain come from six record types, each resolved 
 - **Connection:** the token's inline record, else its connection policy's record for that chain, when the token passes the policy's subset. There is no default: a chain no record names is closed.
 - **Remote pools:** the token's inline pools, plus its policy's pools when the inline record trusts them; the policy's pools alone when there is no inline record. There is no default.
 
-A lane is a token on one remote chain. The SDK's guards judge every lane a write affects.
+A **lane** is a token on one remote chain. The SDK's guards judge every lane a write affects, before it is built.
 
 ## Where it sits in CCIP v2
 
@@ -37,12 +45,12 @@ A multi-token pool is a CCIP v2 token pool. Transfers go through the Router, the
 
 ## What the SDK gives you
 
-All MTTP methods are on `EVMTokenManager` from `@chainlink/ccip-sdk/cct/evm`.
+The EVM methods are on `EVMTokenManager` from `@chainlink/ccip-sdk/cct/evm`; the Solana ones on `SolanaTokenManager` from `@chainlink/ccip-sdk/cct/solana`.
 
-- **Single operations** for every PCM, store, hook and provider write, each in a signed and an unsigned form, each checked by the [guards](./reference/mttp-findings) before it is built.
-- **Planners** for the multi-step jobs: [deploying a stack](./mttp-evm-stack), onboarding tokens, enabling a remote chain, removing a token, closing a lane, migrating from a single-token pool, and changing a token's data provider. See [EVM planners](./mttp-evm-planners).
-- **Reads** of the pool, the PCM, the stores, lanes and the whole stack, with an audit (`getMultiTokenPoolStack`).
-- **Multisig and browser wallet support**: the unsigned planners return ready steps you can batch into Safe transactions or sign one by one. See [Multisig](./mttp-multisig) and [Browser wallets](./mttp-browser-wallets).
+- **Single operations** for every configuration write, each in a signed and an unsigned form, each checked by the [guards](./reference/mttp-findings) before it is built.
+- **Planners** for the multi-step jobs: deploying a stack (EVM), enabling a remote chain, onboarding tokens, removing a token, closing a lane, migrating from a single-token pool, changing a token's data provider, and replacing the PoolConfigManager. They share one [plan model](./mttp-plan-model).
+- **Reads** of every part, of lanes, and of a whole stack with an audit.
+- **Multisig and browser wallet support**: the unsigned planners return ready steps you can batch into multisig transactions or sign one by one.
 
 ```typescript
 import { EVMChain } from '@chainlink/ccip-sdk'
@@ -58,10 +66,8 @@ console.log(stack.poolConfigManager, stack.findings)
 
 ## Guides
 
-- [EVM stack](./mttp-evm-stack): deploy the pool, PCM, stores and providers, and read them back.
-- [EVM planners](./mttp-evm-planners): onboarding, chain enablement, removal, closing a lane, migration and data provider changes.
-- [Roles](./mttp-roles): the PCM roles and what each one can write.
-- [Multisig](./mttp-multisig): Safe batches from the unsigned planners.
-- [Browser wallets](./mttp-browser-wallets): signing planner steps with MetaMask.
-- [Guards and findings](./reference/mttp-findings): every finding code, what it means, and how to clear it.
-- Solana: multi-token pool guides for Solana are coming. {/* TODO(solana): link the Solana MTTP guides */}
+Start with the [two-chain quickstart](./mttp-quickstart), then read the [plan model](./mttp-plan-model) and the [roles](./mttp-roles), which apply to both families.
+
+- EVM: [deploy a stack](./mttp-evm-stack), [planners](./mttp-evm-planners), [single operations](./mttp-evm-operations), [sending](./mttp-evm-sending), [multisig](./mttp-evm-multisig), [browser wallets](./mttp-evm-browser-wallets).
+- Solana: [pool groups](./mttp-solana-pool-groups), [planners](./mttp-solana-planners), [roles](./mttp-solana-roles), [wallets and multisig](./mttp-solana-wallets-multisig), [sending](./mttp-solana-sending).
+- Reference: [guards and findings](./reference/mttp-findings).

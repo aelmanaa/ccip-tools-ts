@@ -1,0 +1,209 @@
+---
+id: mttp-quickstart
+title: 'Quickstart: a multi-token pool on two chains'
+description: 'Deploy a multi-token pool on two EVM chains, enable each chain toward the other, onboard a token on both sides, and send it across.'
+sidebar_label: Quickstart
+---
+
+# Quickstart: a multi-token pool on two chains
+
+This walkthrough takes one token across two EVM chains through multi-token pools, from nothing to a sent transfer. It runs every step with one wallet that deploys and owns everything; the [multisig](./mttp-evm-multisig) and [roles](./mttp-roles) guides show how to split that up for production.
+
+The order matters, because each chain checks the other before it opens a lane:
+
+1. Deploy a stack and a token on each chain.
+2. Enable each chain toward the other (the remote pools must exist).
+3. Onboard the token on chain A. It stops before opening its lane, because chain B does not serve its token yet.
+4. Onboard the token on chain B. It completes, since chain A now serves its side.
+5. Resume chain A's run. It opens the lane.
+6. Send.
+
+## Prerequisites
+
+- `@chainlink/ccip-sdk`, with RPC endpoints for both chains.
+- A CCIP v2 Router on both chains, with a lane between them. Find the Router and the `RegistryModuleOwnerCustom` of each chain in the [CCIP Directory](https://docs.chain.link/ccip/directory).
+- One key funded with the native token on both chains, for gas and the CCIP fee.
+- A token whose owner can grant mint and burn and register its CCIP admin. This guide deploys a fresh one on each chain.
+
+```typescript
+import { EVMChain, type ChainGetter } from '@chainlink/ccip-sdk'
+import { EVMTokenManager } from '@chainlink/ccip-sdk/cct/evm'
+import { Wallet } from 'ethers'
+
+const chainA = await EVMChain.fromUrl(process.env.RPC_A!)
+const chainB = await EVMChain.fromUrl(process.env.RPC_B!)
+
+// the planners read the other side of each lane through getChain
+const getChain: ChainGetter = async (selector) =>
+  BigInt(selector) === chainA.network.chainSelector ? chainA : chainB
+
+const sideOf = (chain: EVMChain, router: string, registryModule: string) => ({
+  chain,
+  cct: EVMTokenManager.fromChain(chain),
+  wallet: new Wallet(process.env.PRIVATE_KEY!, chain.provider),
+  router,
+  registryModule,
+  pool: '',
+  token: '',
+})
+const A = sideOf(chainA, process.env.ROUTER_A!, process.env.REGISTRY_MODULE_A!)
+const B = sideOf(chainB, process.env.ROUTER_B!, process.env.REGISTRY_MODULE_B!)
+```
+
+## 1. Deploy a stack and a token on each chain
+
+`deployMultiTokenPoolStack` deploys the pool, its PoolConfigManager and the three policy stores, and wires them. Grant yourself `CONFIG_ROLE` to write the configuration; as the default admin you can already pause and unpause. The token is a fresh `CrossChainToken` with a pre-mint to send later.
+
+```typescript
+for (const side of [A, B]) {
+  const stack = await side.cct.deployMultiTokenPoolStack({
+    router: side.router,
+    roleGrants: [{ role: 'CONFIG_ROLE', account: side.wallet.address }],
+    wallet: side.wallet,
+  })
+  side.pool = stack.deployed.pool!
+
+  const token = await side.cct.deployToken({
+    name: 'Demo Token',
+    symbol: 'DEMO',
+    decimals: 18,
+    maxSupply: 0n,
+    preMint: 1_000n * 10n ** 18n,
+    preMintRecipient: side.wallet.address,
+    owner: side.wallet.address,
+    wallet: side.wallet,
+  })
+  side.token = token.contractAddress
+  console.log(side.chain.network.name, 'pool', side.pool, 'token', side.token)
+}
+```
+
+## 2. Enable each chain toward the other
+
+Enabling a chain writes its records into a policy (here `demo`) and opens the policy's connection to it. The chain is paused while it is set up; `unpause: true` lifts that pause at the end. Without it, the chain stays paused for you to review.
+
+```typescript
+const closed = { enabled: false, capacity: 0n, rate: 0n }
+for (const [side, other] of [
+  [A, B],
+  [B, A],
+] as const) {
+  const enable = await side.cct.enableMultiTokenPoolChain({
+    poolAddress: side.pool,
+    policy: 'demo',
+    tokenAddresses: 'all-policy-tokens',
+    remoteChain: {
+      remoteChainSelector: other.chain.network.chainSelector,
+      remotePools: [{ address: other.pool, allowLegacyPoolData: false }],
+      rateLimits: { outbound: closed, inbound: closed, fastFinalityOutbound: closed, fastFinalityInbound: closed },
+      tokenTransferFeeConfig: {
+        isEnabled: true,
+        destGasOverhead: 300_000, // a placeholder: measure your token's release on the destination
+        destBytesOverhead: 192,
+        finalityFeeUSDCents: 0,
+        fastFinalityFeeUSDCents: 0,
+        finalityTransferFeeBps: 0,
+        fastFinalityTransferFeeBps: 0,
+      },
+    },
+    evm: { rateLimitDecimals: 18 },
+    unpause: true,
+    getChain,
+    wallet: side.wallet,
+  })
+  if (enable.blockedBy) throw new Error(enable.blockedBy.reason)
+}
+```
+
+Rate limits are off here to keep the walkthrough short. Set them for any real token.
+
+## 3. Onboard the token on both chains
+
+Onboarding grants the pool mint and burn on the token, registers you as the token's CCIP admin, writes its profile and policy assignments, connects it to the other chain's token, and points the TokenAdminRegistry at the pool. It then checks each lane before it lifts the token's pause.
+
+On chain A, the check finds that chain B does not serve its token yet (`NO_REMOTE_POOL`), so the run stops there, with everything but the unpause landed. Keep its `runId` and landed steps.
+
+```typescript
+const onboardingOf = (side: typeof A, other: typeof B) => ({
+  poolAddress: side.pool,
+  registryAddress: side.router,
+  tokens: [
+    {
+      tokenAddress: side.token,
+      policy: 'demo',
+      remoteTokens: [
+        { remoteChainSelector: other.chain.network.chainSelector, remoteTokenAddress: other.token, remoteTokenDecimals: 18 },
+      ],
+      evm: {
+        lockOrBurnFlavor: 'burn' as const,
+        allowedFinality: { finalityDepth: 0 },
+        lockOrBurnAddress: null,
+        additionalPoolDataProvider: null,
+        registryModule: side.registryModule,
+      },
+    },
+  ],
+  unpause: true,
+  getChain,
+})
+
+const runA = await A.cct.onboardMultiTokenPoolTokens({ ...onboardingOf(A, B), wallet: A.wallet })
+console.log('chain A waits:', runA.blockedBy?.reason) // chain B does not serve its token yet
+
+const runB = await B.cct.onboardMultiTokenPoolTokens({ ...onboardingOf(B, A), wallet: B.wallet })
+if (runB.blockedBy) throw new Error(runB.blockedBy.reason)
+```
+
+Now chain B serves its side, so chain A's lane can open. Resume chain A's run with the same `runId` and the steps it landed: the run lifts only the pause it set itself.
+
+```typescript
+const resumedA = await A.cct.onboardMultiTokenPoolTokens({
+  ...onboardingOf(A, B),
+  runId: runA.runId,
+  landedStepIds: runA.steps.map((s) => s.id),
+  wallet: A.wallet,
+})
+if (resumedA.blockedBy) throw new Error(resumedA.blockedBy.reason)
+```
+
+## 4. Check and send
+
+Both lanes should now check clean. Then send from chain A to chain B like any CCIP token.
+
+```typescript
+for (const [side, other] of [
+  [A, B],
+  [B, A],
+] as const) {
+  const check = await side.cct.checkMultiTokenPoolLane({
+    poolAddress: side.pool,
+    tokenAddress: side.token,
+    remoteChainSelector: other.chain.network.chainSelector,
+    getChain,
+  })
+  console.log(side.chain.network.name, check.ok, check.findings.map((f) => f.check))
+}
+
+const message = {
+  receiver: A.wallet.address,
+  tokenAmounts: [{ token: A.token, amount: 10n ** 18n }],
+}
+const destChainSelector = B.chain.network.chainSelector
+const fee = await A.chain.getFee({ router: A.router, destChainSelector, message })
+const sent = await A.chain.sendMessage({
+  router: A.router,
+  destChainSelector,
+  message: { ...message, fee },
+  wallet: A.wallet,
+})
+console.log('message', sent.message.messageId, 'tx', sent.tx.hash)
+```
+
+Track the message with its id (see [Tracking messages](../tracking-messages)). On chain B, the pool mints the token to the receiver once the message executes.
+
+## Next
+
+- [How the planners work](./mttp-plan-model): resume, `blockedBy`, attestations and confirmations.
+- [Roles](./mttp-roles): split the work between accounts.
+- [Multisig](./mttp-evm-multisig): run the same steps from a Safe.
+- [Sending](./mttp-evm-sending): fees, the lane check and faster-than-finality.

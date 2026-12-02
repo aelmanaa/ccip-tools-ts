@@ -43,7 +43,7 @@ Each finding names its `check` code, its `severity`, the lane (`tokenAddress`, `
 | `TOKEN_NOT_REGISTERED` | The pool's PoolConfigManager does not register the token. | Onboard the token (`onboardMultiTokenPoolTokens`). |
 | `RECORD_MISSING` | A connected lane lacks a record a transfer reads (rate limit, fee, destination overhead or security); transfers revert. | Write the record, inline or through the token's policy. |
 | `NO_CONNECTION` | No usable connection resolves: none for this token and chain, or a policy provider with no answer for the token. | Set an inline connection, add the token to a connection policy, or fix the provider's answer. |
-| `LANE_CLOSED` | The write removes the connection of a lane that has one; in-flight inbound messages can no longer execute. | Wait for the lane to drain, then list it in `confirmClosing`. The closing planners do this for you. |
+| `LANE_CLOSED` | The write removes the connection of a lane that has one; in-flight inbound messages can no longer execute. | Wait for the lane to drain, then list it in `confirmClosing`. The closing planners (remove a token, close a lane) build this confirmation from the drain you confirm in `evm.confirmInFlightDrained`; they never confirm a drain for you. |
 | `REMOTE_TOKEN_ENCODING` | The remote token is not a valid address of the remote chain's family. | Correct the remote token address. |
 | `REMOTE_TOKEN_SHARED` | Another local token resolves the same remote token on that chain. | Give each local token its own remote token. |
 | `REMOTE_TOKEN_CHANGED` | The write changes a connected lane's remote token; inbound messages the old remote token sent revert until the mapping is restored. Setting a remote token where there was none is not a change. | Have the remote side stop sending, wait until its messages executed here, then list the lane in `confirmSecurityChanges`. |
@@ -67,7 +67,7 @@ Each finding names its `check` code, its `severity`, the lane (`tokenAddress`, `
 | Code | Meaning | How to clear it |
 | --- | --- | --- |
 | `DEST_BYTES_OVERHEAD_TOO_LOW` | `destBytesOverhead` is below the pool data this lane sends: every send reverts. | Raise it to the size the reason names. |
-| `DEST_GAS_OVERHEAD_TOO_LOW` | `destGasOverhead` is below the SDK's minimum for the release on the destination: 200,000, plus 100,000 when a hook resolves there, plus 30,000 when the token has a pool data provider there. A backstop, not a measurement. It is an error when the write sets the lane's gas, takes the lane live, or raises the floor (a hook or provider it sets); a warning on a lane that already missed it, under a write that leaves its gas alone. | Measure the release as the specification's "Setting transfer budgets" section describes and raise `destGasOverhead`, or pass `minDestGasOverhead`. Both sides judge both directions: the side whose record is too low raises it first. |
+| `DEST_GAS_OVERHEAD_TOO_LOW` | `destGasOverhead` is below the SDK's minimum for the release on an EVM destination: 200,000, plus 100,000 when a hook resolves there, plus 30,000 when the token has a pool data provider there. A backstop, not a measurement; toward other families `destGasOverhead` is not EVM gas and no floor applies. It is an error when the write sets the lane's gas, takes the lane live, or raises the floor (a hook or provider it sets); a warning on a lane that already missed it, under a write that leaves its gas alone. When the remote side's hook cannot be read, a lane between the base and the hook floor gets a warning. | Measure the release as the specification's "Setting transfer budgets" section describes and raise `destGasOverhead`, or pass `minDestGasOverhead`. Both sides judge both directions: the side whose record is too low raises it first. |
 | `NO_FEE_RECORD` | No fee record resolves; a send reverts. | Write a fee record, inline or in the token's policy. |
 | `TRANSFER_FEE_ABOVE_CAP` | The resolved basis-point fee is above the caller's cap (`maxTransferFeeBps`, default 1,000). | Lower the fee, or raise the cap deliberately. |
 | `RATE_LIMIT_REFILL` | The write starts a bucket afresh above what it holds now: a changed config (a lowered capacity or a new rate included), a policy switch, an inline record removed for a policy's, a stop lifted, or a fast-finality bucket switched on. A warning. | None needed: it reports that more can move at once than before. |
@@ -99,5 +99,5 @@ Each finding names its `check` code, its `severity`, the lane (`tokenAddress`, `
 
 ## Related
 
-- [EVM planners](../mttp-evm-planners): the confirmations and attestations the rules take.
-- [MTTP overview](../mttp-overview)
+- [How the planners work](../mttp-plan-model): the confirmations and attestations the rules take.
+- [Multi-token pools overview](../mttp-overview)

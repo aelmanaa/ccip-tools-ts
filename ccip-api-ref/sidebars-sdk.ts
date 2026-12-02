@@ -51,11 +51,53 @@ const sidebars: SidebarsConfig = {
               collapsed: false,
               items: [
                 'guides/cct/mttp-overview',
-                'guides/cct/mttp-evm-stack',
-                'guides/cct/mttp-evm-planners',
+                'guides/cct/mttp-quickstart',
+                'guides/cct/mttp-plan-model',
                 'guides/cct/mttp-roles',
-                'guides/cct/mttp-multisig',
-                'guides/cct/mttp-browser-wallets',
+                {
+                  type: 'category',
+                  label: 'EVM',
+                  collapsed: false,
+                  items: [
+                    'guides/cct/mttp-evm-stack',
+                    'guides/cct/mttp-evm-planners',
+                    'guides/cct/mttp-evm-operations',
+                    'guides/cct/mttp-evm-sending',
+                    'guides/cct/mttp-evm-multisig',
+                    'guides/cct/mttp-evm-browser-wallets',
+                  ],
+                },
+                {
+                  // the Solana pool-group guides; doc ids once they are on this branch
+                  type: 'category',
+                  label: 'Solana',
+                  collapsed: false,
+                  items: [
+                    {
+                      type: 'link',
+                      label: 'Pool groups',
+                      href: '/sdk/guides/cct/mttp-solana-pool-groups',
+                    },
+                    {
+                      type: 'link',
+                      label: 'Planners',
+                      href: '/sdk/guides/cct/mttp-solana-planners',
+                    },
+                    { type: 'link', label: 'Roles', href: '/sdk/guides/cct/mttp-solana-roles' },
+                    {
+                      type: 'link',
+                      label: 'Wallets and multisig',
+                      href: '/sdk/guides/cct/mttp-solana-wallets-multisig',
+                    },
+                    { type: 'link', label: 'Sending', href: '/sdk/guides/cct/mttp-solana-sending' },
+                  ],
+                },
+                {
+                  type: 'category',
+                  label: 'Reference',
+                  collapsed: false,
+                  items: ['guides/cct/reference/mttp-findings'],
+                },
               ],
             },
             {
@@ -69,7 +111,6 @@ const sidebars: SidebarsConfig = {
                 'guides/cct/reference/inspecting-tokens',
                 'guides/cct/reference/verify-your-setup',
                 'guides/cct/reference/advanced-pool-hooks',
-                'guides/cct/reference/mttp-findings',
               ],
             },
           ],
