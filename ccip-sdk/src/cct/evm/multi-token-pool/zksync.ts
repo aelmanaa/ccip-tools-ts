@@ -68,7 +68,20 @@ export async function assertNotZkSyncVM(
   chain: Pick<EVMChain, 'provider' | 'network'>,
   operation: string,
 ): Promise<void> {
-  if (await isZkSyncVM(chain))
+  // a chain the selectors name as zkSync is one, whatever its RPC filters (review minor 9)
+  const named = /(^|-)zksync(-|$)/i.test(chain.network.name)
+  const zk =
+    named ||
+    (await isZkSyncVM(chain).catch((cause: unknown) => {
+      // a gateway that refuses the probe ("not allowed", 403): say which probe, keep the cause
+      throw new CCTParamsInvalidError(
+        operation,
+        'chain',
+        `could not tell whether ${chain.network.name} runs the zkSync VM: its RPC refused the zks_L1ChainId probe (${cause instanceof Error ? cause.message : String(cause)}). Retry if transient, or use an RPC that answers it (a "method not found" answer is enough)`,
+        { cause: cause instanceof Error ? cause : undefined },
+      )
+    }))
+  if (zk)
     throw new CCTParamsInvalidError(
       operation,
       'chain',
