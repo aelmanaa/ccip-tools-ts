@@ -872,7 +872,7 @@ export function evaluateMultiTokenPoolGuards({
       add(
         'UID_MISMATCH',
         'error',
-        "a trusted remote pool may send legacy pool data, which carries no additional data, and this token's provider refuses empty data: such inbound releases revert; clear allowLegacyPoolData",
+        "a trusted remote pool may send legacy pool data, which carries no additional data, and this token's provider refuses empty data: such inbound releases revert; use no provider, or one that accepts empty data (the spec keeps allowLegacyPoolData on while a pool may still send legacy data) (C9)",
         'remotePool',
       )
     const hasProvider = facts.additionalPoolData?.has(laneKeyStr) === true || refused !== undefined
