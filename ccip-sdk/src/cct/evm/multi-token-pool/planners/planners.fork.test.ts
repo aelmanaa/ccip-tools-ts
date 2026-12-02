@@ -11,9 +11,10 @@ import { after, before, describe, it } from 'node:test'
 import { Contract, getAddress } from 'ethers'
 
 import type { ChainGetter } from '../../../../chain.ts'
-import { withForkRetry } from '../../../../evm/fork-retry.test.helpers.ts'
+import { CCIPTokenNotInRegistryError } from '../../../../errors/index.ts'
 // the Solana family, as the package entry registers it (F1's remote pool parses by family)
 import '../../../../solana/index.ts'
+import { withForkRetry } from '../../../../evm/fork-retry.test.helpers.ts'
 import { LANE_RECORD_TYPES } from '../../../../evm/multi-token-pool.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { readAllAuthorizedCallers } from '../../advanced-pool-hooks/contracts.ts'
@@ -567,6 +568,15 @@ describe('EVM shared planners (Sepolia and Fuji forks)', { skip, timeout: 1_800_
     assert.deepEqual(done.steps, [])
     const { tokens } = await s.cct.getMultiTokenPoolConfiguredTokens({ poolAddress: SEPOLIA_POOL })
     assert.ok(!tokens.map((t) => getAddress(t)).includes(sToken), 'deregistered')
+    // P8-E1: a send of the delisted token is a typed refusal, before anything is signed
+    await assert.rejects(
+      sepolia.chain.checkSendMessage({
+        router: s.router,
+        destChainSelector: FUJI,
+        message: { tokenAmounts: [{ token: sToken, amount: 1n }] },
+      }),
+      (e: unknown) => e instanceof CCIPTokenNotInRegistryError && e.context.token === sToken,
+    )
   })
 
   it('closes one lane: stops it, waits for the remote stop and the confirmed drain, closes only its connection', async () => {

@@ -161,6 +161,9 @@ async function contextOf(
       ...(params.maxReadySteps !== undefined && { maxReadySteps: params.maxReadySteps }),
       ...(params.onStep && { onStep: params.onStep }),
       ...(params.signal && { signal: params.signal }),
+      ...((params as { confirmTimeoutMs?: number }).confirmTimeoutMs !== undefined && {
+        confirmTimeoutMs: (params as { confirmTimeoutMs?: number }).confirmTimeoutMs,
+      }),
     },
   }
 }

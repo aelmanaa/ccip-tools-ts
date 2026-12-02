@@ -19,6 +19,7 @@ import {
   CCIPRateLimitExceededError,
   CCIPSourcePoolRevertError,
   CCIPTokenDecimalsInsufficientError,
+  CCIPTokenNotInRegistryError,
   CCIPTokenPoolChainConfigNotFoundError,
   CCIPTokenTransferPausedError,
 } from './errors/index.ts'
@@ -1786,10 +1787,12 @@ export abstract class Chain<F extends ChainFamily = ChainFamily> {
       if (!token || token.match(/^(0x)?0*$/i)) continue
       registry ??= await this.getTokenAdminRegistryFor(router, destChainSelector)
       const { tokenPool } = await this.getRegistryTokenConfig(registry, token)
-      const remote = await this.getTokenPoolRemote(tokenPool!, destChainSelector, { token })
+      // no pool: never registered, or delisted (a token removed from its pool)
+      if (!tokenPool) throw new CCIPTokenNotInRegistryError(token, registry)
+      const remote = await this.getTokenPoolRemote(tokenPool, destChainSelector, { token })
       const lane = {
         token,
-        tokenPool: tokenPool!,
+        tokenPool,
         sourceChainSelector: this.network.chainSelector,
         destChainSelector,
       }
@@ -1802,7 +1805,7 @@ export abstract class Chain<F extends ChainFamily = ChainFamily> {
           throw new CCIPLaneConfigIncompleteError(status.missing, lane)
         const { finality, tokenArgs } = getRequestedFinality(message.extraArgs)
         const { finalityDepth, finalitySafe, tokenTransferFeeConfig } =
-          await this.getTokenPoolConfig(tokenPool!, {
+          await this.getTokenPoolConfig(tokenPool, {
             token,
             destChainSelector,
             finality,
@@ -1888,7 +1891,8 @@ export abstract class Chain<F extends ChainFamily = ChainFamily> {
       if (!token || token.match(/^(0x)?0*$/i)) continue
       registry ??= await this.getTokenAdminRegistryFor(offRamp)
       const { tokenPool } = await this.getRegistryTokenConfig(registry, token)
-      const { typeAndVersion, lockBox } = await this.getTokenPoolConfig(tokenPool!, { token })
+      if (!tokenPool) throw new CCIPTokenNotInRegistryError(token, registry)
+      const { typeAndVersion, lockBox } = await this.getTokenPoolConfig(tokenPool, { token })
 
       // `ta.amount` is source-denominated whenever `extraData` declares the source decimals.
       // Convert for the comparisons below, but never touch `ta.amount`: EVMChain's override

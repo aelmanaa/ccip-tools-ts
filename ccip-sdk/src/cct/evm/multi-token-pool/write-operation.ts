@@ -163,7 +163,9 @@ export abstract class MultiTokenPoolWriteOperation<
     const first = await this.generate(chain, { ...params, sender })
     const built = first.snapshot ? await this.rebuild(chain, params, sender, first) : first
     const unsigned = await withGasMargin(chain, sender, built)
-    const { response, receipt } = await submit(chain, params.wallet, unsigned, this.name)
+    const { response, receipt } = await submit(chain, params.wallet, unsigned, this.name, {
+      ...(params.confirmTimeoutMs !== undefined && { confirmTimeoutMs: params.confirmTimeoutMs }),
+    })
     // the next read or build on this provider never pins before this write (ethers' block cache)
     noteMinedBlock(chain, receipt.blockNumber)
     const { family: _, transactions: __, ...impact } = unsigned

@@ -69,7 +69,14 @@ export interface DeployArtifact {
 }
 
 /** EVM {@link ExecuteParams} — EVM ops need nothing beyond the signing `wallet`. */
-export type EVMExecuteParams<P extends object> = ExecuteParams<P>
+export type EVMExecuteParams<P extends object> = ExecuteParams<P> & {
+  /**
+   * How long to wait for each transaction's confirmation, in ms (default 60,000). Raise it on a slow
+   * RPC or a congested chain. On timeout the call throws {@link CCTTxNotConfirmedError} with the
+   * sent transaction's hash in `context.txHash`: it may still be mined, so check it before resuming.
+   */
+  confirmTimeoutMs?: number
+}
 
 /**
  * Result of a successful EVM deployment write: the tx hash plus the deployed
@@ -156,6 +163,9 @@ export abstract class EVMOperation<
       params.wallet,
       await this.generate(chain, { ...params, sender }),
       this.name,
+      {
+        ...(params.confirmTimeoutMs !== undefined && { confirmTimeoutMs: params.confirmTimeoutMs }),
+      },
     )
     return { hash: response.hash }
   }
@@ -204,7 +214,9 @@ export abstract class EVMDeployOperation<P extends { sender?: string }> extends 
       receipt,
       sender: from,
       nonce,
-    } = await submit(chain, params.wallet, unsigned, this.name)
+    } = await submit(chain, params.wallet, unsigned, this.name, {
+      ...(params.confirmTimeoutMs !== undefined && { confirmTimeoutMs: params.confirmTimeoutMs }),
+    })
     const expectedAddress = getCreateAddress({ from, nonce })
     const returnedAddress = receipt.contractAddress
     if (returnedAddress == null)
