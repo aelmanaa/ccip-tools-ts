@@ -49,7 +49,7 @@ import {
   type PoolGroupLaneState,
   isUnread,
   laneFormat,
-  lanePauses,
+  lanePauseStatus,
   laneSectionsFor,
   readPoolGroupLaneState,
 } from './lane.ts'
@@ -116,20 +116,8 @@ function laneStatus(
   fee: TokenTransferFeeConfig | undefined,
   remotePools: number,
 ): LaneStatus {
-  const { ext, groupChain } = state
-  if (ext?.poolGroupAddress && groupChain) {
-    const gcp = groupChain.record
-    const out = direction === 'outbound'
-    if (gcp.groupPaused) return { status: 'paused', scope: 'global', direction }
-    const { admitted } = lanePauses(state)
-    if (
-      (out ? gcp.pausedOutbound : gcp.pausedInbound) ||
-      (state.kind === 'driven' && (gcp.drivenLanesPaused || admitted === false))
-    )
-      return { status: 'paused', scope: 'chain', direction }
-    if (out ? ext.pausedOutbound : ext.pausedInbound)
-      return { status: 'paused', scope: 'token', direction }
-  }
+  const paused = lanePauseStatus(state, direction)
+  if (paused) return paused
   const missing: LaneRecordType[] =
     direction === 'outbound'
       ? format === 'long' && !fee?.isEnabled

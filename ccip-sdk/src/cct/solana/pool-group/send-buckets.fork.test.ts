@@ -19,7 +19,7 @@ import { Connection, PublicKey } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
-import { CCIPRateLimitExceededError } from '../../../errors/index.ts'
+import { CCIPFinalityNotAllowedError, CCIPRateLimitExceededError } from '../../../errors/index.ts'
 import { networkInfo } from '../../../networks.ts'
 import {
   type SurfpoolInstance,
@@ -109,12 +109,39 @@ describe(
       poolGroupsCoder.types.encode('GroupChainPolicy', value).copy(data, DISCRIMINATOR)
       await write(address, data)
     }
-    const check = (amount: bigint) =>
+    const check = (amount: bigint, finality?: number) =>
       chain.checkSendMessage({
         router: ROUTER,
         destChainSelector: SEPOLIA,
-        message: { tokenAmounts: [{ token: MINT.toBase58(), amount }], extraArgs: {} },
+        message: {
+          tokenAmounts: [{ token: MINT.toBase58(), amount }],
+          extraArgs: finality === undefined ? {} : { finality },
+        },
       })
+    /**
+     * One write of the group chain record (each write rewrites it whole from a read that can trail
+     * the previous write): CONNECTION's allowed finality (block depth) and the outbound buckets.
+     */
+    const setRecordFtf = async (blockDepth: number, outbound: bigint, ftfOutbound: bigint) => {
+      const address = poolGroupPdas.groupChain(PROGRAM, GROUP, SEPOLIA)
+      const data = Buffer.from((await fork.connection!.getAccountInfo(address))!.data)
+      const value = poolGroupsCoder.types.decode<{
+        policy: {
+          connection: { allowedFinalityConfig: { flags: number; blockDepth: number } }
+          rateLimit: Record<'outbound' | 'ftfOutbound', Record<string, unknown>>
+        }
+      }>('GroupChainPolicy', data.subarray(DISCRIMINATOR))
+      value.policy.connection.allowedFinalityConfig = { flags: 0, blockDepth }
+      const cfg = (capacity: bigint) => ({
+        enabled: true,
+        capacity: new BN(capacity.toString()),
+        rate: new BN(1),
+      })
+      value.policy.rateLimit.outbound = cfg(outbound)
+      value.policy.rateLimit.ftfOutbound = cfg(ftfOutbound)
+      poolGroupsCoder.types.encode('GroupChainPolicy', value).copy(data, DISCRIMINATOR)
+      await write(address, data)
+    }
     /** The lane's FTF override: its outbound bucket full at `tokens`, marked governed or not. */
     const setOverride = async (tokens: bigint, version: number) => {
       const address = deriveTokenPoolChainConfigOverridePda(PROGRAM, SEPOLIA, MINT)
@@ -228,6 +255,33 @@ describe(
       await settleFast(null)
       await setOverride(5_000n, OVERRIDE_GROUP_RATE_LIMITED)
       await settleFast('700/700')
+    })
+
+    it('docs review 1: an FTF send checks the FTF bucket and the allowed finality, as the pool does', async () => {
+      await setLaneOutbound(10n ** 15n, false, 0n)
+      await setOverride(1_000_000n, OVERRIDE_GROUP_RATE_LIMITED)
+      await setRecordFtf(5, 1_000n, 100_000n)
+      await settleFast('100000/100000')
+      const pool = (
+        await chain.getRegistryTokenConfig(
+          await chain.getTokenAdminRegistryFor(ROUTER),
+          MINT.toBase58(),
+        )
+      ).tokenPool!
+      const depth = async () =>
+        (await chain.getTokenPoolConfig(pool, { destChainSelector: SEPOLIA })).finalityDepth
+      for (let i = 0; i < 20 && (await depth()) !== 5; i++)
+        await new Promise((r) => setTimeout(r, 500))
+      // the record's CONNECTION finality, not the lane's own ChainConfigV2 (resolve_lane_policy_with)
+      assert.equal(await depth(), 5)
+      // over the default bucket, under the FTF bucket: passes at depth 5
+      assert.equal(await check(5_000n, 5), true)
+      // the same amount at full finality consumes the default bucket: refused
+      await assert.rejects(check(5_000n), CCIPRateLimitExceededError)
+      // over the FTF bucket: refused
+      await assert.rejects(check(500_000n, 5), CCIPRateLimitExceededError)
+      // a depth below the allowed one: refused before any simulation
+      await assert.rejects(check(10n, 2), CCIPFinalityNotAllowedError)
     })
   },
 )
