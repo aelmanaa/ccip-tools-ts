@@ -122,16 +122,26 @@ describe(
      * One write of the group chain record (each write rewrites it whole from a read that can trail
      * the previous write): CONNECTION's allowed finality (block depth) and the outbound buckets.
      */
-    const setRecordFtf = async (blockDepth: number, outbound: bigint, ftfOutbound: bigint) => {
+    const setRecordFtf = async (
+      blockDepth: number,
+      outbound: bigint,
+      ftfOutbound: bigint,
+      fastFinalityBpsFee = 0,
+    ) => {
       const address = poolGroupPdas.groupChain(PROGRAM, GROUP, SEPOLIA)
       const data = Buffer.from((await fork.connection!.getAccountInfo(address))!.data)
       const value = poolGroupsCoder.types.decode<{
         policy: {
           connection: { allowedFinalityConfig: { flags: number; blockDepth: number } }
           rateLimit: Record<'outbound' | 'ftfOutbound', Record<string, unknown>>
+          fee: { tokenTransferFeeConfig: Record<string, unknown> }
         }
       }>('GroupChainPolicy', data.subarray(DISCRIMINATOR))
       value.policy.connection.allowedFinalityConfig = { flags: 0, blockDepth }
+      Object.assign(value.policy.fee.tokenTransferFeeConfig, {
+        fastFinalityBpsFee,
+        isEnabled: true,
+      })
       const cfg = (capacity: bigint) => ({
         enabled: true,
         capacity: new BN(capacity.toString()),
@@ -282,6 +292,17 @@ describe(
       await assert.rejects(check(500_000n, 5), CCIPRateLimitExceededError)
       // a depth below the allowed one: refused before any simulation
       await assert.rejects(check(10n, 2), CCIPFinalityNotAllowedError)
+      // review C3: the record's FTF fee is deducted before the bucket check (the lane's own fee
+      // is not): 110,000 less 20% is 88,000, under the FTF bucket of 100,000
+      await assert.rejects(check(110_000n, 5), CCIPRateLimitExceededError)
+      await setRecordFtf(5, 1_000n, 100_000n, 2_000)
+      const fastBps = async () =>
+        (await chain.getTokenPoolConfig(pool, { destChainSelector: SEPOLIA }))
+          .tokenTransferFeeConfig?.fastFinalityTransferFeeBps
+      for (let i = 0; i < 20 && (await fastBps()) !== 2_000; i++)
+        await new Promise((r) => setTimeout(r, 500))
+      assert.equal(await fastBps(), 2_000)
+      assert.equal(await check(110_000n, 5), true)
     })
   },
 )
