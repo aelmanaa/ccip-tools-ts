@@ -263,7 +263,8 @@ const CCV_CONFIG_UPDATED = new Interface([
 /**
  * The last non-empty threshold outbound list toward `self` the hooks logged in the
  * {@link FOLD_LOG_WINDOW} blocks up to the finalized one (chainlink-ccip
- * `AdvancedPoolHooks.CCVConfigUpdated`; each log's decoded selector is checked), or
+ * `AdvancedPoolHooks.CCVConfigUpdated`; each log's decoded selector is checked), or `undefined`
+ * when this lane's config changed after the finalized block (the state is read at the head), or
  * `undefined`: none in the window, or the logs could not be read (a range limit, a pruned node).
  * Never throws: a log read failure leaves the side undeterminable, never refused.
  * @internal
@@ -274,9 +275,14 @@ export async function formerThresholdFromLogs(
   self: bigint,
 ): Promise<unknown[] | undefined> {
   try {
-    // finalized logs only: a list a reorg can undo never proves a fold
-    const head = (await remote.provider.getBlock('finalized'))?.number
-    if (head === undefined) return undefined
+    // the proof rests on finalized logs; the state is read at the head, so a change of this lane's
+    // config after the finalized block (a list set and cleared within the finality window) leaves
+    // the side undeterminable rather than read from logs that predate it (E11 follow-up F2)
+    const [finalized, head] = await Promise.all([
+      remote.provider.getBlock('finalized').then((b) => b?.number),
+      remote.provider.getBlockNumber(),
+    ])
+    if (finalized === undefined) return undefined
     const event = CCV_CONFIG_UPDATED.getEvent('CCVConfigUpdated')!
     let last: { at: [number, number]; list: unknown[] } | undefined
     for await (const log of remote.getLogs({
@@ -284,13 +290,15 @@ export async function formerThresholdFromLogs(
       // positional: topic0 AND the selector (an all-strings list would be read as topic0
       // alternatives); the selector is checked again after decoding, never trusted to the filter
       topics: [[event.topicHash], zeroPadValue(toBeHex(self), 32)],
-      startBlock: Math.max(0, head - FOLD_LOG_WINDOW),
-      endBlock: head,
+      startBlock: Math.max(0, finalized - FOLD_LOG_WINDOW),
+      endBlock: Math.max(head, finalized),
     })) {
       if (typeof log.data !== 'string') continue
       const parsed = CCV_CONFIG_UPDATED.parseLog({ topics: [...log.topics], data: log.data })
       // this lane's config only (E11 re-check N2-B1): another chain's list proves nothing here
       if (!parsed || BigInt(parsed.args.remoteChainSelector as bigint) !== self) continue
+      // not final yet: nothing after it can be trusted to stand
+      if (Number(log.blockNumber) > finalized) return undefined
       const list = [...(parsed.args.thresholdOutboundCCVs as unknown[])]
       if (!list.length) continue
       // the newest list, by block and log index, whatever order the logs come in (Z6)

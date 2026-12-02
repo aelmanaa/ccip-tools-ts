@@ -130,6 +130,14 @@ describe('stack deployment expansion goldens (E12 review M4)', () => {
         /^landedTxHashes\./.test(String(e.context.param)) &&
         /not the deployer/.test(e.message),
     )
+    // a hash the node does not know: refused, never waited for (N10)
+    await assert.rejects(
+      round({ receipt: { unknown: true } }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        /^landedTxHashes\./.test(String(e.context.param)) &&
+        /not a transaction this chain's node knows/.test(e.message),
+    )
     // not mined yet: blocked, nothing planned
     const waiting = await round({})
     assert.deepEqual(waiting.r.specs, [])

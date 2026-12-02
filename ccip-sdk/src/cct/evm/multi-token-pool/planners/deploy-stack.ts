@@ -248,6 +248,11 @@ export async function expandStack(
         observedAt: BigInt(blockTag),
         deployed: {},
       }
+    // a hash the node does not know never turns into a deploy: refused, not waited for (N10)
+    if ('unknown' in r)
+      return refuse(
+        `${hash} is not a transaction this chain's node knows: check the hash (a typo, another chain's transaction, or one never sent)`,
+      )
     if (!r.ok) refuse(`${hash} reverted: the ${type} was not deployed`)
     if (r.from !== getAddress(deployer))
       refuse(`${hash} was sent by ${r.from}, not the deployer ${getAddress(deployer)}`)
