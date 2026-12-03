@@ -94,6 +94,7 @@ import type {
   PoolGroupTrustedPoolsSource,
   PoolGroupTypeSource,
   ResetPoolGroupLaneBucketsParams,
+  ResetPoolGroupLaneBucketsResult,
   SetPoolGroupPolicyDefaultParams,
   SetPoolGroupPolicyRateLimitBucketParams,
 } from '../write-types.ts'
@@ -1558,13 +1559,19 @@ type ParsedReset = ParsedGroupWrite & {
   selector: bigint
   /** The lanes, by mint (or, from a proposal, by `ChainConfigV2`). */
   lanes: { mints: PublicKey[] } | { v2s: PublicKey[] }
-  policyId?: number
+  /** The named policy, or every lane's own RATE_LIMIT source (`'bySource'`); omitted, the default. */
+  policyId?: number | 'bySource'
 }
+
+/** A lane's buckets a reset refills (both FTF ones only when it has an override). */
+const RESET_BUCKETS = ['outbound', 'inbound'] as const
+const RESET_FTF_BUCKETS = ['ftfOutbound', 'ftfInbound'] as const
 
 /** Refills lanes' buckets to the capacities of the record they take RATE_LIMIT from. */
 export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
   ResetPoolGroupLaneBucketsParams,
-  ParsedReset
+  ParsedReset,
+  ResetPoolGroupLaneBucketsResult
 > {
   readonly name = 'resetPoolGroupLaneBuckets'
 
@@ -1576,7 +1583,7 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
     const mints = parseTokenAddresses(this.name, params.tokenAddresses)
     if (!mints?.length)
       throw new CCTParamsInvalidError(this.name, 'tokenAddresses', 'must name at least one lane')
-    if (params.policyId !== undefined)
+    if (params.policyId !== undefined && params.policyId !== 'bySource')
       validateInteger(this.name, 'policyId', params.policyId, 0, 0xffff_ffff)
     return {
       ...base,
@@ -1588,24 +1595,24 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
 
   /**
    * `reset_lane_buckets`, as many lanes per instruction as one transaction fits: the named record
-   * first when `policyId` is given, then per lane its `ChainConfig`, `ChainConfigV2` and override.
+   * first when the source is a policy, then per lane its `ChainConfig`, `ChainConfigV2` and
+   * override. With `policyId: 'bySource'` the lanes are grouped by their own RATE_LIMIT source (the
+   * group record or each named record), one set of instructions per source; the result lists the
+   * resets per source and every bucket it refills (`refills`).
    * @throws {@link CCTParamsInvalidError} if `authority` may not write RATE_LIMIT, a lane is not
-   *   linked to the group or does not take RATE_LIMIT from the target record, or the record is
-   *   missing or does not carry RATE_LIMIT
+   *   linked to the group or does not take RATE_LIMIT from the target record (any record, with
+   *   `'bySource'`), or the record is missing or does not carry RATE_LIMIT
    */
   protected async plan(
     chain: SolanaChain,
     parsed: ParsedReset,
-  ): Promise<PoolGroupWritePlan<object>> {
-    const { ref, authority, selector, policyId } = parsed
+  ): Promise<PoolGroupWritePlan<ResetPoolGroupLaneBucketsResult>> {
+    const { ref, authority, selector } = parsed
     const gcpAddress = poolGroupPdas.groupChain(ref.program, ref.group, selector)
-    const policy =
-      policyId === undefined ? null : poolGroupPdas.policy(ref.program, ref.group, policyId)
-    const record = policy ? poolGroupPdas.policyChain(ref.program, policy, selector) : null
     const {
       group,
-      extras: [gcpInfo, recordInfo],
-    } = await readPoolGroup(this.name, chain, ref, [gcpAddress, ...(record ? [record] : [])])
+      extras: [gcpInfo],
+    } = await readPoolGroup(this.name, chain, ref, [gcpAddress])
     requireGate(this.name, group, authority, policyRole('RATE_LIMIT_ROLE'), 'reset_lane_buckets')
     if (!gcpInfo)
       throw new CCTParamsInvalidError(
@@ -1613,16 +1620,6 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
         'remoteChainSelector',
         `the pool group has no chain record for ${selector}`,
       )
-    if (record) {
-      if (!recordInfo)
-        throw new CCTParamsInvalidError(
-          this.name,
-          'policyId',
-          `policy ${policyId} has no record for chain ${selector} (PolicyRecordMissing)`,
-        )
-      const decoded = decodeOwned('policyChainRecord', recordInfo, record, ref.program)
-      requireCarried(this.name, decoded, 'rateLimit', policyId!)
-    }
     const mints =
       'mints' in parsed.lanes
         ? parsed.lanes.mints
@@ -1632,7 +1629,10 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
       ref.program,
       mints.map((mint) => ({ mint, selector })),
     )
-    const lanes = mints.map((mint, i) => {
+    const bySource = parsed.policyId === 'bySource'
+    // per source (the Policy address, or '' for the group default): its lanes
+    const sources = new Map<string, { mint: PublicKey; override: boolean }[]>()
+    mints.forEach((mint, i) => {
       const where = `the lane of ${mint.toBase58()} toward ${selector}`
       const s = states[i]
       if (!s || isUnread(s))
@@ -1644,16 +1644,85 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
           `${where} is not linked to this pool group`,
         )
       const source = s.ext.classSource.rateLimit
-      const fromTarget = policy
-        ? source.kind === 'policy' && s.ext.policySlots[source.slot] === policy.toBase58()
-        : source.kind === 'default'
+      const sourcePolicy = source.kind === 'policy' ? s.ext.policySlots[source.slot] : undefined
+      const wanted =
+        typeof parsed.policyId === 'number'
+          ? poolGroupPdas.policy(ref.program, ref.group, parsed.policyId).toBase58()
+          : undefined
+      const fromTarget = bySource
+        ? source.kind !== 'inline' && (source.kind === 'default' || !!sourcePolicy)
+        : wanted
+          ? sourcePolicy === wanted
+          : source.kind === 'default'
       if (!fromTarget)
         throw new CCTParamsInvalidError(
           this.name,
           'tokenAddresses',
-          `${where} does not take RATE_LIMIT from ${policy ? `policy ${policyId}` : 'the group default'} (RateLimitNotFromGroup): ${source.kind === 'policy' ? 'pass its policyId' : 'its buckets are its own'}`,
+          `${where} does not take RATE_LIMIT from ${bySource ? 'a record' : wanted ? `policy ${parsed.policyId}` : 'the group default'} (RateLimitNotFromGroup): ${source.kind === 'policy' ? "pass its policyId, or 'bySource'" : 'its buckets are its own'}`,
         )
-      return {
+      const key = source.kind === 'default' ? '' : (sourcePolicy ?? '')
+      sources.set(key, [
+        ...(sources.get(key) ?? []),
+        { mint, override: !!s.ftfOverride && s.ftfOverride !== 'missing' },
+      ])
+    })
+    const policyKeys = [...sources.keys()].filter((k) => k)
+    const policyInfos = await getMultipleAccountsInfoPaged(
+      chain.connection,
+      policyKeys.flatMap((k) => [
+        new PublicKey(k),
+        poolGroupPdas.policyChain(ref.program, new PublicKey(k), selector),
+      ]),
+    )
+    const policyIdOf = new Map<string, number>()
+    policyKeys.forEach((k, i) => {
+      const info = policyInfos[2 * i]
+      const recordInfo = policyInfos[2 * i + 1]
+      if (!info)
+        throw new CCTParamsInvalidError(this.name, 'policyId', `the policy ${k} does not exist`)
+      const policyId = decodeOwned('policy', info, new PublicKey(k), ref.program).policyId
+      if (!recordInfo)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'policyId',
+          `policy ${policyId} has no record for chain ${selector} (PolicyRecordMissing)`,
+        )
+      const record = poolGroupPdas.policyChain(ref.program, new PublicKey(k), selector)
+      requireCarried(
+        this.name,
+        decodeOwned('policyChainRecord', recordInfo, record, ref.program),
+        'rateLimit',
+        policyId,
+      )
+      policyIdOf.set(k, policyId)
+    })
+    const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
+    const items = []
+    const resets: ResetPoolGroupLaneBucketsResult['resets'] = []
+    const refills: ResetPoolGroupLaneBucketsResult['refills'] = []
+    for (const [key, list] of sources) {
+      const policyId = key ? policyIdOf.get(key)! : undefined
+      const record = key
+        ? poolGroupPdas.policyChain(ref.program, new PublicKey(key), selector)
+        : null
+      const build = (metas: AccountMeta[]) =>
+        client.methods
+          .resetLaneBuckets({
+            remoteChainSelector: new BN(selector.toString()),
+            policyId: policyId ?? null,
+          })
+          .accountsStrict({
+            group: ref.group,
+            groupChainPolicy: gcpAddress,
+            authority,
+            ...eventAccounts(ref.program),
+          })
+          .remainingAccounts([
+            ...(record ? [{ pubkey: record, isSigner: false, isWritable: false }] : []),
+            ...metas,
+          ])
+          .instruction()
+      const lanes = list.map(({ mint }) => ({
         mint,
         metas: [
           {
@@ -1672,29 +1741,23 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
             isWritable: true,
           },
         ],
-      }
-    })
-    const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
-    const build = (metas: AccountMeta[]) =>
-      client.methods
-        .resetLaneBuckets({
-          remoteChainSelector: new BN(selector.toString()),
-          policyId: policyId ?? null,
+      }))
+      items.push(
+        ...(await laneItems(this.name, chain, parsed, lanes, build, {
+          [authority.toBase58()]: signerRole(group.owner, authority),
+        })),
+      )
+      resets.push({
+        source: policyId === undefined ? 'group' : { policyId },
+        tokenAddresses: list.map((l) => l.mint.toBase58()),
+      })
+      for (const l of list)
+        refills.push({
+          tokenAddress: l.mint.toBase58(),
+          remoteChainSelector: selector,
+          buckets: [...RESET_BUCKETS, ...(l.override ? RESET_FTF_BUCKETS : [])],
         })
-        .accountsStrict({
-          group: ref.group,
-          groupChainPolicy: gcpAddress,
-          authority,
-          ...eventAccounts(ref.program),
-        })
-        .remainingAccounts([
-          ...(record ? [{ pubkey: record, isSigner: false, isWritable: false }] : []),
-          ...metas,
-        ])
-        .instruction()
-    const items = await laneItems(this.name, chain, parsed, lanes, build, {
-      [authority.toBase58()]: signerRole(group.owner, authority),
-    })
+    }
     return {
       group: ref.group,
       items,
@@ -1702,9 +1765,11 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
       judge: { failsClosedSeverity: 'error' },
       judgeEach: true,
       expected: {
-        [`lanes.${selector}.rateLimitFrom`]: policyId ?? 'default',
+        [`lanes.${selector}.rateLimitFrom`]: bySource
+          ? resets.map((r) => (r.source === 'group' ? 'default' : r.source.policyId))
+          : (parsed.policyId ?? 'default'),
       },
-      extra: {},
+      extra: { resets, refills },
     }
   }
 
@@ -1716,20 +1781,23 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
   ): ParsedReset {
     const ixs = decodeOne(this.name, instructions, ['resetLaneBuckets'], false)
     const first = ixs[0]!
-    const policyRaw = bigField(field(first.data, 'params', 'policyId'))
-    const skip = 5 + (policyRaw === undefined ? 0 : 1)
+    const idOf = (d: (typeof ixs)[number]) => bigField(field(d.data, 'params', 'policyId'))
+    const policyRaw = idOf(first)
+    const mixed = ixs.some((d) => idOf(d) !== policyRaw)
     return {
       ...proposalBase(ref, first.ix.keys[2]!.pubkey, guardOptions),
       selector: bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n,
       lanes: {
-        v2s: ixs.flatMap(({ ix }) =>
-          ix.keys
-            .slice(skip)
+        v2s: ixs.flatMap((d) =>
+          d.ix.keys
+            .slice(5 + (idOf(d) === undefined ? 0 : 1))
             .filter((_, i) => i % 3 === 1)
             .map((k) => k.pubkey),
         ),
       },
-      ...(policyRaw !== undefined && { policyId: Number(policyRaw) }),
+      ...(mixed
+        ? { policyId: 'bySource' as const }
+        : policyRaw !== undefined && { policyId: Number(policyRaw) }),
     }
   }
 }

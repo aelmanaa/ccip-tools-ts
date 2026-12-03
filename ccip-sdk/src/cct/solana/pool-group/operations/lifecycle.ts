@@ -106,6 +106,7 @@ import {
   readPoolGroup,
   validateSelector,
 } from './common.ts'
+import { parityMigrationFollowUps } from './migration.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -857,9 +858,10 @@ export class MigratePoolGroup extends PoolGroupWriteOperation<
   }
 
   /**
-   * `migrate_group`, paid by `payer`. `followUps` is the runbook: grant `FEE_COLLECTOR_ROLE`, set the
-   * fee recipient (joins are refused until then), and the optional revokes of the migration-only
-   * grants (D1).
+   * `migrate_group` (v1/v2 → v3), paid by `payer`. `followUps`: on a version-1 group the 2g runbook
+   * (grant `FEE_COLLECTOR_ROLE`, set the fee recipient, the optional revokes of the migration-only
+   * grants, D1), then the 2h steps (`migratePoolGroupRecords`, `bindPoolGroupRateLimitDecimals`,
+   * `migratePoolGroupLanes` per chain).
    * @throws {@link CCTParamsInvalidError} if the group is migrated already (`GroupAlreadyMigrated`)
    * @throws {@link CCTOperationUnsupportedError} if the program has no role table (pre-2g)
    */
@@ -907,8 +909,12 @@ export class MigratePoolGroup extends PoolGroupWriteOperation<
         'group.legacyRoles': legacy,
       },
       extra: { migratedRoles: roles },
-      // the 2g runbook only for a version-1 group; a version-2 one has its fee collector already
-      followUps: () => (fromV2 ? [] : postMigrationFollowUps(owner, legacy, null)),
+      // the 2g runbook only for a version-1 group (a version-2 one has its fee collector already),
+      // then the 2h steps: records, the decimals binding, the lanes per chain
+      followUps: () => [
+        ...(fromV2 ? [] : postMigrationFollowUps(owner, legacy, null)),
+        ...parityMigrationFollowUps({ chainSelectors: group.chainSelectors.map(toBigInt) }),
+      ],
     }
   }
 

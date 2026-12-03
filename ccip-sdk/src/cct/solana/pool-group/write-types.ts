@@ -884,8 +884,31 @@ export type ResetPoolGroupLaneBucketsParams = PoolGroupWriteParams & {
   remoteChainSelector: bigint
   /** The lanes' mints; each must take RATE_LIMIT from the target record. */
   tokenAddresses: string[]
-  /** The named policy whose record the lanes take RATE_LIMIT from; omitted, the group default. */
-  policyId?: number
+  /**
+   * The named policy whose record the lanes take RATE_LIMIT from; omitted, the group default;
+   * `'bySource'`, each lane's own RATE_LIMIT record (the lanes are grouped by it).
+   */
+  policyId?: number | 'bySource'
+}
+/** What `resetPoolGroupLaneBuckets` refills. */
+export type ResetPoolGroupLaneBucketsResult = {
+  /** The resets, per RATE_LIMIT source. */
+  resets: {
+    /** The source whose capacities the buckets refill to. */
+    source:
+      | 'group'
+      | {
+          /** The named policy. */
+          policyId: number
+        }
+    /** The lanes' mints. */
+    tokenAddresses: string[]
+  }[]
+  /** Every bucket refilled, per lane (a refill is a loosening the caller chose). */
+  refills: (PoolGroupLaneKey & {
+    /** The buckets: the default ones, and the FTF ones when the lane has an override. */
+    buckets: ('outbound' | 'inbound' | 'ftfOutbound' | 'ftfInbound')[]
+  })[]
 }
 
 /** Unsigned params of `addPoolGroupChain` (`add_group_chain`). */
@@ -1034,12 +1057,14 @@ export type GenerateResetPoolGroupLaneBucketsParams = SolanaGenerateParams<
   ResetPoolGroupLaneBucketsParams & PoolGroupGenerateBatchOptions
 >
 /** Unsigned result of `resetPoolGroupLaneBuckets`. */
-export type GenerateResetPoolGroupLaneBucketsResult = PoolGroupUnsignedResult
+export type GenerateResetPoolGroupLaneBucketsResult = PoolGroupUnsignedResult &
+  ResetPoolGroupLaneBucketsResult
 /** Signed params of `resetPoolGroupLaneBuckets`; durable nonces are refused here. */
 export type ExecuteResetPoolGroupLaneBucketsParams =
   SolanaExecuteParams<ResetPoolGroupLaneBucketsParams>
 /** Signed result of `resetPoolGroupLaneBuckets`. */
-export type ExecuteResetPoolGroupLaneBucketsResult = PoolGroupExecuteResult
+export type ExecuteResetPoolGroupLaneBucketsResult = PoolGroupExecuteResult &
+  ResetPoolGroupLaneBucketsResult
 
 // ─── S4: pauses, CCVs, hooks ─────────────────────────────────────────────────────────────────
 
@@ -2046,3 +2071,293 @@ export type ExecuteSetPoolGroupMemberLaneInlineParams =
   SolanaExecuteParams<SetPoolGroupMemberLaneInlineParams>
 /** Signed result of `setPoolGroupMemberLaneInline`. */
 export type ExecuteSetPoolGroupMemberLaneInlineResult = PoolGroupExecuteResult
+
+// ─── S8d: the 2h migration and the RATE_LIMIT decimals binding ───────────────────────────────
+
+/**
+ * `migrate_records`: migrates chain records and named policies from version 1 (2a-2g) to version 2
+ * (2h) in place. Permissionless (the payer signs; nothing is chosen, nothing grows). Version-2
+ * records are skipped.
+ */
+export type MigratePoolGroupRecordsParams = PoolGroupWriteParams & {
+  /** The named policies to migrate (each with its chain records): ids, or `'all'` (the default). */
+  policyIds?: number[] | 'all'
+  /** Whether to migrate the group's chain records; defaults to `true`. */
+  group?: boolean
+}
+/** What `migratePoolGroupRecords` migrates. */
+export type MigratePoolGroupRecordsResult = {
+  /** Version-1 records migrated, per target: the group's chain records, or one named policy. */
+  migrated: {
+    /** `null` for the group's chain records, else the named policy. */
+    policyId: number | null
+    /** Whether the `Policy` itself is migrated (always `false` for the group). */
+    policy: boolean
+    /** The chains of the version-1 records migrated. */
+    remoteChainSelectors: bigint[]
+  }[]
+}
+/** Unsigned params of `migratePoolGroupRecords`. */
+export type GenerateMigratePoolGroupRecordsParams = SolanaGenerateParams<
+  MigratePoolGroupRecordsParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `migratePoolGroupRecords`. */
+export type GenerateMigratePoolGroupRecordsResult = PoolGroupUnsignedResult &
+  MigratePoolGroupRecordsResult
+/** Signed params of `migratePoolGroupRecords`; durable nonces are refused here. */
+export type ExecuteMigratePoolGroupRecordsParams =
+  SolanaExecuteParams<MigratePoolGroupRecordsParams>
+/** Signed result of `migratePoolGroupRecords`. */
+export type ExecuteMigratePoolGroupRecordsResult = PoolGroupExecuteResult &
+  MigratePoolGroupRecordsResult
+
+/** How `migrate_lanes` converts a lane (`LaneMigrationCase`, 2h §3.5). */
+export type PoolGroupLaneMigrationCase =
+  /** (i) CONNECTION inline: RemotePool inline, no trust record. */
+  | 'inlineConnection'
+  /** (ii) CONNECTION from a record with own or flagged pools: RemotePool inline, the record trusted. */
+  | 'recordWithCopiedPools'
+  /** (iii) CONNECTION from a record, no own and no flagged pools: RemotePool stays on the record. */
+  | 'recordUnchanged'
+
+/**
+ * `migrate_lanes`: converts linked revision-0 lanes of one chain to the 2h tail (revision 1),
+ * keeping their receive outcomes and send format. Permissionless; the payer pays the growth.
+ */
+export type MigratePoolGroupLanesParams = PoolGroupWriteParams & {
+  /** The lanes' chain. */
+  remoteChainSelector: bigint
+  /**
+   * The lanes' mints; omitted, every linked revision-0 lane of the chain (`getProgramAccounts` on
+   * `ChainConfigV2`; pass them when the RPC refuses it).
+   */
+  tokenAddresses?: string[]
+  /**
+   * Lanes that fail closed once converted (an enabled fee missing or without gas, G5), migrated
+   * anyway: list exactly the lanes the guard finds. Without it such a lane is left out (it stays
+   * at revision 0, keeps its 2g behaviour and blocks the cutover).
+   */
+  acknowledgeFailClosedLanes?: PoolGroupLaneKey[]
+  /** Most lanes per transaction; defaults to 10 (measured on the Devnet fork). */
+  lanesPerTransaction?: number
+}
+/** One lane `migratePoolGroupLanes` converts, as the program computes it (`convert_lane_2h`). */
+export type PoolGroupLaneConversion = PoolGroupLaneKey & {
+  /** The conversion case. */
+  case: PoolGroupLaneMigrationCase
+  /** The record's legacy-flagged pools copied into the lane's own pools (case ii). */
+  copiedPools: string[]
+}
+/** What `migratePoolGroupLanes` converts and leaves. */
+export type MigratePoolGroupLanesResult = {
+  /** The lanes the transactions convert. */
+  conversions: PoolGroupLaneConversion[]
+  /** Lanes left out, each with why (also in `findings` and `followUps`). */
+  skipped: (PoolGroupLaneKey & {
+    /** Why. */
+    reason: string
+  })[]
+}
+/** Unsigned params of `migratePoolGroupLanes`. */
+export type GenerateMigratePoolGroupLanesParams = SolanaGenerateParams<
+  MigratePoolGroupLanesParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `migratePoolGroupLanes`. */
+export type GenerateMigratePoolGroupLanesResult = PoolGroupUnsignedResult &
+  MigratePoolGroupLanesResult
+/** Signed params of `migratePoolGroupLanes`; durable nonces are refused here. */
+export type ExecuteMigratePoolGroupLanesParams = SolanaExecuteParams<MigratePoolGroupLanesParams>
+/** Signed result of `migratePoolGroupLanes`. */
+export type ExecuteMigratePoolGroupLanesResult = PoolGroupExecuteResult &
+  MigratePoolGroupLanesResult
+
+/**
+ * `init_lane_ftf_buckets` (the G1 repair): gives linked lanes whose RATE_LIMIT comes from a record
+ * their group-governed FTF override, created empty, or taking over (and emptying) a standard one.
+ * Permissionless; the payer donates the rent (the override follows the lane).
+ */
+export type InitPoolGroupLaneFtfBucketsParams = PoolGroupWriteParams & {
+  /** The lanes' chain. */
+  remoteChainSelector: bigint
+  /**
+   * The lanes' mints; omitted, every linked lane of the chain with RATE_LIMIT from a record and no
+   * governed override (`getProgramAccounts`).
+   */
+  tokenAddresses?: string[]
+}
+/** What `initPoolGroupLaneFtfBuckets` does to each lane. */
+export type InitPoolGroupLaneFtfBucketsResult = {
+  /** Per lane: a new empty override (`'create'`), or a standard one governed and emptied (`'takeOver'`). */
+  lanes: (PoolGroupLaneKey & {
+    /** What happens to the lane's override. */
+    action: 'create' | 'takeOver'
+  })[]
+}
+/** Unsigned params of `initPoolGroupLaneFtfBuckets`. */
+export type GenerateInitPoolGroupLaneFtfBucketsParams = SolanaGenerateParams<
+  InitPoolGroupLaneFtfBucketsParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `initPoolGroupLaneFtfBuckets`. */
+export type GenerateInitPoolGroupLaneFtfBucketsResult = PoolGroupUnsignedResult &
+  InitPoolGroupLaneFtfBucketsResult
+/** Signed params of `initPoolGroupLaneFtfBuckets`; durable nonces are refused here. */
+export type ExecuteInitPoolGroupLaneFtfBucketsParams =
+  SolanaExecuteParams<InitPoolGroupLaneFtfBucketsParams>
+/** Signed result of `initPoolGroupLaneFtfBuckets`. */
+export type ExecuteInitPoolGroupLaneFtfBucketsResult = PoolGroupExecuteResult &
+  InitPoolGroupLaneFtfBucketsResult
+
+/** A RATE_LIMIT target: the group's chain records, or a named policy's. */
+export type PoolGroupRateLimitTarget = 'group' | { policyId: number }
+
+/**
+ * `set_parity_cutover`: the owner's one-way 2h cutover. From then on, on the group's linked lanes,
+ * a revision-0 lane fails `LaneNotMigrated` and RATE_LIMIT from an unbound record fails
+ * `RateLimitDecimalsUnbound`.
+ */
+export type SetPoolGroupParityCutoverParams = PoolGroupWriteParams & {
+  /** Must be `true`: the cutover is asked for explicitly. */
+  cutover: true
+  /** Must be `true`: the cutover cannot be undone. */
+  confirmIrreversible: true
+  /**
+   * What the cutover makes fail closed, accepted: each list must equal exactly what the pre-flight
+   * finds (a superset or a subset is refused).
+   */
+  acknowledge?: {
+    /** Linked lanes still at revision 0 (they fail `LaneNotMigrated`). */
+    revisionZeroLanes?: PoolGroupLaneKey[]
+    /** Unbound RATE_LIMIT targets with lanes drawing from them (they fail `RateLimitDecimalsUnbound`). */
+    unboundTargets?: PoolGroupRateLimitTarget[]
+  }
+}
+/** What `setPoolGroupParityCutover` leaves. */
+export type SetPoolGroupParityCutoverResult = {
+  /** The lanes the cutover makes fail closed (acknowledged), with the program error. */
+  failsClosed: (PoolGroupLaneKey & {
+    /** The program error. */
+    code: string
+    /** Why. */
+    reason: string
+  })[]
+}
+/** Unsigned params of `setPoolGroupParityCutover`. */
+export type GenerateSetPoolGroupParityCutoverParams = SolanaGenerateParams<
+  SetPoolGroupParityCutoverParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `setPoolGroupParityCutover`. */
+export type GenerateSetPoolGroupParityCutoverResult = PoolGroupUnsignedResult &
+  SetPoolGroupParityCutoverResult
+/** Signed params of `setPoolGroupParityCutover`; durable nonces are refused here. */
+export type ExecuteSetPoolGroupParityCutoverParams =
+  SolanaExecuteParams<SetPoolGroupParityCutoverParams>
+/** Signed result of `setPoolGroupParityCutover`. */
+export type ExecuteSetPoolGroupParityCutoverResult = PoolGroupExecuteResult &
+  SetPoolGroupParityCutoverResult
+
+/**
+ * `clear_record_legacy_pools`: clears the legacy flags a record's remote pools carry from 2g, after
+ * the group's cutover, so RemotePool writes on the record pass again. `REMOTE_POOL_ROLE` (or
+ * `CONFIG_ROLE` / `POLICY_ROLE`).
+ */
+export type ClearPoolGroupRecordLegacyPoolsParams = PoolGroupWriteParams & {
+  /** One record, of this chain; omitted, every flagged record of the target. */
+  remoteChainSelector?: bigint
+  /** The named policy whose records to clear; omitted, the group's chain records. */
+  policyId?: number
+}
+/** What `clearPoolGroupRecordLegacyPools` clears. */
+export type ClearPoolGroupRecordLegacyPoolsResult = {
+  /** Per record: its chain and how many flagged pools it clears. */
+  cleared: {
+    /** The record's chain. */
+    remoteChainSelector: bigint
+    /** Flagged pools cleared. */
+    pools: number
+  }[]
+}
+/** Unsigned params of `clearPoolGroupRecordLegacyPools`. */
+export type GenerateClearPoolGroupRecordLegacyPoolsParams = SolanaGenerateParams<
+  ClearPoolGroupRecordLegacyPoolsParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `clearPoolGroupRecordLegacyPools`. */
+export type GenerateClearPoolGroupRecordLegacyPoolsResult = PoolGroupUnsignedResult &
+  ClearPoolGroupRecordLegacyPoolsResult
+/** Signed params of `clearPoolGroupRecordLegacyPools`; durable nonces are refused here. */
+export type ExecuteClearPoolGroupRecordLegacyPoolsParams =
+  SolanaExecuteParams<ClearPoolGroupRecordLegacyPoolsParams>
+/** Signed result of `clearPoolGroupRecordLegacyPools`. */
+export type ExecuteClearPoolGroupRecordLegacyPoolsResult = PoolGroupExecuteResult &
+  ClearPoolGroupRecordLegacyPoolsResult
+
+/** One step of a RATE_LIMIT decimals binding session (`BindingStep`). */
+export type PoolGroupBindingStep =
+  | {
+      /** Opens a session binding the target to `decimals`. */
+      kind: 'begin'
+      /** The decimals (an integer 0-255). */
+      decimals: number
+      /**
+       * Count lanes with other decimals as stranded instead of refusing them. A stranded lane fails
+       * every transfer as soon as `finish` lands, before any cutover: prefer moving it to inline
+       * RATE_LIMIT first.
+       */
+      force?: boolean
+    }
+  | {
+      /** Counts lanes of one chain into the session (permissionless). */
+      kind: 'prove'
+      /** The chain. */
+      remoteChainSelector: bigint
+      /** The lanes' mints; lanes the session already counted are left out. */
+      tokenAddresses: string[]
+    }
+  | {
+      /** Binds the target once every lane is counted. */
+      kind: 'finish'
+      /** The owner's raise-only repair of a lane total below the lanes proved. */
+      acceptProved?: boolean
+      /** With a forced session: exactly the lanes the binding strands (they fail closed at once). */
+      strandedLanes?: PoolGroupLaneKey[]
+      /** Must be `true` with `strandedLanes`. */
+      confirmFailClosed?: boolean
+    }
+  | {
+      /** Closes the open session without binding. */
+      kind: 'cancel'
+    }
+
+/**
+ * `set_rate_limit_decimals`: one step of a binding session (low level; the planner
+ * `bindPoolGroupRateLimitDecimals` is the normal entry).
+ */
+export type SetPoolGroupRateLimitDecimalsParams = PoolGroupWriteParams & {
+  /** The named policy to bind; omitted or `null`, the group's chain records. */
+  policyId?: number | null
+  /** The step. */
+  step: PoolGroupBindingStep
+  /** Most lanes per `prove` transaction; defaults to 10. */
+  lanesPerTransaction?: number
+}
+/** What a binding step leaves. */
+export type SetPoolGroupRateLimitDecimalsResult = {
+  /** What an open session freezes (onboarding and assignments touching the target); empty after it. */
+  freezes: string[]
+  /** `prove`: the lanes the transactions count; lanes counted already are left out. */
+  proved: PoolGroupLaneKey[]
+  /** `finish`: lanes the binding makes fail closed (stranded, acknowledged). */
+  failsClosed: PoolGroupLaneKey[]
+}
+/** Unsigned params of `setPoolGroupRateLimitDecimals`. */
+export type GenerateSetPoolGroupRateLimitDecimalsParams = SolanaGenerateParams<
+  SetPoolGroupRateLimitDecimalsParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `setPoolGroupRateLimitDecimals`. */
+export type GenerateSetPoolGroupRateLimitDecimalsResult = PoolGroupUnsignedResult &
+  SetPoolGroupRateLimitDecimalsResult
+/** Signed params of `setPoolGroupRateLimitDecimals`; durable nonces are refused here. */
+export type ExecuteSetPoolGroupRateLimitDecimalsParams =
+  SolanaExecuteParams<SetPoolGroupRateLimitDecimalsParams>
+/** Signed result of `setPoolGroupRateLimitDecimals`. */
+export type ExecuteSetPoolGroupRateLimitDecimalsResult = PoolGroupExecuteResult &
+  SetPoolGroupRateLimitDecimalsResult

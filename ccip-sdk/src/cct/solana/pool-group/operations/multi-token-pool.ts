@@ -261,6 +261,20 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
     async () => (await import('./pauses.ts')).POOL_GROUP_PAUSE_OPERATIONS,
   ),
   ...lazyRechecks(
+    [
+      'migratePoolGroupRecords',
+      'migratePoolGroupLanes',
+      'initPoolGroupLaneFtfBuckets',
+      'setPoolGroupParityCutover',
+      'clearPoolGroupRecordLegacyPools',
+    ],
+    async () => (await import('./migration.ts')).POOL_GROUP_MIGRATION_OPERATIONS,
+  ),
+  ...lazyRechecks(
+    ['setPoolGroupRateLimitDecimals'],
+    async () => (await import('./binding.ts')).POOL_GROUP_BINDING_OPERATIONS,
+  ),
+  ...lazyRechecks(
     ['setPoolGroupTokenPause'],
     async () => (await import('./token-pause.ts')).POOL_GROUP_TOKEN_PAUSE_OPERATIONS,
   ),

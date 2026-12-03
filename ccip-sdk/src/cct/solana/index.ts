@@ -32,6 +32,7 @@ import {
   OnboardToken,
 } from './onboarding/onboard-token.ts'
 import type { SolanaExecuteParams } from './operation.ts'
+import { POOL_GROUP_BINDING_OPERATIONS } from './pool-group/operations/binding.ts'
 import { POOL_GROUP_CHAIN_OPERATIONS } from './pool-group/operations/chains.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from './pool-group/operations/driven-lanes.ts'
 import { POOL_GROUP_HOOK_OPERATIONS } from './pool-group/operations/hook-writes.ts'
@@ -61,16 +62,19 @@ import {
 } from './pool-group/operations/lifecycle.ts'
 import { POOL_GROUP_MEMBER_ADMIN_OPERATIONS } from './pool-group/operations/member-admin.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './pool-group/operations/membership.ts'
+import { POOL_GROUP_MIGRATION_OPERATIONS } from './pool-group/operations/migration.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from './pool-group/operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './pool-group/operations/policies.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from './pool-group/operations/security.ts'
 import { POOL_GROUP_TOKEN_PAUSE_OPERATIONS } from './pool-group/operations/token-pause.ts'
 import { SOLANA_MULTI_TOKEN_POOL_PLANNERS } from './pool-group/planners/index.ts'
 import type {
+  ExecuteBindPoolGroupRateLimitDecimalsParams,
   ExecuteEnableMultiTokenPoolChainParams,
   ExecuteOnboardMultiTokenPoolTokensParams,
   ExecutePoolGroupPlanResult,
   ExecuteRemoveMultiTokenPoolTokenParams,
+  GenerateBindPoolGroupRateLimitDecimalsParams,
   GenerateEnableMultiTokenPoolChainParams,
   GenerateOnboardMultiTokenPoolTokensParams,
   GeneratePoolGroupPlanResult,
@@ -79,6 +83,7 @@ import type {
   PoolGroupLeaveStepName,
   PoolGroupOnboardingStepName,
   PoolGroupPlan,
+  PoolGroupRateLimitBindingStepName,
 } from './pool-group/planners/types.ts'
 import type {
   CheckPoolGroupSnapshotParams,
@@ -124,6 +129,8 @@ import type {
   ExecuteCancelPoolGroupOwnershipTransferResult,
   ExecuteChangePoolGroupAdminDelayParams,
   ExecuteChangePoolGroupAdminDelayResult,
+  ExecuteClearPoolGroupRecordLegacyPoolsParams,
+  ExecuteClearPoolGroupRecordLegacyPoolsResult,
   ExecuteClosePoolGroupLanesParams,
   ExecuteClosePoolGroupLanesResult,
   ExecuteClosePoolGroupMembersParams,
@@ -146,6 +153,8 @@ import type {
   ExecuteGrantPoolGroupRoleResult,
   ExecuteInheritPoolGroupDefaultParams,
   ExecuteInheritPoolGroupDefaultResult,
+  ExecuteInitPoolGroupLaneFtfBucketsParams,
+  ExecuteInitPoolGroupLaneFtfBucketsResult,
   ExecuteInitPoolGroupLanesParams,
   ExecuteInitPoolGroupLanesResult,
   ExecuteInitPoolGroupPolicyChainRecordParams,
@@ -156,7 +165,11 @@ import type {
   ExecuteLinkPoolGroupLanesResult,
   ExecuteMaterializePoolGroupLanesParams,
   ExecuteMaterializePoolGroupLanesResult,
+  ExecuteMigratePoolGroupLanesParams,
+  ExecuteMigratePoolGroupLanesResult,
   ExecuteMigratePoolGroupParams,
+  ExecuteMigratePoolGroupRecordsParams,
+  ExecuteMigratePoolGroupRecordsResult,
   ExecuteMigratePoolGroupResult,
   ExecuteRemovePoolGroupChainParams,
   ExecuteRemovePoolGroupChainResult,
@@ -196,6 +209,8 @@ import type {
   ExecuteSetPoolGroupMemberLaneInlineResult,
   ExecuteSetPoolGroupMemberRemoteTokensParams,
   ExecuteSetPoolGroupMemberRemoteTokensResult,
+  ExecuteSetPoolGroupParityCutoverParams,
+  ExecuteSetPoolGroupParityCutoverResult,
   ExecuteSetPoolGroupPauseParams,
   ExecuteSetPoolGroupPauseResult,
   ExecuteSetPoolGroupPolicyDefaultParams,
@@ -204,6 +219,8 @@ import type {
   ExecuteSetPoolGroupPolicyEngineResult,
   ExecuteSetPoolGroupPolicyRateLimitBucketParams,
   ExecuteSetPoolGroupPolicyRateLimitBucketResult,
+  ExecuteSetPoolGroupRateLimitDecimalsParams,
+  ExecuteSetPoolGroupRateLimitDecimalsResult,
   ExecuteSetPoolGroupSettingsParams,
   ExecuteSetPoolGroupSettingsResult,
   ExecuteSetPoolGroupTokenPauseParams,
@@ -236,6 +253,8 @@ import type {
   GenerateCancelPoolGroupOwnershipTransferResult,
   GenerateChangePoolGroupAdminDelayParams,
   GenerateChangePoolGroupAdminDelayResult,
+  GenerateClearPoolGroupRecordLegacyPoolsParams,
+  GenerateClearPoolGroupRecordLegacyPoolsResult,
   GenerateClosePoolGroupLanesParams,
   GenerateClosePoolGroupLanesResult,
   GenerateClosePoolGroupMembersParams,
@@ -258,6 +277,8 @@ import type {
   GenerateGrantPoolGroupRoleResult,
   GenerateInheritPoolGroupDefaultParams,
   GenerateInheritPoolGroupDefaultResult,
+  GenerateInitPoolGroupLaneFtfBucketsParams,
+  GenerateInitPoolGroupLaneFtfBucketsResult,
   GenerateInitPoolGroupLanesParams,
   GenerateInitPoolGroupLanesResult,
   GenerateInitPoolGroupPolicyChainRecordParams,
@@ -268,7 +289,11 @@ import type {
   GenerateLinkPoolGroupLanesResult,
   GenerateMaterializePoolGroupLanesParams,
   GenerateMaterializePoolGroupLanesResult,
+  GenerateMigratePoolGroupLanesParams,
+  GenerateMigratePoolGroupLanesResult,
   GenerateMigratePoolGroupParams,
+  GenerateMigratePoolGroupRecordsParams,
+  GenerateMigratePoolGroupRecordsResult,
   GenerateMigratePoolGroupResult,
   GenerateRemovePoolGroupChainParams,
   GenerateRemovePoolGroupChainResult,
@@ -308,6 +333,8 @@ import type {
   GenerateSetPoolGroupMemberLaneInlineResult,
   GenerateSetPoolGroupMemberRemoteTokensParams,
   GenerateSetPoolGroupMemberRemoteTokensResult,
+  GenerateSetPoolGroupParityCutoverParams,
+  GenerateSetPoolGroupParityCutoverResult,
   GenerateSetPoolGroupPauseParams,
   GenerateSetPoolGroupPauseResult,
   GenerateSetPoolGroupPolicyDefaultParams,
@@ -316,6 +343,8 @@ import type {
   GenerateSetPoolGroupPolicyEngineResult,
   GenerateSetPoolGroupPolicyRateLimitBucketParams,
   GenerateSetPoolGroupPolicyRateLimitBucketResult,
+  GenerateSetPoolGroupRateLimitDecimalsParams,
+  GenerateSetPoolGroupRateLimitDecimalsResult,
   GenerateSetPoolGroupSettingsParams,
   GenerateSetPoolGroupSettingsResult,
   GenerateSetPoolGroupTokenPauseParams,
@@ -5574,6 +5603,261 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     return POOL_GROUP_TOKEN_PAUSE_OPERATIONS.setPoolGroupTokenPause.execute(this.chain, opts)
   }
   /**
+   * Builds the unsigned `migrate_records` transactions: migrates the pool group's version-1 chain records and named policies (with their records) to the 2h format (version 2) in place.
+   * @remarks Permissionless: the payer signs and pays nothing (no account grows). One transaction per target that still holds a version-1 account; version-2 records are skipped, so a target someone else migrated builds nothing. The 2h writers refuse version-1 records (`RecordNotMigrated`), except the pause writers. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedMigratePoolGroupRecords({ poolGroupId, payer: crank })
+   * ```
+   */
+  generateUnsignedMigratePoolGroupRecords(
+    opts: GenerateMigratePoolGroupRecordsParams,
+  ): Promise<GenerateMigratePoolGroupRecordsResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.migratePoolGroupRecords.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `migrate_records` with `opts.wallet` as payer and default authority: migrates the pool group's version-1 chain records and named policies (with their records) to the 2h format (version 2) in place.
+   * @remarks As {@link SolanaTokenManager.generateUnsignedMigratePoolGroupRecords}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.migratePoolGroupRecords({ poolGroupId, wallet })
+   * ```
+   */
+  migratePoolGroupRecords(
+    opts: ExecuteMigratePoolGroupRecordsParams,
+  ): Promise<ExecuteMigratePoolGroupRecordsResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.migratePoolGroupRecords.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `migrate_lanes` transactions: converts linked revision-0 lanes of one chain to the 2h lane tail (revision 1), keeping their receive outcomes and send format.
+   * @remarks Permissionless; the payer pays the lanes' growth (about 6,960 lamports per lane, 250,560 per copied EVM pool). Each batch passes exactly the named records its lanes use. `conversions` lists each lane's case (`convert_lane_2h`, confirmed by `LaneMigrated2h` on landing). Lanes the program would refuse, and lanes that would fail closed once converted (an enabled fee missing or without gas, G5), are left at revision 0 with a warning and a follow-up (`skipped`), unless listed exactly in `acknowledgeFailClosedLanes`. Run `initPoolGroupLaneFtfBuckets` and `resetPoolGroupLaneBuckets` first for lanes with RATE_LIMIT from a record (else their FTF transfers fail closed once converted), and never while a binding session of the group is open. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedMigratePoolGroupLanes({ poolGroupId, remoteChainSelector, payer: crank })
+   * ```
+   */
+  generateUnsignedMigratePoolGroupLanes(
+    opts: GenerateMigratePoolGroupLanesParams,
+  ): Promise<GenerateMigratePoolGroupLanesResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.migratePoolGroupLanes.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `migrate_lanes` with `opts.wallet` as payer and default authority: converts linked revision-0 lanes of one chain to the 2h lane tail (revision 1), keeping their receive outcomes and send format.
+   * @remarks As {@link SolanaTokenManager.generateUnsignedMigratePoolGroupLanes}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.migratePoolGroupLanes({ poolGroupId, remoteChainSelector, wallet })
+   * ```
+   */
+  migratePoolGroupLanes(
+    opts: ExecuteMigratePoolGroupLanesParams,
+  ): Promise<ExecuteMigratePoolGroupLanesResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.migratePoolGroupLanes.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `init_lane_ftf_buckets` transactions: gives linked lanes whose RATE_LIMIT comes from a record their group-governed FTF override (the G1 repair).
+   * @remarks Permissionless; the payer donates the rent (the override belongs to the lane). A missing override is created empty; a standard one is taken over and emptied (`lanes[].action`); a governed one is skipped. The follow-up `resetPoolGroupLaneBuckets` (by source) refills the new buckets. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedInitPoolGroupLaneFtfBuckets({ poolGroupId, remoteChainSelector, payer: crank })
+   * ```
+   */
+  generateUnsignedInitPoolGroupLaneFtfBuckets(
+    opts: GenerateInitPoolGroupLaneFtfBucketsParams,
+  ): Promise<GenerateInitPoolGroupLaneFtfBucketsResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.initPoolGroupLaneFtfBuckets.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `init_lane_ftf_buckets` with `opts.wallet` as payer and default authority: gives linked lanes whose RATE_LIMIT comes from a record their group-governed FTF override (the G1 repair).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedInitPoolGroupLaneFtfBuckets}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.initPoolGroupLaneFtfBuckets({ poolGroupId, remoteChainSelector, wallet })
+   * ```
+   */
+  initPoolGroupLaneFtfBuckets(
+    opts: ExecuteInitPoolGroupLaneFtfBucketsParams,
+  ): Promise<ExecuteInitPoolGroupLaneFtfBucketsResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.initPoolGroupLaneFtfBuckets.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `set_parity_cutover` transactions: sets the pool group owner's one-way 2h cutover.
+   * @remarks Irreversible: needs `cutover: true` and `confirmIrreversible: true`. Refused while a linked revision-0 lane remains, an unbound RATE_LIMIT target has lanes drawing from it, or a chain record is version 1, unless `acknowledge` lists exactly those lanes and targets (they then fail closed, listed in `failsClosed`). Warns on lanes whose FTF transfers keep failing closed (G1) and on unbound targets no lane draws from. Signer: the owner. Needs `getProgramAccounts`. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupParityCutover({ poolGroupId, cutover: true, confirmIrreversible: true, payer: owner })
+   * ```
+   */
+  generateUnsignedSetPoolGroupParityCutover(
+    opts: GenerateSetPoolGroupParityCutoverParams,
+  ): Promise<GenerateSetPoolGroupParityCutoverResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.setPoolGroupParityCutover.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `set_parity_cutover` with `opts.wallet` as payer and default authority: sets the pool group owner's one-way 2h cutover.
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSetPoolGroupParityCutover}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.setPoolGroupParityCutover({ poolGroupId, cutover: true, confirmIrreversible: true, wallet })
+   * ```
+   */
+  setPoolGroupParityCutover(
+    opts: ExecuteSetPoolGroupParityCutoverParams,
+  ): Promise<ExecuteSetPoolGroupParityCutoverResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.setPoolGroupParityCutover.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `clear_record_legacy_pools` transactions: clears the legacy flags a record's remote pools carry from 2g, after the cutover.
+   * @remarks Refused before the cutover (`ParityCutoverNotSet`) and while a revision-0 lane still takes CONNECTION from a record it clears (that lane would lose the legacy data those pools send). Only flagged records are passed. Signer: `REMOTE_POOL_ROLE` (or `CONFIG_ROLE` / `POLICY_ROLE`). Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedClearPoolGroupRecordLegacyPools({ poolGroupId, payer: remotePoolAdmin })
+   * ```
+   */
+  generateUnsignedClearPoolGroupRecordLegacyPools(
+    opts: GenerateClearPoolGroupRecordLegacyPoolsParams,
+  ): Promise<GenerateClearPoolGroupRecordLegacyPoolsResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.clearPoolGroupRecordLegacyPools.generate(
+      this.chain,
+      opts,
+    )
+  }
+  /**
+   * Signs and sends `clear_record_legacy_pools` with `opts.wallet` as payer and default authority: clears the legacy flags a record's remote pools carry from 2g, after the cutover.
+   * @remarks As {@link SolanaTokenManager.generateUnsignedClearPoolGroupRecordLegacyPools}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.clearPoolGroupRecordLegacyPools({ poolGroupId, wallet })
+   * ```
+   */
+  clearPoolGroupRecordLegacyPools(
+    opts: ExecuteClearPoolGroupRecordLegacyPoolsParams,
+  ): Promise<ExecuteClearPoolGroupRecordLegacyPoolsResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.clearPoolGroupRecordLegacyPools.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `set_rate_limit_decimals` transactions: runs one step of a RATE_LIMIT decimals binding session (`begin`, `prove`, `finish`, `cancel`).
+   * @remarks Low level: `bindPoolGroupRateLimitDecimals` plans the whole session. `begin` and `finish` need `RATE_LIMIT_ROLE` (or `CONFIG_ROLE` / `POLICY_ROLE`), `finish` with `acceptProved` the owner (a raise-only repair of a drifted lane total), `cancel` either; `prove` is permissionless and leaves out lanes the session counted already. An open session freezes the group's links, lane creations, joins, materializations and assignments touching the target (`freezes`). `finish` with stranded lanes (a forced session) makes them fail every transfer at once: list exactly them in `strandedLanes` with `confirmFailClosed: true`. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupRateLimitDecimals({ poolGroupId, step: { kind: 'begin', decimals: 9 }, payer: rateLimitAdmin })
+   * ```
+   */
+  generateUnsignedSetPoolGroupRateLimitDecimals(
+    opts: GenerateSetPoolGroupRateLimitDecimalsParams,
+  ): Promise<GenerateSetPoolGroupRateLimitDecimalsResult> {
+    return POOL_GROUP_BINDING_OPERATIONS.setPoolGroupRateLimitDecimals.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `set_rate_limit_decimals` with `opts.wallet` as payer and default authority: runs one step of a RATE_LIMIT decimals binding session (`begin`, `prove`, `finish`, `cancel`).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSetPoolGroupRateLimitDecimals}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.setPoolGroupRateLimitDecimals({ poolGroupId, step: { kind: 'cancel' }, wallet })
+   * ```
+   */
+  setPoolGroupRateLimitDecimals(
+    opts: ExecuteSetPoolGroupRateLimitDecimalsParams,
+  ): Promise<ExecuteSetPoolGroupRateLimitDecimalsResult> {
+    return POOL_GROUP_BINDING_OPERATIONS.setPoolGroupRateLimitDecimals.execute(this.chain, opts)
+  }
+  /**
    * Builds the unsigned `schedule_group_ccvs` transactions: schedules a CCV set on a SECURITY
    * target.
    * @remarks Non-empty lists keep `'default'` unless dropping is allowed (F2). With the
@@ -7220,6 +7504,68 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   ): Promise<ExecutePoolGroupPlanResult<PoolGroupLeaveStepName>> {
     return SOLANA_MULTI_TOKEN_POOL_PLANNERS.tokenRemoval.execute(this.chain, opts)
   }
+  /**
+   * Plans binding a RATE_LIMIT target's decimals (`set_rate_limit_decimals`: Begin, Prove waves, Finish). Builds nothing.
+   * @remarks Lanes drawing RATE_LIMIT from the target with other decimals move to inline RATE_LIMIT first (fix-first; they must be at revision 1); `force` strands them instead (they fail every transfer once Finish lands). The session freezes links, lane creations, joins, materializations and assignments touching the target until it finishes. A drifted lane total above the stored one is repaired by the owner at Finish (raise only); one below blocks.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC, with the dotted
+   * path), `force` does not list exactly the stranded lanes, or a step's op refuses the state;
+   * `reason` names the fix
+   * @throws {@link CCTStateChangedError} if the target's lanes changed between the read the session
+   * was begun on and now (`context.next` is `cancelBindingSession`: plan again with
+   * `cancelOpenSession`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @example
+   * ```ts
+   * const { steps, blockedBy } = await sol.getPoolGroupRateLimitDecimalsBindingPlan({ poolGroupId, payer: vault })
+   * ```
+   */
+  getPoolGroupRateLimitDecimalsBindingPlan(
+    opts: GenerateBindPoolGroupRateLimitDecimalsParams,
+  ): Promise<PoolGroupPlan<PoolGroupRateLimitBindingStepName>> {
+    return SOLANA_MULTI_TOKEN_POOL_PLANNERS.rateLimitBinding.plan(this.chain, opts)
+  }
+  /**
+   * Builds every ready step of binding a RATE_LIMIT target's decimals (`set_rate_limit_decimals`), each by its own op on current state.
+   * @remarks Lanes drawing RATE_LIMIT from the target with other decimals move to inline RATE_LIMIT first (fix-first; they must be at revision 1); `force` strands them instead (they fail every transfer once Finish lands). The session freezes links, lane creations, joins, materializations and assignments touching the target until it finishes. A drifted lane total above the stored one is repaired by the owner at Finish (raise only); one below blocks. Pass back `landedStepIds`: the begin step's id seals the lane set the re-read after it compares with.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC, with the dotted
+   * path), `force` does not list exactly the stranded lanes, or a step's op refuses the state;
+   * `reason` names the fix
+   * @throws {@link CCTStateChangedError} if the target's lanes changed between the read the session
+   * was begun on and now (`context.next` is `cancelBindingSession`: plan again with
+   * `cancelOpenSession`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @example
+   * ```ts
+   * const r = await sol.generateUnsignedBindPoolGroupRateLimitDecimals({ poolGroupId, payer: vault, landedStepIds })
+   * ```
+   */
+  generateUnsignedBindPoolGroupRateLimitDecimals(
+    opts: GenerateBindPoolGroupRateLimitDecimalsParams,
+  ): Promise<GeneratePoolGroupPlanResult<PoolGroupRateLimitBindingStepName>> {
+    return SOLANA_MULTI_TOKEN_POOL_PLANNERS.rateLimitBinding.generate(this.chain, opts)
+  }
+  /**
+   * Runs the binding of a RATE_LIMIT target's decimals with `opts.wallet`: lands each ready step it is the actor of and re-plans.
+   * @remarks Lanes drawing RATE_LIMIT from the target with other decimals move to inline RATE_LIMIT first (fix-first; they must be at revision 1); `force` strands them instead (they fail every transfer once Finish lands). The session freezes links, lane creations, joins, materializations and assignments touching the target until it finishes. A drifted lane total above the stored one is repaired by the owner at Finish (raise only); one below blocks. Stops at a step for another actor or a block (`blockedBy`).
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC, with the dotted
+   * path), `force` does not list exactly the stranded lanes, or a step's op refuses the state;
+   * `reason` names the fix
+   * @throws {@link CCTStateChangedError} if the target's lanes changed between the read the session
+   * was begun on and now (`context.next` is `cancelBindingSession`: plan again with
+   * `cancelOpenSession`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails (`context.executedSteps` lists the landed steps)
+   * @example
+   * ```ts
+   * const { steps, blockedBy } = await sol.bindPoolGroupRateLimitDecimals({ poolGroupId, wallet })
+   * ```
+   */
+  bindPoolGroupRateLimitDecimals(
+    opts: ExecuteBindPoolGroupRateLimitDecimalsParams,
+  ): Promise<ExecutePoolGroupPlanResult<PoolGroupRateLimitBindingStepName>> {
+    return SOLANA_MULTI_TOKEN_POOL_PLANNERS.rateLimitBinding.execute(this.chain, opts)
+  }
 
   /**
    * Reads the family-neutral view of one lane (same params and result as on EVM).
@@ -7321,10 +7667,12 @@ export {
 } from './onboarding/onboard-token.ts'
 export type * from './pool-group/types.ts'
 export {
+  type ExecuteBindPoolGroupRateLimitDecimalsParams,
   type ExecuteEnableMultiTokenPoolChainParams,
   type ExecuteOnboardMultiTokenPoolTokensParams,
   type ExecutePoolGroupPlanResult,
   type ExecuteRemoveMultiTokenPoolTokenParams,
+  type GenerateBindPoolGroupRateLimitDecimalsParams,
   type GenerateEnableMultiTokenPoolChainParams,
   type GenerateOnboardMultiTokenPoolTokensParams,
   type GeneratePoolGroupPlanResult,
@@ -7336,8 +7684,10 @@ export {
   type PoolGroupOnboardingCreateChain,
   type PoolGroupOnboardingStepName,
   type PoolGroupPlan,
+  type PoolGroupRateLimitBindingStepName,
   type PoolGroupReadyStep,
   type PoolGroupRunIds,
+  type SolanaBindPoolGroupRateLimitDecimalsParams,
   type SolanaEnableMultiTokenPoolChainParams,
   type SolanaMultiTokenPoolChainRemoteToken,
   type SolanaMultiTokenPoolOnboardingToken,
@@ -7349,6 +7699,7 @@ export {
   POOL_GROUP_CHAIN_ENABLEMENT_STEPS,
   POOL_GROUP_LEAVE_STEPS,
   POOL_GROUP_ONBOARDING_STEPS,
+  POOL_GROUP_RATE_LIMIT_BINDING_STEPS,
 } from './pool-group/planners/types.ts'
 export type * from './pool-group/write-types.ts'
 export { withPoolGroupDurableNonce } from './pool-group/packer.ts'

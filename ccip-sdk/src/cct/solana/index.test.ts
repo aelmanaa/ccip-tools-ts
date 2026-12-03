@@ -816,6 +816,7 @@ describe('cct/solana entry point', () => {
       'POOL_GROUP_LEAVE_STEPS',
       'POOL_GROUP_ONBOARDING_STEPS',
       'POOL_GROUP_POLICY_CLASSES',
+      'POOL_GROUP_RATE_LIMIT_BINDING_STEPS',
       'REGISTRATION_METHODS',
       'SOLANA_TOKEN_POOL_TYPES',
       'SolanaTokenManager',

@@ -114,6 +114,24 @@ export const POOL_GROUP_LEAVE_STEPS = [
 /** One token removal step name. */
 export type PoolGroupLeaveStepName = (typeof POOL_GROUP_LEAVE_STEPS)[number]
 
+/**
+ * The RATE_LIMIT decimals binding steps (`bindPoolGroupRateLimitDecimals`), in order.
+ * `cancelBindingSession` runs only with `cancelOpenSession`; `moveStrandedLanesInline` only for
+ * lanes drawing RATE_LIMIT from the target with other decimals (the default fix-first path, M1);
+ * `recheckLaneSet` is virtual (after `beginBinding`, the lane set is read again and compared with the
+ * one the begin was planned on); `proveLanes` runs in waves of disjoint lanes per chain.
+ */
+export const POOL_GROUP_RATE_LIMIT_BINDING_STEPS = [
+  'cancelBindingSession',
+  'moveStrandedLanesInline',
+  'beginBinding',
+  'recheckLaneSet',
+  'proveLanes',
+  'finishBinding',
+] as const
+/** One binding step name. */
+export type PoolGroupRateLimitBindingStepName = (typeof POOL_GROUP_RATE_LIMIT_BINDING_STEPS)[number]
+
 // ─── Results ─────────────────────────────────────────────────────────────────────────────────
 
 /** Ids of a pool group a planner run created or used. */
@@ -459,6 +477,60 @@ export type ExecuteRemoveMultiTokenPoolTokenParams = SolanaRemoveMultiTokenPoolT
   /** The default actor; defaults to the wallet. */
   authority?: string
 }
+
+/**
+ * Parameters of `bindPoolGroupRateLimitDecimals`: binds a RATE_LIMIT target (the group's chain
+ * records, or a named policy) to one decimals value with the program's proof session.
+ */
+export type SolanaBindPoolGroupRateLimitDecimalsParams = MultiTokenPoolPlanOptions &
+  PoolGroupRef & {
+    /** The named policy to bind; omitted or `null`, the group's chain records. */
+    policyId?: number | null
+    /**
+     * The decimals; omitted, the single value every lane drawing RATE_LIMIT from the target has
+     * (required when they are mixed, or when no lane draws from it).
+     */
+    decimals?: number
+    /**
+     * Binds with stranded lanes instead of moving them inline first: binding with stranded lanes
+     * makes them fail every transfer as soon as Finish lands, before any cutover. Prefer moving
+     * them to inline RATE_LIMIT first (omit `force`).
+     */
+    force?: {
+      /** Exactly the lanes the binding strands (drawing RATE_LIMIT from it with other decimals). */
+      strandedLanes: MultiTokenPoolLaneKey[]
+      /** Must be `true`. */
+      confirmFailClosed: true
+    }
+    /** Cancel an open session first (another target's, an incompatible one, or after a lane-set change). */
+    cancelOpenSession?: boolean
+    /** Every lane of the target, when the RPC refuses `getProgramAccounts`. */
+    lanes?: MultiTokenPoolLaneKey[]
+    /** Lanes per `Prove` wave; defaults to 10. */
+    lanesPerTransaction?: number
+    /** Solana execution options (`crankPayer` pays the `Prove` waves). */
+    solana?: SolanaMultiTokenPoolPlannerExecutionOptions
+    /** Not on Solana. */
+    evm?: never
+  }
+/** Unsigned params of `bindPoolGroupRateLimitDecimals`. */
+export type GenerateBindPoolGroupRateLimitDecimalsParams =
+  SolanaBindPoolGroupRateLimitDecimalsParams & {
+    /** Fee payer of every transaction. */
+    payer: string
+    /** The default actor of every step; defaults to `payer`. */
+    authority?: string
+  }
+/** Signed params of `bindPoolGroupRateLimitDecimals`. */
+export type ExecuteBindPoolGroupRateLimitDecimalsParams =
+  SolanaBindPoolGroupRateLimitDecimalsParams & {
+    /** Signs and pays for every step it is the actor of. */
+    wallet: unknown
+    /** Unused (each op simulates its compute). */
+    computeUnits?: number
+    /** The default actor; defaults to the wallet. */
+    authority?: string
+  }
 
 // ─── Internal bindings (design addendum §2.3) ───────────────────────────────────────────────
 

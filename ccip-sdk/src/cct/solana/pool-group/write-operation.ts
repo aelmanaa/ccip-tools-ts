@@ -110,6 +110,12 @@ export type PoolGroupWritePlan<X extends object> = {
   extra: X
   /** Follow-ups, from the judgement (`null` when the plan skips the lane guard). */
   followUps?: (judgement: PoolGroupJudgement | null) => PoolGroupFollowUp[]
+  /**
+   * Runs on the judgement before packing (`null` when the plan skips the lane guard): it may refuse
+   * the write (throw), and the fields it returns are merged into `extra` (a make-fail write lists the
+   * lanes it leaves failing closed, checked against what the caller acknowledged).
+   */
+  review?: (judgement: PoolGroupJudgement | null) => Partial<X> | undefined
   /** A measured upper bound of items per transaction. */
   maxItemsPerTransaction?: number
   /**
@@ -425,7 +431,7 @@ export abstract class PoolGroupWriteOperation<
         }
       }
     }
-    const extra = plan.extra
+    const extra = { ...plan.extra, ...plan.review?.(judgement) }
     const leftOut = uniqueLanes(
       left.map((f) => ({
         tokenAddress: f.tokenAddress,

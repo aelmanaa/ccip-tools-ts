@@ -16,16 +16,19 @@ import { parsePublicKey } from '../../validate.ts'
 import type { ParsedPoolGroupRef } from '../operations/common.ts'
 import { parseLiveCheck } from '../write-operation.ts'
 import type { SolanaTxBudget } from '../write-types.ts'
+import { expandBinding, parseBinding } from './bind-decimals.ts'
 import { type Expansion, type PlannerContext, parsePlannerSigner } from './context.ts'
 import { expandEnablement, parseEnablement } from './enable-chain.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
 import { expandRemoval, parseRemoval } from './remove-token.ts'
 import { type RunOptions, executeFlow, generateFlow, planFlow } from './run.ts'
 import type {
+  ExecuteBindPoolGroupRateLimitDecimalsParams,
   ExecuteEnableMultiTokenPoolChainParams,
   ExecuteOnboardMultiTokenPoolTokensParams,
   ExecutePoolGroupPlanResult,
   ExecuteRemoveMultiTokenPoolTokenParams,
+  GenerateBindPoolGroupRateLimitDecimalsParams,
   GenerateEnableMultiTokenPoolChainParams,
   GenerateOnboardMultiTokenPoolTokensParams,
   GeneratePoolGroupPlanResult,
@@ -34,6 +37,7 @@ import type {
   PoolGroupLeaveStepName,
   PoolGroupOnboardingStepName,
   PoolGroupPlan,
+  PoolGroupRateLimitBindingStepName,
 } from './types.ts'
 
 /** The plan options and Solana block every planner takes. */
@@ -152,6 +156,18 @@ const removal: Flow<PoolGroupLeaveStepName, GenerateRemoveMultiTokenPoolTokenPar
   },
 }
 
+const binding: Flow<
+  PoolGroupRateLimitBindingStepName,
+  GenerateBindPoolGroupRateLimitDecimalsParams
+> = {
+  name: 'bindPoolGroupRateLimitDecimals',
+  prepare(chain, params, payer) {
+    const { ref, parsed } = parseBinding(params)
+    const { ctx, options } = contextOf(this.name, chain, ref, params, payer)
+    return { ctx, options, expand: () => expandBinding(ctx, parsed) }
+  },
+}
+
 /** The three forms of one flow. */
 function forms<
   Name extends string,
@@ -206,4 +222,9 @@ export const SOLANA_MULTI_TOKEN_POOL_PLANNERS = {
     GenerateRemoveMultiTokenPoolTokenParams,
     ExecuteRemoveMultiTokenPoolTokenParams
   >(removal, ({ wallet: _w, computeUnits: _c, ...rest }, payer) => ({ ...rest, payer })),
+  rateLimitBinding: forms<
+    PoolGroupRateLimitBindingStepName,
+    GenerateBindPoolGroupRateLimitDecimalsParams,
+    ExecuteBindPoolGroupRateLimitDecimalsParams
+  >(binding, ({ wallet: _w, computeUnits: _c, ...rest }, payer) => ({ ...rest, payer })),
 } as const
