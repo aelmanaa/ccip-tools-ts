@@ -407,6 +407,27 @@ describe('onboarding goldens', () => {
     assert.ok(x.blockedBy.steps?.includes(id('joinPoolGroup', ms[0]!)))
   })
 
+  it('review S8b m4: a mint whose decimals differ from the bound group blocks its joins', () => {
+    const ms = mints(1)
+    const state = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const bound = {
+      ...state,
+      group: { ...state.group!, parity: { ...state.group!.parity, rateLimitDecimals: 6 } },
+    }
+    const ok = expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), {
+      ...inputs(bound),
+      mintDecimals: new Map([[ms[0]!, 6]]),
+    })
+    assert.ok(!ok.blockedBy || !/rateLimitDecimalsMismatch/.test(ok.blockedBy.reason))
+    const x = expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), {
+      ...inputs(bound),
+      mintDecimals: new Map([[ms[0]!, 9]]),
+    })
+    assert.ok(x.blockedBy)
+    assert.match(x.blockedBy.reason, /rateLimitDecimalsMismatch/)
+    assert.ok(x.blockedBy.steps?.includes(id('joinPoolGroup', ms[0]!)))
+  })
+
   it('A26: signer hints use the EVM role names (the FEE hint fix)', () => {
     const ms = mints(1)
     const x = expandOnboardingFrom(
