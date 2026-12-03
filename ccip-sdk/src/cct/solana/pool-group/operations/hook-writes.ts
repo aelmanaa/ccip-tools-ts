@@ -672,8 +672,8 @@ const hookOf = (t: ReadTarget) => {
   return hook ? decodeHookConfig(hook) : { allowlist: null, blocklist: null, policyEngine: null }
 }
 
-/** Parses an optional list: `undefined` keeps it, `null` removes it. */
-function optionalList(
+/** Parses an optional list: `undefined` keeps it, `null` removes it. @internal */
+export function optionalList(
   operation: string,
   param: string,
   value: unknown,
@@ -852,8 +852,9 @@ type ParsedEngine = ParsedGroupWrite & {
  * Parses a policy engine: its program (not a deny-listed one), at most 4 static accounts, writable
  * ones by index (a bitmask), and the two hook points.
  * @throws {@link CCTParamsInvalidError} otherwise
+ * @internal
  */
-function parseEngine(
+export function parseEngine(
   operation: string,
   program: PublicKey,
   value: unknown,
@@ -907,8 +908,8 @@ function parseEngine(
   }
 }
 
-/** The accounts an engine CPI (`attach`, `detach`) needs: its program, the hook authority, its statics. */
-function engineMetas(
+/** The accounts an engine CPI (`attach`, `detach`) needs: its program, the hook authority, its statics. @internal */
+export function engineMetas(
   program: PublicKey,
   group: PublicKey,
   engine: NonNullable<ParsedEngine['engine']>,

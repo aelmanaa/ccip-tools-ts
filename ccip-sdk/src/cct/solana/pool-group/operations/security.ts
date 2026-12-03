@@ -199,7 +199,7 @@ export async function readTarget(
     }
   }
   const { group, now, address, policy } = await readPolicy(operation, chain, ref, target.policyId)
-  requireCarried(operation, policy.classes, 'security', target.policyId)
+  requireCarried(operation, policy, 'security', target.policyId)
   if (target.selector === undefined)
     return {
       group,

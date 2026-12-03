@@ -3,7 +3,7 @@
  * `Group` role table, the owner as `DEFAULT_ADMIN_ROLE`, and the program's gates, mirrored so each
  * op's pre-flight refuses exactly what the program refuses and names the roles that pass.
  *
- * Program of record: chainlink-ccip-solana 61671e4 (`solana-groups-2g`),
+ * Program of record: chainlink-ccip-solana 5c9cfb9 (`solana-groups-2h`),
  * `burnmint-token-pool/src/state.rs` (`impl Group`: `has_role`, `policy_gate`, `token_gate`,
  * `may_manage_members`, `can_set_pause`) and `base-token-pool/src/groups.rs` (`GroupRole`,
  * `section_write_roles`, `fee_config_write_roles`, `FINALITY_WRITE`, `SectionRoles`).
@@ -11,15 +11,19 @@
  * @packageDocumentation
  */
 
-import type { IdlAccounts, IdlTypes } from '@coral-xyz/anchor'
+import { Buffer } from 'buffer'
+
+import type { IdlTypes } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
+import type { LaneRecordType } from '../../../chain.ts'
 import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import type { MultiTokenPoolStepSigner } from '../../multi-token-pool.ts'
-import { poolGroupsCoder } from './accounts.ts'
+import { type GroupAccount, poolGroupsCoder } from './accounts.ts'
+import { POOL_GROUP_POLICY_TYPES } from './decode.ts'
 import type { IdlPolicySections } from './lane.ts'
-import type { IdlPolicySection } from './sections.ts'
+import { type IdlPolicySection, policySectionType } from './sections.ts'
 import {
   type PoolGroupAdminRules,
   type PoolGroupLegacyRoles,
@@ -27,12 +31,10 @@ import {
   type PoolGroupRole,
   type PoolGroupRoles,
   POOL_GROUP_OWNER_ROLE,
-  POOL_GROUP_POLICY_CLASSES,
   POOL_GROUP_ROLES,
 } from './types.ts'
 
 type Types = IdlTypes<BurnmintTokenPoolGroups>
-type GroupAccount = IdlAccounts<BurnmintTokenPoolGroups>['group']
 
 /** The first `Group` version with the role table (2g); a version-1 group holds no role. @internal */
 export const MIGRATED_GROUP_VERSION = 2
@@ -58,20 +60,34 @@ export const rolesOfMask = (mask: number): PoolGroupRole[] =>
  */
 export const FINALITY_WRITE = 1 << 15
 
-/** `GroupRole::of_class`: the type roles of each class. */
-const CLASS_ROLES: Record<PoolGroupPolicyClass, readonly PoolGroupRole[]> = {
-  connection: ['CONNECTION_ROLE', 'REMOTE_POOL_ROLE'],
-  fee: ['FEE_ROLE', 'DEST_OVERHEAD_ROLE'],
-  rateLimit: ['RATE_LIMIT_ROLE'],
-  security: ['SECURITY_ROLE'],
+/** `GroupRole::of_type`: one role per policy type (2h, EVM `PoolConfigManager`). @internal */
+export const TYPE_ROLES: Record<LaneRecordType, PoolGroupRole> = {
+  connection: 'CONNECTION_ROLE',
+  fee: 'FEE_ROLE',
+  rateLimit: 'RATE_LIMIT_ROLE',
+  security: 'SECURITY_ROLE',
+  remotePool: 'REMOTE_POOL_ROLE',
+  destOverhead: 'DEST_OVERHEAD_ROLE',
 }
 
-/** `GroupRole::of_classes`: the type roles of every class given. @internal */
-export const classRolesMask = (classes: readonly PoolGroupPolicyClass[]): number =>
-  classes.flatMap((c) => CLASS_ROLES[c]).reduce((mask, r) => mask | roleBit(r), 0)
+/** `GroupRole::of_types`: the roles of every type given. @internal */
+export const typeRolesMask = (types: readonly LaneRecordType[]): number =>
+  types.reduce((mask, t) => mask | roleBit(TYPE_ROLES[t]), 0)
 
-/** Every type role (`INHERIT_ALL_CLASSES`): a group chain record carries all four classes. @internal */
-export const ALL_CLASS_ROLES = classRolesMask(POOL_GROUP_POLICY_CLASSES)
+/** The types a class stores (`PolicyClass::type_bits`). */
+const CLASS_TYPES: Record<PoolGroupPolicyClass, readonly LaneRecordType[]> = {
+  connection: ['connection', 'remotePool'],
+  fee: ['fee', 'destOverhead'],
+  rateLimit: ['rateLimit'],
+  security: ['security'],
+}
+
+/** The type roles of every class given (each class's types, `PolicyClass::type_bits`). @internal */
+export const classRolesMask = (classes: readonly PoolGroupPolicyClass[]): number =>
+  typeRolesMask(classes.flatMap((c) => CLASS_TYPES[c]))
+
+/** Every type role (`ALL_POLICY_TYPES`): a group chain record carries all six types. @internal */
+export const ALL_CLASS_ROLES = typeRolesMask(POOL_GROUP_POLICY_TYPES)
 
 /** `SectionRoles`: every role of a mask, or any one of it. @internal */
 export type SectionRoles = { all: number } | { any: number }
@@ -198,18 +214,13 @@ export function feeConfigWriteRoles(
 export const finalityDiffers = (a: Types['FinalityConfig'], b: Types['FinalityConfig']): boolean =>
   a.flags !== b.flags || a.blockDepth !== b.blockDepth
 
-/** The class a `PolicySection` carries. @internal */
-export function sectionClassOf(section: IdlPolicySection): PoolGroupPolicyClass {
-  if ('connection' in section) return 'connection'
-  if ('fee' in section) return 'fee'
-  if ('rateLimit' in section) return 'rateLimit'
-  return 'security'
-}
-
 /**
- * `section_write_roles`: the type roles a write of `section` over `current` needs, from the fields
- * it changes. `followsChanges` (the record starts or stops following a default) moves every field
- * of the class: every type role of it. A write that changes nothing needs any one type role.
+ * `section_write_roles` (2h): one section per type, one role per type. A changed value needs the
+ * type's role (a changed allowed finality adds `FINALITY_WRITE`: `CONFIG_ROLE` only on a record);
+ * `followsChanges` (the record stops following a default) needs the role too; a write that changes
+ * nothing needs any one holder of the type role.
+ * @throws {@link CCTParamsInvalidError} for a section the SDK never writes (SECURITY through this
+ *   path, the retired class sections)
  * @internal
  */
 export function sectionWriteRoles(
@@ -217,32 +228,52 @@ export function sectionWriteRoles(
   section: IdlPolicySection,
   followsChanges: boolean,
 ): SectionRoles {
-  const cls = sectionClassOf(section)
-  const connection = section.connection?.[0]
-  const finality =
-    connection &&
-    finalityDiffers(connection.allowedFinalityConfig, current.connection.allowedFinalityConfig)
-      ? FINALITY_WRITE
-      : 0
-  if (followsChanges) return { all: classRolesMask([cls]) | finality }
-  let needed = finality
-  const fee = section.fee?.[0]
-  const rateLimit = section.rateLimit?.[0]
-  const security = section.security?.[0]
-  if (connection) {
-    const unchangedFinality = {
-      ...current.connection,
-      allowedFinalityConfig: connection.allowedFinalityConfig,
-    }
-    if (!same('ConnectionPolicy', unchangedFinality, connection))
-      needed |= roleBit('REMOTE_POOL_ROLE')
-  } else if (fee) {
-    needed |= feeConfigWriteRoles(current.fee.tokenTransferFeeConfig, fee.tokenTransferFeeConfig)
-  } else if (rateLimit) {
-    if (!same('RateLimitPolicy', current.rateLimit, rateLimit)) needed |= roleBit('RATE_LIMIT_ROLE')
-  } else if (security && !same('SecurityPolicy', current.security, security))
-    needed |= roleBit('SECURITY_ROLE')
-  return needed === 0 ? { any: classRolesMask([cls]) } : { all: needed }
+  if ('security' in section && section.security)
+    return same('SecurityPolicy', current.security, section.security[0]) && !followsChanges
+      ? { any: roleBit('SECURITY_ROLE') }
+      : { all: roleBit('SECURITY_ROLE') }
+  const type = policySectionType(section)
+  if (!type)
+    throw new CCTParamsInvalidError(
+      'sectionWriteRoles',
+      'section',
+      'not a per-type section (the class sections 0/1 are retired: PolicySectionRetired)',
+    )
+  const role = roleBit(TYPE_ROLES[type])
+  const fee = current.fee.tokenTransferFeeConfig
+  let changed = false
+  let finality = 0
+  if ('connectionType' in section && section.connectionType) {
+    changed = finalityDiffers(
+      section.connectionType[0].allowedFinalityConfig,
+      current.connection.allowedFinalityConfig,
+    )
+    if (changed) finality = FINALITY_WRITE
+  } else if ('remotePool' in section && section.remotePool) {
+    const next = section.remotePool[0]
+    const now = current.connection
+    changed =
+      !same('PoolDataFormat', next.poolDataFormat, now.poolDataFormat) ||
+      next.remotePools.length !== now.remotePools.length ||
+      next.remotePools.some(
+        (a, i) => !Buffer.from(a.address).equals(Buffer.from(now.remotePools[i]!.address.address)),
+      )
+  } else if ('feeType' in section && section.feeType) {
+    const next = section.feeType[0]
+    changed =
+      next.finalityFee !== fee.finalityFee ||
+      next.fastFinalityFee !== fee.fastFinalityFee ||
+      next.finalityBpsFee !== fee.finalityBpsFee ||
+      next.fastFinalityBpsFee !== fee.fastFinalityBpsFee ||
+      next.isEnabled !== fee.isEnabled
+  } else if ('destOverhead' in section && section.destOverhead) {
+    const next = section.destOverhead[0]
+    changed =
+      next.destGasOverhead !== fee.destGasOverhead ||
+      next.destBytesOverhead !== fee.destBytesOverhead
+  } else if ('rateLimit' in section && section.rateLimit)
+    changed = !same('RateLimitPolicy', current.rateLimit, section.rateLimit[0])
+  return changed || followsChanges ? { all: role | finality } : { any: role }
 }
 
 // ─── gates, as errors and signer hints ────────────────────────────────────────────────────────
@@ -276,6 +307,12 @@ export const policyRole = (role: PoolGroupRole): PoolGroupGate => ({
 export const policyClasses = (classes: readonly PoolGroupPolicyClass[]): PoolGroupGate => ({
   kind: 'policy',
   needed: { all: classRolesMask(classes) },
+})
+
+/** `policy_gate_types`: a write over every field of `types` (create, close, inherit). @internal */
+export const policyTypes = (types: readonly LaneRecordType[]): PoolGroupGate => ({
+  kind: 'policy',
+  needed: { all: typeRolesMask(types) },
 })
 
 /** Whether `key` passes `gate` on `group`. @internal */

@@ -1,7 +1,8 @@
 /**
- * Pool-group chain records and the group default (S3b): `add_group_chain`, `remove_group_chain`,
- * `set_group_chain_policy`, `inherit_group_default`, `set_group_default`. Program of record:
- * chainlink-ccip-solana 61671e4, `burnmint-token-pool/src/instructions/groups/chains.rs`.
+ * Pool-group chain records and the group default (S3b; per-type sections since 2h, S8b):
+ * `add_group_chain`, `remove_group_chain`, `set_group_chain_policy`, `inherit_group_default`,
+ * `set_group_default`. Program of record: chainlink-ccip-solana 5c9cfb9,
+ * `burnmint-token-pool/src/instructions/groups/chains.rs`.
  *
  * Each op pre-flights `authority` with the program's gate (`can_manage_policies` for the record
  * lifecycle, `can_write_class` for a section), merges a section update over the record's current
@@ -17,23 +18,19 @@ import type { SolanaChain } from '../../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
-import { MAX_POOL_GROUP_CHAINS, poolGroupPdas } from '../accounts.ts'
-import { decodeClassBits, toBigInt } from '../decode.ts'
+import { MAX_POOL_GROUP_CHAINS, poolGroupPdas, poolGroupRecordView } from '../accounts.ts'
+import { POOL_GROUP_POLICY_TYPES, toBigInt } from '../decode.ts'
 import { createPoolGroupProgram } from '../program.ts'
-import { policyClasses, requireGate, sectionWriteRoles } from '../roles.ts'
+import { policyTypes, requireGate, sectionWriteRoles } from '../roles.ts'
 import {
   type SectionWrite,
-  assertDefaultPoolsFit,
-  assertPoolsFit,
-  classBit,
   exactSection,
   parseSectionUpdate,
   sectionArg,
-  sectionClass,
   sectionJudge,
+  sectionType,
   sectionValue,
 } from '../sections.ts'
-import { type PoolGroupPolicyClass, POOL_GROUP_POLICY_CLASSES } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
 import type {
   AddPoolGroupChainParams,
@@ -52,9 +49,10 @@ import {
   decodeOne,
   eventAccounts,
   field,
-  idlPolicyClass,
+  idlPolicyType,
   parseGroupWrite,
   proposalBase,
+  requireRecordMigrated,
   signerRole,
 } from './write-common.ts'
 
@@ -128,7 +126,7 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
       this.name,
       group,
       authority,
-      policyClasses(POOL_GROUP_POLICY_CLASSES),
+      policyTypes(POOL_GROUP_POLICY_TYPES),
       'add_group_chain',
     )
     const selectors = group.chainSelectors.map(toBigInt)
@@ -144,13 +142,6 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
         'remoteChainSelector',
         `the pool group has ${selectors.length} chains, the most it can (TooManyGroupChains): remove one first`,
       )
-    // the new record copies the default, pools included: each must be an address of the chain
-    assertPoolsFit(
-      this.name,
-      group.defaultPolicy.connection.remotePools.map((p) => Buffer.from(p.address.address)),
-      [selector],
-      'remoteChainSelector',
-    )
     const record = poolGroupPdas.groupChain(ref.program, ref.group, selector)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.addGroupChain({ remoteChainSelector: new BN(selector.toString()) })
@@ -173,11 +164,20 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
       const { value } = await chain.connection.getAddressLookupTable(new PublicKey(table))
       if (value?.state.addresses.some((a) => others.has(a.toBase58()))) tables.push(table)
     }
-    const followUps: PoolGroupFollowUp[] = tables.map((lookupTable) => ({
-      operation: 'extendLookupTable',
-      reason: `the lookup table ${lookupTable} holds the pool group's chain records: add the new one, or setPoolGroupDefault will not find it there`,
-      inputs: { lookupTable, addresses: [record.toBase58()] },
-    }))
+    const followUps: PoolGroupFollowUp[] = [
+      // 2h (G14): Connection and RemotePool have no default: the record starts with no pools,
+      // `Legacy32` and full finality, so its lanes need both written before they carry transfers
+      {
+        operation: 'setPoolGroupChainPolicy',
+        reason: `the new chain record has no remote pools and full finality (Connection and RemotePool have no default): write recordType 'remotePool' (pools in 'long') and, if needed, 'connection' for chain ${selector}`,
+        inputs: { remoteChainSelector: selector },
+      },
+      ...tables.map((lookupTable) => ({
+        operation: 'extendLookupTable',
+        reason: `the lookup table ${lookupTable} holds the pool group's chain records: add the new one, or setPoolGroupDefault will not find it there`,
+        inputs: { lookupTable, addresses: [record.toBase58()] },
+      })),
+    ]
     return {
       group: ref.group,
       items: [
@@ -192,7 +192,7 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
       judge: { scope: 'none' },
       expected: { 'group.chainSelectors': selectors },
       extra: {},
-      ...(followUps.length && { followUps: () => followUps }),
+      followUps: () => followUps,
     }
   }
 
@@ -240,7 +240,7 @@ export class RemovePoolGroupChain extends PoolGroupWriteOperation<
       this.name,
       group,
       authority,
-      policyClasses(POOL_GROUP_POLICY_CLASSES),
+      policyTypes(POOL_GROUP_POLICY_TYPES),
       'remove_group_chain',
     )
     if (record.memberLaneCount !== 0)
@@ -321,7 +321,7 @@ export class RemovePoolGroupChain extends PoolGroupWriteOperation<
 
 type ParsedChainSection = ParsedChain & { section: SectionWrite; detach: boolean }
 
-/** Writes one class of a chain record, merged; detaching from the default is explicit. */
+/** Writes one policy type of a chain record, merged; detaching from the default is explicit. */
 export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
   SetPoolGroupChainPolicyParams,
   ParsedChainSection
@@ -359,9 +359,11 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
     parsed: ParsedChainSection,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector, section } = parsed
-    const cls = sectionClass(section)
+    const type = sectionType(section)
     const { group, address, record } = await readGroupChain(this.name, chain, ref, selector)
-    const follows = (record.inheritsDefault & classBit(cls)) !== 0
+    requireRecordMigrated(this.name, record, `the chain record for ${selector}`)
+    const view = poolGroupRecordView(record)
+    const follows = view.inherits[type]
     const arg = sectionArg(this.name, section, record.policy, group.maxBpsFee)
     requireGate(
       this.name,
@@ -374,7 +376,7 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
       throw new CCTParamsInvalidError(
         this.name,
         'detachFromPoolGroupDefault',
-        `the chain record follows the pool group default for ${cls}: writing it detaches it, so later setPoolGroupDefault writes no longer reach chain ${selector}. Pass detachFromPoolGroupDefault: true, or write the default`,
+        `the chain record follows the pool group default for ${type}: writing it detaches it, so later setPoolGroupDefault writes no longer reach chain ${selector}. Pass detachFromPoolGroupDefault: true, or write the default`,
       )
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setGroupChainPolicy({
@@ -399,8 +401,8 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
       ],
       judge: sectionJudge(section),
       expected: {
-        [`chainRecord.${selector}.${cls}`]: sectionValue(record.policy, cls, selector),
-        [`chainRecord.${selector}.inheritsDefault`]: decodeClassBits(record.inheritsDefault),
+        [`chainRecord.${selector}.${type}`]: sectionValue(record.policy, type, selector),
+        [`chainRecord.${selector}.inherits`]: view.inherits,
         'group.maxBpsFee': group.maxBpsFee,
       },
       extra: {},
@@ -423,121 +425,149 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
   }
 }
 
-type ParsedInherit = ParsedChain & { policyClass: Exclude<PoolGroupPolicyClass, 'security'> }
+/** The types a chain record may follow the default for again (`require_default_type`, not SECURITY). */
+const INHERIT_TYPES = ['fee', 'destOverhead', 'rateLimit'] as const
+type InheritType = (typeof INHERIT_TYPES)[number]
 
-/** Makes a class of a chain record follow the group default again (copied now). */
+type ParsedInherit = ParsedChain & { recordType: InheritType }
+
+/** Parses an inherit's type: Connection and RemotePool have no default, SECURITY is scheduled. */
+function parseInheritType(operation: string, value: unknown): InheritType {
+  if (value === 'security')
+    throw new CCTParamsInvalidError(
+      operation,
+      'recordType',
+      'SECURITY never follows the default again this way: the record would take its CCVs at once, without notice (SecurityPolicyNotSupported); schedule the set instead',
+    )
+  if (value === 'connection' || value === 'remotePool')
+    throw new CCTParamsInvalidError(
+      operation,
+      'recordType',
+      `${value} has no pool group default to follow (NoDefaultForPolicyType): write it per chain record`,
+    )
+  const type = INHERIT_TYPES.find((t) => t === value)
+  if (!type)
+    throw new CCTParamsInvalidError(
+      operation,
+      'recordType',
+      `must be one of ${INHERIT_TYPES.join(', ')}`,
+    )
+  return type
+}
+
+/** Makes one type of a chain record follow the group default again (copied now). */
 export class InheritPoolGroupDefault extends PoolGroupWriteOperation<
   InheritPoolGroupDefaultParams,
   ParsedInherit
 > {
   readonly name = 'inheritPoolGroupDefault'
 
-  /** @throws {@link CCTParamsInvalidError} if a param is invalid, or the class is SECURITY */
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid, or the type has no default */
   protected override prepare(
     params: SolanaGenerateParams<InheritPoolGroupDefaultParams>,
   ): ParsedInherit {
-    const cls = params.policyClass
-    if (cls === 'security')
-      throw new CCTParamsInvalidError(
-        this.name,
-        'policyClass',
-        'SECURITY never follows the default again this way: the record would take its CCVs at once, without notice (SecurityPolicyNotSupported); schedule the set instead',
-      )
-    if (!(POOL_GROUP_POLICY_CLASSES as readonly unknown[]).includes(cls))
-      throw new CCTParamsInvalidError(
-        this.name,
-        'policyClass',
-        `must be one of ${POOL_GROUP_POLICY_CLASSES.join(', ')}`,
-      )
-    return { ...parseChainWrite(this.name, params), policyClass: cls }
+    return {
+      ...parseChainWrite(this.name, params),
+      recordType: parseInheritType(this.name, params.recordType),
+    }
   }
 
   /**
-   * `inherit_group_default`.
-   * @throws {@link CCTParamsInvalidError} if `authority` fails the field-level policy gate (`CONFIG_ROLE`, `POLICY_ROLE` or the type roles of the fields it changes), the class
-   *   already follows the default, or a lane guard refuses
+   * `inherit_group_default`, one instruction per type: `fee` re-follows Fee and DestOverhead (the 2g
+   * FEE class), skipping a type that already follows the default.
+   * @throws {@link CCTParamsInvalidError} if `authority` fails `policy_gate_types` (`CONFIG_ROLE`,
+   *   `POLICY_ROLE` or the role of each type), the record is version 1, every type already follows
+   *   the default, or a lane guard refuses
    */
   protected async plan(
     chain: SolanaChain,
     parsed: ParsedInherit,
   ): Promise<PoolGroupWritePlan<object>> {
-    const { ref, authority, selector, policyClass: cls } = parsed
-    // 2h: CONNECTION (and RemotePool) has no default to follow (NoDefaultForPolicyType)
-    if (cls === 'connection')
-      throw new CCTParamsInvalidError(
-        this.name,
-        'policyClass',
-        'CONNECTION has no pool group default to follow on a 2h program (NoDefaultForPolicyType): write it per chain record',
-      )
+    const { ref, authority, selector, recordType } = parsed
     const { group, address, record } = await readGroupChain(this.name, chain, ref, selector)
-    // re-following moves every field of the type (CONNECTION, whose finality is CONFIG_ROLE's
-    // alone, is refused above)
-    requireGate(this.name, group, authority, policyClasses([cls]), 'inherit_group_default')
-    if ((record.inheritsDefault & classBit(cls)) !== 0)
+    requireRecordMigrated(this.name, record, `the chain record for ${selector}`)
+    const view = poolGroupRecordView(record)
+    // `fee` re-follows the whole fee config, as the 2g FEE class did: Fee and DestOverhead
+    const asked: InheritType[] = recordType === 'fee' ? ['fee', 'destOverhead'] : [recordType]
+    const types = asked.filter((t) => !view.inherits[t])
+    if (!types.length)
       throw new CCTParamsInvalidError(
         this.name,
-        'policyClass',
-        `the chain record already follows the pool group default for ${cls}`,
+        'recordType',
+        `the chain record already follows the pool group default for ${asked.join(' and ')}`,
       )
-    const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
-      .methods.inheritGroupDefault({
-        remoteChainSelector: new BN(selector.toString()),
-        // the 2h type of the same name (FEE re-follows the fee only, not DestOverhead)
-        policyType: idlPolicyClass(cls),
-      })
-      .accountsStrict({
-        group: ref.group,
-        groupChainPolicy: address,
-        authority,
-        ...eventAccounts(ref.program),
-      })
-      .instruction()
+    // following the default again moves every field of each type
+    requireGate(this.name, group, authority, policyTypes(types), 'inherit_group_default')
+    const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
+    const instructions = await Promise.all(
+      types.map((type) =>
+        client.methods
+          .inheritGroupDefault({
+            remoteChainSelector: new BN(selector.toString()),
+            policyType: idlPolicyType(type),
+          })
+          .accountsStrict({
+            group: ref.group,
+            groupChainPolicy: address,
+            authority,
+            ...eventAccounts(ref.program),
+          })
+          .instruction(),
+      ),
+    )
     return {
       group: ref.group,
       items: [
         {
           tokenAddresses: [],
-          instructions: [ix],
+          instructions,
           signerRoles: { [authority.toBase58()]: signerRole(group.owner, authority) },
         },
       ],
       judge:
-        cls === 'rateLimit'
+        recordType === 'rateLimit'
           ? { scope: 'loosened', failsClosedSeverity: 'error' }
           : { failsClosedSeverity: 'error' },
       expected: {
-        [`chainRecord.${selector}.${cls}`]: sectionValue(record.policy, cls, selector),
-        [`chainRecord.${selector}.inheritsDefault`]: decodeClassBits(record.inheritsDefault),
-        [`group.defaultPolicy.${cls}`]: sectionValue(group.defaultPolicy, cls, undefined),
+        ...Object.fromEntries(
+          types.flatMap((type) => [
+            [`chainRecord.${selector}.${type}`, sectionValue(record.policy, type, selector)],
+            [`group.defaultPolicy.${type}`, sectionValue(group.defaultPolicy, type, undefined)],
+          ]),
+        ),
+        [`chainRecord.${selector}.inherits`]: view.inherits,
       },
       extra: {},
     }
   }
 
-  /** The class a proposal re-attaches. */
+  /** The type a proposal re-attaches. */
   protected fromInstructions(
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
   ): ParsedInherit {
-    const [one] = decodeOne(this.name, instructions, ['inheritGroupDefault'])
-    const raw = field(one!.data, 'params', 'policyType')
-    const cls = POOL_GROUP_POLICY_CLASSES.find(
-      (c) => typeof raw === 'object' && raw !== null && c in raw,
-    )
-    if (!cls || cls === 'security')
-      throw new CCTParamsInvalidError(this.name, 'transactions', 'the instruction names no class')
+    const ixs = decodeOne(this.name, instructions, ['inheritGroupDefault'], false)
+    const one = ixs[0]
+    const named = ixs.map(({ data }) => {
+      const raw = field(data, 'params', 'policyType')
+      return INHERIT_TYPES.find((t) => typeof raw === 'object' && raw !== null && t in raw)
+    })
+    // a Fee re-follow carries its DestOverhead; read back as `fee`
+    const type = named.includes('fee') ? 'fee' : named[0]
+    if (!type || named.some((t) => !t))
+      throw new CCTParamsInvalidError(this.name, 'transactions', 'an instruction names no type')
     return {
       ...proposalBase(ref, one!.ix.keys[2]!.pubkey, guardOptions),
       selector: selectorOf(one!.data),
-      policyClass: cls,
+      recordType: type,
     }
   }
 }
 
 type ParsedDefault = ParsedGroupWrite & { section: SectionWrite }
 
-/** Writes one class of the group default, into every chain record that follows it. */
+/** Writes one type of the group default, into every chain record that follows it. */
 export class SetPoolGroupDefault extends PoolGroupWriteOperation<
   SetPoolGroupDefaultParams,
   ParsedDefault
@@ -564,7 +594,7 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
     parsed: ParsedDefault,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, section } = parsed
-    const cls = sectionClass(section)
+    const type = sectionType(section)
     const { group } = await readPoolGroup(this.name, chain, ref)
     const arg = sectionArg(this.name, section, group.defaultPolicy, group.maxBpsFee)
     requireGate(
@@ -579,16 +609,14 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
       chain.connection,
       records.map((r) => r.pubkey),
     )
-    const following = group.chainSelectors.map(toBigInt).filter((s, i) => {
+    const following = group.chainSelectors.map(toBigInt).filter((_, i) => {
       const info = infos[i]
       return (
         !!info &&
-        (decodeOwned('groupChainPolicy', info, records[i]!.pubkey, ref.program).inheritsDefault &
-          classBit(cls)) !==
-          0
+        poolGroupRecordView(decodeOwned('groupChainPolicy', info, records[i]!.pubkey, ref.program))
+          .inherits[type]
       )
     })
-    assertDefaultPoolsFit(this.name, section, following)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setGroupDefault({ section: arg })
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
@@ -605,9 +633,9 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
       ],
       judge: sectionJudge(section),
       expected: {
-        [`group.defaultPolicy.${cls}`]: sectionValue(group.defaultPolicy, cls, undefined),
+        [`group.defaultPolicy.${type}`]: sectionValue(group.defaultPolicy, type, undefined),
         'group.chainSelectors': group.chainSelectors.map(toBigInt),
-        [`group.chainsFollowingDefault.${cls}`]: following,
+        [`group.chainsFollowingDefault.${type}`]: following,
         'group.maxBpsFee': group.maxBpsFee,
       },
       extra: {},

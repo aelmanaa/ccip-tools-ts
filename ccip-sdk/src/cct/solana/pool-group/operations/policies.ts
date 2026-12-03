@@ -1,8 +1,8 @@
 /**
  * Named pool-group policies and lane assignments (S3b): `create_policy`, `close_policy`,
  * `init_policy_chain_record`, `close_policy_chain_record`, `edit_policy_chain_record`,
- * `set_policy_default`, `assign_lane_policies`, `reset_lane_buckets`. Program of record:
- * chainlink-ccip-solana 61671e4, `burnmint-token-pool/src/instructions/groups/policies.rs`,
+ * `set_policy_default`, `assign_lane_policies`, `reset_lane_buckets` (2h: six policy types and
+ * a trust record, S8b). Program of record: chainlink-ccip-solana 5c9cfb9, `burnmint-token-pool/src/instructions/groups/policies.rs`,
  * `assign.rs` and `lanes.rs:634-743`.
  *
  * @packageDocumentation
@@ -16,6 +16,7 @@ import {
   SystemProgram,
 } from '@solana/web3.js'
 
+import type { LaneRecordType } from '../../../../chain.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
   deriveTokenPoolChainConfigOverridePda,
@@ -29,47 +30,54 @@ import {
   deriveTokenPoolChainConfigPda,
   deriveTokenPoolConfigPda,
 } from '../../programs/token-pool.ts'
+import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate-limit.ts'
 import { validateInteger } from '../../validate.ts'
 import {
   type PolicyChainRecordAccount,
+  type PoolGroupClassSourceByte,
   type PoolGroupLaneExt,
   MAX_POOL_GROUP_CHAINS,
   decodePoolGroupIdlAccount,
   poolGroupPdas,
+  poolGroupRecordView,
 } from '../accounts.ts'
 import {
-  decodeClassBits,
+  POLICY_TYPE_INDEX,
+  POOL_GROUP_POLICY_TYPES,
   decodeSections,
-  expandV1Classes,
+  decodeTypeBits,
   toBigInt,
-  typeSourceOfClassSource,
+  typeBit,
 } from '../decode.ts'
-import { type PoolGroupLaneState, isUnread, laneSectionsFor } from '../lane.ts'
+import {
+  type IdlPolicySections,
+  type PoolGroupLaneState,
+  isUnread,
+  laneSectionsFor,
+} from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
 import {
   type SectionRoles,
   ALL_CLASS_ROLES,
   FINALITY_WRITE,
-  classRolesMask,
   finalityDiffers,
-  policyClasses,
   policyRole,
+  policyTypes,
   requireGate,
   sectionWriteRoles,
+  typeRolesMask,
 } from '../roles.ts'
 import {
   type SectionWrite,
-  assertDefaultPoolsFit,
-  classBit,
   exactSection,
   parseSectionUpdate,
   sectionArg,
-  sectionClass,
   sectionJudge,
+  sectionType,
   sectionValue,
+  toIdlBucket,
 } from '../sections.ts'
-import { type PoolGroupPolicyClass, POOL_GROUP_POLICY_CLASSES } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
 import type {
   AssignPoolGroupLanePoliciesParams,
@@ -77,12 +85,14 @@ import type {
   CreatePoolGroupPolicyParams,
   CreatePoolGroupPolicyResult,
   EditPoolGroupPolicyChainRecordParams,
-  PoolGroupClassSourceInput,
   PoolGroupClassSourceInputEntry,
   PoolGroupGuardOptions,
   PoolGroupPolicyChainParams,
+  PoolGroupTrustedPoolsSource,
+  PoolGroupTypeSource,
   ResetPoolGroupLaneBucketsParams,
   SetPoolGroupPolicyDefaultParams,
+  SetPoolGroupPolicyRateLimitBucketParams,
 } from '../write-types.ts'
 import {
   type ParsedPoolGroupRef,
@@ -95,6 +105,7 @@ import { readPoolGroupLaneStates } from './lane.ts'
 import {
   type ParsedGroupWrite,
   bigField,
+  chainRecordMetas,
   decodeOne,
   eventAccounts,
   field,
@@ -105,6 +116,7 @@ import {
   parseGroupWrite,
   poolGroupTrustOf,
   proposalBase,
+  requireRecordMigrated,
   signerRole,
 } from './write-common.ts'
 
@@ -170,6 +182,7 @@ const item = (
 // ─── policies ────────────────────────────────────────────────────────────────────────────────
 
 type ParsedCreatePolicy = ParsedGroupWrite & {
+  /** The `PolicyType` mask the policy carries. */
   classes: number
   policyId?: number
   /** The RATE_LIMIT decimals, exactly when the policy carries `rateLimit`. */
@@ -188,21 +201,21 @@ export class CreatePoolGroupPolicy extends PoolGroupWriteOperation<
   protected override prepare(
     params: SolanaGenerateParams<CreatePoolGroupPolicyParams>,
   ): ParsedCreatePolicy {
-    const classes: unknown = params.classes
-    if (!Array.isArray(classes) || !classes.length)
-      throw new CCTParamsInvalidError(this.name, 'classes', 'must name at least one class')
+    const types: unknown = params.recordTypes
+    if (!Array.isArray(types) || !types.length)
+      throw new CCTParamsInvalidError(this.name, 'recordTypes', 'must name at least one type')
     let bits = 0
-    classes.forEach((c: unknown, i) => {
-      const cls = POOL_GROUP_POLICY_CLASSES.find((k) => k === c)
-      if (!cls)
+    types.forEach((t: unknown, i) => {
+      const type = POOL_GROUP_POLICY_TYPES.find((k) => k === t)
+      if (!type)
         throw new CCTParamsInvalidError(
           this.name,
-          `classes[${i}]`,
-          `must be one of ${POOL_GROUP_POLICY_CLASSES.join(', ')}`,
+          `recordTypes[${i}]`,
+          `must be one of ${POOL_GROUP_POLICY_TYPES.join(', ')}`,
         )
-      bits |= classBit(cls)
+      bits |= typeBit(type)
     })
-    const carriesRateLimit = (bits & classBit('rateLimit')) !== 0
+    const carriesRateLimit = (bits & typeBit('rateLimit')) !== 0
     if (carriesRateLimit && params.rateLimitDecimals === undefined)
       throw new CCTParamsInvalidError(
         this.name,
@@ -228,7 +241,7 @@ export class CreatePoolGroupPolicy extends PoolGroupWriteOperation<
 
   /**
    * `create_policy` at the group's `nextPolicyId` (sealed: a concurrent creator moves it).
-   * @throws {@link CCTParamsInvalidError} if `authority` fails `policy_gate` over the policy's classes (`CONFIG_ROLE`, `POLICY_ROLE`, or every type role of them)
+   * @throws {@link CCTParamsInvalidError} if `authority` fails `policy_gate_types` over the policy's types (`CONFIG_ROLE`, `POLICY_ROLE`, or the role of every one)
    * @throws {@link CCTStateChangedError} if a proposal's id is no longer `nextPolicyId`
    */
   protected async plan(
@@ -241,7 +254,7 @@ export class CreatePoolGroupPolicy extends PoolGroupWriteOperation<
       this.name,
       group,
       authority,
-      policyClasses(decodeClassBits(parsed.classes)),
+      policyTypes(decodeTypeBits(parsed.classes)),
       'create_policy',
     )
     const policyId = parsed.policyId ?? group.nextPolicyId
@@ -261,8 +274,7 @@ export class CreatePoolGroupPolicy extends PoolGroupWriteOperation<
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.createPolicy({
         policyId,
-        // a class carries its 2h types: CONNECTION with RemotePool, FEE with DestOverhead
-        classes: expandV1Classes(parsed.classes),
+        classes: parsed.classes,
         rateLimitDecimals: parsed.rateLimitDecimals ?? null,
       })
       .accountsStrict({
@@ -292,7 +304,7 @@ export class CreatePoolGroupPolicy extends PoolGroupWriteOperation<
     const [one] = decodeOne(this.name, instructions, ['createPolicy'])
     return {
       ...proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions),
-      classes: u32(one!.data, 'classes') & 0b1111,
+      classes: u32(one!.data, 'classes') & 0b11_1111,
       policyId: u32(one!.data, 'policyId'),
       ...(typeof field(one!.data, 'params', 'rateLimitDecimals') === 'number' && {
         rateLimitDecimals: Number(field(one!.data, 'params', 'rateLimitDecimals')),
@@ -330,7 +342,7 @@ export class ClosePoolGroupPolicy extends PoolGroupWriteOperation<
       this.name,
       group,
       authority,
-      policyClasses(decodeClassBits(policy.classes)),
+      policyTypes(poolGroupRecordView(policy).recordTypes),
       'close_policy',
     )
     const chains = policy.chainSelectors.map(toBigInt)
@@ -426,7 +438,7 @@ export class InitPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
       this.name,
       group,
       authority,
-      policyClasses(decodeClassBits(policy.classes)),
+      policyTypes(poolGroupRecordView(policy).recordTypes),
       'init_policy_chain_record',
     )
     if (!group.chainSelectors.some((c) => toBigInt(c) === selector))
@@ -448,7 +460,7 @@ export class InitPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
         'remoteChainSelector',
         `policy ${policyId} has ${chains.length} chain records, the most it can (TooManyPolicyChains)`,
       )
-    if ((policy.classes & classBit('fee')) !== 0) {
+    if (poolGroupRecordView(policy).recordTypes.includes('fee')) {
       const fee = policy.defaultPolicy.fee.tokenTransferFeeConfig
       const bps = Math.max(fee.finalityBpsFee, fee.fastFinalityBpsFee)
       if (bps > group.maxBpsFee)
@@ -533,7 +545,7 @@ export class ClosePoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
       this.name,
       group,
       authority,
-      policyClasses(decodeClassBits(policy.classes)),
+      policyTypes(poolGroupRecordView(policy).recordTypes),
       'close_policy_chain_record',
     )
     if (!extras[0])
@@ -592,22 +604,23 @@ export class ClosePoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
 
 type ParsedPolicySection = ParsedPolicyChain & { section: SectionWrite; detach: boolean }
 
-/** Requires the policy to carry the class of a section. @internal */
+/** Requires a policy (or its chain record) to carry a type, of any version. @internal */
 export function requireCarried(
   operation: string,
-  classes: number,
-  cls: PoolGroupPolicyClass,
+  record: Parameters<typeof poolGroupRecordView>[0],
+  type: LaneRecordType,
   id: number,
 ) {
-  if ((classes & classBit(cls)) === 0)
+  const { recordTypes } = poolGroupRecordView(record)
+  if (!recordTypes.includes(type))
     throw new CCTParamsInvalidError(
       operation,
-      'section.policyClass',
-      `policy ${id} does not carry ${cls} (PolicyClassNotCarried); it carries ${decodeClassBits(classes).join(', ')}`,
+      'section.recordType',
+      `policy ${id} does not carry ${type} (PolicyClassNotCarried); it carries ${recordTypes.join(', ')}`,
     )
 }
 
-/** Writes one class of a policy chain record, merged; detaching from the policy default is explicit. */
+/** Writes one type of a policy chain record, merged; detaching from the policy default is explicit. */
 export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
   EditPoolGroupPolicyChainRecordParams,
   ParsedPolicySection
@@ -645,7 +658,7 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
     parsed: ParsedPolicySection,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId, selector, section } = parsed
-    const cls = sectionClass(section)
+    const type = sectionType(section)
     const recordAddress = poolGroupPdas.policyChain(
       ref.program,
       poolGroupPdas.policy(ref.program, ref.group, policyId),
@@ -654,7 +667,7 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
     const { group, address, policy, extras } = await readPolicy(this.name, chain, ref, policyId, [
       recordAddress,
     ])
-    requireCarried(this.name, policy.classes, cls, policyId)
+    requireCarried(this.name, policy, type, policyId)
     if (!extras[0])
       throw new CCTParamsInvalidError(
         this.name,
@@ -662,7 +675,9 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
         `policy ${policyId} has no record for chain ${selector}: create it with initPoolGroupPolicyChainRecord`,
       )
     const record = decodeOwned('policyChainRecord', extras[0], recordAddress, ref.program)
-    const follows = (record.inheritsDefault & classBit(cls)) !== 0
+    requireRecordMigrated(this.name, record, `policy ${policyId}'s record for ${selector}`)
+    const view = poolGroupRecordView(record)
+    const follows = view.inherits[type]
     const arg = sectionArg(this.name, section, record.sections, group.maxBpsFee)
     requireGate(
       this.name,
@@ -675,7 +690,7 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
       throw new CCTParamsInvalidError(
         this.name,
         'detachFromPolicyDefault',
-        `the record follows policy ${policyId}'s default for ${cls}: writing it detaches it, so later setPoolGroupPolicyDefault writes no longer reach chain ${selector}. Pass detachFromPolicyDefault: true, or write the policy default`,
+        `the record follows policy ${policyId}'s default for ${type}: writing it detaches it, so later setPoolGroupPolicyDefault writes no longer reach chain ${selector}. Pass detachFromPolicyDefault: true, or write the policy default`,
       )
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.editPolicyChainRecord({
@@ -696,14 +711,12 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
       items: [item(ix, group.owner, authority)],
       judge: sectionJudge(section),
       expected: {
-        [`policyChainRecord.${policyId}.${selector}.${cls}`]: sectionValue(
+        [`policyChainRecord.${policyId}.${selector}.${type}`]: sectionValue(
           record.sections,
-          cls,
+          type,
           selector,
         ),
-        [`policyChainRecord.${policyId}.${selector}.inheritsDefault`]: decodeClassBits(
-          record.inheritsDefault,
-        ),
+        [`policyChainRecord.${policyId}.${selector}.inherits`]: view.inherits,
         'group.maxBpsFee': group.maxBpsFee,
       },
       extra: {},
@@ -728,7 +741,7 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
 
 type ParsedPolicyDefault = ParsedPolicy & { section: SectionWrite }
 
-/** Writes one class of a policy default, into every chain record of the policy that follows it. */
+/** Writes one type of a policy default, into every chain record of the policy that follows it. */
 export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
   SetPoolGroupPolicyDefaultParams,
   ParsedPolicyDefault
@@ -755,9 +768,9 @@ export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
     parsed: ParsedPolicyDefault,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId, section } = parsed
-    const cls = sectionClass(section)
+    const type = sectionType(section)
     const { group, address, policy } = await readPolicy(this.name, chain, ref, policyId)
-    requireCarried(this.name, policy.classes, cls, policyId)
+    requireCarried(this.name, policy, type, policyId)
     const arg = sectionArg(this.name, section, policy.defaultPolicy, group.maxBpsFee)
     requireGate(
       this.name,
@@ -771,23 +784,6 @@ export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
       isSigner: false,
       isWritable: true,
     }))
-    const infos = await getMultipleAccountsInfoPaged(
-      chain.connection,
-      records.map((r) => r.pubkey),
-    )
-    assertDefaultPoolsFit(
-      this.name,
-      section,
-      policy.chainSelectors.map(toBigInt).filter((_, i) => {
-        const info = infos[i]
-        return (
-          !!info &&
-          (decodeOwned('policyChainRecord', info, records[i]!.pubkey, ref.program).inheritsDefault &
-            classBit(cls)) !==
-            0
-        )
-      }),
-    )
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setPolicyDefault({
         policyId,
@@ -806,9 +802,9 @@ export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
       items: [item(ix, group.owner, authority)],
       judge: sectionJudge(section),
       expected: {
-        [`policy.${policyId}.defaultPolicy.${cls}`]: sectionValue(
+        [`policy.${policyId}.defaultPolicy.${type}`]: sectionValue(
           policy.defaultPolicy,
-          cls,
+          type,
           undefined,
         ),
         [`policy.${policyId}.chainSelectors`]: policy.chainSelectors.map(toBigInt),
@@ -835,47 +831,70 @@ export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
 
 // ─── lanes: assignments and bucket resets ────────────────────────────────────────────────────
 
-/** The class sources an assignment writes: bytes per class and the slots they use. */
-type RawSources = { classSource: number[]; policySlots: PublicKey[] }
+/** The type sources an assignment writes: bytes per type, the slots they use, and the trust byte. */
+type RawSources = {
+  /** Per `PolicyType` index (`type_source[6]`). */
+  typeSource: number[]
+  policySlots: PublicKey[]
+  /** `trusted_pools_source`: `null` keeps each lane's own. */
+  trust: number | null
+}
 
 type ParsedAssign = ParsedGroupWrite & {
   selector: bigint
   /** The lanes, by mint (or, from a proposal, by pool `State`). */
   lanes: { mints: PublicKey[] } | { states: PublicKey[] }
-  sources: { input: PoolGroupClassSourceInput } | { raw: RawSources }
+  sources: { input: PoolGroupTypeSource; trust?: PoolGroupTrustedPoolsSource } | { raw: RawSources }
 }
 
-/** Parses a class-source assignment: every class, each inline, default or a policy id. */
-function parseClassSource(operation: string, value: unknown): PoolGroupClassSourceInput {
+/** Parses one source entry: inline, the group default or a policy id. */
+function parseSourceEntry(
+  operation: string,
+  param: string,
+  v: unknown,
+): PoolGroupClassSourceInputEntry {
+  const kind: unknown = typeof v === 'object' && v !== null ? Reflect.get(v, 'kind') : undefined
+  if (kind === 'inline') return { kind: 'inline' }
+  if (kind === 'default') return { kind: 'default' }
+  if (kind === 'policy') {
+    const id: unknown = Reflect.get(Object(v), 'policyId')
+    if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id > 0xffff_ffff)
+      throw new CCTParamsInvalidError(operation, `${param}.policyId`, 'must be a policy id (u32)')
+    return { kind: 'policy', policyId: id }
+  }
+  throw new CCTParamsInvalidError(
+    operation,
+    param,
+    "must be { kind: 'inline' }, { kind: 'default' } or { kind: 'policy', policyId }",
+  )
+}
+
+/** Parses a type-source assignment: every one of the six types, each inline, default or a policy. */
+function parseTypeSource(operation: string, value: unknown): PoolGroupTypeSource {
   if (typeof value !== 'object' || value === null)
-    throw new CCTParamsInvalidError(operation, 'classSource', 'must give a source for every class')
-  const at = (cls: PoolGroupPolicyClass): PoolGroupClassSourceInputEntry => {
-    const v: unknown = Reflect.get(value, cls)
-    const kind: unknown = typeof v === 'object' && v !== null ? Reflect.get(v, 'kind') : undefined
-    if (kind === 'inline') return { kind: 'inline' }
-    if (kind === 'default') return { kind: 'default' }
-    if (kind === 'policy') {
-      const id: unknown = Reflect.get(Object(v), 'policyId')
-      if (typeof id !== 'number' || !Number.isInteger(id) || id < 0 || id > 0xffff_ffff)
-        throw new CCTParamsInvalidError(
-          operation,
-          `classSource.${cls}.policyId`,
-          'must be a policy id (u32)',
-        )
-      return { kind: 'policy', policyId: id }
-    }
+    throw new CCTParamsInvalidError(operation, 'typeSource', 'must give a source for every type')
+  const out = {} as PoolGroupTypeSource
+  for (const type of POOL_GROUP_POLICY_TYPES)
+    out[type] = parseSourceEntry(operation, `typeSource.${type}`, Reflect.get(value, type))
+  return out
+}
+
+/** Parses a trust source: none, the group record or a policy id. @internal */
+export function parseTrustedPoolsSource(
+  operation: string,
+  param: string,
+  value: unknown,
+): PoolGroupTrustedPoolsSource {
+  if (typeof value === 'object' && value !== null && Reflect.get(value, 'kind') === 'none')
+    return { kind: 'none' }
+  const entry = parseSourceEntry(operation, param, value)
+  if (entry.kind === 'inline')
     throw new CCTParamsInvalidError(
       operation,
-      `classSource.${cls}`,
-      "must be { kind: 'inline' }, { kind: 'default' } or { kind: 'policy', policyId }",
+      param,
+      "must be { kind: 'none' }, { kind: 'default' } or { kind: 'policy', policyId }",
     )
-  }
-  return {
-    connection: at('connection'),
-    fee: at('fee'),
-    rateLimit: at('rateLimit'),
-    security: at('security'),
-  }
+  return entry
 }
 
 type IdlFinality = PolicyChainRecordAccount['sections']['connection']['allowedFinalityConfig']
@@ -888,63 +907,112 @@ function inlineFinality(data: Buffer | undefined): IdlFinality | undefined {
   return { flags: data.readUInt16LE(50), blockDepth: data.readUInt16LE(52) }
 }
 
-/** A lane's stored class-source byte (`ClassSource` encoding). */
-const sourceByte = (s: PoolGroupLaneExt['classSource'][PoolGroupPolicyClass]): number =>
+/** A lane's stored source byte (`ClassSource` encoding). @internal */
+export const sourceByte = (s: PoolGroupClassSourceByte): number =>
   s.kind === 'inline'
     ? SOURCE_INLINE
     : s.kind === 'default'
       ? SOURCE_DEFAULT
       : SOURCE_FIRST_NAMED + s.slot
 
+/** The policy a source byte names on `slots` (`null` for inline, the group record and none). */
+const slotPolicy = (byte: number | null, slots: readonly (string | null)[]) =>
+  byte !== null && byte >= SOURCE_FIRST_NAMED ? (slots[byte - SOURCE_FIRST_NAMED] ?? null) : null
+
+/** The lane's trust byte after an assignment (`assign_lane`): only while RemotePool is inline. */
+const trustAfter = (ext: PoolGroupLaneExt, next: RawSources): number | null => {
+  if (next.typeSource[POLICY_TYPE_INDEX.remotePool] !== SOURCE_INLINE) return null
+  const byte =
+    next.trust ?? (ext.trustedPoolsSource ? sourceByte(ext.trustedPoolsSource) : SOURCE_INLINE)
+  return byte === SOURCE_INLINE ? null : byte
+}
+
 /**
- * `assignment_roles` (assign.rs): every type role of each class whose source byte or named
- * policy changes, plus `FINALITY_WRITE` when the lane's effective allowed finality changes; a
- * no-op assignment needs any one type role.
+ * `assignment_roles` (assign.rs): the role of every type whose source byte or named policy changes,
+ * `REMOTE_POOL_ROLE` when the trusted record changes (M4), plus `FINALITY_WRITE` when the lane's
+ * effective allowed finality changes; a no-op assignment needs any one type role.
  */
 function assignmentRoles(
   ext: PoolGroupLaneExt,
   next: RawSources,
   finalityChanges: boolean,
 ): SectionRoles {
-  const changed = POOL_GROUP_POLICY_CLASSES.filter((cls, i) => {
-    const before = sourceByte(ext.classSource[cls])
-    const after = next.classSource[i]!
-    const slotPolicy = (byte: number, slots: readonly (string | null)[]) =>
-      byte >= SOURCE_FIRST_NAMED ? (slots[byte - SOURCE_FIRST_NAMED] ?? null) : null
-    return (
-      before !== after ||
-      slotPolicy(before, ext.policySlots) !==
-        slotPolicy(
-          after,
-          next.policySlots.map((p) => (p.equals(PublicKey.default) ? null : p.toBase58())),
-        )
-    )
+  const nextSlots = next.policySlots.map((p) => (p.equals(PublicKey.default) ? null : p.toBase58()))
+  const changed = POOL_GROUP_POLICY_TYPES.filter((type) => {
+    const before = sourceByte(ext.typeSource[type])
+    const after = next.typeSource[POLICY_TYPE_INDEX[type]]!
+    return before !== after || slotPolicy(before, ext.policySlots) !== slotPolicy(after, nextSlots)
   })
+  const trustBefore = ext.trustedPoolsSource ? sourceByte(ext.trustedPoolsSource) : null
+  const trust = trustAfter(ext, next)
+  if (
+    (trustBefore !== trust ||
+      slotPolicy(trustBefore, ext.policySlots) !== slotPolicy(trust, nextSlots)) &&
+    !changed.includes('remotePool')
+  )
+    changed.push('remotePool')
   if (!changed.length) return { any: ALL_CLASS_ROLES }
-  return { all: classRolesMask(changed) | (finalityChanges ? FINALITY_WRITE : 0) }
+  return { all: typeRolesMask(changed) | (finalityChanges ? FINALITY_WRITE : 0) }
 }
 
-/** The program's class-source bytes and policy slots of an assignment (distinct policies, in class order). */
+/**
+ * The program's type-source bytes, policy slots and trust byte of an assignment: distinct policies
+ * in type order, then the trust record. `reserved` keeps a policy the lanes' kept trust names at its
+ * slot (`validate_sources`: the trust slot must hold it).
+ */
 function rawSources(
   program: PublicKey,
   group: PublicKey,
-  input: PoolGroupClassSourceInput,
+  input: PoolGroupTypeSource,
+  trust: PoolGroupTrustedPoolsSource | undefined,
+  reserved?: { slot: number; policy: PublicKey },
 ): RawSources {
-  const ids: number[] = []
-  const classSource = POOL_GROUP_POLICY_CLASSES.map((cls) => {
-    const s = input[cls]
-    if (s.kind === 'inline') return SOURCE_INLINE
-    if (s.kind === 'default') return SOURCE_DEFAULT
-    if (!ids.includes(s.policyId)) ids.push(s.policyId)
-    return SOURCE_FIRST_NAMED + ids.indexOf(s.policyId)
+  const slots: (PublicKey | null)[] = Array.from({ length: MAX_NAMED_POLICY_SLOTS }, () => null)
+  if (reserved) slots[reserved.slot] = reserved.policy
+  const slotOf = (policyId: number) => {
+    const policy = poolGroupPdas.policy(program, group, policyId)
+    let at = slots.findIndex((p) => p?.equals(policy))
+    if (at < 0) {
+      at = slots.findIndex((p) => p === null)
+      if (at < 0)
+        throw new CCTParamsInvalidError(
+          'assignPoolGroupLanePolicies',
+          'typeSource',
+          `a lane holds at most ${MAX_NAMED_POLICY_SLOTS} named policies (its type sources and trust record together)`,
+        )
+      slots[at] = policy
+    }
+    return SOURCE_FIRST_NAMED + at
+  }
+  const typeSource = POOL_GROUP_POLICY_TYPES.map((type) => {
+    const s = input[type]
+    return s.kind === 'inline'
+      ? SOURCE_INLINE
+      : s.kind === 'default'
+        ? SOURCE_DEFAULT
+        : slotOf(s.policyId)
   })
-  const policySlots = Array.from({ length: MAX_NAMED_POLICY_SLOTS }, (_, i) =>
-    ids[i] === undefined ? PublicKey.default : poolGroupPdas.policy(program, group, ids[i]!),
-  )
-  return { classSource, policySlots }
+  const trustByte =
+    trust === undefined
+      ? null
+      : trust.kind === 'none'
+        ? SOURCE_INLINE
+        : trust.kind === 'default'
+          ? SOURCE_DEFAULT
+          : slotOf(trust.policyId)
+  // `validate_sources`: a reserved slot no source uses any more is left empty
+  if (reserved && trustByte !== null) {
+    const used = [...typeSource, trustByte].includes(SOURCE_FIRST_NAMED + reserved.slot)
+    if (!used) slots[reserved.slot] = null
+  }
+  return {
+    typeSource,
+    policySlots: slots.map((p) => p ?? PublicKey.default),
+    trust: trustByte,
+  }
 }
 
-/** Assigns lanes' classes to inline, the group default or named policies. */
+/** Assigns lanes' six policy types to inline, the group default or named policies. */
 export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
   AssignPoolGroupLanePoliciesParams,
   ParsedAssign
@@ -959,11 +1027,22 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
     const mints = parseTokenAddresses(this.name, params.tokenAddresses)
     if (!mints?.length)
       throw new CCTParamsInvalidError(this.name, 'tokenAddresses', 'must name at least one lane')
+    const input = parseTypeSource(this.name, params.typeSource)
+    const trust =
+      params.trustedPoolsSource === undefined
+        ? undefined
+        : parseTrustedPoolsSource(this.name, 'trustedPoolsSource', params.trustedPoolsSource)
+    if (trust && trust.kind !== 'none' && input.remotePool.kind !== 'inline')
+      throw new CCTParamsInvalidError(
+        this.name,
+        'trustedPoolsSource',
+        'a trust record applies only while RemotePool is inline (InvalidClassSource): set typeSource.remotePool to inline, or omit trustedPoolsSource',
+      )
     return {
       ...base,
       selector: validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector),
       lanes: { mints },
-      sources: { input: parseClassSource(this.name, params.classSource) },
+      sources: { input, ...(trust && { trust }) },
     }
   }
 
@@ -971,10 +1050,10 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
    * `assign_lane_policies`, as many lanes per instruction as one transaction fits. Passes every
    * named record the lanes reference before or after (writable), then per lane its `State`,
    * `ChainConfig`, `ChainConfigV2` and FTF override.
-   * @throws {@link CCTParamsInvalidError} if the group's owner is not `expectedOwner` (default
-   *   `authority`), `authority` does not own every lane's pool, a lane is not linked to the group,
-   *   a policy does not exist, carry its class or have a record for the chain, two multisigs would
-   *   have to co-sign, or a lane guard refuses
+   * @throws {@link CCTParamsInvalidError} if a lane is not linked to the group or not at tail
+   *   revision 1 (`LaneNotMigrated`), a policy does not exist, carry its type or have a record for
+   *   the chain, the lanes keep different trust records in conflicting slots, `authority` fails the
+   *   gate, two multisigs would have to co-sign, or a lane guard refuses
    */
   protected async plan(
     chain: SolanaChain,
@@ -995,11 +1074,64 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       )
     const gcpAddress = poolGroupPdas.groupChain(ref.program, ref.group, selector)
     const gcp = decodeOwned('groupChainPolicy', gcpInfo, gcpAddress, ref.program)
-    const sources =
-      'raw' in parsed.sources
-        ? parsed.sources.raw
-        : rawSources(ref.program, ref.group, parsed.sources.input)
-    // the named policies and their records on this chain: each must carry the classes assigned to it
+
+    // the lanes: linked to this group, at tail revision 1 (6-type assignments need the 2h tail)
+    const mints =
+      'mints' in parsed.lanes
+        ? parsed.lanes.mints
+        : await mintsOfPoolStates(this.name, chain, ref.program, parsed.lanes.states)
+    const states = await readPoolGroupLaneStates(
+      chain,
+      ref.program,
+      mints.map((mint) => ({ mint, selector })),
+    )
+    const linked = mints.map((mint, i) => {
+      const where = `the lane of ${mint.toBase58()} toward ${selector}`
+      const s = states[i]
+      if (!s || isUnread(s))
+        throw new CCTParamsInvalidError(
+          this.name,
+          'tokenAddresses',
+          `${where} cannot be read${s ? ` (${s.reason})` : ': it does not exist'}`,
+        )
+      if (!s.ext || s.ext.poolGroupAddress !== ref.group.toBase58())
+        throw new CCTParamsInvalidError(
+          this.name,
+          'tokenAddresses',
+          `${where} is not linked to this pool group (LaneNotLinkedToGroup): link it first`,
+        )
+      if (s.ext.extRevision < 1)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'tokenAddresses',
+          `${where} is at tail revision 0 (LaneNotMigrated): run migratePoolGroupLanes (permissionless) for chain ${selector} first`,
+        )
+      return { mint, where, s, ext: s.ext }
+    })
+
+    let sources: RawSources
+    if ('raw' in parsed.sources) sources = parsed.sources.raw
+    else {
+      const { input, trust } = parsed.sources
+      // a kept named trust (trust omitted, RemotePool inline) keeps its slot: every lane's must agree
+      let reserved: { slot: number; policy: PublicKey } | undefined
+      if (trust === undefined && input.remotePool.kind === 'inline')
+        for (const { ext, where } of linked) {
+          const t = ext.trustedPoolsSource
+          if (t?.kind !== 'policy') continue
+          const policy = new PublicKey(ext.policySlots[t.slot]!)
+          if (reserved && (reserved.slot !== t.slot || !reserved.policy.equals(policy)))
+            throw new CCTParamsInvalidError(
+              this.name,
+              'trustedPoolsSource',
+              `${where} trusts policy ${policy.toBase58()} in slot ${t.slot}, another lane a different slot or policy: one assignment writes one slot table, so pass trustedPoolsSource explicitly or assign the lanes separately`,
+            )
+          reserved = { slot: t.slot, policy }
+        }
+      sources = rawSources(ref.program, ref.group, input, trust, reserved)
+    }
+
+    // the named policies and their records on this chain: each must carry the types assigned to it
     const slotRecords = sources.policySlots.map((p) =>
       p.equals(PublicKey.default) ? null : poolGroupPdas.policyChain(ref.program, p, selector),
     )
@@ -1016,32 +1148,38 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       if (!policyInfo)
         throw new CCTParamsInvalidError(
           this.name,
-          'classSource',
+          'typeSource',
           `no policy at ${p.toBase58()} (slot ${slot})`,
         )
       const policy = decodeOwned('policy', policyInfo, p, ref.program)
       if (!recordInfo)
         throw new CCTParamsInvalidError(
           this.name,
-          'classSource',
+          'typeSource',
           `policy ${policy.policyId} has no record for chain ${selector} (PolicyRecordMissing): create it with initPoolGroupPolicyChainRecord`,
         )
-      POOL_GROUP_POLICY_CLASSES.forEach((cls, ci) => {
-        if (sources.classSource[ci] === SOURCE_FIRST_NAMED + slot)
-          requireCarried(this.name, policy.classes, cls, policy.policyId)
+      POOL_GROUP_POLICY_TYPES.forEach((type) => {
+        if (sources.typeSource[POLICY_TYPE_INDEX[type]] === SOURCE_FIRST_NAMED + slot)
+          requireCarried(this.name, policy, type, policy.policyId)
       })
+      if (sources.trust === SOURCE_FIRST_NAMED + slot)
+        requireCarried(this.name, policy, 'remotePool', policy.policyId)
     })
+    /** The decoded named record of a source byte, if it names a slot. */
+    const namedRecordOf = (byte: number) => {
+      const at = named.findIndex((n) => n.slot === byte - SOURCE_FIRST_NAMED)
+      if (byte < SOURCE_FIRST_NAMED || at < 0) return undefined
+      return decodeOwned(
+        'policyChainRecord',
+        namedInfos[named.length + at]!,
+        slotRecords[named[at]!.slot]!,
+        ref.program,
+      ).sections
+    }
+    /** The sections a source byte reads after the assignment (`null`: inline). */
+    const sectionsAfter = (byte: number) =>
+      byte === SOURCE_INLINE ? null : byte === SOURCE_DEFAULT ? gcp.policy : namedRecordOf(byte)
 
-    // the lanes: linked to this group; their pool's owner is the authority
-    const mints =
-      'mints' in parsed.lanes
-        ? parsed.lanes.mints
-        : await mintsOfPoolStates(this.name, chain, ref.program, parsed.lanes.states)
-    const states = await readPoolGroupLaneStates(
-      chain,
-      ref.program,
-      mints.map((mint) => ({ mint, selector })),
-    )
     const overrideAddresses = mints.map((m) =>
       deriveTokenPoolChainConfigOverridePda(ref.program, selector, m),
     )
@@ -1057,51 +1195,15 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       // the fast-finality overrides: their buckets settle on a RATE_LIMIT switch too (PX-S1)
       getMultipleAccountsInfoPaged(chain.connection, overrideAddresses),
     ])
-    // the CONNECTION record a source byte names after the assignment (`section_of`)
-    const newConnection = (): IdlFinality | undefined => {
-      const src = sources.classSource[0]!
-      if (src === SOURCE_DEFAULT) return gcp.policy.connection.allowedFinalityConfig
-      const at = named.findIndex((n) => n.slot === src - SOURCE_FIRST_NAMED)
-      if (src < SOURCE_FIRST_NAMED || at < 0) return undefined
-      return decodeOwned(
-        'policyChainRecord',
-        namedInfos[named.length + at]!,
-        slotRecords[named[at]!.slot]!,
-        ref.program,
-      ).sections.connection.allowedFinalityConfig
-    }
-    const afterNamedFinality = newConnection()
+    const afterNamedFinality = sectionsAfter(sources.typeSource[POLICY_TYPE_INDEX.connection]!)
+      ?.connection.allowedFinalityConfig
     // the RATE_LIMIT configs the lanes apply after the assignment (`null`: their own, inline)
-    const newRateLimit = (): IdlRateLimitSection | null | undefined => {
-      const src = sources.classSource[2]!
-      if (src === SOURCE_INLINE) return null
-      if (src === SOURCE_DEFAULT) return gcp.policy.rateLimit
-      const at = named.findIndex((n) => n.slot === src - SOURCE_FIRST_NAMED)
-      if (at < 0) return undefined
-      return decodeOwned(
-        'policyChainRecord',
-        namedInfos[named.length + at]!,
-        slotRecords[named[at]!.slot]!,
-        ref.program,
-      ).sections.rateLimit
-    }
-    const rateLimitAfter = newRateLimit()
+    const rateLimitByte = sources.typeSource[POLICY_TYPE_INDEX.rateLimit]!
+    const rateLimitSections = sectionsAfter(rateLimitByte)
+    const rateLimitAfter: IdlRateLimitSection | null | undefined =
+      rateLimitSections === null ? null : rateLimitSections?.rateLimit
     const before = new Set<string>()
-    const lanes = mints.map((mint, i) => {
-      const where = `the lane of ${mint.toBase58()} toward ${selector}`
-      const s = states[i]
-      if (!s || isUnread(s))
-        throw new CCTParamsInvalidError(
-          this.name,
-          'tokenAddresses',
-          `${where} cannot be read${s ? ` (${s.reason})` : ': it does not exist'}`,
-        )
-      if (s.ext?.poolGroupAddress !== ref.group.toBase58())
-        throw new CCTParamsInvalidError(
-          this.name,
-          'tokenAddresses',
-          `${where} is not linked to this pool group (LaneNotLinkedToGroup): link it first`,
-        )
+    const lanes = linked.map(({ mint, where, s, ext }, i) => {
       const info = stateInfos[i]
       const stateAddress = deriveTokenPoolConfigPda(ref.program, mint)
       const pool = info
@@ -1113,17 +1215,19 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
           'tokenAddresses',
           `${mint.toBase58()} has no pool State`,
         )
-      // the gate (`token_gate(assignment_roles)`, assign.rs): the type roles of every class whose
-      // source changes, and the token-profile writers when the effective finality changes (D7)
+      // the gate (`token_gate(assignment_roles)`, assign.rs): the role of every type whose source
+      // changes, and the token-profile writers when the effective finality changes (D7)
       const inline = inlineFinality(v2Infos[i]?.data)
-      const finalityBefore =
-        s.ext.classSource.connection.kind === 'inline'
+      const finalitySource = laneSectionsFor(s, 'connection')
+      const finalityBefore = isUnread(finalitySource)
+        ? undefined
+        : finalitySource
+          ? finalitySource.connection.allowedFinalityConfig
+          : inline
+      const finalityAfter =
+        sources.typeSource[POLICY_TYPE_INDEX.connection] === SOURCE_INLINE
           ? inline
-          : s.ext.classSource.connection.kind === 'default'
-            ? s.groupChain?.record.policy.connection.allowedFinalityConfig
-            : s.named.get(s.ext.classSource.connection.slot)?.record.sections.connection
-                .allowedFinalityConfig
-      const finalityAfter = sources.classSource[0] === SOURCE_INLINE ? inline : afterNamedFinality
+          : afterNamedFinality
       // an effective finality that cannot be read counts as changing (fail closed)
       const finalityChanges =
         !finalityBefore || !finalityAfter || finalityDiffers(finalityBefore, finalityAfter)
@@ -1131,18 +1235,12 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
         this.name,
         group,
         authority,
-        {
-          kind: 'token',
-          needed: assignmentRoles(s.ext, sources, finalityChanges),
-        },
+        { kind: 'token', needed: assignmentRoles(ext, sources, finalityChanges) },
         `assign_lane_policies for ${where}`,
       )
       // live PX-S1: a RATE_LIMIT source switch never refills (settle_config_switch): warn when a
       // bucket comes out below its new capacity, with what it holds and when it is full again
-      if (
-        rateLimitAfter !== undefined &&
-        sourceByte(s.ext.classSource.rateLimit) !== sources.classSource[2]
-      )
+      if (rateLimitAfter !== undefined && sourceByte(ext.typeSource.rateLimit) !== rateLimitByte)
         warnLowBuckets(
           chain,
           this.name,
@@ -1158,7 +1256,7 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
             : null,
         )
       // records the lane references now: their counts move, so they are passed too
-      const refs = s.ext.policySlots.flatMap((p) =>
+      const refs = ext.policySlots.flatMap((p) =>
         p ? [poolGroupPdas.policyChain(ref.program, new PublicKey(p), selector).toBase58()] : [],
       )
       for (const r of refs) before.add(r)
@@ -1168,7 +1266,11 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
         ownPools: s.chainConfig.base.remote.poolAddresses.map((p) =>
           decodeRemoteAddress(Buffer.from(p.address), selector),
         ),
-        sources: POOL_GROUP_POLICY_CLASSES.map((cls) => s.ext!.classSource[cls]),
+        sources: [
+          ...POOL_GROUP_POLICY_TYPES.map((type) => sourceByte(ext.typeSource[type])),
+          ext.trustedPoolsSource ? sourceByte(ext.trustedPoolsSource) : null,
+          ext.policySlots,
+        ],
         metas: [
           { pubkey: stateAddress, isSigner: false, isWritable: false },
           {
@@ -1209,12 +1311,10 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       return client.methods
         .assignLanePolicies({
           remoteChainSelector: new BN(selector.toString()),
-          // the 2g four-class assignment as 2h types (RemotePool with CONNECTION, DestOverhead
-          // with FEE); no trust record
-          typeSource: typeSourceOfClassSource(sources.classSource),
+          typeSource: sources.typeSource,
           policySlots: sources.policySlots,
           recordCount: own.length,
-          trustedPoolsSource: null,
+          trustedPoolsSource: sources.trust,
         })
         .accountsStrict({
           group: ref.group,
@@ -1231,24 +1331,23 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
       describe: (l) => `the lane of ${l.mint.toBase58()}`,
     })
-    // the CONNECTION pools these lanes trust after the assignment: the source it picks (M4)
-    const connectionSource = sources.classSource[0]!
-    const namedAt = named.findIndex((n) => n.slot === connectionSource - SOURCE_FIRST_NAMED)
-    const trusted =
-      connectionSource === SOURCE_DEFAULT
-        ? decodeSections(gcp.policy, 0n, selector).connection.remotePools.map((p) => p.address)
-        : connectionSource >= SOURCE_FIRST_NAMED && namedAt >= 0
-          ? decodeSections(
-              decodeOwned(
-                'policyChainRecord',
-                namedInfos[named.length + namedAt]!,
-                slotRecords[named[namedAt]!.slot]!,
-                ref.program,
-              ).sections,
-              0n,
-              selector,
-            ).connection.remotePools.map((p) => p.address)
-          : [...new Set(lanes.flatMap((l) => l.ownPools))]
+    // the pools these lanes trust after the assignment: the RemotePool record, or (inline) their
+    // own pools and the trust record's (§5.4)
+    const remotePoolSections = sectionsAfter(sources.typeSource[POLICY_TYPE_INDEX.remotePool]!)
+    const recordPools = (sections: IdlPolicySections | undefined) =>
+      sections
+        ? decodeSections(sections, 0n, selector).connection.remotePools.map((p) => p.address)
+        : []
+    const trusted = remotePoolSections
+      ? recordPools(remotePoolSections)
+      : [
+          ...new Set([
+            ...lanes.flatMap((l) => l.ownPools),
+            ...(sources.trust !== null && sources.trust !== SOURCE_INLINE
+              ? recordPools(sectionsAfter(sources.trust) ?? undefined)
+              : []),
+          ]),
+        ]
     return {
       group: ref.group,
       items,
@@ -1257,7 +1356,7 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       expected: {
         'group.owner': group.owner.toBase58(),
         'group.openMembership': group.openMembership,
-        [`lanes.${selector}.classSources`]: lanes.map((l) => [l.mint.toBase58(), l.sources]),
+        [`lanes.${selector}.typeSources`]: lanes.map((l) => [l.mint.toBase58(), l.sources]),
         [`lanes.${selector}.records`]: records.map((r, i) => [
           r.pubkey.toBase58(),
           !!recordInfos[i],
@@ -1281,6 +1380,7 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
     const first = ixs[0]!
     const raw = field(first.data, 'params', 'typeSource')
     const slots = field(first.data, 'params', 'policySlots')
+    const trust = field(first.data, 'params', 'trustedPoolsSource')
     return {
       ...proposalBase(ref, first.ix.keys[2]!.pubkey, guardOptions),
       selector: bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n,
@@ -1295,13 +1395,13 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       },
       sources: {
         raw: {
-          // the four class bytes of the six type bytes
-          classSource: Array.isArray(raw) ? raw.slice(0, 4).map(Number) : [],
+          typeSource: Array.isArray(raw) ? raw.map(Number) : [],
           policySlots: Array.isArray(slots)
             ? slots.map((_, i) =>
                 keyField(this.name, first.data, 'params', 'policySlots', String(i)),
               )
             : [],
+          trust: typeof trust === 'number' ? trust : null,
         },
       },
     }
@@ -1377,7 +1477,7 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
           `policy ${policyId} has no record for chain ${selector} (PolicyRecordMissing)`,
         )
       const decoded = decodeOwned('policyChainRecord', recordInfo, record, ref.program)
-      requireCarried(this.name, decoded.classes, 'rateLimit', policyId!)
+      requireCarried(this.name, decoded, 'rateLimit', policyId!)
     }
     const mints =
       'mints' in parsed.lanes
@@ -1506,6 +1606,198 @@ async function mintsOfV2s(chain: SolanaChain, program: PublicKey, v2s: PublicKey
 }
 
 /** The named-policy and lane ops, by name: the snapshot check runs their re-checks. @internal */
+// ─── set_policy_rate_limit_bucket ────────────────────────────────────────────────────────────
+
+type ParsedBucket = ParsedGroupWrite & {
+  policyId?: number
+  selector?: bigint
+  direction: 'outbound' | 'inbound'
+  fastFinality: boolean
+  config: ReturnType<typeof toIdlBucket>
+  detach: boolean
+}
+
+/** The `RateLimitPolicy` field a bucket write sets. */
+const bucketKey = (direction: 'outbound' | 'inbound', fastFinality: boolean) =>
+  fastFinality ? (direction === 'outbound' ? 'ftfOutbound' : 'ftfInbound') : direction
+
+/** Sets one bucket of a RATE_LIMIT default or record (G17: only a changed config refills). */
+export class SetPoolGroupPolicyRateLimitBucket extends PoolGroupWriteOperation<
+  SetPoolGroupPolicyRateLimitBucketParams,
+  ParsedBucket
+> {
+  readonly name = 'setPoolGroupPolicyRateLimitBucket'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<SetPoolGroupPolicyRateLimitBucketParams>,
+  ): ParsedBucket {
+    const base = parseGroupWrite(this.name, params)
+    if (params.policyId !== undefined)
+      validateInteger(this.name, 'policyId', params.policyId, 0, 0xffff_ffff)
+    const direction: unknown = params.direction
+    if (direction !== 'outbound' && direction !== 'inbound')
+      throw new CCTParamsInvalidError(this.name, 'direction', "must be 'outbound' or 'inbound'")
+    if (typeof params.fastFinality !== 'boolean')
+      throw new CCTParamsInvalidError(this.name, 'fastFinality', 'must be a boolean')
+    if (params.detachFromDefault !== undefined && typeof params.detachFromDefault !== 'boolean')
+      throw new CCTParamsInvalidError(this.name, 'detachFromDefault', 'must be a boolean')
+    return {
+      ...base,
+      ...(params.policyId !== undefined && { policyId: params.policyId }),
+      ...(params.remoteChainSelector !== undefined && {
+        selector: validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector),
+      }),
+      direction,
+      fastFinality: params.fastFinality,
+      config: toIdlBucket(parseRateLimitConfig(this.name, 'config', params.config)),
+      detach: params.detachFromDefault === true,
+    }
+  }
+
+  /**
+   * `set_policy_rate_limit_bucket`: a default passes every chain record that may follow it
+   * (writable; a named policy's `Policy` first), a record write passes that record.
+   * @throws {@link CCTParamsInvalidError} if `authority` fails `policy_gate(RATE_LIMIT)`, the target
+   *   does not exist, does not carry RATE_LIMIT or is version 1, a record follows its default
+   *   without `detachFromDefault`, or a lane guard refuses
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: ParsedBucket,
+  ): Promise<PoolGroupWritePlan<object>> {
+    const { ref, authority, policyId, selector } = parsed
+    const key = bucketKey(parsed.direction, parsed.fastFinality)
+    const policy =
+      policyId === undefined ? undefined : poolGroupPdas.policy(ref.program, ref.group, policyId)
+    const record =
+      selector === undefined
+        ? undefined
+        : policy
+          ? poolGroupPdas.policyChain(ref.program, policy, selector)
+          : poolGroupPdas.groupChain(ref.program, ref.group, selector)
+    const reads = [...(policy ? [policy] : []), ...(record ? [record] : [])]
+    const { group, extras } = await readPoolGroup(this.name, chain, ref, reads)
+    requireGate(
+      this.name,
+      group,
+      authority,
+      policyRole('RATE_LIMIT_ROLE'),
+      'set_policy_rate_limit_bucket',
+    )
+    const what =
+      `${policyId === undefined ? 'the pool group' : `policy ${policyId}`}'s ` +
+      (selector === undefined ? 'default' : `record for ${selector}`)
+    let metas: AccountMeta[]
+    let current: unknown
+    if (policy) {
+      if (!extras[0])
+        throw new CCTParamsInvalidError(
+          this.name,
+          'policyId',
+          `the pool group has no policy ${policyId}`,
+        )
+      const p = decodeOwned('policy', extras[0], policy, ref.program)
+      requireCarried(this.name, p, 'rateLimit', policyId!)
+      if (record) {
+        if (!extras[1])
+          throw new CCTParamsInvalidError(
+            this.name,
+            'remoteChainSelector',
+            `policy ${policyId} has no record for chain ${selector} (PolicyRecordMissing)`,
+          )
+        const r = decodeOwned('policyChainRecord', extras[1], record, ref.program)
+        requireRecordMigrated(this.name, r, what)
+        requireDetach(this.name, what, poolGroupRecordView(r).inherits.rateLimit, parsed.detach)
+        metas = [{ pubkey: record, isSigner: false, isWritable: true }]
+        current = r.sections.rateLimit[key]
+      } else {
+        metas = [
+          { pubkey: policy, isSigner: false, isWritable: true },
+          ...p.chainSelectors.map((c) => ({
+            pubkey: poolGroupPdas.policyChain(ref.program, policy, toBigInt(c)),
+            isSigner: false,
+            isWritable: true,
+          })),
+        ]
+        current = p.defaultPolicy.rateLimit[key]
+      }
+    } else if (record) {
+      if (!extras[0])
+        throw new CCTParamsInvalidError(
+          this.name,
+          'remoteChainSelector',
+          `the pool group has no chain record for ${selector}`,
+        )
+      const r = decodeOwned('groupChainPolicy', extras[0], record, ref.program)
+      requireRecordMigrated(this.name, r, what)
+      requireDetach(this.name, what, poolGroupRecordView(r).inherits.rateLimit, parsed.detach)
+      metas = [{ pubkey: record, isSigner: false, isWritable: true }]
+      current = r.policy.rateLimit[key]
+    } else {
+      metas = chainRecordMetas(ref.program, ref.group, group.chainSelectors)
+      current = group.defaultPolicy.rateLimit[key]
+    }
+    const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
+      .methods.setPolicyRateLimitBucket({
+        remoteChainSelector: selector === undefined ? null : new BN(selector.toString()),
+        policyId: policyId ?? null,
+        direction: parsed.direction === 'outbound' ? { outbound: {} } : { inbound: {} },
+        fastFinality: parsed.fastFinality,
+        config: parsed.config,
+      })
+      .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
+      .remainingAccounts(metas)
+      .instruction()
+    return {
+      group: ref.group,
+      items: [item(ix, group.owner, authority)],
+      judge: { scope: 'loosened', failsClosedSeverity: 'error' },
+      expected: {
+        [`rateLimitBucket.${policyId ?? 'group'}.${selector ?? 'default'}.${key}`]: current,
+        'group.chainSelectors': group.chainSelectors.map(toBigInt),
+      },
+      extra: {},
+    }
+  }
+
+  /** The bucket a proposal writes. */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedBucket {
+    const [one] = decodeOne(this.name, instructions, ['setPolicyRateLimitBucket'])
+    const data = one!.data
+    const policyId = field(data, 'params', 'policyId')
+    const selector = bigField(field(data, 'params', 'remoteChainSelector'))
+    const direction = field(data, 'params', 'direction')
+    const config = field(data, 'params', 'config') as ReturnType<typeof toIdlBucket>
+    return {
+      ...proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions),
+      ...(typeof policyId === 'number' && { policyId }),
+      ...(selector !== undefined && { selector }),
+      direction:
+        typeof direction === 'object' && direction !== null && 'inbound' in direction
+          ? 'inbound'
+          : 'outbound',
+      fastFinality: field(data, 'params', 'fastFinality') === true,
+      config,
+      detach: true,
+    }
+  }
+}
+
+/** A record write on a record that follows its default detaches it: an explicit consent. */
+function requireDetach(operation: string, what: string, follows: boolean, detach: boolean) {
+  if (follows && !detach)
+    throw new CCTParamsInvalidError(
+      operation,
+      'detachFromDefault',
+      `${what} follows its default for RATE_LIMIT: writing a bucket detaches it, so later default writes no longer reach it. Pass detachFromDefault: true, or write the default`,
+    )
+}
+
 export const POOL_GROUP_POLICY_OPERATIONS = {
   createPoolGroupPolicy: new CreatePoolGroupPolicy(),
   closePoolGroupPolicy: new ClosePoolGroupPolicy(),
@@ -1515,6 +1807,7 @@ export const POOL_GROUP_POLICY_OPERATIONS = {
   setPoolGroupPolicyDefault: new SetPoolGroupPolicyDefault(),
   assignPoolGroupLanePolicies: new AssignPoolGroupLanePolicies(),
   resetPoolGroupLaneBuckets: new ResetPoolGroupLaneBuckets(),
+  setPoolGroupPolicyRateLimitBucket: new SetPoolGroupPolicyRateLimitBucket(),
 }
 
 /** A stored bucket: tokens, last update, config (BN fields, as decoded). */
@@ -1576,7 +1869,8 @@ function warnLowBuckets(
     const newCfg = after ? after[key] : stored.cfg
     if (!newCfg.enabled) continue
     const capacity = BigInt(newCfg.capacity.toString())
-    const held = heldAfterSwitch(stored, oldCfg, newCfg)
+    // 2h (Q4): a lane moving from inline onto a record's limits joins them with empty buckets
+    const held = !before && after ? 0n : heldAfterSwitch(stored, oldCfg, newCfg)
     if (held >= capacity) continue
     const rate = BigInt(newCfg.rate.toString())
     const seconds = rate > 0n ? (capacity - held + rate - 1n) / rate : undefined
@@ -1584,8 +1878,8 @@ function warnLowBuckets(
     const refill = after
       ? 'reset the buckets (resetPoolGroupLaneBuckets)'
       : fast
-        ? 'write its inline fast-finality limits (setPoolGroupMemberLaneInline, fastFinalityRateLimits), which refills both fast-finality buckets'
-        : 'write its inline limits (setPoolGroupMemberLaneInline, rateLimits), which refills both buckets'
+        ? 'write a changed inline fast-finality limit (setPoolGroupMemberLaneInline, rateLimitBucket): program 2h refills only a changed config'
+        : 'write a changed inline limit (setPoolGroupMemberLaneInline, rateLimitBucket): program 2h refills only a changed config'
     chain.logger.warn(
       `${operation}: after the assignment, ${where}'s ${name} bucket holds ${held} of ${capacity} (a RATE_LIMIT source switch never refills)${seconds !== undefined ? `; it refills at ${rate}/s, full in about ${seconds} s` : ''}. Transfers above what it holds are refused until then. To refill now, ${refill}`,
     )

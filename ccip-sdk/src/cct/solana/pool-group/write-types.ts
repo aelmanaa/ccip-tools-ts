@@ -7,7 +7,7 @@
 
 import type { AddressLookupTableAccount, TransactionInstruction } from '@solana/web3.js'
 
-import type { ChainGetter, TokenTransferFeeConfig } from '../../../chain.ts'
+import type { ChainGetter, LaneRecordType, TokenTransferFeeConfig } from '../../../chain.ts'
 import type { FinalityAllowed } from '../../../extra-args.ts'
 import type { UnsignedSolanaTx } from '../../../solana/types.ts'
 import type {
@@ -23,11 +23,9 @@ import type { SolanaExecuteParams, SolanaGenerateParams } from '../operation.ts'
 import type { SolanaDurableNonce } from '../serialize.ts'
 import type { TokenPoolCCVConfig } from '../token-pool/operations/chain-config-v2.ts'
 import type {
-  PoolGroupConnectionSection,
   PoolGroupLaneKey,
   PoolGroupLaneMode,
   PoolGroupMemberRemoteToken,
-  PoolGroupPolicyClass,
   PoolGroupPolicyEngine,
   PoolGroupProgramRef,
   PoolGroupRateLimitSection,
@@ -663,26 +661,55 @@ export type ExecuteRenouncePoolGroupOwnershipResult = PoolGroupExecuteResult
 // ─── S3b: chain records, the default, named policies ─────────────────────────────────────────
 
 /**
- * A section write. Fields are partial: omitted fields keep the target record's current value (read
- * and merged). SECURITY is written only through the CCV schedule and hook ops. Remote pools of a
- * chain record are in the remote chain's spelling; those of a default (no chain) as `0x` hex.
+ * A section write (2h: one section per policy type). Fields are partial: omitted fields keep the
+ * target record's current value (read and merged). SECURITY is written only through the CCV
+ * schedule and hook ops. A default (group or policy) has no `connection` or `remotePool`
+ * (`NoDefaultForPolicyType`): write them per chain record.
  */
 export type PoolGroupSectionUpdate =
   | {
-      /** CONNECTION. */
-      policyClass: 'connection'
-      /** The fields to write; `remotePools` replaces the whole list. */
-      connection: Partial<PoolGroupConnectionSection>
+      /** CONNECTION: the allowed finality (`CONFIG_ROLE` only when it changes, EVM token profile). */
+      recordType: 'connection'
+      /** The allowed finality. */
+      allowedFinality: FinalityAllowed
     }
   | {
-      /** FEE (fee and overhead). */
-      policyClass: 'fee'
-      /** The fields to write, merged over the record's fee config. */
-      tokenTransferFeeConfig: Partial<TokenTransferFeeConfig>
+      /**
+       * REMOTE_POOL: the pools every lane on the record trusts and the format they send. A record
+       * gains pools only in `'long'` (G8, `LegacyPoolDataOnPolicyRecord`); record pools never accept
+       * legacy pool data.
+       */
+      recordType: 'remotePool'
+      /** The pools, in the remote chain's spelling, replaced in full; kept when omitted. */
+      remotePools?: string[]
+      /** The pool data the lanes send; the record's when omitted. */
+      poolDataFormat?: PoolDataFormat
+    }
+  | {
+      /** FEE: prices, BPS fees (below 10,000 and within the group's cap) and `isEnabled`. */
+      recordType: 'fee'
+      /** USD surcharge under standard finality, in cents. */
+      finalityFeeUSDCents?: number
+      /** USD surcharge under faster-than-finality, in cents. */
+      fastFinalityFeeUSDCents?: number
+      /** BPS fee under standard finality. */
+      finalityTransferFeeBps?: number
+      /** BPS fee under faster-than-finality. */
+      fastFinalityTransferFeeBps?: number
+      /** Whether the fee applies. */
+      isEnabled?: boolean
+    }
+  | {
+      /** DEST_OVERHEAD: `(0, 0)` (cleared), or a non-zero gas overhead with at least 32 bytes. */
+      recordType: 'destOverhead'
+      /** Destination gas overhead. */
+      destGasOverhead?: number
+      /** Destination bytes overhead. */
+      destBytesOverhead?: number
     }
   | {
       /** RATE_LIMIT. Edits do not refill the buckets. */
-      policyClass: 'rateLimit'
+      recordType: 'rateLimit'
       /** The buckets to write; each replaces that bucket. */
       rateLimit: Partial<PoolGroupRateLimitSection>
     }
@@ -706,28 +733,25 @@ export type SetPoolGroupChainPolicyParams = PoolGroupWriteParams & {
   /** Required when the class still inherits the group default: the write detaches it, so later default writes no longer reach this chain. */
   detachFromPoolGroupDefault?: boolean
 }
-/** `inherit_group_default`. `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the class (`CONFIG_ROLE` alone when it changes the record's finality). Not SECURITY. */
+/** `inherit_group_default`. `CONFIG_ROLE`, `POLICY_ROLE`, or the type's role. Only `fee`, `destOverhead` and `rateLimit`: Connection and RemotePool have no default, SECURITY is scheduled. */
 export type InheritPoolGroupDefaultParams = PoolGroupWriteParams & {
   /** The chain record's chain. */
   remoteChainSelector: bigint
-  /** The class to follow the default again (copied now). */
-  policyClass: PoolGroupPolicyClass
+  /** The type to follow the default again (copied now). */
+  recordType: LaneRecordType
 }
 /** `set_group_default`. `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes (a finality change is `CONFIG_ROLE`'s). Merged with the current default; passes every chain record. */
 export type SetPoolGroupDefaultParams = PoolGroupWriteParams & {
   /** The section to write. */
   section: PoolGroupSectionUpdate
 }
-/** `create_policy`. `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes it carries. The id is `nextPolicyId` read now. */
+/** `create_policy`. `CONFIG_ROLE`, `POLICY_ROLE`, or the role of every type it carries. The id is `nextPolicyId` read now. */
 export type CreatePoolGroupPolicyParams = PoolGroupWriteParams & {
-  /**
-   * The classes the policy carries; at least one. On a 2h program a class carries its types:
-   * `connection` with RemotePool, `fee` with DestOverhead.
-   */
-  classes: PoolGroupPolicyClass[]
+  /** The policy types the policy carries; at least one. */
+  recordTypes: LaneRecordType[]
   /**
    * The decimals the policy's RATE_LIMIT records count in (an integer 0-255): required exactly
-   * when `classes` lists `rateLimit` (2h `RateLimitDecimalsRequired`).
+   * when `recordTypes` lists `rateLimit` (`RateLimitDecimalsRequired`).
    */
   rateLimitDecimals?: number
 }
@@ -762,7 +786,7 @@ export type SetPoolGroupPolicyDefaultParams = PoolGroupPolicyRef & {
   /** The section to write; the policy must carry its class. */
   section: PoolGroupSectionUpdate
 }
-/** Where a lane takes one class from, as an assignment. */
+/** Where a lane takes one policy type from, as an assignment. */
 export type PoolGroupClassSourceInputEntry =
   | {
       /** The lane's own value. */
@@ -778,17 +802,87 @@ export type PoolGroupClassSourceInputEntry =
       /** The policy id. */
       policyId: number
     }
-/** Where a lane should take each class from. */
-export type PoolGroupClassSourceInput = Record<PoolGroupPolicyClass, PoolGroupClassSourceInputEntry>
-/** `assign_lane_policies`. A `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder, or the type roles of every class whose source changes (`token_gate`); no lane owner signs. */
+/** Where a lane should take each of the six policy types from. */
+export type PoolGroupTypeSource = Record<LaneRecordType, PoolGroupClassSourceInputEntry>
+/**
+ * Where a lane should take each type from.
+ * @deprecated Use {@link PoolGroupTypeSource} (six types since program 2h).
+ */
+export type PoolGroupClassSourceInput = PoolGroupTypeSource
+/**
+ * The record whose pools a lane trusts besides its own while its RemotePool is inline (EVM inline
+ * remote pool record with a trust record): none, the group chain record, or a named policy's record
+ * (which must carry `remotePool`).
+ */
+export type PoolGroupTrustedPoolsSource =
+  | {
+      /** No record: only the lane's own pools. */
+      kind: 'none'
+    }
+  | {
+      /** The group chain record. */
+      kind: 'default'
+    }
+  | {
+      /** A named policy's chain record. */
+      kind: 'policy'
+      /** The policy id. */
+      policyId: number
+    }
+/**
+ * `assign_lane_policies`. A `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder, or the role of every type
+ * whose source changes (`token_gate`; `REMOTE_POOL_ROLE` for a trust change); no lane owner signs.
+ * Every lane must be at tail revision 1 (`LaneNotMigrated`: run the migration first). A lane moving
+ * RATE_LIMIT onto a record gets a group-governed fast-finality override, created empty when missing:
+ * its rent is the authority's, donated, and follows the lane.
+ */
 export type AssignPoolGroupLanePoliciesParams = PoolGroupWriteParams & {
   /** The lanes' chain. */
   remoteChainSelector: bigint
   /** The lanes' mints; linked to this group. */
   tokenAddresses: string[]
   /** The sources, applied to every lane. */
-  classSource: PoolGroupClassSourceInput
+  typeSource: PoolGroupTypeSource
+  /**
+   * The trust record, set on every lane (RemotePool must be inline). Omitted: each lane keeps its
+   * own (cleared by the program when RemotePool leaves inline).
+   */
+  trustedPoolsSource?: PoolGroupTrustedPoolsSource
 }
+/**
+ * `set_policy_rate_limit_bucket`: one bucket of a RATE_LIMIT record, the others kept; a bucket
+ * whose config changes is refilled on each lane, an unchanged one is kept. `CONFIG_ROLE`,
+ * `POLICY_ROLE` or `RATE_LIMIT_ROLE`. A default write (no `remoteChainSelector`) reaches every
+ * chain record that follows the default for RATE_LIMIT.
+ */
+export type SetPoolGroupPolicyRateLimitBucketParams = PoolGroupWriteParams & {
+  /** A named policy's record (or default); omitted, the group's. */
+  policyId?: number
+  /** The chain record; omitted, the default. */
+  remoteChainSelector?: bigint
+  /** The bucket's direction. */
+  direction: 'outbound' | 'inbound'
+  /** The fast-finality bucket of `direction` instead of its default bucket. */
+  fastFinality: boolean
+  /** The bucket's config. */
+  config: RateLimitConfig
+  /**
+   * Required for a chain record that follows its default for RATE_LIMIT: the write detaches it,
+   * so later default writes no longer reach it.
+   */
+  detachFromDefault?: boolean
+}
+/** Unsigned params of `setPoolGroupPolicyRateLimitBucket`. */
+export type GenerateSetPoolGroupPolicyRateLimitBucketParams = SolanaGenerateParams<
+  SetPoolGroupPolicyRateLimitBucketParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `setPoolGroupPolicyRateLimitBucket`. */
+export type GenerateSetPoolGroupPolicyRateLimitBucketResult = PoolGroupUnsignedResult
+/** Signed params of `setPoolGroupPolicyRateLimitBucket`; durable nonces are refused here. */
+export type ExecuteSetPoolGroupPolicyRateLimitBucketParams =
+  SolanaExecuteParams<SetPoolGroupPolicyRateLimitBucketParams>
+/** Signed result of `setPoolGroupPolicyRateLimitBucket`. */
+export type ExecuteSetPoolGroupPolicyRateLimitBucketResult = PoolGroupExecuteResult
 /** `reset_lane_buckets`. `CONFIG_ROLE`, `POLICY_ROLE` or `RATE_LIMIT_ROLE`. Refills lanes to their RATE_LIMIT record's capacities. */
 export type ResetPoolGroupLaneBucketsParams = PoolGroupWriteParams & {
   /** The lanes' chain. */
@@ -1347,8 +1441,13 @@ export type ExecuteSetPoolGroupPolicyEngineResult = PoolGroupExecuteResult
 
 // ─── S5: linked lanes, membership, driven lanes ─────────────────────────────────────────────
 
-/** Where a linked lane takes each class from: its own fields, or the pool group default. */
-export type PoolGroupLinkClassSource = Record<PoolGroupPolicyClass, 'inline' | 'default'>
+/** Where a linked lane takes each policy type from: its own fields, or the pool group default. */
+export type PoolGroupLinkTypeSource = Record<LaneRecordType, 'inline' | 'default'>
+/**
+ * Where a linked lane takes each type from.
+ * @deprecated Use {@link PoolGroupLinkTypeSource} (six types since program 2h).
+ */
+export type PoolGroupLinkClassSource = PoolGroupLinkTypeSource
 
 /**
  * `link_lanes`: links existing lanes (each with a `ChainConfigV2`) of one chain to the pool group
@@ -1361,8 +1460,14 @@ export type LinkPoolGroupLanesParams = PoolGroupWriteParams & {
   remoteChainSelector: bigint
   /** The lanes, by mint; `authority` owns each pool. */
   tokenAddresses: string[]
-  /** Per class: inline or the group default (named policies come with `assignPoolGroupLanePolicies`). */
-  classSource: PoolGroupLinkClassSource
+  /** Per type: inline or the group default (named policies come with `assignPoolGroupLanePolicies`). */
+  typeSource: PoolGroupLinkTypeSource
+  /**
+   * Every own pool of each lane may send legacy pool data (`own_pool_legacy`, EVM
+   * `allowLegacyPoolDataOnReceive`); default `false`. `true` needs `groupApprover` (a
+   * `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` signer) even under open membership.
+   */
+  allowLegacyFromOwnPools?: boolean
   /**
    * The `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder who co-signs while membership is closed
    * (`group_approver`); defaults to `authority` when it holds one of them.
@@ -1389,18 +1494,28 @@ export type PoolGroupLaneEntry = {
   remoteTokenAddress: string
   /** Its decimals. */
   remoteTokenDecimals: number
-  /** The remote pools the lane trusts itself (used while CONNECTION is inline). */
+  /** The remote pools the lane trusts itself (its own pools, used while RemotePool is inline). */
   remotePoolAddresses: string[]
 }
 
-/** `init_group_lanes`: creates linked lanes of one chain directly in the pool group. */
+/**
+ * `init_group_lanes`: creates linked lanes of one chain directly in the pool group (at tail
+ * revision 1). A lane on the group's RATE_LIMIT gets a governed fast-finality override.
+ */
 export type InitPoolGroupLanesParams = PoolGroupWriteParams & {
   /** The chain. */
   remoteChainSelector: bigint
   /** The lanes. */
   lanes: PoolGroupLaneEntry[]
-  /** Per class: inline or the group default. */
-  classSource: PoolGroupLinkClassSource
+  /** Per type: inline or the group default. */
+  typeSource: PoolGroupLinkTypeSource
+  /** As {@link LinkPoolGroupLanesParams.allowLegacyFromOwnPools}; default `false`. */
+  allowLegacyFromOwnPools?: boolean
+  /**
+   * The pool data the lanes send while their RemotePool is inline (EVM `useLegacyPoolDataOnSend`);
+   * default `'long'`, what an EVM MultiTokenPool expects. `'legacy'` only toward standard pools.
+   */
+  poolDataFormat?: PoolDataFormat
   /**
    * The `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder who co-signs while membership is closed
    * (`group_approver`); defaults to `authority` when it holds one of them.
@@ -1768,10 +1883,9 @@ export type PoolGroupMemberLaneInlineUpdate =
   | {
       /**
        * The lane's rate limits (`RATE_LIMIT_ROLE`), refused while RATE_LIMIT comes from a policy.
-       * Setting them refills both buckets to capacity, unlike an EVM MTTP write: the
-       * program sets both directions together, so changing one direction also refills the other.
-       * A write equal to the lane's configs in both directions builds nothing (and warns) when both
-       * buckets are full; over a lower bucket it is built, and refills it.
+       * A bucket whose config changes is refilled to its new capacity; an unchanged one is kept
+       * (as an EVM MTTP write). A write equal to the lane's configs in both directions builds
+       * nothing (and warns).
        */
       kind: 'rateLimits'
       /** Inbound. */
@@ -1782,10 +1896,8 @@ export type PoolGroupMemberLaneInlineUpdate =
   | {
       /**
        * The lane's fast-finality override (`RATE_LIMIT_ROLE`): created when missing (the authority
-       * pays) while RATE_LIMIT is inline; refused when the group governs it. Setting it refills both
-       * of its buckets, whichever direction changed: a write equal to the override's
-       * configs in both directions builds nothing (and warns) when both buckets are full; over a
-       * lower bucket it is built, and refills it.
+       * pays) while RATE_LIMIT is inline; refused when the group governs it. Refills only a bucket
+       * whose config changes; a write equal to the override's configs builds nothing (and warns).
        */
       kind: 'fastFinalityRateLimits'
       /** Inbound. */
@@ -1807,6 +1919,69 @@ export type PoolGroupMemberLaneInlineUpdate =
       /** CCVs, replaced in full. */
       ccvConfig?: TokenPoolCCVConfig
     }
+  | {
+      /**
+       * The lane's own pools and their legacy flags (`REMOTE_POOL_ROLE`; at most 32), and the
+       * record it also trusts while RemotePool is inline. Needs tail revision 1. On a group-driven
+       * lane only removals and flag clears, its trust unchanged. A newly set legacy flag widens what
+       * the lane accepts: the write guard judges it as added trust.
+       */
+      kind: 'remotePools'
+      /** The own pools, replaced in full. */
+      pools: PoolGroupInlineRemotePool[]
+      /**
+       * The trust record; omitted, the lane's current one is kept (the program always writes the
+       * byte, so the op reads and re-encodes it). A named policy must already sit in one of the
+       * lane's policy slots (else assign it with `assignPoolGroupLanePolicies`).
+       */
+      trustedPoolsSource?: PoolGroupTrustedPoolsSource
+    }
+  | {
+      /**
+       * One bucket of the lane's own rate limits (`RATE_LIMIT_ROLE`), the others kept: refilled
+       * only if its config changes. The fast-finality bucket is the override's (created when
+       * missing while RATE_LIMIT is inline, the authority pays).
+       */
+      kind: 'rateLimitBucket'
+      /** The bucket's direction. */
+      direction: 'outbound' | 'inbound'
+      /** The fast-finality bucket of `direction` instead of its default bucket. */
+      fastFinality: boolean
+      /** The bucket's config. */
+      config: RateLimitConfig
+    }
+  | {
+      /**
+       * The allowlist and blocklist of the lane's inline SECURITY (`SECURITY_ROLE`; the group owner
+       * may change the blocklist alone). Needs tail revision 1; kept and ignored while SECURITY
+       * comes from a policy.
+       */
+      kind: 'securityHooks'
+      /** An enabled allowlist of this group, or `null` for none; kept when omitted. */
+      allowlist?: string | null
+      /** A blocklist, or `null` for none; kept when omitted. */
+      blocklist?: string | null
+    }
+  | {
+      /**
+       * The policy engine of the lane's inline SECURITY (`SECURITY_ROLE` or the group owner), as
+       * `setPoolGroupPolicyEngine`: the engine's identity for the lane is its `ChainConfigV2` PDA.
+       * Unlinking the lane later leaves the engine's attach record in place.
+       */
+      kind: 'securityPolicyEngine'
+      /** The engine; `null` removes it. */
+      engine: PoolGroupPolicyEngine | null
+      /** Skip the old engine's `detach` CPI (an engine that refuses it). */
+      skipDetach?: boolean
+    }
+
+/** One own pool of a linked lane (EVM inline remote pool). */
+export type PoolGroupInlineRemotePool = {
+  /** The remote pool, in the remote chain's spelling. */
+  address: string
+  /** It may send legacy (empty or 32-byte) pool data (EVM `allowLegacyPoolDataOnReceive`). */
+  allowLegacyPoolDataOnReceive: boolean
+}
 
 /**
  * `set_member_lane_inline`: writes one inline record of a lane linked to the group (the only

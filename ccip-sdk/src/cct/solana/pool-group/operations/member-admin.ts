@@ -50,9 +50,10 @@ import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate
 import { U64_MAX, parsePublicKey, validateBigInt, validateInteger } from '../../validate.ts'
 import { decodePoolGroupIdlAccount, decodePoolGroupMember, poolGroupPdas } from '../accounts.ts'
 import { isPoolGroupsProgram } from '../lane-gate.ts'
-import { OVERRIDE_GROUP_RATE_LIMITED, isUnread } from '../lane.ts'
+import { type PoolGroupLaneState, OVERRIDE_GROUP_RATE_LIMITED, isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import {
+  type PoolGroupGate,
   ALL_CLASS_ROLES,
   FINALITY_WRITE,
   feeConfigWriteRoles,
@@ -64,14 +65,17 @@ import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-opera
 import type {
   PoolGroupGuardOptions,
   PoolGroupMemberFeeBalance,
+  PoolGroupTrustedPoolsSource,
   SetPoolGroupMemberLaneInlineParams,
   WithdrawPoolGroupMemberFeeTokensParams,
 } from '../write-types.ts'
 import { type ParsedPoolGroupRef, readPoolGroup, validateSelector } from './common.ts'
 import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
+import { engineMetas, optionalList, parseEngine } from './hook-writes.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { meta } from './lanes.ts'
 import { tokenAccountAmount } from './members-common.ts'
+import { parseTrustedPoolsSource, sourceByte } from './policies.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -305,6 +309,9 @@ export class WithdrawPoolGroupMemberFeeTokens extends PoolGroupWriteOperation<
 
 // ─── set_member_lane_inline ──────────────────────────────────────────────────────────────────
 
+/** `MAX_LINKED_LANE_OWN_POOLS`: a linked lane's own pools (own-pool legacy bits are a u32). */
+const MAX_LINKED_LANE_OWN_POOLS = 32
+
 type IdlRateLimit = { enabled: boolean; capacity: BN; rate: BN }
 type IdlRemote = {
   poolAddresses: { address: Buffer }[]
@@ -331,6 +338,24 @@ type IdlUpdate =
         ccvConfig: IdlCcv
       }
     }
+  | {
+      remotePools: {
+        pools: { address: { address: Buffer }; allowLegacyPoolDataOnReceive: boolean }[]
+        trustedPoolsSource: number
+      }
+    }
+  | {
+      rateLimitBucket: {
+        direction: { outbound: Record<string, never> } | { inbound: Record<string, never> }
+        fastFinality: boolean
+        config: IdlRateLimit
+      }
+    }
+  | { securityHooks: { allowlist: PublicKey | null; blocklist: PublicKey | null } }
+  | { securityPolicyEngine: { engine: IdlEngine | null; skipDetach: boolean } }
+
+/** A policy engine as the IDL takes it. */
+type IdlEngine = NonNullable<ReturnType<typeof parseEngine>>
 
 /** A parsed update: given fields to merge over the lane, or a proposal's exact argument. */
 type InlineRequest =
@@ -347,6 +372,20 @@ type InlineRequest =
       fee?: IdlFee
       ccv?: IdlCcv
     }
+  | {
+      kind: 'remotePools'
+      pools: { address: Buffer; legacy: boolean }[]
+      /** The trust source asked for; omitted keeps the lane's (always re-encoded). */
+      trust?: PoolGroupTrustedPoolsSource | { byte: number }
+    }
+  | {
+      kind: 'rateLimitBucket'
+      direction: 'outbound' | 'inbound'
+      fastFinality: boolean
+      config: IdlRateLimit
+    }
+  | { kind: 'securityHooks'; allowlist?: PublicKey | null; blocklist?: PublicKey | null }
+  | { kind: 'securityPolicyEngine'; engine: IdlEngine | null; skipDetach: boolean }
   | { kind: 'exact'; idl: IdlUpdate }
 
 type ParsedLaneInline = ParsedGroupWrite & {
@@ -365,7 +404,12 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
 
 /** Parses `update` for the lane's chain. */
-function parseInlineUpdate(operation: string, value: unknown, selector: bigint): InlineRequest {
+function parseInlineUpdate(
+  operation: string,
+  value: unknown,
+  selector: bigint,
+  program: PublicKey,
+): InlineRequest {
   if (!isRecord(value)) throw new CCTParamsInvalidError(operation, 'update', 'must be an object')
   switch (value.kind) {
     case 'remote': {
@@ -436,13 +480,121 @@ function parseInlineUpdate(operation: string, value: unknown, selector: bigint):
         )
       return out
     }
+    case 'remotePools': {
+      if (!Array.isArray(value.pools))
+        throw new CCTParamsInvalidError(operation, 'update.pools', 'must be an array')
+      if (value.pools.length > MAX_LINKED_LANE_OWN_POOLS)
+        throw new CCTParamsInvalidError(
+          operation,
+          'update.pools',
+          `a linked lane holds at most ${MAX_LINKED_LANE_OWN_POOLS} own pools (TooManyLaneRemotePools)`,
+        )
+      const pools: unknown[] = value.pools
+      const addresses = parseUniqueRemoteAddresses(
+        operation,
+        'update.pools',
+        pools.map((p) => (isRecord(p) ? p.address : undefined)),
+        selector,
+      )
+      return {
+        kind: 'remotePools',
+        pools: pools.map((p, i) => {
+          const legacy = isRecord(p) ? p.allowLegacyPoolDataOnReceive : undefined
+          if (typeof legacy !== 'boolean')
+            throw new CCTParamsInvalidError(
+              operation,
+              `update.pools[${i}].allowLegacyPoolDataOnReceive`,
+              'must be a boolean',
+            )
+          return { address: Buffer.from(getAddressBytes(addresses[i]!)), legacy }
+        }),
+        ...(value.trustedPoolsSource !== undefined && {
+          trust: parseTrustedPoolsSource(
+            operation,
+            'update.trustedPoolsSource',
+            value.trustedPoolsSource,
+          ),
+        }),
+      }
+    }
+    case 'rateLimitBucket': {
+      if (value.direction !== 'outbound' && value.direction !== 'inbound')
+        throw new CCTParamsInvalidError(
+          operation,
+          'update.direction',
+          "must be 'outbound' or 'inbound'",
+        )
+      if (typeof value.fastFinality !== 'boolean')
+        throw new CCTParamsInvalidError(operation, 'update.fastFinality', 'must be a boolean')
+      return {
+        kind: 'rateLimitBucket',
+        direction: value.direction,
+        fastFinality: value.fastFinality,
+        config: toIdlRateLimit(parseRateLimitConfig(operation, 'update.config', value.config)),
+      }
+    }
+    case 'securityHooks': {
+      if (value.allowlist === undefined && value.blocklist === undefined)
+        throw new CCTParamsInvalidError(operation, 'update', 'give allowlist, blocklist or both')
+      const allowlist = optionalList(operation, 'update.allowlist', value.allowlist)
+      const blocklist = optionalList(operation, 'update.blocklist', value.blocklist)
+      return {
+        kind: 'securityHooks',
+        ...(allowlist !== undefined && { allowlist }),
+        ...(blocklist !== undefined && { blocklist }),
+      }
+    }
+    case 'securityPolicyEngine': {
+      if (value.skipDetach !== undefined && typeof value.skipDetach !== 'boolean')
+        throw new CCTParamsInvalidError(operation, 'update.skipDetach', 'must be a boolean')
+      return {
+        kind: 'securityPolicyEngine',
+        engine: parseEngine(operation, program, value.engine),
+        skipDetach: value.skipDetach === true,
+      }
+    }
     default:
       throw new CCTParamsInvalidError(
         operation,
         'update.kind',
-        "must be 'remote', 'rateLimits', 'fastFinalityRateLimits' or 'configV2'",
+        "must be 'remote', 'rateLimits', 'fastFinalityRateLimits', 'configV2', 'remotePools', 'rateLimitBucket', 'securityHooks' or 'securityPolicyEngine'",
       )
   }
+}
+
+/** A proposal's 2h variant as the request it encodes (so one code path plans both). */
+function requestOfIdl(idl: IdlUpdate): InlineRequest {
+  if ('remotePools' in idl)
+    return {
+      kind: 'remotePools',
+      pools: idl.remotePools.pools.map((p) => ({
+        address: Buffer.from(p.address.address),
+        legacy: p.allowLegacyPoolDataOnReceive,
+      })),
+      trust: { byte: idl.remotePools.trustedPoolsSource },
+    }
+  if ('rateLimitBucket' in idl) {
+    const b = idl.rateLimitBucket
+    return {
+      kind: 'rateLimitBucket',
+      direction: 'outbound' in b.direction ? 'outbound' : 'inbound',
+      fastFinality: b.fastFinality,
+      config: b.config,
+    }
+  }
+  if ('securityHooks' in idl)
+    return {
+      kind: 'securityHooks',
+      allowlist: idl.securityHooks.allowlist,
+      blocklist: idl.securityHooks.blocklist,
+    }
+  if ('securityPolicyEngine' in idl)
+    return {
+      kind: 'securityPolicyEngine',
+      engine: idl.securityPolicyEngine.engine,
+      skipDetach: idl.securityPolicyEngine.skipDetach,
+    }
+  return { kind: 'exact', idl }
 }
 
 const bytesEq = (a: readonly Buffer[], b: readonly Buffer[]) =>
@@ -458,6 +610,100 @@ const ccvKey = (c: IdlCcv) =>
   ].join('|')
 const rateKey = (r: IdlRateLimit) => `${r.enabled}:${r.capacity.toString()}:${r.rate.toString()}`
 
+/**
+ * The `RemotePools` variant (2h §3.3): the lane's own pools with their legacy bits, and its trust
+ * byte, always encoded (omitted: the lane's current one, never a silent 0, m14). A changed trust
+ * passes every named record the lane references (`require_records_passed`, before and after).
+ * @throws {@link CCTParamsInvalidError} when the program would refuse: a trust record while
+ *   RemotePool is not inline, a named policy no slot holds, a trust-only slot left behind, or more
+ *   than a removal / flag clear on a group-driven lane
+ */
+function remotePoolsUpdate(
+  operation: string,
+  where: string,
+  program: PublicKey,
+  selector: bigint,
+  s: PoolGroupLaneState,
+  request: Extract<InlineRequest, { kind: 'remotePools' }>,
+) {
+  const ext = s.ext!
+  const current = ext.trustedPoolsSource ? sourceByte(ext.trustedPoolsSource) : 0
+  let trust = current
+  const t = request.trust
+  if (t && 'byte' in t) trust = t.byte
+  else if (t?.kind === 'none') trust = 0
+  else if (t?.kind === 'default') trust = 1
+  else if (t?.kind === 'policy') {
+    const policy = poolGroupPdas.policy(program, new PublicKey(ext.poolGroupAddress!), t.policyId)
+    const slot = ext.policySlots.findIndex((p) => p === policy.toBase58())
+    if (slot < 0)
+      throw new CCTParamsInvalidError(
+        operation,
+        'update.trustedPoolsSource',
+        `${where} holds policy ${t.policyId} in none of its slots: assign the trust with assignPoolGroupLanePolicies (trustedPoolsSource), which places the policy in a slot`,
+      )
+    trust = 2 + slot
+  }
+  if (trust !== 0 && ext.typeSource.remotePool.kind !== 'inline')
+    throw new CCTParamsInvalidError(
+      operation,
+      'update.trustedPoolsSource',
+      `${where} takes RemotePool from a record: a trust record applies only while RemotePool is inline (InvalidClassSource)`,
+    )
+  // `validate_sources`: a slot only the old trust used must be emptied, which only an assignment does
+  if (current >= 2 && trust !== current) {
+    const slot = current - 2
+    const used = Object.values(ext.typeSource).some(
+      (src) => src.kind === 'policy' && src.slot === slot,
+    )
+    if (!used)
+      throw new CCTParamsInvalidError(
+        operation,
+        'update.trustedPoolsSource',
+        `${where}'s trust record is the only use of its policy slot ${slot}, which this write cannot empty (InvalidClassSource): change the trust with assignPoolGroupLanePolicies instead`,
+      )
+  }
+  const old = s.chainConfig.base.remote.poolAddresses.map((p) => Buffer.from(p.address))
+  const legacyBits = request.pools.reduce((m, p, i) => (p.legacy ? m | (1 << i) : m), 0) >>> 0
+  if (ext.groupDriven) {
+    const kept = request.pools.every((p) => {
+      const j = old.findIndex((o) => o.equals(p.address))
+      return j >= 0 && (!p.legacy || ((ext.ownPoolLegacy >>> j) & 1) === 1)
+    })
+    if (!kept || trust !== current)
+      throw new CCTParamsInvalidError(
+        operation,
+        'update',
+        `${where} is group-driven (LaneGroupDriven): its own pools can only be removed or lose their legacy flag, and its trust record stays`,
+      )
+  }
+  const remaining: AccountMeta[] =
+    trust !== current
+      ? ext.policySlots.flatMap((p) =>
+          p ? [meta(poolGroupPdas.policyChain(program, new PublicKey(p), selector), true)] : [],
+        )
+      : []
+  const unchanged =
+    trust === current &&
+    legacyBits === ext.ownPoolLegacy >>> 0 &&
+    old.length === request.pools.length &&
+    old.every((o, i) => o.equals(request.pools[i]!.address))
+  return {
+    idl: {
+      remotePools: {
+        pools: request.pools.map((p) => ({
+          address: { address: p.address },
+          allowLegacyPoolDataOnReceive: p.legacy,
+        })),
+        trustedPoolsSource: trust,
+      },
+    } satisfies IdlUpdate,
+    remaining,
+    unchanged,
+    expected: [old.map((o) => o.toString('hex')), ext.ownPoolLegacy, current],
+  }
+}
+
 /** Writes one inline record of a lane linked to the group (`set_member_lane_inline`). */
 export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
   SetPoolGroupMemberLaneInlineParams,
@@ -470,11 +716,12 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
     params: SolanaGenerateParams<SetPoolGroupMemberLaneInlineParams>,
   ): ParsedLaneInline {
     const selector = validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector)
+    const base = parseGroupWrite(this.name, params)
     return {
-      ...parseGroupWrite(this.name, params),
+      ...base,
       mint: parsePublicKey(this.name, 'tokenAddress', params.tokenAddress),
       selector,
-      request: parseInlineUpdate(this.name, params.update, selector),
+      request: parseInlineUpdate(this.name, params.update, selector, base.ref.program),
     }
   }
 
@@ -492,7 +739,9 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
     chain: SolanaChain,
     parsed: ParsedLaneInline,
   ): Promise<PoolGroupWritePlan<object>> {
-    const { ref, authority, mint, selector, request } = parsed
+    const { ref, authority, mint, selector } = parsed
+    const request =
+      parsed.request.kind === 'exact' ? requestOfIdl(parsed.request.idl) : parsed.request
     const overrideAddress = deriveTokenPoolChainConfigOverridePda(ref.program, selector, mint)
     const {
       group,
@@ -517,6 +766,8 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
     const kind = request.kind === 'exact' ? Object.keys(request.idl)[0] : request.kind
     let idl: IdlUpdate
     let needed = 0
+    /** A gate other than `token_gate(needed)` (the inline SECURITY hooks). */
+    let gate: PoolGroupGate | undefined
     const remaining: AccountMeta[] = []
     const expected: Record<string, unknown> = {}
     // a rate-limit write that sets the configs already there: the program would still refill the
@@ -599,11 +850,9 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
           rateKey(toIdlRateLimit(bucketCfg(base.outboundRateLimit))),
         ]
         expected[`${at}.rateLimits`] = stored
-        // equal configs build nothing only when both buckets are already full: the write refills
-        // them, which is how a user tops up buckets a source switch left low (live PX-S1)
-        const equal = rateKey(pair.inbound) === stored[0] && rateKey(pair.outbound) === stored[1]
-        unchanged = equal && bucketsFull(base.inboundRateLimit, base.outboundRateLimit)
-        if (equal && !unchanged)
+        // 2h (G17, Q9): only a changed config refills its bucket, so an equal write does nothing
+        unchanged = rateKey(pair.inbound) === stored[0] && rateKey(pair.outbound) === stored[1]
+        if (unchanged && !bucketsFull(base.inboundRateLimit, base.outboundRateLimit))
           refillOnly = describeRefill(base.inboundRateLimit, base.outboundRateLimit)
       } else {
         const override =
@@ -634,13 +883,150 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
             rateKey(toIdlRateLimit(bucketCfg(override.base.inboundRateLimit))) &&
           rateKey(pair.outbound) ===
             rateKey(toIdlRateLimit(bucketCfg(override.base.outboundRateLimit)))
-        unchanged =
-          equal && bucketsFull(override.base.inboundRateLimit, override.base.outboundRateLimit)
-        if (override && equal && !unchanged)
+        unchanged = equal
+        if (
+          override &&
+          equal &&
+          !bucketsFull(override.base.inboundRateLimit, override.base.outboundRateLimit)
+        )
           refillOnly = describeRefill(
             override.base.inboundRateLimit,
             override.base.outboundRateLimit,
           )
+      }
+    } else if (
+      kind === 'remotePools' ||
+      kind === 'rateLimitBucket' ||
+      kind === 'securityHooks' ||
+      kind === 'securityPolicyEngine'
+    ) {
+      // 2h variants: every one but the bucket needs the 2h tail (`LaneNotMigrated`)
+      if (kind !== 'rateLimitBucket' && ext.extRevision < 1)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'tokenAddress',
+          `${where} is at tail revision 0 (LaneNotMigrated): run migratePoolGroupLanes (permissionless) for chain ${selector} first`,
+        )
+      if (request.kind === 'remotePools') {
+        needed |= roleBit('REMOTE_POOL_ROLE')
+        const built = remotePoolsUpdate(this.name, where, ref.program, selector, s, request)
+        idl = built.idl
+        remaining.push(...built.remaining)
+        unchanged = built.unchanged
+        expected[`${at}.remotePools`] = built.expected
+      } else if (request.kind === 'rateLimitBucket') {
+        needed |= roleBit('RATE_LIMIT_ROLE')
+        const inline = ext.typeSource.rateLimit.kind === 'inline'
+        const key = request.direction === 'outbound' ? 'outboundRateLimit' : 'inboundRateLimit'
+        let stored: Parameters<typeof bucketCfg>[0] | undefined
+        if (!request.fastFinality) {
+          if (!inline)
+            throw new CCTParamsInvalidError(
+              this.name,
+              'update',
+              `${where} takes RATE_LIMIT from a policy (RateLimitFromGroup): write the record's bucket with setPoolGroupPolicyRateLimitBucket`,
+            )
+          stored = s.chainConfig.base[key]
+        } else {
+          const override =
+            overrideInfo?.owner.equals(ref.program) &&
+            decodePoolGroupIdlAccount(
+              'chainConfigOverride',
+              overrideInfo.data,
+              overrideAddress.toBase58(),
+            )
+          if (!override && !inline)
+            throw new CCTParamsInvalidError(
+              this.name,
+              'update',
+              `${where} has no fast-finality override and takes RATE_LIMIT from a policy (RateLimitFromGroup): write the record's fast-finality bucket instead`,
+            )
+          if (override && override.version === OVERRIDE_GROUP_RATE_LIMITED)
+            throw new CCTParamsInvalidError(
+              this.name,
+              'update',
+              `${where}'s fast-finality override is governed by the group (RateLimitFromGroup): write the record's fast-finality bucket instead`,
+            )
+          remaining.push(meta(overrideAddress, true))
+          stored = override ? override.base[key] : undefined
+        }
+        expected[`${at}.bucket.${request.direction}.${request.fastFinality}`] = stored
+          ? rateKey(toIdlRateLimit(bucketCfg(stored)))
+          : null
+        // 2h: an unchanged config is kept, not refilled (Q9): the write would do nothing
+        unchanged =
+          !!stored && rateKey(toIdlRateLimit(bucketCfg(stored))) === rateKey(request.config)
+        idl = {
+          rateLimitBucket: {
+            direction: request.direction === 'outbound' ? { outbound: {} } : { inbound: {} },
+            fastFinality: request.fastFinality,
+            config: request.config,
+          },
+        }
+      } else if (request.kind === 'securityHooks') {
+        const current = ext.inlineHook ?? { allowlist: null, blocklist: null, policyEngine: null }
+        const key = (v: PublicKey | null | undefined, now: string | null) =>
+          v === undefined ? now : (v?.toBase58() ?? null)
+        const next = {
+          allowlist: key(request.allowlist, current.allowlist),
+          blocklist: key(request.blocklist, current.blocklist),
+        }
+        // SECURITY's token gate, or the owner for a blocklist-only change (`set_lane_hook`)
+        gate =
+          next.allowlist === current.allowlist
+            ? {
+                kind: 'either',
+                gates: [
+                  { kind: 'token', needed: { all: roleBit('SECURITY_ROLE') } },
+                  { kind: 'owner' },
+                ],
+              }
+            : { kind: 'token', needed: { all: roleBit('SECURITY_ROLE') } }
+        unchanged = next.allowlist === current.allowlist && next.blocklist === current.blocklist
+        // the lists the write newly names are passed (`require_hook_lists`)
+        for (const k of ['allowlist', 'blocklist'] as const)
+          if (next[k] && next[k] !== current[k]) remaining.push(meta(new PublicKey(next[k]), false))
+        expected[`${at}.inlineHook.lists`] = [current.allowlist, current.blocklist]
+        const pk = (v: string | null) => (v ? new PublicKey(v) : null)
+        idl = { securityHooks: { allowlist: pk(next.allowlist), blocklist: pk(next.blocklist) } }
+      } else {
+        const r = request as Extract<InlineRequest, { kind: 'securityPolicyEngine' }>
+        gate = {
+          kind: 'either',
+          gates: [{ kind: 'token', needed: { all: roleBit('SECURITY_ROLE') } }, { kind: 'owner' }],
+        }
+        const oldHook = ext.inlineHook?.policyEngine ?? null
+        const old: IdlEngine | null = oldHook
+          ? {
+              program: new PublicKey(oldHook.program),
+              staticAccounts: oldHook.staticAccounts.map((k) => new PublicKey(k)),
+              writableStatics: oldHook.writableStatics.reduce((m, i) => m | (1 << i), 0),
+              onSend: oldHook.onSend,
+              onReceive: oldHook.onReceive,
+            }
+          : null
+        const engineKey = (e: IdlEngine | null) =>
+          e
+            ? [
+                e.program.toBase58(),
+                keysOf(e.staticAccounts),
+                e.writableStatics,
+                e.onSend,
+                e.onReceive,
+              ].join('|')
+            : ''
+        unchanged = engineKey(old) === engineKey(r.engine)
+        const byKey = new Map<string, AccountMeta>()
+        for (const m of [
+          ...(r.engine ? engineMetas(ref.program, ref.group, r.engine) : []),
+          ...(old && !r.skipDetach ? engineMetas(ref.program, ref.group, old) : []),
+        ]) {
+          const k = m.pubkey.toBase58()
+          byKey.set(k, { ...m, isWritable: m.isWritable || !!byKey.get(k)?.isWritable })
+        }
+        remaining.push(...byKey.values())
+        expected[`${at}.inlineHook.engine`] = engineKey(old)
+        idl = { securityPolicyEngine: { engine: r.engine, skipDetach: r.skipDetach } }
       }
     } else {
       const current = await readTokenPoolChainConfigV2(chain, ref.program, mint, selector)
@@ -692,17 +1078,17 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       this.name,
       group,
       authority,
-      { kind: 'token', needed: needed === 0 ? { any: ALL_CLASS_ROLES } : { all: needed } },
+      gate ?? { kind: 'token', needed: needed === 0 ? { any: ALL_CLASS_ROLES } : { all: needed } },
       `set_member_lane_inline (${kind})`,
     )
-    if (refillOnly && !unchanged)
-      chain.logger.info(
-        `${this.name}: ${where}'s ${kind} configs are unchanged; this write only refills the buckets (${refillOnly})`,
+    if (refillOnly)
+      chain.logger.warn(
+        `${this.name}: ${where}'s ${kind} configs are unchanged and an unchanged config is not refilled (program 2h), so the buckets stay below capacity (${refillOnly}); they refill at their rate`,
       )
-    if (unchanged && request.kind !== 'exact') {
+    if (unchanged && parsed.request.kind !== 'exact') {
       // not silent (review minor 2): the caller sees why no transaction came back
       chain.logger.warn(
-        `${this.name}: ${where}'s ${kind} already equal the requested configs in both directions and both buckets are full; no transaction built`,
+        `${this.name}: ${where}'s ${kind} already equal the requested configs; no transaction built`,
       )
       return { group: ref.group, items: [], judge: null, expected, extra: {} }
     }
@@ -747,7 +1133,10 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       judge: {
         failsClosedSeverity: 'error',
         lanes,
-        ...(kind !== 'remote' && kind !== 'configV2' && { scope: 'loosened' as const }),
+        ...((kind === 'rateLimits' ||
+          kind === 'ftfRateLimits' ||
+          kind === 'fastFinalityRateLimits' ||
+          kind === 'rateLimitBucket') && { scope: 'loosened' as const }),
       },
       expected,
       extra: {},
@@ -812,7 +1201,17 @@ function isIdlUpdate(v: unknown): v is IdlUpdate {
   if (!isRecord(v)) return false
   const keys = Object.keys(v)
   return (
-    keys.length === 1 && ['remote', 'rateLimits', 'ftfRateLimits', 'configV2'].includes(keys[0]!)
+    keys.length === 1 &&
+    [
+      'remote',
+      'rateLimits',
+      'ftfRateLimits',
+      'configV2',
+      'remotePools',
+      'rateLimitBucket',
+      'securityHooks',
+      'securityPolicyEngine',
+    ].includes(keys[0]!)
   )
 }
 

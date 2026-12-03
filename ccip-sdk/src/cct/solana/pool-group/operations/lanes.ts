@@ -46,13 +46,12 @@ import {
 } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
 import { decodePoolGroupChainConfigV2, poolGroupPdas } from '../accounts.ts'
-import { decodeSections, typeSourceOfClassSource } from '../decode.ts'
+import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, decodeSections } from '../decode.ts'
 import { type PoolGroupLaneState, isUnread, laneFormat } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { type SectionRoles, requireGate, roleBit } from '../roles.ts'
-import { POOL_GROUP_POLICY_CLASSES } from '../types.ts'
 import {
   type ParsedPoolGroupWrite,
   type PoolGroupWritePlan,
@@ -105,23 +104,31 @@ const LINK_LANE_ACCOUNTS = 6
 const UNLINK_LANE_ACCOUNTS = 4
 
 /**
- * Parses a link's class sources: every class `'inline'` or `'default'` (named policies are assigned
- * after linking, with `assignPoolGroupLanePolicies`).
- * @throws {@link CCTParamsInvalidError} if a class is missing or has another source
+ * Parses a link's type sources: each of the six types `'inline'` or `'default'` (named policies are
+ * assigned after linking, with `assignPoolGroupLanePolicies`), as the `type_source[6]` bytes.
+ * @throws {@link CCTParamsInvalidError} if a type is missing or has another source
  */
-function parseLinkClassSource(operation: string, value: unknown): number[] {
+function parseLinkTypeSource(operation: string, value: unknown): number[] {
   if (typeof value !== 'object' || value === null)
-    throw new CCTParamsInvalidError(operation, 'classSource', 'must give a source for every class')
-  return POOL_GROUP_POLICY_CLASSES.map((cls) => {
-    const v: unknown = Reflect.get(value, cls)
+    throw new CCTParamsInvalidError(operation, 'typeSource', 'must give a source for every type')
+  return POOL_GROUP_POLICY_TYPES.map((type) => {
+    const v: unknown = Reflect.get(value, type)
     if (v !== 'inline' && v !== 'default')
       throw new CCTParamsInvalidError(
         operation,
-        `classSource.${cls}`,
+        `typeSource.${type}`,
         "must be 'inline' or 'default' (assign named policies after linking, with assignPoolGroupLanePolicies)",
       )
     return SOURCE[v]
   })
+}
+
+/** Parses an optional boolean flag (default `false`). */
+function parseFlag(operation: string, param: string, value: unknown): boolean {
+  if (value === undefined) return false
+  if (typeof value !== 'boolean')
+    throw new CCTParamsInvalidError(operation, param, 'must be a boolean')
+  return value
 }
 
 /** The fee vault token account of a mint's pool (`require_fee_vault`, lanes.rs:865-881). @internal */
@@ -220,11 +227,14 @@ const mintsOf = (operation: string, chain: SolanaChain, program: PublicKey, lane
 
 type ParsedJoinedLanes = ParsedGroupWrite & {
   selector: bigint
-  classSource: number[]
+  /** `type_source[6]`, by `PolicyType` index. */
+  typeSource: number[]
+  /** `allow_legacy_from_own_pools`. */
+  allowLegacy: boolean
   groupApprover?: PublicKey
 }
 
-/** Shared parse of a link or creation: the selector, class sources and co-signer. */
+/** Shared parse of a link or creation: the selector, type sources, legacy flag and co-signer. */
 function parseJoinedLaneBase(
   operation: string,
   params:
@@ -234,14 +244,15 @@ function parseJoinedLaneBase(
   return {
     ...parseGroupWrite(operation, params),
     selector: validateSelector(operation, 'remoteChainSelector', params.remoteChainSelector),
-    classSource: parseLinkClassSource(operation, params.classSource),
+    typeSource: parseLinkTypeSource(operation, params.typeSource),
+    allowLegacy: parseFlag(operation, 'allowLegacyFromOwnPools', params.allowLegacyFromOwnPools),
     ...(params.groupApprover !== undefined && {
       groupApprover: parsePublicKey(operation, 'groupApprover', params.groupApprover),
     }),
   }
 }
 
-/** A proposal's base for a link or creation: authority, co-signer, chain and class sources. */
+/** A proposal's base for a link or creation: authority, co-signer, chain, type sources and flag. */
 function joinedFromInstruction(
   ref: ParsedPoolGroupRef,
   first: { ix: TransactionInstruction; data: unknown },
@@ -251,8 +262,8 @@ function joinedFromInstruction(
   return {
     ...proposalBase(ref, first.ix.keys[3]!.pubkey, guardOptions),
     selector: bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n,
-    // the four class bytes of the six type bytes
-    classSource: byteArrayField(field(first.data, 'params', 'typeSource')).slice(0, 4),
+    typeSource: byteArrayField(field(first.data, 'params', 'typeSource')),
+    allowLegacy: field(first.data, 'params', 'allowLegacyFromOwnPools') === true,
     ...(owner && { groupApprover: owner }),
   }
 }
@@ -284,7 +295,15 @@ async function readJoinTarget(
     )
   const gcp = decodeOwned('groupChainPolicy', gcpInfo, gcpAddress, ref.program)
   const pools = await readPoolStates(operation, chain, ref.program, mints, authority)
-  const owner = membershipApprover(operation, group, parsed.groupApprover, authority, parsed.budget)
+  // legacy data from own pools needs the approver even under open membership (Q8)
+  const owner = membershipApprover(
+    operation,
+    group,
+    parsed.groupApprover,
+    authority,
+    parsed.budget,
+    parsed.allowLegacy,
+  )
   return { group, gcp, gcpAddress, pools, owner }
 }
 
@@ -385,9 +404,8 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
         client.methods
           .linkLanes({
             remoteChainSelector: new BN(selector.toString()),
-            // 2h types from the four classes (RemotePool with CONNECTION, DestOverhead with FEE)
-            typeSource: typeSourceOfClassSource(parsed.classSource),
-            allowLegacyFromOwnPools: false,
+            typeSource: parsed.typeSource,
+            allowLegacyFromOwnPools: parsed.allowLegacy,
           })
           .accountsStrict({
             group: ref.group,
@@ -403,7 +421,7 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
       await missingFeeVaults(chain, ref.program, parsed.payer, pools),
     )
     const trusted =
-      parsed.classSource[0] === SOURCE.default
+      parsed.typeSource[POLICY_TYPE_INDEX.remotePool] === SOURCE.default
         ? recordPools(gcp, selector)
         : [...new Set(lanes.flatMap((l) => l.ownPools))]
     return {
@@ -589,7 +607,11 @@ type InitEntry = {
   remotePools: string[]
 }
 
-type ParsedInit = ParsedJoinedLanes & { entries: InitEntry[] }
+type ParsedInit = ParsedJoinedLanes & {
+  entries: InitEntry[]
+  /** The format the lanes send while RemotePool is inline (`pool_data_format`, no implicit value). */
+  format: PoolDataFormat
+}
 
 /** Parses the lanes to create: unique mints, remote addresses of the chain's family. */
 function parseInitEntries(operation: string, value: unknown, selector: bigint): InitEntry[] {
@@ -652,7 +674,10 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
   /** @throws {@link CCTParamsInvalidError} if a param is invalid */
   protected override prepare(params: SolanaGenerateParams<InitPoolGroupLanesParams>): ParsedInit {
     const base = parseJoinedLaneBase(this.name, params)
-    return { ...base, entries: parseInitEntries(this.name, params.lanes, base.selector) }
+    const format: unknown = params.poolDataFormat ?? 'long'
+    if (format !== 'legacy' && format !== 'long')
+      throw new CCTParamsInvalidError(this.name, 'poolDataFormat', "must be 'legacy' or 'long'")
+    return { ...base, entries: parseInitEntries(this.name, params.lanes, base.selector), format }
   }
 
   /**
@@ -722,10 +747,9 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
         client.methods
           .initGroupLanes({
             remoteChainSelector: new BN(selector.toString()),
-            typeSource: typeSourceOfClassSource(parsed.classSource),
-            allowLegacyFromOwnPools: false,
-            // the format a 2g creation wrote (`ChainConfigV2Ext::linked`)
-            poolDataFormat: { legacy32: {} },
+            typeSource: parsed.typeSource,
+            allowLegacyFromOwnPools: parsed.allowLegacy,
+            poolDataFormat: parsed.format === 'long' ? { long: {} } : { legacy32: {} },
             lanes: chunk.map((l) => l.entry),
           })
           .accountsStrict({
@@ -742,7 +766,7 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
       await missingFeeVaults(chain, ref.program, parsed.payer, pools),
     )
     const trusted =
-      parsed.classSource[0] === SOURCE.default
+      parsed.typeSource[POLICY_TYPE_INDEX.remotePool] === SOURCE.default
         ? recordPools(gcp, selector)
         : [...new Set(entries.flatMap((e) => e.remotePools))]
     return {
@@ -780,6 +804,9 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
   ): ParsedInit {
     const ixs = decodeOne(this.name, instructions, ['initGroupLanes'], false)
     const base = joinedFromInstruction(ref, ixs[0]!, guardOptions)
+    const rawFormat = field(ixs[0]!.data, 'params', 'poolDataFormat')
+    const format: PoolDataFormat =
+      typeof rawFormat === 'object' && rawFormat !== null && 'long' in rawFormat ? 'long' : 'legacy'
     const bytes = (v: unknown) => Buffer.from(v instanceof Uint8Array ? v : [])
     const entries = ixs.flatMap((d) => {
       const lanes = field(d.data, 'params', 'lanes')
@@ -798,7 +825,7 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
         }
       })
     })
-    return { ...base, entries }
+    return { ...base, entries, format }
   }
 }
 
@@ -883,8 +910,9 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
         `${where} has no ChainConfigV2 (LaneConfigV2Missing): create it with initChainConfigV2`,
       )
     const group = s.ext?.poolGroupAddress ? new PublicKey(s.ext.poolGroupAddress) : null
-    const named = (['connection', 'fee'] as const).flatMap((cls) => {
-      const src = s.ext?.classSource[cls]
+    // the named records the lane's RemotePool, Fee or DestOverhead reach (they count its demand)
+    const named = (['remotePool', 'fee', 'destOverhead'] as const).flatMap((type) => {
+      const src = s.ext?.typeSource[type]
       const n = src?.kind === 'policy' ? s.named.get(src.slot) : undefined
       return n ? [n.address.toBase58()] : []
     })
@@ -894,10 +922,10 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
     ]
     const current = { format: s.ext?.poolDataFormat ?? 'legacy', uid: s.ext?.uid ?? null }
     const uidHex = parsed.uid ? `0x${parsed.uid.toString('hex')}` : null
-    // the lane's own format applies only while CONNECTION is inline: under a record, a format the
+    // the lane's own format applies only while RemotePool is inline: under a record, a format the
     // record does not send would be stored and never used (live P5-S3), so say where it lives
-    const connection = s.ext?.poolGroupAddress ? s.ext.classSource.connection : undefined
-    if (connection && connection.kind !== 'inline') {
+    const remotePool = s.ext?.poolGroupAddress ? s.ext.typeSource.remotePool : undefined
+    if (remotePool && remotePool.kind !== 'inline') {
       const effective = laneFormat(s)
       if (isUnread(effective))
         throw new CCTParamsInvalidError(this.name, 'tokenAddress', `${where}: ${effective.reason}`)
@@ -905,9 +933,16 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
         throw new CCTParamsInvalidError(
           this.name,
           'poolDataFormat',
-          `${where} takes CONNECTION from ${connection.kind === 'default' ? 'its group chain record' : 'a named policy record'}, which sends '${effective}': the lane's own format applies only while CONNECTION is inline. Change the format on the record (setPoolGroupChainPolicy or editPoolGroupPolicyChainRecord), or assign CONNECTION inline first (assignPoolGroupLanePolicies)`,
+          `${where} takes RemotePool from ${remotePool.kind === 'default' ? 'its group chain record' : 'a named policy record'}, which sends '${effective}': the lane's own format applies only while RemotePool is inline. Change the format on the record (setPoolGroupChainPolicy or editPoolGroupPolicyChainRecord, recordType 'remotePool'), or assign RemotePool inline first (assignPoolGroupLanePolicies)`,
         )
     }
+    // 2h: a linked lane's pool data needs the 2h tail
+    if (s.ext?.poolGroupAddress && s.ext.extRevision < 1)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'tokenAddress',
+        `${where} is at tail revision 0 (LaneNotMigrated): run migratePoolGroupLanes (permissionless) for chain ${selector} first`,
+      )
     // 2g lane_pool_data.rs: a linked lane's pool data is the group's token side (a UID change is
     // CONFIG_ROLE / TOKEN_MANAGER_ROLE's, a format change REMOTE_POOL_ROLE's); unlinked, the pool owner
     let signer: 'pool-owner' | 'pool-group-owner' | 'pool-group-role' = 'pool-owner'

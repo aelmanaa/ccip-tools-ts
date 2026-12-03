@@ -8,8 +8,10 @@
 import { BN } from '@coral-xyz/anchor'
 import { type AccountMeta, type TransactionInstruction, PublicKey } from '@solana/web3.js'
 
+import type { LaneRecordType } from '../../../../chain.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
+  anchorLogError,
   customInstructionErrorCode,
   getMultipleAccountsInfoPaged,
 } from '../../../../solana/utils.ts'
@@ -30,7 +32,7 @@ import {
   passesGate,
   requireGate,
 } from '../roles.ts'
-import type { PoolGroupLaneKey, PoolGroupPolicyClass } from '../types.ts'
+import type { PoolGroupLaneKey } from '../types.ts'
 import { type ParsedPoolGroupWrite, parseWriteBase } from '../write-operation.ts'
 import type {
   PoolGroupFollowUp,
@@ -170,9 +172,9 @@ export const signerRole = (
 ): 'pool-group-owner' | 'pool-group-role' =>
   owner.equals(authority) ? 'pool-group-owner' : 'pool-group-role'
 
-/** `PolicyClass` as the IDL enum value. @internal */
-export function idlPolicyClass(cls: PoolGroupPolicyClass) {
-  switch (cls) {
+/** `PolicyType` as the IDL enum value. @internal */
+export function idlPolicyType(type: LaneRecordType) {
+  switch (type) {
     case 'connection':
       return { connection: {} }
     case 'fee':
@@ -181,7 +183,30 @@ export function idlPolicyClass(cls: PoolGroupPolicyClass) {
       return { rateLimit: {} }
     case 'security':
       return { security: {} }
+    case 'remotePool':
+      return { remotePool: {} }
+    case 'destOverhead':
+      return { destOverhead: {} }
   }
+}
+
+/**
+ * Refuses a version-1 (2a-2g) record: every 2h writer but the pauses refuses it
+ * (`RecordNotMigrated`).
+ * @throws {@link CCTParamsInvalidError} naming `migratePoolGroupRecords`
+ * @internal
+ */
+export function requireRecordMigrated(
+  operation: string,
+  record: { version: number },
+  what: string,
+): void {
+  if (record.version < 2)
+    throw new CCTParamsInvalidError(
+      operation,
+      'remoteChainSelector',
+      `${what} is at version ${record.version} (RecordNotMigrated): run migratePoolGroupRecords (permissionless) for it first`,
+    )
 }
 
 /**
@@ -270,7 +295,8 @@ export async function fittedItems<E>(
         : []
       const code = customInstructionErrorCode(err)
       const known = code !== undefined ? poolGroupProgramError(code, lines) : undefined
-      const named = known?.text ?? lines.join('\n').match(/Error Code: (\w+)/)?.[1]
+      const logged = anchorLogError(lines)
+      const named = known?.text ?? (logged && `${logged.name} (${logged.code}): ${logged.message}`)
       throw new CCTParamsInvalidError(
         operation,
         'simulation',
@@ -390,15 +416,16 @@ export function membershipApprover(
   groupApprover: PublicKey | undefined,
   authority: PublicKey,
   budget: ParsedPoolGroupWrite['budget'],
+  required = false,
 ): PublicKey | null {
-  if (group.openMembership) return null
+  if (group.openMembership && !required) return null
   const approver =
     groupApprover ?? (passesGate(group, authority, { kind: 'members' }) ? authority : undefined)
   if (!approver || !passesGate(group, approver, { kind: 'members' }))
     throw new CCTParamsInvalidError(
       operation,
       'groupApprover',
-      `membership is closed: a CONFIG_ROLE or TOKEN_MANAGER_ROLE holder of the pool group co-signs (GroupOwnerSignatureRequired); ${approver ? `${approver.toBase58()} holds neither` : 'pass groupApprover'}${isMigrated(group) ? '' : ' (the group is not migrated: migratePoolGroup first)'}`,
+      `${group.openMembership ? 'legacy pool data from own pools needs approval' : 'membership is closed'}: a CONFIG_ROLE or TOKEN_MANAGER_ROLE holder of the pool group co-signs (GroupOwnerSignatureRequired); ${approver ? `${approver.toBase58()} holds neither` : 'pass groupApprover'}${isMigrated(group) ? '' : ' (the group is not migrated: migratePoolGroup first)'}`,
     )
   if (!approver.equals(authority) && budget?.executor === 'squads-v4')
     throw new CCTParamsInvalidError(
