@@ -14,7 +14,15 @@ import assert from 'node:assert/strict'
 import { writeFileSync } from 'node:fs'
 import { after, before, describe, it } from 'node:test'
 
-import { type PublicKey, Keypair, LAMPORTS_PER_SOL } from '@solana/web3.js'
+import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
+import {
+  Keypair,
+  PublicKey,
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+} from '@solana/web3.js'
 
 import '../../../index.ts'
 import { rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
@@ -49,7 +57,11 @@ import {
   readStateGroupTail,
 } from './accounts.ts'
 import { listPoolGroupLaneRequests } from './operations/get-pool-group-lane.ts'
-import { getPoolGroupProgramFeatures } from './program.ts'
+import { eventAccounts } from './operations/write-common.ts'
+import { createPoolGroupProgram, getPoolGroupProgramFeatures } from './program.ts'
+import { setGroupRolesOnFork } from './roles.test.helpers.ts'
+import { decodeRoleTable } from './roles.ts'
+import { POOL_GROUP_ROLES } from './types.ts'
 
 const PORT = 18_991
 const PROGRAM = POOL_GROUPS_PROGRAM.toBase58()
@@ -319,6 +331,151 @@ describe(
             assert.equal(lane.rateLimitDecimals, b.decimals)
         }
       }
+    })
+
+    it('captures real v2 policies and records, and a State with a pause tail (review S8a minor 11)', async () => {
+      const vectors: Record<string, string> = {}
+      for (const group of FORK_FIXTURE_GROUPS) {
+        const g = decodePoolGroupIdlAccount(
+          'group',
+          (await chain.connection.getAccountInfo(group))!.data,
+          group.toBase58(),
+        )
+        for (let id = 0; id < g.nextPolicyId; id++) {
+          const policy = poolGroupPdas.policy(POOL_GROUPS_PROGRAM, group, id)
+          const pinfo = await chain.connection.getAccountInfo(policy)
+          if (!pinfo) continue
+          const p = decodePoolGroupIdlAccount('policy', pinfo.data, policy.toBase58())
+          assert.equal(p.version, 2)
+          vectors[`policy-v2:${policy.toBase58()}`] = hex(pinfo.data)
+          for (const s of p.chainSelectors) {
+            const record = poolGroupPdas.policyChain(
+              POOL_GROUPS_PROGRAM,
+              policy,
+              BigInt(s.toString()),
+            )
+            const rinfo = (await chain.connection.getAccountInfo(record))!
+            assert.equal(
+              decodePoolGroupIdlAccount('policyChainRecord', rinfo.data, record.toBase58()).version,
+              2,
+            )
+            vectors[`record-v2:${record.toBase58()}`] = hex(rinfo.data)
+          }
+        }
+      }
+      // a token pause on one linked lane's mint, by a test key holding PAUSER and UNPAUSER for the
+      // capture only (role-table cheatcode), then cleared and the roles restored
+      const group = FORK_FIXTURE_GROUPS[1]!
+      const [lane] = await listPoolGroupLaneRequests(
+        'fork',
+        chain,
+        { program: POOL_GROUPS_PROGRAM, group },
+        { fix: 'none' },
+      )
+      assert.ok(lane, 'a linked lane')
+      const read = async () =>
+        decodePoolGroupIdlAccount(
+          'group',
+          (await chain.connection.getAccountInfo(group))!.data,
+          group.toBase58(),
+        )
+      const table = decodeRoleTable(await read())
+      const before = Object.fromEntries(
+        POOL_GROUP_ROLES.map((r) => [r, table[r].map((h) => new PublicKey(h))]),
+      )
+      await setGroupRolesOnFork(chain.connection, group, {
+        ...before,
+        CONFIG_ROLE: [...before.CONFIG_ROLE!.slice(0, 3), payer.publicKey],
+        PAUSER_ROLE: [...before.PAUSER_ROLE!.slice(0, 3), payer.publicKey],
+        UNPAUSER_ROLE: [...before.UNPAUSER_ROLE!.slice(0, 3), payer.publicKey],
+      })
+      await pollFork(read, (g) =>
+        g.roles.sets.some((set) => set.holders.some((h) => h.equals(payer.publicKey))),
+      )
+      // a policy created on 2h is version 2 (the fixture groups have none): create one and its
+      // record for the lane's chain, through the SDK
+      const wallet = new AnchorWallet(payer)
+      const { policyId, policyAddress } = await cct.createPoolGroupPolicy({
+        ...ref(group),
+        recordTypes: ['rateLimit', 'fee', 'destOverhead'],
+        rateLimitDecimals: 9,
+        wallet,
+      })
+      await cct.initPoolGroupPolicyChainRecord({
+        ...ref(group),
+        policyId,
+        remoteChainSelector: lane.selector,
+        wallet,
+      })
+      const recordAddress = poolGroupPdas.policyChain(
+        POOL_GROUPS_PROGRAM,
+        new PublicKey(policyAddress),
+        lane.selector,
+      )
+      const created = await pollFork(
+        async () => ({
+          policy: await chain.connection.getAccountInfo(new PublicKey(policyAddress)),
+          record: await chain.connection.getAccountInfo(recordAddress),
+        }),
+        (a) => !!a.policy && !!a.record,
+      )
+      const decodedPolicy = decodePoolGroupIdlAccount('policy', created.policy!.data, policyAddress)
+      assert.equal(decodedPolicy.version, 2)
+      assert.deepEqual(poolGroupRecordView(decodedPolicy).recordTypes, [
+        'fee',
+        'rateLimit',
+        'destOverhead',
+      ])
+      vectors[`policy-v2-created:${policyAddress}`] = hex(created.policy!.data)
+      vectors[`record-v2-created:${recordAddress.toBase58()}`] = hex(created.record!.data)
+      const client = createPoolGroupProgram(chain, POOL_GROUPS_PROGRAM, payer.publicKey)
+      const state = deriveTokenPoolConfigPda(POOL_GROUPS_PROGRAM, lane.mint)
+      const pause = async (paused: boolean) =>
+        sendAndConfirmTransaction(
+          chain.connection,
+          new Transaction().add(
+            await client.methods
+              .setTokenPause({ direction: { both: {} }, paused })
+              .accountsStrict({
+                group,
+                authority: payer.publicKey,
+                tokenOwner: null,
+                systemProgram: SystemProgram.programId,
+                ...eventAccounts(POOL_GROUPS_PROGRAM),
+              })
+              .remainingAccounts([
+                { pubkey: state, isSigner: false, isWritable: true },
+                {
+                  pubkey: deriveTokenPoolChainConfigV2Pda(
+                    POOL_GROUPS_PROGRAM,
+                    lane.selector,
+                    lane.mint,
+                  ),
+                  isSigner: false,
+                  isWritable: false,
+                },
+              ])
+              .instruction(),
+          ),
+          [payer],
+          { commitment: 'confirmed' },
+        )
+      try {
+        await pause(true)
+        const paused = await pollFork(
+          async () => (await chain.connection.getAccountInfo(state))!,
+          (a) => readStateGroupTail(a.data, poolStateAllowListLen(a.data)).layout === 'pause48',
+        )
+        const tail = readStateGroupTail(paused.data, poolStateAllowListLen(paused.data))
+        assert.equal(tail.layout, 'pause48')
+        assert.ok('group' in tail && tail.group === group.toBase58())
+        vectors[`state-paused:${lane.mint.toBase58()}`] = hex(paused.data)
+        await pause(false)
+      } finally {
+        await setGroupRolesOnFork(chain.connection, group, before)
+      }
+      if (process.env.DUMP_2H_VECTORS)
+        writeFileSync(`${process.env.DUMP_2H_VECTORS}.s8b.json`, JSON.stringify(vectors, null, 1))
     })
   },
 )

@@ -25,7 +25,10 @@ import {
   LANE_REV1,
   LANE_REV1_DRIVEN,
   MIGRATE_LANES_TX_LOGS,
+  POLICY_RECORD_V2,
+  POLICY_V2,
   STATE,
+  STATE_PAUSED,
 } from './__tests__/vectors-2h.ts'
 import {
   GROUP_LAYOUTS,
@@ -515,5 +518,40 @@ describe('S8a: program errors with recovery', () => {
     assert.doesNotMatch(poolGroupProgramError(3003, other).text, /migratePoolGroup/)
     assert.match(poolGroupProgramError(3003).text, /^Custom\(3003\)/)
     assert.match(poolGroupProgramError(9_999).text, /newer than this SDK/)
+  })
+})
+
+describe('S8b: real 2h accounts captured on the fork (review S8a minor 11)', () => {
+  it('a version-2 policy and its record: the six-type mask and the bound decimals', () => {
+    const policy = decodePoolGroupIdlAccount('policy', POLICY_V2, 'policy')
+    assert.equal(policy.version, 2)
+    const view = poolGroupRecordView(policy)
+    assert.deepEqual(view.recordTypes, ['fee', 'rateLimit', 'destOverhead'])
+    assert.equal(view.rateLimitDecimals, 9)
+    const record = decodePoolGroupIdlAccount('policyChainRecord', POLICY_RECORD_V2, 'record')
+    assert.equal(record.version, 2)
+    assert.ok(record.policy.equals(new PublicKey('6cpJSLL1j8z1U33xxxS7zR4614WphycdKGwK1vXSA9y7')))
+    const rview = poolGroupRecordView(record)
+    assert.deepEqual(rview.recordTypes, ['fee', 'rateLimit', 'destOverhead'])
+    // a new record follows the policy default for every type it carries
+    assert.equal(
+      rview.inherits.fee && rview.inherits.rateLimit && rview.inherits.destOverhead,
+      true,
+    )
+  })
+
+  it('a State with the 48 B pause tail: the group and both directions paused', () => {
+    const tail = readStateGroupTail(STATE_PAUSED, poolStateAllowListLen(STATE_PAUSED))
+    assert.equal(tail.layout, 'pause48')
+    assert.ok(tail.layout === 'pause48')
+    assert.equal(tail.pausedOutbound, true)
+    assert.equal(tail.pausedInbound, true)
+    assert.equal(STATE_PAUSED.length, STATE.length + 48)
+    // one byte short of the tail, or a State shorter than its standard length: invalid, never a
+    // negative extra count
+    const short = readStateGroupTail(STATE_PAUSED.subarray(0, STATE_PAUSED.length - 1), 0)
+    assert.equal(short.layout, 'invalid')
+    const truncated = readStateGroupTail(STATE.subarray(0, STATE.length - 4), 0)
+    assert.deepEqual(truncated, { layout: 'invalid', extraBytes: 0 })
   })
 })
