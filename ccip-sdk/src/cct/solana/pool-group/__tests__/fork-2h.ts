@@ -127,20 +127,31 @@ export async function upgradeForkTo2h(
   })
 }
 
-/** One transaction, the payer signing: its signature, or the refusal. */
+/**
+ * One transaction, the payer signing: its signature, or the refusal. A fork that has not yet
+ * served the blockhash it handed out (`Blockhash not found`, `block height exceeded`) is no program
+ * answer: the send is retried, at most three times.
+ */
 async function trySend(
   connection: Connection,
   payer: Keypair,
   ix: TransactionInstruction,
 ): Promise<{ signature: string } | { refused: string }> {
-  try {
-    return {
-      signature: await sendAndConfirmTransaction(connection, new Transaction().add(ix), [payer], {
-        commitment: 'confirmed',
-      }),
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return {
+        signature: await sendAndConfirmTransaction(connection, new Transaction().add(ix), [payer], {
+          commitment: 'confirmed',
+        }),
+      }
+    } catch (err) {
+      const refused = err instanceof Error ? err.message : String(err)
+      if (attempt < 3 && /Blockhash not found|block height exceeded/i.test(refused)) {
+        await new Promise((resolve) => setTimeout(resolve, 1_000))
+        continue
+      }
+      return { refused }
     }
-  } catch (err) {
-    return { refused: err instanceof Error ? err.message : String(err) }
   }
 }
 
