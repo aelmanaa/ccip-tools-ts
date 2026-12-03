@@ -1,0 +1,488 @@
+/**
+ * The token pause (2h G9, S8 §2.4, §3.5): `set_token_pause`, a token-wide pause per direction of
+ * mints in a pool group, kept in a 48-byte tail of each mint's pool `State`
+ * (`StatePauseTail`, chainlink-ccip-solana-2h 5c9cfb9 `base-token-pool/src/groups.rs:2287-2350`,
+ * `burnmint-token-pool/src/instructions/groups/pause.rs:227-385`).
+ *
+ * The `State` has one slot. A group creates it, or takes it from another group, only with a proof
+ * of relationship per mint: its `GroupMember` in this group, else one of its `ChainConfigV2`s linked
+ * to this group, else the token owner's signature (a pause before join). Taking a slot another group
+ * holds with a direction paused needs the token owner's signature
+ * (`TokenPauseHeldByOtherGroup`). Transfers check it between the group pause and the chain record
+ * pause, on a linked lane of the slot's group only; `get_fee` ignores it.
+ *
+ * As the other pause ops: a pure pause is not judged (an emergency stop never waits on lane reads);
+ * clearing a direction makes lanes live, so it runs the guard and its make-live check on every
+ * linked lane of the mints in this group. No `getProgramAccounts`: a mint's lanes are its
+ * `ChainConfigV2` PDAs on the chains the group lists.
+ *
+ * @packageDocumentation
+ */
+
+import type { Buffer } from 'buffer'
+
+import {
+  type AccountInfo,
+  type PublicKey,
+  type TransactionInstruction,
+  SystemProgram,
+} from '@solana/web3.js'
+
+import type { SolanaChain } from '../../../../solana/index.ts'
+import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
+import { CCTDataDecodeError, CCTParamsInvalidError } from '../../../errors.ts'
+import type { SolanaGenerateParams } from '../../operation.ts'
+import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { parsePublicKey } from '../../validate.ts'
+import {
+  POOL_GROUP_MEMBER_DISCRIMINATOR,
+  decodePoolGroupChainConfigV2,
+  decodePoolGroupMember,
+  poolGroupPdas,
+  poolStateAllowListLen,
+  readStateGroupTail,
+} from '../accounts.ts'
+import { toBigInt } from '../decode.ts'
+import { isUnread } from '../lane.ts'
+import type { PoolGroupLaneRequest } from '../operations/lane.ts'
+import { createPoolGroupProgram } from '../program.ts'
+import { poolState } from '../remote-lane.ts'
+import { requireGate } from '../roles.ts'
+import type { PoolGroupLaneKey } from '../types.ts'
+import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import type { PoolGroupGuardOptions, SetPoolGroupTokenPauseParams } from '../write-types.ts'
+import { type ParsedPoolGroupRef, readPoolGroup } from './common.ts'
+import { requirePauseGate } from './pauses.ts'
+import {
+  type ParsedGroupWrite,
+  decodeOne,
+  eventAccounts,
+  field,
+  fittedItems,
+  mintsOfPoolStates,
+  optionalSigner,
+  parseGroupWrite,
+  proposalBase,
+  signerRole,
+} from './write-common.ts'
+
+/** A pause direction pair: outbound, inbound. */
+type Flags = readonly [boolean, boolean]
+
+/** The IDL `PauseDirection` of one `set_token_pause` instruction. */
+type Direction = 'outbound' | 'inbound' | 'both'
+
+/** One `set_token_pause` instruction to build: the direction it writes and the value. */
+type Write = { direction: Direction; paused: boolean }
+
+type ParsedTokenPause = ParsedGroupWrite & {
+  /** The mints, or (a proposal) their pool `State`s, resolved when planned. */
+  tokens: { mints: PublicKey[] } | { states: PublicKey[] }
+  pausedOutbound?: boolean
+  pausedInbound?: boolean
+  tokenOwner?: PublicKey
+}
+
+/** Parses an optional pause flag. */
+function optionalFlag(operation: string, param: string, value: unknown): boolean | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'boolean')
+    throw new CCTParamsInvalidError(operation, param, 'must be a boolean')
+  return value
+}
+
+/**
+ * The instructions a request writes, in order: one `Both` when both directions are given the same
+ * value, else one per given direction.
+ * @internal
+ */
+export function tokenPauseWrites(outbound?: boolean, inbound?: boolean): Write[] {
+  if (outbound !== undefined && outbound === inbound)
+    return [{ direction: 'both', paused: outbound }]
+  return [
+    ...(outbound !== undefined ? [{ direction: 'outbound' as const, paused: outbound }] : []),
+    ...(inbound !== undefined ? [{ direction: 'inbound' as const, paused: inbound }] : []),
+  ]
+}
+
+/** `PauseDirection::apply`: the flags after setting `write`'s direction on `current`. @internal */
+export function applyTokenPause(current: Flags, write: Write): Flags {
+  switch (write.direction) {
+    case 'outbound':
+      return [write.paused, current[1]]
+    case 'inbound':
+      return [current[0], write.paused]
+    case 'both':
+      return [write.paused, write.paused]
+  }
+}
+
+/** What one mint looks like to `set_token_pause`, read before the write. */
+type MintFacts = {
+  mint: PublicKey
+  state: PublicKey
+  /** The token owner (`State.config.owner`). */
+  owner: PublicKey
+  /** The slot as stored: the group holding it and its flags; `null` when there is none. */
+  held: { group: string; flags: Flags } | null
+  /** The proof of relationship with this group: the member, else a linked lane, else none. */
+  proof: PublicKey | null
+  /** The mint's lanes linked to this group (the make-live check's lanes). */
+  lanes: PoolGroupLaneRequest[]
+}
+
+/** One mint of one instruction: its pair of remaining accounts and whether the owner co-signs. */
+type Entry = { mint: PublicKey; state: PublicKey; proof: PublicKey; cosigned: boolean }
+
+/**
+ * Plans each mint through the instructions in order, as the program applies them
+ * (`TokenPauseCall::set`): the flags of the slot this group holds after each one, which mints each
+ * instruction changes, and which need the token owner's signature. Nothing is built for a mint no
+ * instruction changes.
+ * @throws {@link CCTParamsInvalidError} if `authority` may not move a flag, a mint has no
+ *   relationship with the group and no co-signing owner (`TokenPauseNoRelationship`), or another
+ *   group holds its slot with a pause in force and its owner does not co-sign
+ *   (`TokenPauseHeldByOtherGroup`)
+ * @internal
+ */
+export function planTokenPause(
+  operation: string,
+  group: Parameters<typeof requireGate>[1],
+  groupAddress: PublicKey,
+  authority: PublicKey,
+  facts: readonly MintFacts[],
+  writes: readonly Write[],
+  tokenOwner: PublicKey | undefined,
+): { entries: Entry[][]; cleared: boolean; changed: MintFacts[] } {
+  const entries: Entry[][] = writes.map(() => [])
+  let cleared = false
+  const changed: MintFacts[] = []
+  facts.forEach((f, m) => {
+    const param = `tokenAddresses[${m}]`
+    let held = f.held
+    writes.forEach((write, w) => {
+      const ours = held?.group === groupAddress.toBase58() ? held : null
+      const flags: Flags = ours ? ours.flags : [false, false]
+      const next = applyTokenPause(flags, write)
+      // `can_set_pause` on this group's flags (a slot it does not hold reads as clear)
+      requirePauseGate(operation, group, authority, flags, next, 'set_token_pause')
+      let cosigned = false
+      if (!ours) {
+        // nothing to clear in a slot the group does not hold
+        if (!next[0] && !next[1]) return
+        const ownerSigns = !!tokenOwner && tokenOwner.equals(f.owner)
+        if (!ownerSigns && !f.proof)
+          throw new CCTParamsInvalidError(
+            operation,
+            param,
+            `${f.mint.toBase58()} is neither a member of the pool group nor linked to it, so pausing it needs its token owner ${f.owner.toBase58()} to co-sign: pass tokenOwner (TokenPauseNoRelationship), or join or link it first`,
+          )
+        if (!ownerSigns && held && (held.flags[0] || held.flags[1]))
+          throw new CCTParamsInvalidError(
+            operation,
+            param,
+            `the pool group ${held.group} pauses ${f.mint.toBase58()} (outbound ${held.flags[0]}, inbound ${held.flags[1]}); taking its token pause would lift that pause, so its token owner ${f.owner.toBase58()} must co-sign: pass tokenOwner (TokenPauseHeldByOtherGroup)`,
+          )
+        cosigned = ownerSigns
+      } else if (flags[0] === next[0] && flags[1] === next[1]) return
+      if (flags.some((c, i) => c && !next[i])) cleared = true
+      entries[w]!.push({
+        mint: f.mint,
+        state: f.state,
+        // any account when the owner co-signs: the group stands in for a missing proof
+        proof: f.proof ?? groupAddress,
+        cosigned,
+      })
+      held = { group: groupAddress.toBase58(), flags: next }
+    })
+    if (entries.some((list) => list.some((e) => e.mint.equals(f.mint)))) changed.push(f)
+  })
+  return { entries, cleared, changed }
+}
+
+/** The IDL enum of a direction. */
+const idlDirection = (d: Direction) =>
+  d === 'outbound' ? { outbound: {} } : d === 'inbound' ? { inbound: {} } : { both: {} }
+
+/** A decoded IDL direction, by its variant name. */
+function directionOf(data: unknown): Direction {
+  const d = field(data, 'params', 'direction')
+  if (d && typeof d === 'object') {
+    if ('outbound' in d) return 'outbound'
+    if ('inbound' in d) return 'inbound'
+  }
+  return 'both'
+}
+
+/**
+ * Sets or clears the token pause of mints in a pool group, per direction (`set_token_pause`); an
+ * omitted direction is not written.
+ */
+export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
+  SetPoolGroupTokenPauseParams,
+  ParsedTokenPause
+> {
+  readonly name = 'setPoolGroupTokenPause'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid or no direction is given */
+  protected override prepare(
+    params: SolanaGenerateParams<SetPoolGroupTokenPauseParams>,
+  ): ParsedTokenPause {
+    const pausedOutbound = optionalFlag(this.name, 'pausedOutbound', params.pausedOutbound)
+    const pausedInbound = optionalFlag(this.name, 'pausedInbound', params.pausedInbound)
+    if (pausedOutbound === undefined && pausedInbound === undefined)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'pausedOutbound',
+        'give pausedOutbound, pausedInbound or both',
+      )
+    if (!Array.isArray(params.tokenAddresses) || !params.tokenAddresses.length)
+      throw new CCTParamsInvalidError(this.name, 'tokenAddresses', 'must be a non-empty array')
+    const mints = params.tokenAddresses.map((t, i) =>
+      parsePublicKey(this.name, `tokenAddresses[${i}]`, t),
+    )
+    if (new Set(mints.map((m) => m.toBase58())).size !== mints.length)
+      throw new CCTParamsInvalidError(this.name, 'tokenAddresses', 'must list each mint once')
+    return {
+      ...parseGroupWrite(this.name, params),
+      tokens: { mints },
+      ...(pausedOutbound !== undefined && { pausedOutbound }),
+      ...(pausedInbound !== undefined && { pausedInbound }),
+      ...(params.tokenOwner !== undefined && {
+        tokenOwner: parsePublicKey(this.name, 'tokenOwner', params.tokenOwner),
+      }),
+    }
+  }
+
+  /**
+   * One `set_token_pause` per direction written, each over as many mints as fit, the mints the
+   * token owner co-signs for in their own instructions. Mints whose slot already holds the flags are
+   * left out.
+   * @throws {@link CCTParamsInvalidError} if a mint has no pool `State` under the program, the gate
+   *   or a relationship check fails ({@link planTokenPause}), or a lane it makes live fails the lane
+   *   check
+   * @throws {@link CCTDataDecodeError} if a `State` carries bytes no tail explains
+   *   (`InvalidStateLayout`: not fixable through the SDK)
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: ParsedTokenPause,
+  ): Promise<PoolGroupWritePlan<object>> {
+    const { ref, authority } = parsed
+    const mints =
+      'mints' in parsed.tokens
+        ? parsed.tokens.mints
+        : await mintsOfPoolStates(this.name, chain, ref.program, parsed.tokens.states)
+    const { group: listed } = await readPoolGroup(this.name, chain, ref)
+    const selectors = listed.chainSelectors.map(toBigInt)
+    // per mint: its State, its member PDA and its lane on each chain the group lists
+    const stride = 2 + selectors.length
+    const keys = mints.flatMap((mint) => [
+      deriveTokenPoolConfigPda(ref.program, mint),
+      poolGroupPdas.groupMember(ref.program, mint),
+      ...selectors.map((s) => deriveTokenPoolChainConfigV2Pda(ref.program, s, mint)),
+    ])
+    const { group, extras } = await readPoolGroup(this.name, chain, ref, keys)
+    // the program's `holds_pause_role` before any per-mint gate
+    requireGate(
+      this.name,
+      group,
+      authority,
+      {
+        kind: 'either',
+        gates: [
+          { kind: 'pause', current: [false], requested: [true] },
+          { kind: 'pause', current: [true], requested: [false] },
+        ],
+      },
+      'set_token_pause',
+    )
+    const facts = mints.map((mint, m) =>
+      this.mintFacts(
+        ref,
+        mint,
+        keys[m * stride]!,
+        extras.slice(m * stride, (m + 1) * stride),
+        selectors,
+        m,
+      ),
+    )
+    const writes = tokenPauseWrites(parsed.pausedOutbound, parsed.pausedInbound)
+    const { entries, cleared, changed } = planTokenPause(
+      this.name,
+      group,
+      ref.group,
+      authority,
+      facts,
+      writes,
+      parsed.tokenOwner,
+    )
+    const expected = {
+      'tokens.pause': Object.fromEntries(
+        facts.map((f) => [f.mint.toBase58(), f.held && [f.held.group, ...f.held.flags]]),
+      ),
+      'tokens.proof': Object.fromEntries(
+        facts.map((f) => [f.mint.toBase58(), f.proof?.toBase58() ?? null]),
+      ),
+    }
+    if (!changed.length) return { group: ref.group, items: [], judge: null, expected, extra: {} }
+    const program = createPoolGroupProgram(chain, ref.program, parsed.payer)
+    const roles = { [authority.toBase58()]: signerRole(group.owner, authority) }
+    const items = []
+    for (const [w, write] of writes.entries())
+      for (const cosigned of [false, true]) {
+        const list = entries[w]!.filter((e) => e.cosigned === cosigned)
+        const owner = cosigned ? parsed.tokenOwner! : undefined
+        items.push(
+          ...(await fittedItems(
+            this.name,
+            chain,
+            parsed,
+            list,
+            (chunk) =>
+              program.methods
+                .setTokenPause({ direction: idlDirection(write.direction), paused: write.paused })
+                .accountsStrict({
+                  group: ref.group,
+                  authority,
+                  tokenOwner: owner ?? ref.program,
+                  systemProgram: SystemProgram.programId,
+                  ...eventAccounts(ref.program),
+                })
+                .remainingAccounts(
+                  chunk.flatMap((e) => [
+                    { pubkey: e.state, isSigner: false, isWritable: true },
+                    { pubkey: e.proof, isSigner: false, isWritable: false },
+                  ]),
+                )
+                .instruction(),
+            {
+              signerRoles: owner ? { ...roles, [owner.toBase58()]: 'pool-owner' } : roles,
+              tokenAddressesOf: (chunk) => chunk.map((e) => e.mint.toBase58()),
+              describe: (e) => `the token pause of ${e.mint.toBase58()}`,
+              // a later direction's simulation needs the earlier one landed
+              simulate: w === 0,
+            },
+          )),
+        )
+      }
+    const lanes = changed.flatMap((f) => f.lanes)
+    const affectedLanes: PoolGroupLaneKey[] = lanes.map((l) => ({
+      tokenAddress: l.mint.toBase58(),
+      remoteChainSelector: l.selector,
+    }))
+    return {
+      group: ref.group,
+      items,
+      // clearing a direction makes the mints' lanes in this group live: the make-live check runs
+      // on them (they are named, so no listing); a pure pause is not judged
+      judge: cleared ? { failsClosedSeverity: 'error', lanes } : null,
+      affectedLanes,
+      expected,
+      extra: {},
+    }
+  }
+
+  /** One mint's facts from its State, member and lane accounts, as read. */
+  private mintFacts(
+    ref: ParsedPoolGroupRef,
+    mint: PublicKey,
+    stateAddress: PublicKey,
+    accounts: readonly (AccountInfo<Buffer> | null | undefined)[],
+    selectors: readonly bigint[],
+    m: number,
+  ): MintFacts {
+    const [stateInfo, memberInfo, ...laneInfos] = accounts
+    const pool =
+      stateInfo?.owner.equals(ref.program) &&
+      poolState(stateAddress, stateInfo, `the pool State of ${mint.toBase58()}`)
+    if (!stateInfo || !pool || isUnread(pool))
+      throw new CCTParamsInvalidError(
+        this.name,
+        `tokenAddresses[${m}]`,
+        `${mint.toBase58()} has no pool State under ${ref.program.toBase58()}${pool && isUnread(pool) ? ` (${pool.reason})` : ''}`,
+      )
+    const tail = readStateGroupTail(stateInfo.data, poolStateAllowListLen(stateInfo.data))
+    if (tail.layout === 'invalid')
+      throw new CCTDataDecodeError(stateAddress.toBase58(), {
+        context: {
+          reason: `the pool State of ${mint.toBase58()} carries ${tail.extraBytes} bytes past its standard length that no tail explains, so set_token_pause refuses it (InvalidStateLayout): not fixable through the SDK, report it`,
+        },
+      })
+    const group = ref.group.toBase58()
+    const member =
+      memberInfo?.owner.equals(ref.program) &&
+      memberInfo.data.subarray(0, 8).equals(POOL_GROUP_MEMBER_DISCRIMINATOR)
+        ? decodePoolGroupMember(memberInfo.data, mint.toBase58())
+        : null
+    const isMember =
+      !!member && member.poolGroupAddress === group && member.mint === mint.toBase58()
+    const lanes: PoolGroupLaneRequest[] = []
+    let laneProof: PublicKey | null = null
+    selectors.forEach((selector, i) => {
+      const info = laneInfos[i]
+      if (!info?.owner.equals(ref.program)) return
+      const address = deriveTokenPoolChainConfigV2Pda(ref.program, selector, mint)
+      let lane
+      try {
+        lane = decodePoolGroupChainConfigV2(info.data, address.toBase58())
+      } catch {
+        return // not a pool-groups lane: no proof, not this group's
+      }
+      if (lane.ext?.poolGroupAddress !== group) return
+      laneProof ??= address
+      lanes.push({ mint, selector, v2: info })
+    })
+    return {
+      mint,
+      state: stateAddress,
+      owner: pool.state.owner,
+      held:
+        tail.layout === 'pause48'
+          ? { group: tail.group, flags: [tail.pausedOutbound, tail.pausedInbound] }
+          : null,
+      proof: isMember ? poolGroupPdas.groupMember(ref.program, mint) : laneProof,
+      lanes,
+    }
+  }
+
+  /** The mints (by their `State`s), directions and co-signing owner a proposal writes. */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedTokenPause {
+    const decoded = decodeOne(this.name, instructions, ['setTokenPause'], false)
+    let pausedOutbound: boolean | undefined
+    let pausedInbound: boolean | undefined
+    for (const d of decoded) {
+      const paused = field(d.data, 'params', 'paused') === true
+      const direction = directionOf(d.data)
+      if (direction !== 'inbound') pausedOutbound = paused
+      if (direction !== 'outbound') pausedInbound = paused
+    }
+    // after the 6 fixed accounts: (State, proof) per mint
+    const states = [
+      ...new Map(
+        decoded
+          .flatMap((d) => d.ix.keys.slice(6).filter((_, i) => i % 2 === 0))
+          .map((k) => [k.pubkey.toBase58(), k.pubkey] as const),
+      ).values(),
+    ]
+    const owner = decoded
+      .map((d) => optionalSigner(d.ix.keys[2]?.pubkey, ref.program))
+      .find((k): k is PublicKey => !!k)
+    return {
+      ...proposalBase(ref, decoded[0]!.ix.keys[1]!.pubkey, guardOptions),
+      tokens: { states },
+      ...(pausedOutbound !== undefined && { pausedOutbound }),
+      ...(pausedInbound !== undefined && { pausedInbound }),
+      ...(owner && { tokenOwner: owner }),
+    }
+  }
+}
+
+/** The token pause op, by name: the snapshot check runs its re-check. @internal */
+export const POOL_GROUP_TOKEN_PAUSE_OPERATIONS = {
+  setPoolGroupTokenPause: new SetPoolGroupTokenPause(),
+} as const

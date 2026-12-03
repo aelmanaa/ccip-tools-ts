@@ -261,6 +261,10 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
     async () => (await import('./pauses.ts')).POOL_GROUP_PAUSE_OPERATIONS,
   ),
   ...lazyRechecks(
+    ['setPoolGroupTokenPause'],
+    async () => (await import('./token-pause.ts')).POOL_GROUP_TOKEN_PAUSE_OPERATIONS,
+  ),
+  ...lazyRechecks(
     [
       'schedulePoolGroupCCVs',
       'activatePoolGroupCCVsNow',

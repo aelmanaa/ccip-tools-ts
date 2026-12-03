@@ -64,6 +64,7 @@ import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './pool-group/operations/member
 import { POOL_GROUP_PAUSE_OPERATIONS } from './pool-group/operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './pool-group/operations/policies.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from './pool-group/operations/security.ts'
+import { POOL_GROUP_TOKEN_PAUSE_OPERATIONS } from './pool-group/operations/token-pause.ts'
 import { SOLANA_MULTI_TOKEN_POOL_PLANNERS } from './pool-group/planners/index.ts'
 import type {
   ExecuteEnableMultiTokenPoolChainParams,
@@ -205,6 +206,8 @@ import type {
   ExecuteSetPoolGroupPolicyRateLimitBucketResult,
   ExecuteSetPoolGroupSettingsParams,
   ExecuteSetPoolGroupSettingsResult,
+  ExecuteSetPoolGroupTokenPauseParams,
+  ExecuteSetPoolGroupTokenPauseResult,
   ExecuteSyncPoolGroupCCVsParams,
   ExecuteSyncPoolGroupCCVsResult,
   ExecuteSyncPoolGroupPolicyCCVsParams,
@@ -315,6 +318,8 @@ import type {
   GenerateSetPoolGroupPolicyRateLimitBucketResult,
   GenerateSetPoolGroupSettingsParams,
   GenerateSetPoolGroupSettingsResult,
+  GenerateSetPoolGroupTokenPauseParams,
+  GenerateSetPoolGroupTokenPauseResult,
   GenerateSyncPoolGroupCCVsParams,
   GenerateSyncPoolGroupCCVsResult,
   GenerateSyncPoolGroupPolicyCCVsParams,
@@ -5504,6 +5509,69 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     opts: ExecuteSetPoolGroupLanePauseParams,
   ): Promise<ExecuteSetPoolGroupLanePauseResult> {
     return POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupLanePause.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `set_token_pause` transactions: sets or clears the token-wide pause of
+   * mints in the pool group, per direction (an omitted direction is not written). The pause lives
+   * in a tail of each mint's pool `State`; transfers check it on the mint's lanes linked to this
+   * pool group only, and fee quotes ignore it.
+   * @remarks A mint needs a relationship with the pool group: its membership or a linked lane (the
+   * op finds them), else its token owner co-signs (`tokenOwner`). The `State` holds one pool group's
+   * pause: taking it from another pool group that pauses the mint needs the token owner too.
+   * Clearing a direction makes lanes live, so the op runs the lane check on the mints' linked lanes
+   * (needs `getChain`) and refuses an error finding. Signer: the owner or `PAUSER_ROLE` to set, the
+   * owner or `UNPAUSER_ROLE` to clear; `authority` pays the rent of a new tail. Each transaction
+   * lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, a mint has no pool `State` or needs a co-signing token owner, or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded, or a mint's `State` carries
+   * bytes no tail explains (`InvalidStateLayout`)
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupTokenPause({
+   *   poolGroupId, tokenAddresses: [mint], pausedOutbound: true, pausedInbound: true,
+   *   payer: vault,
+   * })
+   * ```
+   */
+  generateUnsignedSetPoolGroupTokenPause(
+    opts: GenerateSetPoolGroupTokenPauseParams,
+  ): Promise<GenerateSetPoolGroupTokenPauseResult> {
+    return POOL_GROUP_TOKEN_PAUSE_OPERATIONS.setPoolGroupTokenPause.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `set_token_pause` with `opts.wallet` as payer and default authority: sets or
+   * clears the token-wide pause of mints in the pool group, per direction.
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSetPoolGroupTokenPause}; a mint that needs
+   * its token owner's signature can be paused here only when the wallet is that owner (pass
+   * `tokenOwner` as the wallet's address), else build it unsigned and have the owner co-sign.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, a mint has no pool `State` or needs a co-signing token owner, or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program lacks the pool-group feature
+   * the op needs (probe result `missing`)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded, or a mint's `State` carries
+   * bytes no tail explains (`InvalidStateLayout`)
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.setPoolGroupTokenPause({
+   *   poolGroupId, tokenAddresses: [mint], pausedOutbound: false, wallet,
+   * })
+   * ```
+   */
+  setPoolGroupTokenPause(
+    opts: ExecuteSetPoolGroupTokenPauseParams,
+  ): Promise<ExecuteSetPoolGroupTokenPauseResult> {
+    return POOL_GROUP_TOKEN_PAUSE_OPERATIONS.setPoolGroupTokenPause.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `schedule_group_ccvs` transactions: schedules a CCV set on a SECURITY

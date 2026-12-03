@@ -1085,6 +1085,29 @@ export type SetPoolGroupLanePauseParams = PoolGroupWriteParams & {
   pausedInbound?: boolean
 }
 /**
+ * `set_token_pause` (2h G9): the token-wide pause of mints in the pool group, per direction, kept in
+ * a tail of each mint's pool `State`. Setting needs the owner or `PAUSER_ROLE`, clearing the owner
+ * or `UNPAUSER_ROLE`. A mint needs a relationship with the group: its membership, a lane linked to
+ * the group, or its token owner co-signing (`tokenOwner`, a pause before join). The `State` holds
+ * one group's pause: taking it from another group that pauses the mint needs the token owner too.
+ * Transfers check it on the mint's lanes linked to this group only; fee quotes ignore it. Clearing
+ * a direction makes those lanes live: they must pass the lane check.
+ */
+export type SetPoolGroupTokenPauseParams = PoolGroupWriteParams & {
+  /** The mints, each once. */
+  tokenAddresses: string[]
+  /** Pause (`true`) or clear (`false`) outbound; not written when omitted. */
+  pausedOutbound?: boolean
+  /** Pause (`true`) or clear (`false`) inbound; not written when omitted. */
+  pausedInbound?: boolean
+  /**
+   * The mints' token owner (their pool `State`'s owner), co-signing for mints that have no
+   * relationship with the group yet, or whose pause another group holds. Mints owned by someone
+   * else need their own call.
+   */
+  tokenOwner?: string
+}
+/**
  * The SECURITY target rule: neither field is the group default; `remoteChainSelector` alone is that
  * chain record; `policyId` alone is the named policy's default; both is that policy's chain record.
  */
@@ -1269,6 +1292,16 @@ export type ExecuteSetPoolGroupChainPauseParams = SolanaExecuteParams<SetPoolGro
 /** Signed result of `setPoolGroupChainPause`. */
 export type ExecuteSetPoolGroupChainPauseResult = PoolGroupExecuteResult
 
+/** Unsigned params of `setPoolGroupTokenPause` (`set_token_pause`). */
+export type GenerateSetPoolGroupTokenPauseParams = SolanaGenerateParams<
+  SetPoolGroupTokenPauseParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `setPoolGroupTokenPause`. */
+export type GenerateSetPoolGroupTokenPauseResult = PoolGroupUnsignedResult
+/** Signed params of `setPoolGroupTokenPause`; durable nonces are refused here. */
+export type ExecuteSetPoolGroupTokenPauseParams = SolanaExecuteParams<SetPoolGroupTokenPauseParams>
+/** Signed result of `setPoolGroupTokenPause`. */
+export type ExecuteSetPoolGroupTokenPauseResult = PoolGroupExecuteResult
 /** Unsigned params of `setPoolGroupLanePause` (`set_lane_pause`). */
 export type GenerateSetPoolGroupLanePauseParams = SolanaGenerateParams<
   SetPoolGroupLanePauseParams & PoolGroupGenerateBatchOptions
@@ -1465,9 +1498,16 @@ export type LinkPoolGroupLanesParams = PoolGroupWriteParams & {
   /**
    * Every own pool of each lane may send legacy pool data (`own_pool_legacy`, EVM
    * `allowLegacyPoolDataOnReceive`); default `false`. `true` needs `groupApprover` (a
-   * `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` signer) even under open membership.
+   * `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` signer) even under open membership, and every lane
+   * listed in `confirmLegacyPoolData`. A lane with a UID refuses legacy data whatever the flag.
    */
   allowLegacyFromOwnPools?: boolean
+  /**
+   * The lanes whose own pools the write lets send legacy pool data (which names no source token):
+   * with `allowLegacyFromOwnPools: true`, exactly every lane of the write (a superset or a subset is
+   * refused). Sealed into the snapshot.
+   */
+  confirmLegacyPoolData?: PoolGroupLaneKey[]
   /**
    * The `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder who co-signs while membership is closed
    * (`group_approver`); defaults to `authority` when it holds one of them.
@@ -1511,9 +1551,13 @@ export type InitPoolGroupLanesParams = PoolGroupWriteParams & {
   typeSource: PoolGroupLinkTypeSource
   /** As {@link LinkPoolGroupLanesParams.allowLegacyFromOwnPools}; default `false`. */
   allowLegacyFromOwnPools?: boolean
+  /** As {@link LinkPoolGroupLanesParams.confirmLegacyPoolData}. */
+  confirmLegacyPoolData?: PoolGroupLaneKey[]
   /**
    * The pool data the lanes send while their RemotePool is inline (EVM `useLegacyPoolDataOnSend`);
-   * default `'long'`, what an EVM MultiTokenPool expects. `'legacy'` only toward standard pools.
+   * default `'long'`, what an EVM MultiTokenPool expects. `'legacy'` only toward standard pools:
+   * it is refused toward a remote multi-token pool, and needs `getChain` to read each lane's remote
+   * registry pool (G4/G16).
    */
   poolDataFormat?: PoolDataFormat
   /**
@@ -1995,6 +2039,11 @@ export type SetPoolGroupMemberLaneInlineParams = PoolGroupWriteParams & {
   remoteChainSelector: bigint
   /** The record to write. */
   update: PoolGroupMemberLaneInlineUpdate
+  /**
+   * A `remotePools` update that newly lets an own pool send legacy pool data (which names no source
+   * token) widens the lane: list it here (exactly this lane), sealed into the snapshot.
+   */
+  confirmLegacyPoolData?: PoolGroupLaneKey[]
 }
 /** Unsigned params of `setPoolGroupMemberLaneInline`. */
 export type GenerateSetPoolGroupMemberLaneInlineParams = SolanaGenerateParams<
