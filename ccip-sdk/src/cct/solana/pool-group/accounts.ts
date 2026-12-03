@@ -222,36 +222,34 @@ function classSourceOf(cursor: Cursor): PoolGroupClassSourceByte {
 const LANE_EXT_REVISION_2H = 1
 
 /**
- * The fixed tail fields carved from 2g's `reserved[27]` (2h, `ChainConfigV2Ext`), in order: one
- * table so a later carve (group 3's `member_counted`) is a row. `reserved` keeps what is left.
+ * Reads the fixed tail fields 2h carved from 2g's `reserved[27]` (`ChainConfigV2Ext`), in order:
+ * `ext_revision`, `type_source_ext[2]`, `trusted_pools_source`, `own_pool_legacy`,
+ * `rate_limit_proof_session`, `own_pool_copied`, `ftf_override_paid_by_lane`, then `reserved[10]`
+ * (a later carve, group 3's `member_counted`, takes from it).
  */
-const LANE_TAIL_CARVED = [
-  ['extRevision', 1],
-  ['typeSourceExt', 2],
-  ['trustedPoolsSource', 1],
-  ['ownPoolLegacy', 4],
-  ['rateLimitProofSession', 4],
-  ['ownPoolCopied', 4],
-  ['ftfOverridePaidByLane', 1],
-  ['reserved', 10],
-] as const
-
-/** Reads the carved tail fields by {@link LANE_TAIL_CARVED}. */
 function laneTailCarved(c: Cursor) {
-  const raw = new Map(LANE_TAIL_CARVED.map(([name, len]) => [name, c.bytes(len)]))
-  const field = (name: (typeof LANE_TAIL_CARVED)[number][0]) => raw.get(name)!
-  const ftf = field('ftfOverridePaidByLane').readUInt8(0)
+  const extRevision = c.u8()
+  const typeSourceExt: [number, number] = [c.u8(), c.u8()]
+  const trustedPoolsSource = c.u8()
+  const ownPoolLegacy = c.u32()
+  const rateLimitProofSession = c.u32()
+  const ownPoolCopied = c.u32()
+  const ftf = c.u8()
   if (ftf > 1) c.fail(`invalid bool ${ftf} (ftf_override_paid_by_lane)`)
+  c.bytes(LANE_TAIL_RESERVED)
   return {
-    extRevision: field('extRevision').readUInt8(0),
-    typeSourceExt: [...field('typeSourceExt')],
-    trustedPoolsSource: field('trustedPoolsSource').readUInt8(0),
-    ownPoolLegacy: field('ownPoolLegacy').readUInt32LE(0),
-    rateLimitProofSession: field('rateLimitProofSession').readUInt32LE(0),
-    ownPoolCopied: field('ownPoolCopied').readUInt32LE(0),
+    extRevision,
+    typeSourceExt,
+    trustedPoolsSource,
+    ownPoolLegacy,
+    rateLimitProofSession,
+    ownPoolCopied,
     ftfOverridePaidByLane: ftf === 1,
   }
 }
+
+/** `ChainConfigV2Ext.reserved` after the 2h carve. */
+const LANE_TAIL_RESERVED = 10
 
 /** A Borsh `HookConfig` (the lane trailer's `inline_hook`), as the IDL decodes it. */
 function hookConfigOf(c: Cursor) {
@@ -379,28 +377,31 @@ export function decodePoolGroupChainConfigV2(
     epoch: c.u64(),
     activatesAt: c.i64(),
   }))
-  const revised = carved.extRevision >= LANE_EXT_REVISION_2H
+  // a revision this SDK does not know is a newer program's layout: never guess its fields
+  if (carved.extRevision > LANE_EXT_REVISION_2H)
+    c.fail(
+      `tail revision ${carved.extRevision} is newer than this SDK (revision ${LANE_EXT_REVISION_2H})`,
+    )
+  const revised = carved.extRevision === LANE_EXT_REVISION_2H
   // the trailer follows only at revision 1 (`LaneConfigV2::decode`); a revision-0 lane ends here
   const inlineHook = revised ? c.option(() => hookConfigOf(c)) : null
   c.end()
-  const extSource = (i: number): PoolGroupClassSourceByte => {
-    const byte = carved.typeSourceExt[i]!
-    return classSourceByte(byte) ?? c.fail(`invalid type source ${byte}`)
-  }
+  const extSource = (byte: number): PoolGroupClassSourceByte =>
+    classSourceByte(byte) ?? c.fail(`invalid type source ${byte}`)
   const typeSource: Record<LaneRecordType, PoolGroupClassSourceByte> = {
     ...classSource,
-    remotePool: revised ? extSource(0) : classSource.connection,
-    destOverhead: revised ? extSource(1) : classSource.fee,
+    remotePool: revised ? extSource(carved.typeSourceExt[0]) : classSource.connection,
+    destOverhead: revised ? extSource(carved.typeSourceExt[1]) : classSource.fee,
   }
-  // `trust_source`: none at revision 0, for byte 0, or while RemotePool is not inline
+  // `trust_source`: the byte is read (and must decode) only at revision 1 while RemotePool is
+  // inline and the byte is not 0 (none); elsewhere the program never consults it
   const trust = carved.trustedPoolsSource
-  const trustByte = trust === 0 ? null : classSourceByte(trust)
-  if (trust !== 0 && (!trustByte || trustByte.kind === 'inline'))
-    c.fail(`invalid trusted pools source ${trust}`)
-  const trustedPoolsSource =
-    revised && typeSource.remotePool.kind === 'inline' && trustByte && trustByte.kind !== 'inline'
-      ? trustByte
-      : null
+  let trustedPoolsSource: Exclude<PoolGroupClassSourceByte, { kind: 'inline' }> | null = null
+  if (revised && typeSource.remotePool.kind === 'inline' && trust !== 0) {
+    const byte = classSourceByte(trust)
+    if (!byte || byte.kind === 'inline') c.fail(`invalid trusted pools source ${trust}`)
+    else trustedPoolsSource = byte
+  }
   return {
     version,
     remoteChainSelector,
@@ -923,6 +924,8 @@ export function readStateGroupTail(data: Buffer, allowListLen: number): PoolGrou
   const std = poolStateStdLen(allowListLen)
   const extra = data.length - std
   if (extra === 0) return { layout: 'none' }
+  // shorter than its standard length: invalid, with no extra bytes (never a negative count)
+  if (extra < 0) return { layout: 'invalid', extraBytes: 0 }
   const row = STATE_TAIL_ROWS.find((r) => r.extra === extra)
   if (!row) return { layout: 'invalid', extraBytes: extra }
   const tail = data.subarray(std)

@@ -282,6 +282,39 @@ describe('S8a: lane tails', () => {
     }
   })
 
+  it('the program converted each real lane as convert_lane_2h does (groups.rs:1863-1960)', () => {
+    for (const [before, after] of [
+      [LANE_REV0, LANE_REV1],
+      [LANE_REV0_DRIVEN, LANE_REV1_DRIVEN],
+    ] as const) {
+      const old = decodePoolGroupChainConfigV2(before, 'lane').ext!
+      const ext = decodePoolGroupChainConfigV2(after, 'lane').ext!
+      // every type keeps its source; DestOverhead takes FEE's (the 2g rule made explicit)
+      for (const type of ['connection', 'fee', 'rateLimit', 'security'] as const)
+        assert.deepEqual(ext.typeSource[type], old.typeSource[type], type)
+      assert.deepEqual(ext.typeSource.destOverhead, old.classSource.fee)
+      // own-pool legacy bits: contiguous from bit 0 (every own pool, `bits(count)`), or none
+      assert.equal(ext.ownPoolLegacy & (ext.ownPoolLegacy + 1), 0)
+      if (old.classSource.connection.kind === 'inline') {
+        // case (i): RemotePool inline, no trust record, nothing copied
+        assert.equal(ext.typeSource.remotePool.kind, 'inline')
+        assert.equal(ext.trustedPoolsSource, null)
+        assert.equal(ext.ownPoolCopied, 0)
+      } else if (ext.typeSource.remotePool.kind === 'inline') {
+        // case (ii): RemotePool inline, the old CONNECTION record kept as the trust record, the
+        // copied pools after the own ones (bits contiguous at the top of the own-pool range)
+        assert.deepEqual(ext.trustedPoolsSource, old.classSource.connection)
+        const copied = ext.ownPoolCopied
+        const low = copied & -copied
+        assert.equal(copied === 0 || ((copied + low) & copied) === 0, true, 'one contiguous run')
+      } else {
+        // case (iii): RemotePool stays on the record
+        assert.deepEqual(ext.typeSource.remotePool, old.classSource.connection)
+        assert.equal(ext.trustedPoolsSource, null)
+      }
+    }
+  })
+
   /** The lane with `trailer` in place of its last byte (the `None` trailer). */
   const withTrailer = (trailer: Buffer) =>
     Buffer.concat([LANE_REV1.subarray(0, LANE_REV1.length - 1), trailer])
@@ -476,7 +509,11 @@ describe('S8a: program errors with recovery', () => {
     ]
     assert.match(poolGroupProgramError(3003, groupLog).text, /migratePoolGroup/)
     const other = [groupLog[0]!.replace('account: group', 'account: policy')]
-    assert.match(poolGroupProgramError(3003, other).text, /^Custom\(3003\)/)
+    // another account: the framework error named from its log line (review S8a minor 1), not a
+    // migration hint
+    assert.match(poolGroupProgramError(3003, other).text, /^AccountDidNotDeserialize \(3003\)/)
+    assert.doesNotMatch(poolGroupProgramError(3003, other).text, /migratePoolGroup/)
+    assert.match(poolGroupProgramError(3003).text, /^Custom\(3003\)/)
     assert.match(poolGroupProgramError(9_999).text, /newer than this SDK/)
   })
 })

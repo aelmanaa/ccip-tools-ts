@@ -9,6 +9,7 @@
 
 import { SendTransactionError } from '@solana/web3.js'
 
+import { anchorLogError, rawCustomErrorCode } from '../../../solana/utils.ts'
 import { POOL_GROUPS_PROGRAM_IDL } from './program.ts'
 
 /** A pool-groups program error name (base pool and burn-mint). @internal */
@@ -104,19 +105,14 @@ export function poolGroupProgramError(
       recovery,
     }
   }
+  // an Anchor framework code (below 6000) no IDL lists: named from the program's log line
+  const logged = anchorLogError(logs)
+  if (logged && logged.code === code)
+    return { name: logged.name, text: `${logged.name} (${logged.code}): ${logged.message}` }
   return {
     name: `Custom(${code})`,
     text: `Custom(${code}): the program is newer than this SDK, or the code is not a pool-group error`,
   }
-}
-
-/** The `Custom` code of a transaction error (`{ InstructionError: [i, { Custom }] }`), if any. @internal */
-export function customCodeOf(err: unknown): number | undefined {
-  if (typeof err !== 'object' || err === null || !('InstructionError' in err)) return
-  const pair = err.InstructionError
-  const failed: unknown = Array.isArray(pair) ? pair[1] : undefined
-  if (typeof failed !== 'object' || failed === null || !('Custom' in failed)) return
-  return typeof failed.Custom === 'number' ? failed.Custom : undefined
 }
 
 /**
@@ -131,7 +127,7 @@ export function poolGroupErrorContext(
 ): { programError?: string; recovery?: string } {
   const structured: unknown =
     err instanceof SendTransactionError ? Reflect.get(err, 'simulationError') : err
-  const code = customCodeOf(structured)
+  const code = rawCustomErrorCode(structured)
   if (code === undefined) return {}
   const allLogs = logs ?? (err instanceof SendTransactionError ? err.logs : undefined)
   const e = poolGroupProgramError(code, allLogs)

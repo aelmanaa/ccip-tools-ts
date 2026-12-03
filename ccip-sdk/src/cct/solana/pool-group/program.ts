@@ -210,6 +210,16 @@ const probeOne = (chain: SolanaChain, program: string, _slot: bigint, feature: P
 
 const caches = new WeakMap<SolanaChain, typeof probeOne>()
 
+/** The chain's memoised probe (by program, last-deploy slot and feature). */
+function probeCache(chain: SolanaChain): typeof probeOne {
+  let cached = caches.get(chain)
+  if (!cached) {
+    cached = memoize(probeOne, { async: true, maxArgs: 4, maxSize: 100 })
+    caches.set(chain, cached)
+  }
+  return cached
+}
+
 /**
  * Probes which pool-group features `poolProgram` has, cached per chain by program, last-deploy slot
  * and feature.
@@ -229,11 +239,7 @@ export async function getPoolGroupProgramFeatures(
   poolProgram: PublicKey,
   opts: { groupExists?: boolean } = {},
 ): Promise<PoolGroupFeature[]> {
-  let cached = caches.get(chain)
-  if (!cached) {
-    cached = memoize(probeOne, { async: true, maxArgs: 4, maxSize: 100 })
-    caches.set(chain, cached)
-  }
+  const cached = probeCache(chain)
   const slot = await lastDeploySlot(chain, poolProgram)
   const present: PoolGroupFeature[] = []
   for (const feature of POOL_GROUP_FEATURES)
@@ -243,6 +249,17 @@ export async function getPoolGroupProgramFeatures(
     )
       present.push(feature)
   return present
+}
+
+/**
+ * Whether `poolProgram` is at 2h (`parity2h`): one probe, memoised per last-deploy slot.
+ * @throws {@link CCTOperationUnsupportedError} if the probe answers neither present nor absent
+ * @throws the RPC's errors, unchanged
+ * @internal
+ */
+export async function hasParity2h(chain: SolanaChain, poolProgram: PublicKey): Promise<boolean> {
+  const slot = await lastDeploySlot(chain, poolProgram)
+  return probeCache(chain)(chain, poolProgram.toBase58(), slot, 'parity2h')
 }
 
 /**
@@ -262,7 +279,8 @@ export async function requireParity2h(
   poolProgram: PublicKey,
   operation: string,
 ): Promise<void> {
-  if ((await getPoolGroupProgramFeatures(chain, poolProgram)).includes('parity2h')) return
+  // one probe, memoised per last-deploy slot (an upgrade in place re-probes)
+  if (await hasParity2h(chain, poolProgram)) return
   throw new CCTOperationUnsupportedError(operation, 'missing', {
     context: {
       poolProgram: poolProgram.toBase58(),

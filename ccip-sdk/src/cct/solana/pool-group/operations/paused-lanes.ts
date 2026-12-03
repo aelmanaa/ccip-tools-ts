@@ -39,12 +39,6 @@ import type { ParsedPoolGroupRef } from './common.ts'
 import { meta } from './lanes.ts'
 import { eventAccounts } from './write-common.ts'
 
-/**
- * Per mint, in first-seen order: `materialize_group_lanes` for each of its lanes' chains, then one
- * `set_lane_pause` that pauses every one of those lanes both ways. `authority` signs both (it pays
- * the lane rent and must be the pool group owner or a `PAUSER_ROLE` holder).
- * @internal
- */
 /** Accounts per lane of `materialize_group_lanes` (2h `MATERIALIZE_ACCOUNTS`, `bm/.../members.rs:56-59`). @internal */
 export const MATERIALIZE_LANE_ACCOUNTS = 5
 
@@ -68,6 +62,12 @@ export function materializeLaneMetas(
   ]
 }
 
+/**
+ * Per mint, in first-seen order: `materialize_group_lanes` for each of its lanes' chains, then one
+ * `set_lane_pause` that pauses every one of those lanes both ways. `authority` signs both (it pays
+ * the lane rent and must be the pool group owner or a `PAUSER_ROLE` holder).
+ * @internal
+ */
 export async function pausedLaneInstructions(
   chain: SolanaChain,
   ref: Pick<ParsedPoolGroupRef, 'program' | 'group'>,

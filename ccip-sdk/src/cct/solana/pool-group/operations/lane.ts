@@ -17,7 +17,11 @@ import {
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../../solana/token-pool.ts'
 import { getMultipleAccountsInfoPaged, simulateTransaction } from '../../../../solana/utils.ts'
-import { CCTDataDecodeError, CCTParamsInvalidError } from '../../../errors.ts'
+import {
+  CCTDataDecodeError,
+  CCTOperationUnsupportedError,
+  CCTParamsInvalidError,
+} from '../../../errors.ts'
 import { decodeRemoteAddress } from '../../../remote-address.ts'
 import {
   deriveTokenPoolChainConfigPda,
@@ -45,7 +49,7 @@ import {
   lanePauses,
   poolGroupLaneRecordKeys,
 } from '../lane.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { createPoolGroupProgram, hasParity2h } from '../program.ts'
 import {
   type GetPoolGroupLaneResult,
   type PoolGroupClassSource,
@@ -222,7 +226,56 @@ function lane2hFields(
 }
 
 /** What `observe_lane_group` returns: what a lane applies per class, as the program resolves it. @internal */
-export type LaneGroupObservation = IdlTypes<BurnmintTokenPoolGroups>['LaneGroupObservation']
+type IdlLaneGroupObservation = IdlTypes<BurnmintTokenPoolGroups>['LaneGroupObservation']
+
+/** The fields 2h appended to `LaneGroupObservation`: a 2g program returns none of them. */
+const OBSERVATION_FIELDS_2H = [
+  'extRevision',
+  'typeSource',
+  'trustedPoolsSource',
+  'ownPoolLegacy',
+  'rateLimitProofSession',
+  'inlineHook',
+  'tokenPauseGroup',
+  'tokenPausedOutbound',
+  'tokenPausedInbound',
+  'tokenDecimals',
+  'rateLimitDecimals',
+  'parityCutover',
+] as const satisfies readonly (keyof IdlLaneGroupObservation)[]
+
+/**
+ * `observe_lane_group`'s return value; the 2h fields are `undefined` when a 2g program answered
+ * (its return data ends before them).
+ * @internal
+ */
+export type LaneGroupObservation = Omit<
+  IdlLaneGroupObservation,
+  (typeof OBSERVATION_FIELDS_2H)[number]
+> &
+  Partial<Pick<IdlLaneGroupObservation, (typeof OBSERVATION_FIELDS_2H)[number]>>
+
+/**
+ * Drops the 2h fields of an observation a 2g program returned: decoded over padding they would read
+ * as zero, which is a value, not an absence (review S8a minor 7). A program whose stage cannot be
+ * probed (no program data) keeps them.
+ */
+async function observationOfStage(
+  chain: SolanaChain,
+  program: PublicKey,
+  observation: IdlLaneGroupObservation,
+): Promise<LaneGroupObservation> {
+  let is2h = true
+  try {
+    is2h = await hasParity2h(chain, program)
+  } catch (err) {
+    if (!(err instanceof CCTOperationUnsupportedError)) throw err
+  }
+  if (is2h) return observation
+  const out: LaneGroupObservation = { ...observation }
+  for (const field of OBSERVATION_FIELDS_2H) delete out[field]
+  return out
+}
 
 /**
  * A write's simulated post-state, to read a lane as the write leaves it: the accounts it changes
@@ -286,7 +339,7 @@ export async function observeLane(
     })
     .remainingAccounts(remaining)
   try {
-    if (!post) return await view.view()
+    if (!post) return await observationOfStage(chain, state.program, await view.view())
     // after the write: the write's instructions, then the view, in one simulation; the return
     // data is the last instruction's (the view)
     const result = await simulateTransaction(chain, {
@@ -302,9 +355,13 @@ export async function observeLane(
         },
       })
     const raw = Buffer.from(ret.data[0], 'base64')
-    return program.coder.types.decode<LaneGroupObservation>(
-      'LaneGroupObservation',
-      Buffer.concat([raw, Buffer.alloc(RETURN_DATA_PADDING)]),
+    return await observationOfStage(
+      chain,
+      state.program,
+      program.coder.types.decode<IdlLaneGroupObservation>(
+        'LaneGroupObservation',
+        Buffer.concat([raw, Buffer.alloc(RETURN_DATA_PADDING)]),
+      ),
     )
   } catch (err) {
     if (err instanceof CCTDataDecodeError) throw err

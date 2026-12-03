@@ -28,6 +28,7 @@ import { IDL as CCIP_ROUTER_V2_IDL } from './idl/2.0.0/CCIP_ROUTER.ts'
 import { anyToSvmMessage } from './send.ts'
 import {
   SIMULATION_PAYER,
+  anchorLogError,
   customInstructionErrorCode,
   getExecutionInputsBufferPda,
   simulateTransaction,
@@ -192,10 +193,8 @@ function describeSimulationError(error: SendTransactionError): string {
   const custom = customInstructionErrorCode(error)
   const known = CCIP_COMMON_IDL.errors.find(({ code }) => code === custom)
   if (known) return `${known.name} (${known.code}): ${known.msg}`
-  const anchorError = error.logs
-    ?.map((log) => log.match(/Error Code: (\w+)\. Error Number: (\d+)\. Error Message: (.*)$/))
-    .findLast((match) => match)
-  if (anchorError) return `${anchorError[1]} (${anchorError[2]}): ${anchorError[3]}`
+  const anchorError = anchorLogError(error.logs)
+  if (anchorError) return `${anchorError.name} (${anchorError.code}): ${anchorError.message}`
   return `simulation failed: ${error.transactionError.message}`
 }
 

@@ -751,18 +751,49 @@ export function isSimulationFailure(err: unknown): boolean {
  */
 export function getInstructionError(err: unknown): { index: number; error: unknown } | undefined {
   if (!(err instanceof SimulationFailedError)) return
-  const { simulationError, toCallerIndex } = err
-  if (typeof simulationError !== 'object' || !('InstructionError' in simulationError)) return
-  const detail = simulationError.InstructionError
+  const raw = rawInstructionError(err.simulationError)
+  return raw && { index: err.toCallerIndex(raw.index), error: raw.error }
+}
+
+/**
+ * Returns the `InstructionError` of a raw transaction error (`{ InstructionError: [i, error] }`, as
+ * an RPC returns it), with the index as the transaction holds it.
+ */
+export function rawInstructionError(err: unknown): { index: number; error: unknown } | undefined {
+  if (typeof err !== 'object' || err === null || !('InstructionError' in err)) return
+  const detail = err.InstructionError
   if (!Array.isArray(detail) || typeof detail[0] !== 'number') return
-  return { index: toCallerIndex(detail[0]), error: detail[1] as unknown }
+  return { index: detail[0], error: detail[1] as unknown }
+}
+
+/** Returns the `Custom` code of an instruction error (`{ Custom: n }`), if it is one. */
+function customCode(failed: unknown): number | undefined {
+  if (typeof failed !== 'object' || failed === null || !('Custom' in failed)) return
+  return typeof failed.Custom === 'number' ? failed.Custom : undefined
 }
 
 /** Returns the program-defined (`Custom`) error code of a failed simulation, if any. */
 export function customInstructionErrorCode(err: unknown): number | undefined {
-  const failed = getInstructionError(err)?.error
-  if (typeof failed !== 'object' || failed === null || !('Custom' in failed)) return
-  return typeof failed.Custom === 'number' ? failed.Custom : undefined
+  return customCode(getInstructionError(err)?.error)
+}
+
+/** Returns the program-defined (`Custom`) error code of a raw transaction error, if any. */
+export function rawCustomErrorCode(err: unknown): number | undefined {
+  return customCode(rawInstructionError(err)?.error)
+}
+
+/**
+ * Returns the Anchor error an instruction logged (`Error Code: X. Error Number: n. Error Message:
+ * m`), the last one when several are, if any: how framework codes below 6000, which no IDL lists,
+ * get their name.
+ */
+export function anchorLogError(
+  logs: readonly string[] | null | undefined,
+): { name: string; code: number; message: string } | undefined {
+  const match = logs
+    ?.map((log) => log.match(/Error Code: (\w+)\. Error Number: (\d+)\. Error Message: (.*)$/))
+    .findLast((m) => m)
+  return match ? { name: match[1]!, code: Number(match[2]), message: match[3]! } : undefined
 }
 
 /** Returns whether a simulation error was caused by Solana compute-budget exhaustion. */
