@@ -13,7 +13,7 @@ Every SDK operation checks the signer against the group's role table before it b
 
 ## Differences from EVM
 
-- **Classes, not record types.** The six type roles map onto the four Solana classes: CONNECTION needs `CONNECTION_ROLE` and `REMOTE_POOL_ROLE`, FEE needs `FEE_ROLE` and `DEST_OVERHEAD_ROLE`, RATE_LIMIT needs `RATE_LIMIT_ROLE`, SECURITY needs `SECURITY_ROLE`. A write is judged by the fields it changes: a fee write that changes only `destGasOverhead` needs `DEST_OVERHEAD_ROLE`, not `FEE_ROLE`.
+- **One role per policy type.** Since program 2h a record is written one policy type at a time, as on EVM: `connection` needs `CONNECTION_ROLE` (and `CONFIG_ROLE` to change the allowed finality), `remotePool` needs `REMOTE_POOL_ROLE`, `fee` needs `FEE_ROLE`, `destOverhead` needs `DEST_OVERHEAD_ROLE`, `rateLimit` needs `RATE_LIMIT_ROLE`, and SECURITY needs `SECURITY_ROLE`.
 - **Detaching needs the whole class.** A write that detaches a record from its default, or creates or closes a record, moves every field of its classes, so it needs every type role of those classes in one signer, or `CONFIG_ROLE` or `POLICY_ROLE`.
 - **Allowed finality.** It lives in CONNECTION, on records. Only `CONFIG_ROLE` changes it on a chain or policy record; on a linked lane's inline record, `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE`.
 - **`CONNECTION_ROLE`** sets lane modes and subsets, member remote tokens and a linked lane's remote token. Solana has no remote token address providers.

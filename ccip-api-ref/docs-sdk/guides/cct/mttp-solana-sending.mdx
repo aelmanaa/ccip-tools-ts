@@ -75,20 +75,18 @@ import '@chainlink/ccip-sdk/cct/solana' // registers the pool-group lane reads f
 
 ## Faster-than-finality depth
 
-A transfer may request fewer block confirmations than full finality (faster-than-finality, FTF) only if the lane's CONNECTION class allows it. For a lane in a group, CONNECTION comes from the chain record or a named policy's record, not from the lane: set the depth there, once, for every lane that reads the record.
+A transfer may request fewer block confirmations than full finality (faster-than-finality, FTF) only if the lane's Connection policy type allows it. For a lane in a group, Connection usually comes from the chain record or a named policy's record, not from the lane: set the depth there, once, for every lane that reads the record.
 
 - `enableMultiTokenPoolChain` writes it with `solana.allowedFinality`. A chain record the planner creates without it allows full finality only, and the planner warns when it also configures FTF buckets or fees.
-- `setPoolGroupChainPolicy` changes it on an existing record, with a CONNECTION section. Only `CONFIG_ROLE` may change allowed finality on a record.
+- `setPoolGroupChainPolicy` changes it on an existing record, with a `connection` section. Only `CONFIG_ROLE` may change allowed finality on a record.
 
 ```typescript
 await sol.setPoolGroupChainPolicy({
   poolProgramAddress,
   poolGroupId,
   remoteChainSelector: sepolia,
-  // merged over the record's CONNECTION: only the allowed finality changes
-  section: { policyClass: 'connection', connection: { allowedFinality: { finalityDepth: 5 } } },
-  // needed while the record still takes CONNECTION from the group default
-  detachFromPoolGroupDefault: true,
+  // the Connection type holds the allowed finality only (pools are the remotePool type)
+  section: { recordType: 'connection', allowedFinality: { finalityDepth: 5 } },
   wallet: wallet('config.json'), // CONFIG_ROLE
 })
 ```
