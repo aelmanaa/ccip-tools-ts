@@ -153,7 +153,7 @@ describe(
       assert.equal(r.transactions.length, 1)
       assert.deepEqual(r.affectedLanes, [])
       const g = await cct.getPoolGroup({ ...ref, poolGroupAddress })
-      assert.equal(g.version, 2)
+      assert.equal(g.version, 3) // 2h creates version 3
       assert.equal(g.owner, owner.publicKey.toBase58())
       assert.deepEqual(g.roles.FEE_ROLE, [ops.publicKey.toBase58()])
       assert.deepEqual(g.roles.CONFIG_ROLE, [owner.publicKey.toBase58()])
@@ -481,7 +481,7 @@ describe(
         wallet: new AnchorWallet(other),
       })
       const g = await cct.getPoolGroup({ ...ref, poolGroupAddress: created.poolGroupAddress })
-      assert.equal(g.version, 2)
+      assert.equal(g.version, 3) // 2h migrates v1 to v3
       assert.equal(g.legacyRoles, null)
       assert.deepEqual(g.roles, r.migratedRoles)
       assert.deepEqual(g.roles.CONFIG_ROLE, [owner.publicKey.toBase58()])

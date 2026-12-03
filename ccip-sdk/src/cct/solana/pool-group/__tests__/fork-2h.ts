@@ -361,6 +361,7 @@ export async function bindForkGroupDecimals(
     if ('refused' in sent)
       assert.fail(`set_rate_limit_decimals ${group.toBase58()}: ${sent.refused}`)
   }
+  let finished = false
   try {
     await step({ begin: { decimals: bound, force: false } }, [])
     for (const [selector, pairs] of byChain) {
@@ -376,10 +377,21 @@ export async function bindForkGroupDecimals(
         meta(poolGroupPdas.groupChain(program, group, BigInt(s.toString()))),
       ),
     )
+    finished = true
   } finally {
+    // the restore rewrites the whole account from a read: wait until the read shows the bound
+    // group, or it would write the group back as it was before Finish (reads trail confirmations;
+    // a read from before Begin also shows no open session)
+    if (finished) await pollFork(read, (g) => g.parity.rateLimitDecimalsSet, 20_000)
     await setGroupRolesOnFork(connection, group, restore)
   }
-  await pollFork(read, (g) => g.parity.rateLimitDecimalsSet)
+  const after = await pollFork(
+    read,
+    (g) =>
+      g.parity.rateLimitDecimalsSet &&
+      !g.roles.sets.some((set) => set.holders.some((h) => h.equals(payer.publicKey))),
+  )
+  assert.ok(after.parity.rateLimitDecimalsSet, `${group.toBase58()} is bound after Finish`)
   out.decimals = bound
   return out
 }
