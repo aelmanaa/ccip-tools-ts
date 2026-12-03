@@ -243,7 +243,8 @@ describe(
           detachFromPoolGroupDefault: true,
           payer: pauser.publicKey.toBase58(),
         }),
-        isParam('section', /InvalidTokenTransferFeeBps/),
+        // the parser already holds a BPS fee below 100% (G7), before any read
+        isParam('section.finalityTransferFeeBps', /9999/),
       )
     })
   },
