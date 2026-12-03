@@ -9,10 +9,13 @@
  * @packageDocumentation
  */
 
+import { unpackMint } from '@solana/spl-token'
 import { ComputeBudgetProgram, PublicKey } from '@solana/web3.js'
 
+import type { LaneRecordType } from '../../../../chain.ts'
 import type { FinalityAllowed } from '../../../../extra-args.ts'
 import type { UnsignedSolanaTx } from '../../../../solana/types.ts'
+import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
   mergeBlocks,
@@ -46,11 +49,8 @@ import { POOL_GROUP_LIFECYCLE_OPERATIONS } from '../operations/lifecycle.ts'
 import { parseMemberChains } from '../operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
 import { packPoolGroupTransactions } from '../packer.ts'
-import type {
-  GetPoolGroupChainResult,
-  PoolGroupMemberRemoteToken,
-  PoolGroupPolicyClass,
-} from '../types.ts'
+import { policyRole } from '../roles.ts'
+import type { GetPoolGroupChainResult, PoolGroupMemberRemoteToken } from '../types.ts'
 import type {
   PoolGroupMemberEntry,
   PoolGroupSectionUpdate,
@@ -295,15 +295,12 @@ export function parseOnboarding(params: GenerateOnboardMultiTokenPoolTokensParam
           `solana.create.chains[${i}].laneMode`,
           "only 'all-members' at creation: a subset needs member indices, which exist only after the joins (add them with enableMultiTokenPoolChain)",
         )
-      const pools = c.sections?.find((x) => x.policyClass === 'connection')
-      if (
-        c.laneMode &&
-        !(pools?.policyClass === 'connection' && pools.connection.remotePools?.length)
-      )
+      const pools = c.sections?.find((x) => x.recordType === 'remotePool')
+      if (c.laneMode && !(pools?.recordType === 'remotePool' && pools.remotePools?.length))
         throw new CCTParamsInvalidError(
           NAME,
           `solana.create.chains[${i}].sections`,
-          'a chain that starts in a lane mode needs CONNECTION remote pools (GroupChainHasNoRemotePools)',
+          "a chain that starts in a lane mode needs remote pools (a 'remotePool' section; GroupChainHasNoRemotePools)",
         )
     }
   }
@@ -606,8 +603,10 @@ export type OnboardingInputs = {
   state: PlanState
   /** Per mint, the `onboardToken` steps it still needs (absent: none). */
   tokenSteps: Map<string, TokenOnboardingStepName[]>
-  /** The named policies: the classes each carries and the chains it has records for. */
-  policies: Map<number, { classes: PoolGroupPolicyClass[]; remoteChainSelectors: bigint[] }>
+  /** The named policies: the types each carries and the chains it has records for. */
+  policies: Map<number, { recordTypes: LaneRecordType[]; remoteChainSelectors: bigint[] }>
+  /** The tokens' mint decimals, by mint (those that could be read). */
+  mintDecimals?: Map<string, number>
 }
 
 /** The selectors an onboarding reads: every token's chains and the chains `create` adds. */
@@ -647,11 +646,51 @@ export async function readOnboardingInputs(
         policyId,
       })
       policies.set(policyId, {
-        classes: policy.classes,
+        recordTypes: policy.recordTypes,
         remoteChainSelectors: policy.remoteChainSelectors,
       })
     }
-  return { state, tokenSteps, policies }
+  const mintDecimals = new Map<string, number>()
+  const mints = parsed.tokens.map((t) => new PublicKey(t.mint))
+  const infos = await getMultipleAccountsInfoPaged(ctx.chain.connection, mints)
+  mints.forEach((mint, i) => {
+    const info = infos[i]
+    if (!info) return
+    try {
+      mintDecimals.set(mint.toBase58(), unpackMint(mint, info, info.owner).decimals)
+    } catch {
+      // not a mint: the token steps refuse it with their own reason
+    }
+  })
+  return { state, tokenSteps, policies, mintDecimals }
+}
+
+/**
+ * The RATE_LIMIT decimals of a group the run creates: the caller's, else the one value every token's
+ * mint has (2h: a group's RATE_LIMIT counts in one decimals value; a token with other decimals needs
+ * RATE_LIMIT inline or a named policy bound to its decimals).
+ * @throws {@link CCTParamsInvalidError} if the tokens disagree or a mint cannot be read
+ */
+function createRateLimitDecimals(
+  parsed: ParsedOnboarding,
+  mintDecimals: ReadonlyMap<string, number> | undefined,
+): number {
+  if (parsed.create?.rateLimitDecimals !== undefined) return parsed.create.rateLimitDecimals
+  const unread = parsed.tokens.filter((t) => !mintDecimals?.has(t.mint))
+  if (unread.length || !parsed.tokens.length)
+    throw new CCTParamsInvalidError(
+      NAME,
+      'solana.create.rateLimitDecimals',
+      `pass the decimals the group's RATE_LIMIT counts in${unread.length ? ` (the mint decimals of ${unread.map((t) => t.mint).join(', ')} could not be read)` : ''}`,
+    )
+  const values = [...new Set(parsed.tokens.map((t) => mintDecimals!.get(t.mint)!))]
+  if (values.length > 1)
+    throw new CCTParamsInvalidError(
+      NAME,
+      'solana.create.rateLimitDecimals',
+      `the tokens have different mint decimals (${parsed.tokens.map((t) => `${t.mint}: ${mintDecimals!.get(t.mint)}`).join(', ')}): a group's RATE_LIMIT counts in one decimals value, so onboard the tokens with other decimals into another group, or give them RATE_LIMIT inline or a named policy bound to their decimals, and pass rateLimitDecimals`,
+    )
+  return values[0]!
 }
 
 /**
@@ -680,7 +719,7 @@ export async function expandOnboarding(
 export function expandOnboardingFrom(
   ctx: PlannerContext,
   parsed: ParsedOnboarding,
-  { state, tokenSteps, policies }: OnboardingInputs,
+  { state, tokenSteps, policies, mintDecimals }: OnboardingInputs,
 ): Expansion<Name> {
   const created = createChains(parsed.create)
   // the initial roles the create step passes (one source for the step and the approver): the
@@ -741,7 +780,9 @@ export function expandOnboardingFrom(
           ...(poolGroupId && { poolGroupId }),
           ...(c.maxBpsFee !== undefined && { maxBpsFee: c.maxBpsFee }),
           ...(c.openMembership !== undefined && { openMembership: c.openMembership }),
-          ...(c.rateLimitDecimals !== undefined && { rateLimitDecimals: c.rateLimitDecimals }),
+          // a group this run creates is bound at creation (create_group): the caller's decimals,
+          // or the tokens' when every mint agrees
+          ...(!state.group && { rateLimitDecimals: createRateLimitDecimals(parsed, mintDecimals) }),
           ...(c.minCCVActivationDelay !== undefined && {
             minCCVActivationDelay: c.minCCVActivationDelay,
           }),
@@ -774,7 +815,7 @@ export function expandOnboardingFrom(
     for (const section of orderSections(chainInput.sections ?? [])) {
       const record = state.records.get(selector)
       if (record && sectionHolds(record.policy, section)) continue
-      const id = stepId(ctx, 'setPoolGroupChainPolicy', selector, section.policyClass)
+      const id = stepId(ctx, 'setPoolGroupChainPolicy', selector, section.recordType)
       sectionIds.set(selector, [...(sectionIds.get(selector) ?? []), id])
       // a new record copies the group default (its finality included)
       const finality = (record?.policy ?? state.group?.defaultPolicy)?.connection.allowedFinality
@@ -1125,9 +1166,12 @@ export function expandOnboardingFrom(
                     remotePoolAddresses: t.remotePoolAddresses,
                   }
                 }),
-                classSource: {
+                // every type from the group chain record (its RemotePool trusts the record's pools)
+                typeSource: {
                   connection: 'default',
+                  remotePool: 'default',
                   fee: 'default',
+                  destOverhead: 'default',
                   rateLimit: 'default',
                   security: 'default',
                 },
@@ -1141,7 +1185,7 @@ export function expandOnboardingFrom(
 
   // ── policies ──
   for (const [policyId, policy] of policies) {
-    const carried: PoolGroupPolicyClass[] = policy.classes
+    const carried: LaneRecordType[] = policy.recordTypes
     for (const selector of selectors) {
       const tokens = parsed.tokens.filter(
         (t) => t.policy === policyId && t.remotes.some((r) => r.selector === selector),
@@ -1154,7 +1198,7 @@ export function expandOnboardingFrom(
           `policy ${policyId} has no chain record for ${selector}: run enableMultiTokenPoolChain with policy ${policyId} first`,
         )
       const lanes = tokens.map((t) => {
-        const current = laneOf(state, t.mint, selector)?.classSource ?? null
+        const current = laneOf(state, t.mint, selector)?.typeSource ?? null
         return {
           mint: t.mint,
           owner: ownerOf(t),
@@ -1283,6 +1327,26 @@ export function expandOnboardingFrom(
       actor: groupSigner(ctx, { kind: 'role', role: 'CONFIG_ROLE' }),
       steps: membership,
     })
+  // M2: on a 2h program every pre-2h group is unbound until bindPoolGroupRateLimitDecimals runs;
+  // link/init with RATE_LIMIT from the group, join and materialize refuse it meanwhile
+  const frozen = specs
+    .filter((sp) =>
+      ['joinPoolGroup', 'initPoolGroupLanes', 'materializePoolGroupLanes'].includes(sp.step.name),
+    )
+    .map((sp) => sp.step.id)
+  if (state.group && state.group.parity.rateLimitDecimals === null && frozen.length)
+    blocks.push({
+      reason:
+        "rateLimitDecimalsUnbound: the pool group's RATE_LIMIT decimals are not bound (a group created before program 2h), so joins and lane creations refuse it (RateLimitDecimalsUnbound): bind them with bindPoolGroupRateLimitDecimals first",
+      actor: groupSigner(ctx, policyRole('RATE_LIMIT_ROLE')),
+      steps: frozen,
+    })
+  if (state.group?.parity.bindingSession && frozen.length)
+    blocks.push({
+      reason:
+        'rateLimitBindingSession: a RATE_LIMIT decimals binding session is open on the pool group, which freezes joins and lane creations (RateLimitBindingInProgress): finish or cancel it first',
+      steps: frozen,
+    })
   const blockedBy = mergeBlocks(blocks)
   return {
     specs,
@@ -1336,7 +1400,7 @@ export function sectionStep<N extends string>(
       name,
       operation: 'setPoolGroupChainPolicy',
       dependsOn,
-      summary: `write ${section.policyClass} of the chain record of ${selector}`,
+      summary: `write ${section.recordType} of the chain record of ${selector}`,
       writeSet: [keys.chain(ctx.ref.group, selector)],
       guardReads: [],
       signer: groupSigner(ctx, sectionGate(section, detach, currentFinality)),

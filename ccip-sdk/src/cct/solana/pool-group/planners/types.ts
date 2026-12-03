@@ -239,8 +239,9 @@ export type PoolGroupOnboardingCreate = {
   /** Minimum notice of a scheduled CCV change, in seconds; defaults to 86,400. */
   minCCVActivationDelay?: number | bigint
   /**
-   * The decimals the new group's RATE_LIMIT records count in (2h `create_group`), required to
-   * create a group: the members' mint decimals.
+   * The decimals the new group's RATE_LIMIT records count in (2h `create_group`). Omitted, the
+   * planner uses the tokens' mint decimals when they all agree, and refuses mixed decimals naming
+   * the tokens (those need RATE_LIMIT inline, or a named policy bound to their decimals).
    */
   rateLimitDecimals?: number
   /**

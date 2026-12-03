@@ -93,6 +93,13 @@ const group = {
   admin: { delay: 0n, pendingDelay: null, transferSchedule: null, feeRecipient: OWNER },
   openMembership: false,
   roles: { ...emptyPoolGroupRoles(), CONFIG_ROLE: [OWNER] },
+  // a 2h group bound at creation
+  parity: {
+    rateLimitDecimals: 9,
+    parityCutover: false,
+    bindingSession: null,
+    bindingSessionCounter: 0,
+  },
 }
 function record(over: Partial<GetPoolGroupChainResult> = {}): GetPoolGroupChainResult {
   return {
@@ -103,8 +110,19 @@ function record(over: Partial<GetPoolGroupChainResult> = {}): GetPoolGroupChainR
     pausedInbound: false,
     subsetTokens: [],
     inheritsDefault: [],
+    inherits: {
+      connection: false,
+      remotePool: false,
+      fee: false,
+      destOverhead: false,
+      rateLimit: false,
+      security: false,
+    },
     policy: {
-      connection: { remotePools: [{ address: POOL, allowLegacyPoolData: false }] },
+      connection: {
+        remotePools: [{ address: POOL, allowLegacyPoolData: false }],
+        poolDataFormat: 'long',
+      },
       fee: { tokenTransferFeeConfig: FEE },
       rateLimit: BUCKETS,
     },
@@ -129,6 +147,7 @@ function lane(mint: string, over: Partial<GetPoolGroupLaneResult> = {}): GetPool
     pausedOutbound: false,
     pausedInbound: false,
     classSource: null,
+    typeSource: null,
     ccvCopy: null,
     ...over,
   } as unknown as GetPoolGroupLaneResult
@@ -281,7 +300,7 @@ describe('onboarding goldens', () => {
     assert.equal(given.blockedBy, undefined)
   })
 
-  it('a created chain record takes its sections dependencies first: FEE before a long CONNECTION', () => {
+  it('a created chain record takes its sections dependencies first: DestOverhead before a long RemotePool', () => {
     const ms = mints(1)
     const bare = stateOf(undefined, [], [], ms)
     const state = { ...bare, group: null }
@@ -289,13 +308,11 @@ describe('onboarding goldens', () => {
       order: 'connection-first' | 'fee-first',
       format: 'long' | 'legacy' = 'long',
     ) => {
-      const connection = {
-        policyClass: 'connection' as const,
-        connection: { poolDataFormat: format },
-      }
+      const connection = { recordType: 'remotePool' as const, poolDataFormat: format }
       const fee = {
-        policyClass: 'fee' as const,
-        tokenTransferFeeConfig: { destBytesOverhead: format === 'long' ? 300 : 0 },
+        recordType: 'destOverhead' as const,
+        destGasOverhead: format === 'long' ? 90_000 : 0,
+        destBytesOverhead: format === 'long' ? 300 : 0,
       }
       const x = expandOnboardingFrom(
         ctxOf(),
@@ -306,6 +323,7 @@ describe('onboarding goldens', () => {
           payer: OWNER,
           solana: {
             create: {
+              rateLimitDecimals: 9,
               chains: [
                 {
                   remoteChainSelector: SEPOLIA,
@@ -321,12 +339,12 @@ describe('onboarding goldens', () => {
         .filter((sp) => sp.step.name === 'setPoolGroupDefaults')
         .map((sp) => sp.step.id.split('/').at(-1))
     }
-    // whatever the input order, FEE (its dest bytes overhead) is written before CONNECTION
-    assert.deepEqual(sectionsOf('connection-first'), ['fee', 'connection'])
-    assert.deepEqual(sectionsOf('fee-first'), ['fee', 'connection'])
-    // review S4: CONNECTION moving to legacy data goes first, so FEE may then lower the overhead
-    assert.deepEqual(sectionsOf('fee-first', 'legacy'), ['connection', 'fee'])
-    assert.deepEqual(sectionsOf('connection-first', 'legacy'), ['connection', 'fee'])
+    // whatever the input order, DestOverhead (its dest bytes) is written before RemotePool
+    assert.deepEqual(sectionsOf('connection-first'), ['destOverhead', 'remotePool'])
+    assert.deepEqual(sectionsOf('fee-first'), ['destOverhead', 'remotePool'])
+    // review S4: RemotePool moving to legacy data goes first, so DestOverhead may then be lowered
+    assert.deepEqual(sectionsOf('fee-first', 'legacy'), ['remotePool', 'destOverhead'])
+    assert.deepEqual(sectionsOf('connection-first', 'legacy'), ['remotePool', 'destOverhead'])
   })
 
   it('N1: no fee recipient blocks the joins, naming FEE_COLLECTOR_ROLE and setPoolGroupFeeRecipient', () => {
@@ -345,6 +363,50 @@ describe('onboarding goldens', () => {
     assert.ok(block.steps?.includes(id('joinPoolGroup', ms[0]!)))
   })
 
+  it('S8b: a new group takes its RATE_LIMIT decimals from the mints when they agree; mixed is refused', () => {
+    const ms = mints(2)
+    const bare = { ...stateOf(undefined, [], [], ms), group: null }
+    const parsed = parseOnboarding({
+      poolProgramAddress: PROGRAM.toBase58(),
+      poolGroupId: Keypair.generate().publicKey.toBase58(),
+      tokens: ms.map((tokenAddress) => ({ tokenAddress, remoteTokens: [] })),
+      payer: OWNER,
+      solana: { create: { chains: [] } },
+    }).parsed
+    const withDecimals = (d: number[]): OnboardingInputs => ({
+      ...inputs(bare),
+      mintDecimals: new Map(ms.map((m, i) => [m, d[i]!])),
+    })
+    const create = expandOnboardingFrom(ctxOf(), parsed, withDecimals([6, 6])).specs.find(
+      (sp) => sp.step.name === 'createPoolGroup',
+    )
+    assert.equal(create?.step.inputs.rateLimitDecimals, 6)
+    assert.throws(
+      () => expandOnboardingFrom(ctxOf(), parsed, withDecimals([6, 9])),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        e.context.param === 'solana.create.rateLimitDecimals' &&
+        ms.every((m) => e.message.includes(m)),
+    )
+  })
+
+  it('S8b (M2): an unbound pre-2h group blocks joins with rateLimitDecimalsUnbound', () => {
+    const ms = mints(1)
+    const state = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const unbound = {
+      ...state,
+      group: {
+        ...state.group!,
+        parity: { ...state.group!.parity, rateLimitDecimals: null },
+      },
+    }
+    const x = expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), inputs(unbound))
+    assert.ok(x.blockedBy)
+    assert.match(x.blockedBy.reason, /rateLimitDecimalsUnbound/)
+    assert.match(x.blockedBy.reason, /bindPoolGroupRateLimitDecimals/)
+    assert.ok(x.blockedBy.steps?.includes(id('joinPoolGroup', ms[0]!)))
+  })
+
   it('A26: signer hints use the EVM role names (the FEE hint fix)', () => {
     const ms = mints(1)
     const x = expandOnboardingFrom(
@@ -356,7 +418,7 @@ describe('onboarding goldens', () => {
               {
                 remoteChainSelector: 999n,
                 sections: [
-                  { policyClass: 'fee', tokenTransferFeeConfig: { destGasOverhead: 300_000 } },
+                  { recordType: 'destOverhead', destGasOverhead: 300_000, destBytesOverhead: 64 },
                 ],
               },
             ],
@@ -366,11 +428,11 @@ describe('onboarding goldens', () => {
       inputs(stateOf(record({ drivenLanesPaused: true }), [], [], ms)),
     )
     const section = x.specs.find((s) => s.step.operation === 'setPoolGroupChainPolicy')
-    // detached from the default: every FEE type role, or a broad role; never the owner alone
+    // one role per type (2h): DEST_OVERHEAD_ROLE, or a broad role; never the owner alone
     assert.deepEqual(section?.step.signer.anyOf, [
       'CONFIG_ROLE',
       'POLICY_ROLE',
-      'FEE_ROLE+DEST_OVERHEAD_ROLE',
+      'DEST_OVERHEAD_ROLE',
     ])
     // review S7 m6: an existing group (a resume) is never re-granted CONFIG_ROLE
     const create = x.specs.find((s) => s.step.operation === 'createPoolGroup')
@@ -378,7 +440,9 @@ describe('onboarding goldens', () => {
     // a new group: the creator gets CONFIG_ROLE for the chains it adds
     const fresh = expandOnboardingFrom(
       ctxOf([pauseId()]),
-      onboardParams(ms, { solana: { create: { chains: [{ remoteChainSelector: 999n }] } } }),
+      onboardParams(ms, {
+        solana: { create: { rateLimitDecimals: 9, chains: [{ remoteChainSelector: 999n }] } },
+      }),
       inputs({ ...stateOf(record({ drivenLanesPaused: true }), [], [], ms), group: null }),
     )
     const created = fresh.specs.find((s) => s.step.operation === 'createPoolGroup')
@@ -609,10 +673,22 @@ describe('enablement goldens', () => {
       record({
         laneMode: 'off',
         inheritsDefault: ['connection', 'fee', 'rateLimit', 'security'],
-        // another remote pool than the plan's: the connection section must be written
+        // a fresh 2h record follows the default for every type that has one (G14)
+        inherits: {
+          connection: false,
+          remotePool: false,
+          fee: true,
+          destOverhead: true,
+          rateLimit: true,
+          security: true,
+        },
+        // other limits than the plan's: the rateLimit section (which follows) must be written
         policy: {
           ...record().policy,
-          connection: { ...record().policy.connection, remotePools: [] },
+          rateLimit: {
+            ...record().policy.rateLimit,
+            outbound: { enabled: true, capacity: 7n, rate: 1n },
+          },
         },
       }),
       ms.map((m, i) => member(m, i)),

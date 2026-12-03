@@ -10,6 +10,7 @@
 
 import { AddressLookupTableProgram, PublicKey } from '@solana/web3.js'
 
+import type { LaneRecordType } from '../../../../chain.ts'
 import { ChainFamily } from '../../../../networks.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
@@ -28,6 +29,7 @@ import { submit } from '../../submit.ts'
 import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate-limit.ts'
 import { U64_MAX, parsePublicKey, validateBigInt, validateInteger } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
+import { POOL_GROUP_POLICY_TYPES } from '../decode.ts'
 import { POOL_GROUP_CHAIN_OPERATIONS } from '../operations/chains.ts'
 import { parsePoolGroupRef } from '../operations/common.ts'
 import { GetPoolGroupMembers } from '../operations/get-pool-group-members.ts'
@@ -39,13 +41,9 @@ import { parseMemberChains } from '../operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from '../operations/policies.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from '../operations/security.ts'
-import { policyClasses } from '../roles.ts'
-import {
-  type PoolGroupLaneKey,
-  type PoolGroupPolicyClass,
-  type PoolGroupSections,
-  POOL_GROUP_POLICY_CLASSES,
-} from '../types.ts'
+import { policyTypes } from '../roles.ts'
+import { DEFAULT_TYPES } from '../sections.ts'
+import type { PoolGroupLaneKey, PoolGroupSections } from '../types.ts'
 import type { PoolGroupSectionUpdate } from '../write-types.ts'
 import {
   type Expansion,
@@ -140,7 +138,14 @@ export function parseEnablement(params: GenerateEnableMultiTokenPoolChainParams)
         `remoteChain.remotePools[${i}].allowLegacyPoolData`,
         'must be a boolean',
       )
-    return { address: addresses[i]!, allowLegacyPoolData: p.allowLegacyPoolData }
+    // 2h: record pools never accept legacy pool data (only a lane's own pools can, inline)
+    if (p.allowLegacyPoolData)
+      throw new CCTParamsInvalidError(
+        NAME,
+        `remoteChain.remotePools[${i}].allowLegacyPoolData`,
+        "a chain record's remote pools never accept legacy pool data (program 2h): set it false, or link the lanes with RemotePool inline and allowLegacyFromOwnPools",
+      )
+    return addresses[i]!
   })
   if (remote.poolDataFormat !== undefined && !POOL_DATA_FORMATS.includes(remote.poolDataFormat))
     throw new CCTParamsInvalidError(
@@ -196,17 +201,21 @@ export function parseEnablement(params: GenerateEnableMultiTokenPoolChainParams)
     }
   })
   const rateLimit: Partial<MultiTokenPoolRateLimits> = { ...remote.rateLimits }
+  const { destGasOverhead, destBytesOverhead, ...feeFields } = remote.tokenTransferFeeConfig
+  // 2h: one section per type; RemotePool always written (a new record has none, G14), in 'long'
+  // unless the caller asks for legacy (a record gains pools only in 'long', G8)
   const sections: PoolGroupSectionUpdate[] = orderSections([
-    { policyClass: 'fee', tokenTransferFeeConfig: remote.tokenTransferFeeConfig },
-    { policyClass: 'rateLimit', rateLimit },
+    { recordType: 'destOverhead', destGasOverhead, destBytesOverhead },
+    { recordType: 'fee', ...feeFields },
+    { recordType: 'rateLimit', rateLimit },
     {
-      policyClass: 'connection',
-      connection: {
-        remotePools,
-        ...(remote.poolDataFormat && { poolDataFormat: remote.poolDataFormat }),
-        ...(solana.allowedFinality && { allowedFinality: solana.allowedFinality }),
-      },
+      recordType: 'remotePool',
+      remotePools,
+      poolDataFormat: remote.poolDataFormat ?? 'long',
     },
+    ...(solana.allowedFinality
+      ? [{ recordType: 'connection' as const, allowedFinality: solana.allowedFinality }]
+      : []),
   ])
   const lookupTables = (solana.budget?.lookupTableAddresses ?? []).map((t, i) =>
     parsePublicKey(NAME, `solana.budget.lookupTableAddresses[${i}]`, t).toBase58(),
@@ -253,8 +262,8 @@ export type EnablementInputs = {
   mints: string[]
   /** With `policy`: the classes it carries, and its chain record of the chain when it has one. */
   policy?: {
-    classes: PoolGroupPolicyClass[]
-    record?: { sections: PoolGroupSections; inheritsDefault: PoolGroupPolicyClass[] }
+    recordTypes: LaneRecordType[]
+    record?: { sections: PoolGroupSections; inherits: Record<LaneRecordType, boolean> }
   }
   /** The given lookup tables, as read (absent: no table at that address). */
   lookupTables: { table: string; addresses: string[]; authority?: string }[]
@@ -297,9 +306,9 @@ export async function readEnablementInputs(
         })
       : undefined
     policy = {
-      classes: p.classes,
+      recordTypes: p.recordTypes,
       ...(record && {
-        record: { sections: record.sections, inheritsDefault: record.inheritsDefault },
+        record: { sections: record.sections, inherits: record.inherits },
       }),
     }
   }
@@ -367,7 +376,7 @@ export function expandEnablementFrom(
           summary: `add the chain record of ${C}`,
           writeSet: [keys.group(g), keys.chain(g, C)],
           guardReads: [],
-          signer: groupSigner(ctx, policyClasses(POOL_GROUP_POLICY_CLASSES)),
+          signer: groupSigner(ctx, policyTypes(POOL_GROUP_POLICY_TYPES)),
         },
         POOL_GROUP_CHAIN_OPERATIONS.addPoolGroupChain,
         { ...opBase(ctx), remoteChainSelector: C },
@@ -378,30 +387,25 @@ export function expandEnablementFrom(
   const sectionIds: string[] = []
   // P7-O5: a record this plan creates with no allowed finality given allows finalized transfers
   // only, so a plan that configures faster-than-finality buckets or fees would see FTF sends refused
-  const connection = parsed.sections.find((x) => x.policyClass === 'connection')
+  const connection = parsed.sections.find((x) => x.recordType === 'connection')
   const ftfRequested = parsed.sections.some(
     (x) =>
-      (x.policyClass === 'rateLimit' &&
+      (x.recordType === 'rateLimit' &&
         !!(
           x.rateLimit.fastFinalityOutbound?.enabled || x.rateLimit.fastFinalityInbound?.enabled
         )) ||
-      (x.policyClass === 'fee' && (x.tokenTransferFeeConfig.fastFinalityTransferFeeBps ?? 0) > 0),
+      (x.recordType === 'fee' && (x.fastFinalityTransferFeeBps ?? 0) > 0),
   )
-  if (!record && ftfRequested && !connection?.connection.allowedFinality)
+  if (!record && ftfRequested && !connection)
     ctx.chain.logger.warn(
       `${NAME}: the new chain record of ${C} allows finalized transfers only (allowedFinality depth 0), but the plan configures faster-than-finality limits or fees: those sends are refused (InvalidRequestedFinality); pass the CONNECTION allowedFinality to allow them`,
     )
-  for (const section of parsed.sections) {
-    // a new record copies the default: CONNECTION's finality starts at full finality
-    const update: PoolGroupSectionUpdate =
-      !record && section.policyClass === 'connection' && !section.connection.allowedFinality
-        ? {
-            ...section,
-            connection: { ...section.connection, allowedFinality: { finalityDepth: 0 } },
-          }
-        : section
+  for (const update of parsed.sections) {
     if (record && sectionHolds(record.policy, update)) continue
-    const inherits = record?.inheritsDefault.includes(update.policyClass) ?? true
+    // a new record follows the default for every type that has one (G14)
+    const inherits = record
+      ? record.inherits[update.recordType]
+      : DEFAULT_TYPES.includes(update.recordType)
     // a record this run added (its addPoolGroupChain landed) is still "created by this plan": its
     // sections detach on their own, on the call after the add as on the first (live P7-S2). This
     // trusts the caller's landedStepIds (run-scoped ids): a forged one skips the detach consent
@@ -411,9 +415,9 @@ export function expandEnablementFrom(
       throw new CCTParamsInvalidError(
         NAME,
         'solana.detachFromPoolGroupDefault',
-        `the chain record of ${C} takes ${update.policyClass} from the pool group default: writing it detaches it, so later default writes no longer reach this chain; pass true to agree`,
+        `the chain record of ${C} takes ${update.recordType} from the pool group default: writing it detaches it, so later default writes no longer reach this chain; pass true to agree`,
       )
-    const id = stepId(ctx, 'setPoolGroupChainPolicy', C, update.policyClass)
+    const id = stepId(ctx, 'setPoolGroupChainPolicy', C, update.recordType)
     sectionIds.push(id)
     const finality = (record?.policy ?? state.group.defaultPolicy).connection.allowedFinality
     specs.push(
@@ -423,7 +427,7 @@ export function expandEnablementFrom(
 
   // ── the policy's chain record (carried classes only; SECURITY goes through rollOutPoolGroupCCVs) ──
   const policyIds: string[] = []
-  const carried: PoolGroupPolicyClass[] = inputs.policy?.classes ?? []
+  const carried: LaneRecordType[] = inputs.policy?.recordTypes ?? []
   if (parsed.policy !== undefined && inputs.policy) {
     const existing = inputs.policy.record
     let initId: string | undefined
@@ -441,7 +445,7 @@ export function expandEnablementFrom(
             summary: `add the chain record of ${C} to policy ${parsed.policy}`,
             writeSet: [keys.policyChain(g, parsed.policy, C), keys.policy(g, parsed.policy)],
             guardReads: [keys.chain(g, C)],
-            signer: groupSigner(ctx, policyClasses(carried)),
+            signer: groupSigner(ctx, policyTypes(carried)),
           },
           POOL_GROUP_POLICY_OPERATIONS.initPoolGroupPolicyChainRecord,
           { ...opBase(ctx), policyId: parsed.policy, remoteChainSelector: C },
@@ -449,22 +453,24 @@ export function expandEnablementFrom(
       )
     }
     for (const section of parsed.sections) {
-      if (!carried.includes(section.policyClass)) continue
+      if (!carried.includes(section.recordType)) continue
       if (existing && sectionHolds(existing.sections, section)) continue
-      const inherits = existing?.inheritsDefault.includes(section.policyClass) ?? true
+      const inherits = existing
+        ? existing.inherits[section.recordType]
+        : DEFAULT_TYPES.includes(section.recordType)
       const policyOurs =
         !existing || ctx.landed.has(stepId(ctx, 'initPoolGroupPolicyChainRecord', C, parsed.policy))
       if (existing && !policyOurs && inherits && !parsed.detach)
         throw new CCTParamsInvalidError(
           NAME,
           'solana.detachFromPoolGroupDefault',
-          `policy ${parsed.policy}'s chain record of ${C} takes ${section.policyClass} from the policy default: writing it detaches it; pass true to agree`,
+          `policy ${parsed.policy}'s chain record of ${C} takes ${section.recordType} from the policy default: writing it detaches it; pass true to agree`,
         )
       const id = stepId(
         ctx,
         'editPoolGroupPolicyChainRecord',
         C,
-        `${parsed.policy}-${section.policyClass}`,
+        `${parsed.policy}-${section.recordType}`,
       )
       policyIds.push(id)
       specs.push(
@@ -475,7 +481,7 @@ export function expandEnablementFrom(
             name: 'editPoolGroupPolicyChainRecord',
             operation: 'editPoolGroupPolicyChainRecord',
             dependsOn: initId ? [initId] : [],
-            summary: `write ${section.policyClass} of policy ${parsed.policy}'s chain record of ${C}`,
+            summary: `write ${section.recordType} of policy ${parsed.policy}'s chain record of ${C}`,
             writeSet: [keys.policyChain(g, parsed.policy, C)],
             guardReads: [],
             signer: groupSigner(
@@ -768,7 +774,7 @@ export function expandEnablementFrom(
   const assignIds: string[] = []
   if (parsed.policy !== undefined) {
     const lanes = target.map((m) => {
-      const current = laneOf(state, m, C)?.classSource ?? null
+      const current = laneOf(state, m, C)?.typeSource ?? null
       return {
         mint: m,
         owner: ownerOf(m),

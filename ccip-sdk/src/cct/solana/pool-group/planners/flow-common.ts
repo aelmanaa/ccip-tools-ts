@@ -8,7 +8,7 @@
 
 import { PublicKey } from '@solana/web3.js'
 
-import type { ChainGetter } from '../../../../chain.ts'
+import type { ChainGetter, LaneRecordType } from '../../../../chain.ts'
 import type { FinalityAllowed } from '../../../../extra-args.ts'
 import { canonicalJson } from '../../../canonical.ts'
 import { type PlannedStepFields, stableChunks } from '../../../multi-token-pool-plan-engine.ts'
@@ -21,6 +21,7 @@ import type {
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { parseAllowedFinality } from '../../token-pool/operations/chain-config-v2.ts'
 import { poolGroupPdas } from '../accounts.ts'
+import { POOL_GROUP_POLICY_TYPES } from '../decode.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from '../operations/driven-lanes.ts'
 import { GetPoolGroupChain } from '../operations/get-pool-group-chain.ts'
 import { GetPoolGroupMembers } from '../operations/get-pool-group-members.ts'
@@ -33,26 +34,24 @@ import { readPoolStates } from '../operations/write-common.ts'
 import {
   type PoolGroupGate,
   FINALITY_WRITE,
-  classRolesMask,
   gateSigner,
   policyRole,
   roleBit,
+  typeRolesMask,
 } from '../roles.ts'
-import {
-  type GetPoolGroupChainResult,
-  type GetPoolGroupLaneResult,
-  type GetPoolGroupResult,
-  type PoolGroupClassSource,
-  type PoolGroupLaneKey,
-  type PoolGroupMember,
-  type PoolGroupPolicyClass,
-  type PoolGroupSections,
-  POOL_GROUP_POLICY_CLASSES,
+import type {
+  GetPoolGroupChainResult,
+  GetPoolGroupLaneResult,
+  GetPoolGroupResult,
+  PoolGroupClassSource,
+  PoolGroupLaneKey,
+  PoolGroupMember,
+  PoolGroupSections,
 } from '../types.ts'
 import type {
-  PoolGroupClassSourceInput,
   PoolGroupExecuteResult,
   PoolGroupSectionUpdate,
+  PoolGroupTypeSource,
   PoolGroupUnsignedResult,
 } from '../write-types.ts'
 import {
@@ -225,33 +224,37 @@ const rl = (b: { enabled: boolean; capacity?: bigint; rate?: bigint }) => ({
  */
 export function sectionHolds(sections: PoolGroupSections, update: PoolGroupSectionUpdate): boolean {
   const same = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b)
-  switch (update.policyClass) {
+  const fee = sections.fee.tokenTransferFeeConfig
+  const given = (keys: readonly string[]) =>
+    keys.every((k) => {
+      const v: unknown = Reflect.get(update, k)
+      return v === undefined || same(v, Reflect.get(fee, k))
+    })
+  switch (update.recordType) {
     case 'connection': {
-      const want = update.connection
+      const want = update.allowedFinality
+      const have = sections.connection.allowedFinality
+      return same(
+        { depth: want.finalityDepth, safe: !!want.finalitySafe },
+        { depth: have.finalityDepth, safe: !!have.finalitySafe },
+      )
+    }
+    case 'remotePool': {
       const have = sections.connection
       if (
-        want.remotePools &&
+        update.remotePools &&
         !same(
-          want.remotePools.map((p) => [norm(p.address), p.allowLegacyPoolData]),
-          have.remotePools.map((p) => [norm(p.address), p.allowLegacyPoolData]),
+          update.remotePools.map((p) => norm(p)),
+          have.remotePools.map((p) => norm(p.address)),
         )
       )
         return false
-      if (want.poolDataFormat && want.poolDataFormat !== have.poolDataFormat) return false
-      if (
-        want.allowedFinality &&
-        !same(
-          { depth: want.allowedFinality.finalityDepth, safe: !!want.allowedFinality.finalitySafe },
-          { depth: have.allowedFinality.finalityDepth, safe: !!have.allowedFinality.finalitySafe },
-        )
-      )
-        return false
-      return true
+      return !update.poolDataFormat || update.poolDataFormat === have.poolDataFormat
     }
     case 'fee':
-      return Object.entries(update.tokenTransferFeeConfig).every(([k, v]) =>
-        same(v, Reflect.get(sections.fee.tokenTransferFeeConfig, k)),
-      )
+      return given(FEE_KEYS)
+    case 'destOverhead':
+      return given(['destGasOverhead', 'destBytesOverhead'])
     case 'rateLimit':
       return (
         ['outbound', 'inbound', 'fastFinalityOutbound', 'fastFinalityInbound'] as const
@@ -263,6 +266,15 @@ export function sectionHolds(sections: PoolGroupSections, update: PoolGroupSecti
       return false
   }
 }
+
+/** The FEE type's public fields. */
+const FEE_KEYS = [
+  'finalityFeeUSDCents',
+  'fastFinalityFeeUSDCents',
+  'finalityTransferFeeBps',
+  'fastFinalityTransferFeeBps',
+  'isEnabled',
+] as const
 
 /**
  * The signer of a pool-group write gated on `gate` (roles.ts): `anyOf` lists the roles that pass,
@@ -289,13 +301,11 @@ export function memberRemoteTokensGate(createsPaused: boolean): PoolGroupGate {
 }
 
 /**
- * The gate of a chain or policy record write of `section` (`policy_gate(section_write_roles)`),
- * from the fields it sets: remote pools and pool-data format `REMOTE_POOL_ROLE`, a finality
- * `CONFIG_ROLE` only, overheads `DEST_OVERHEAD_ROLE`, prices and BPS `FEE_ROLE`, buckets
- * `RATE_LIMIT_ROLE`; detaching from a default moves every field of the class (every type role).
- * A finality counts only when it differs from `currentFinality` (the record's, or the default a new
- * record copies; unknown counts as a change), as `section_write_roles` compares it. Another field
- * set to its current value still counts: the hint may ask for more than the program, never less.
+ * The gate of a chain or policy record write of `section` (`policy_gate(section_write_roles)`, 2h:
+ * one role per type): the type's role, `CONFIG_ROLE` only for a finality that differs from
+ * `currentFinality` (the record's; unknown counts as a change). Detaching from a default needs the
+ * type's role. A field set to its current value still counts: the hint may ask for more than the
+ * program, never less.
  * @internal
  */
 export function sectionGate(
@@ -303,24 +313,13 @@ export function sectionGate(
   detach: boolean,
   currentFinality?: FinalityAllowed,
 ): PoolGroupGate {
-  let needed = 0
-  if (section.policyClass === 'connection') {
-    const c = section.connection
-    if (c.allowedFinality !== undefined && finalityChanges(c.allowedFinality, currentFinality))
-      needed |= FINALITY_WRITE
-    if (c.remotePools !== undefined || c.poolDataFormat !== undefined)
-      needed |= roleBit('REMOTE_POOL_ROLE')
-  } else if (section.policyClass === 'fee') {
-    for (const k of Object.keys(section.tokenTransferFeeConfig))
-      needed |= roleBit(
-        k === 'destGasOverhead' || k === 'destBytesOverhead' ? 'DEST_OVERHEAD_ROLE' : 'FEE_ROLE',
-      )
-  } else needed |= roleBit('RATE_LIMIT_ROLE')
-  if (detach) needed |= classRolesMask([section.policyClass])
-  return {
-    kind: 'policy',
-    needed: needed ? { all: needed } : { any: classRolesMask([section.policyClass]) },
-  }
+  const role = typeRolesMask([section.recordType])
+  const finality =
+    section.recordType === 'connection' && finalityChanges(section.allowedFinality, currentFinality)
+      ? FINALITY_WRITE
+      : 0
+  void detach
+  return { kind: 'policy', needed: { all: role | finality } }
 }
 
 /** Whether writing `next` changes `current` (an unknown current counts as a change). */
@@ -332,18 +331,26 @@ function finalityChanges(next: FinalityAllowed, current: FinalityAllowed | undef
 
 /**
  * The order a chain record's sections are written in, dependencies first. The program validates
- * the whole record after each section write (`validate_pool_data_fee`): a long pool-data format
- * needs FEE's dest bytes overhead. So FEE goes before CONNECTION, unless CONNECTION moves to legacy
- * data, which then goes first so a FEE write that lowers the overhead is valid (review S4).
- * RATE_LIMIT depends on neither. The order is stable within a rank.
+ * the record's pool-data demand after each write (`validate_pool_data_fee`): a long pool-data
+ * format needs an overhead covering it. So DestOverhead (and Fee) go before RemotePool, unless
+ * RemotePool moves to legacy data, which then goes first so a lowered overhead is valid (review S4).
+ * Connection and RATE_LIMIT depend on neither. The order is stable within a rank.
  * @internal
  */
 export function orderSections<S extends PoolGroupSectionUpdate>(sections: readonly S[]): S[] {
   const toLegacy = sections.some(
-    (x) => x.policyClass === 'connection' && x.connection.poolDataFormat === 'legacy',
+    (x) => x.recordType === 'remotePool' && x.poolDataFormat === 'legacy',
   )
   const rank = (x: S) =>
-    x.policyClass === 'connection' ? (toLegacy ? 0 : 3) : x.policyClass === 'fee' ? 1 : 2
+    x.recordType === 'remotePool'
+      ? toLegacy
+        ? 0
+        : 4
+      : x.recordType === 'destOverhead'
+        ? 1
+        : x.recordType === 'fee'
+          ? 2
+          : 3
   return [...sections].sort((a, b) => rank(a) - rank(b))
 }
 
@@ -674,16 +681,16 @@ export function materializeSteps<Name extends string>(
 
 /** The assignment input of a lane: `policyId` for `carried`, the current source for the rest. @internal */
 export function assignedSources(
-  current: Record<PoolGroupPolicyClass, PoolGroupClassSource> | null,
+  current: Record<LaneRecordType, PoolGroupClassSource> | null,
   policyId: number,
-  carried: readonly PoolGroupPolicyClass[],
-): PoolGroupClassSourceInput {
-  const out = {} as PoolGroupClassSourceInput
-  for (const cls of POOL_GROUP_POLICY_CLASSES) {
-    if (carried.includes(cls)) out[cls] = { kind: 'policy', policyId }
+  carried: readonly LaneRecordType[],
+): PoolGroupTypeSource {
+  const out = {} as PoolGroupTypeSource
+  for (const type of POOL_GROUP_POLICY_TYPES) {
+    if (carried.includes(type)) out[type] = { kind: 'policy', policyId }
     else {
-      const c = current?.[cls]
-      out[cls] =
+      const c = current?.[type]
+      out[type] =
         c?.kind === 'policy'
           ? { kind: 'policy', policyId: c.policyId }
           : { kind: c?.kind ?? 'default' }
@@ -692,14 +699,14 @@ export function assignedSources(
   return out
 }
 
-/** Whether a lane already takes every carried class from the policy. @internal */
+/** Whether a lane already takes every carried type from the policy. @internal */
 export function assignmentHolds(
-  current: Record<PoolGroupPolicyClass, PoolGroupClassSource> | null,
+  current: Record<LaneRecordType, PoolGroupClassSource> | null,
   policyId: number,
-  carried: readonly PoolGroupPolicyClass[],
+  carried: readonly LaneRecordType[],
 ): boolean {
-  return carried.every((cls) => {
-    const c = current?.[cls]
+  return carried.every((type) => {
+    const c = current?.[type]
     return c?.kind === 'policy' && c.policyId === policyId
   })
 }
@@ -718,11 +725,11 @@ export function assignSteps<Name extends string>(
   input: {
     selector: bigint
     policyId: number
-    carried: readonly PoolGroupPolicyClass[]
+    carried: readonly LaneRecordType[]
     lanes: {
       mint: string
       owner: string | undefined
-      current: GetPoolGroupLaneResult['classSource']
+      current: GetPoolGroupLaneResult['typeSource']
       /** Already assigned: kept in the chunking, left out of the step. */
       done?: boolean
     }[]
@@ -731,7 +738,7 @@ export function assignSteps<Name extends string>(
 ): StepSpec<Name>[] {
   const groups = new Map<
     string,
-    { source: PoolGroupClassSourceInput; owner?: string; mints: string[]; done: Set<string> }
+    { source: PoolGroupTypeSource; owner?: string; mints: string[]; done: Set<string> }
   >()
   for (const l of input.lanes) {
     const source = assignedSources(l.current, input.policyId, input.carried)
@@ -773,10 +780,10 @@ export function assignSteps<Name extends string>(
               ...[...policies].map((p) => keys.policyChain(ctx.ref.group, p, input.selector)),
             ],
             guardReads: [keys.group(ctx.ref.group)],
-            // token_gate: CONFIG, TOKEN_MANAGER or every type role of the classes it moves
+            // token_gate: CONFIG, TOKEN_MANAGER or the role of every type it moves
             signer: groupSigner(ctx, {
               kind: 'token',
-              needed: { all: classRolesMask(input.carried) },
+              needed: { all: typeRolesMask(input.carried) },
             }),
             progress: chunk.length,
           },
@@ -785,7 +792,7 @@ export function assignSteps<Name extends string>(
             ...opBase(ctx),
             remoteChainSelector: input.selector,
             tokenAddresses: chunk,
-            classSource: g.source,
+            typeSource: g.source,
           },
         ),
       )
