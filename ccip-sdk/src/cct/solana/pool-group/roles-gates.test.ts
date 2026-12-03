@@ -219,68 +219,79 @@ describe('2g gates: the role matrix', () => {
   })
 })
 
-describe('2g gates: field diffs (section_write_roles)', () => {
+describe('2h gates: field diffs (section_write_roles, one role per type)', () => {
   const current = poolGroupSectionsFixture()
-  const connection = (patch: Partial<typeof current.connection>): IdlPolicySection => ({
-    connection: { 0: { ...current.connection, ...patch } },
+  const fee = current.fee.tokenTransferFeeConfig
+  const feeType = (patch: Partial<typeof fee>): IdlPolicySection => {
+    const f = { ...fee, ...patch }
+    return {
+      feeType: {
+        0: {
+          finalityFee: f.finalityFee,
+          fastFinalityFee: f.fastFinalityFee,
+          finalityBpsFee: f.finalityBpsFee,
+          fastFinalityBpsFee: f.fastFinalityBpsFee,
+          isEnabled: f.isEnabled,
+        },
+      },
+    }
+  }
+  const remotePool = (pools: Buffer[], long: boolean): IdlPolicySection => ({
+    remotePool: {
+      0: {
+        remotePools: pools.map((address) => ({ address })),
+        poolDataFormat: long ? { long: {} } : { legacy32: {} },
+      },
+    },
   })
-  const fee = (patch: Partial<typeof current.fee.tokenTransferFeeConfig>): IdlPolicySection => ({
-    fee: { 0: { tokenTransferFeeConfig: { ...current.fee.tokenTransferFeeConfig, ...patch } } },
+  const finality = (f: { flags: number; blockDepth: number }): IdlPolicySection => ({
+    connectionType: { 0: { allowedFinalityConfig: f } },
   })
   const cases: [string, IdlPolicySection, boolean, SectionRoles][] = [
     [
       'remote pools',
-      connection({
-        remotePools: [
-          {
-            address: { address: Buffer.from(EVM_POOL.slice(2), 'hex') },
-            allowLegacyPoolData: false,
-          },
-        ],
-      }),
+      remotePool([Buffer.from(EVM_POOL.slice(2), 'hex')], false),
       false,
       { all: mask('REMOTE_POOL_ROLE') },
     ],
-    [
-      'pool-data format',
-      connection({ poolDataFormat: { long: {} } }),
-      false,
-      { all: mask('REMOTE_POOL_ROLE') },
-    ],
+    ['pool-data format', remotePool([], true), false, { all: mask('REMOTE_POOL_ROLE') }],
+    ['nothing (remote pool)', remotePool([], false), false, { any: mask('REMOTE_POOL_ROLE') }],
     [
       'allowed finality',
-      connection({ allowedFinalityConfig: { flags: 1, blockDepth: 0 } }),
+      finality({ flags: 1, blockDepth: 0 }),
       false,
-      { all: FINALITY_WRITE },
+      { all: mask('CONNECTION_ROLE') | FINALITY_WRITE },
     ],
     [
       'nothing (connection)',
-      connection({}),
+      finality(current.connection.allowedFinalityConfig),
       false,
-      { any: mask('CONNECTION_ROLE', 'REMOTE_POOL_ROLE') },
+      { any: mask('CONNECTION_ROLE') },
     ],
     [
       'detaching (connection)',
-      connection({}),
+      finality(current.connection.allowedFinalityConfig),
       true,
-      { all: mask('CONNECTION_ROLE', 'REMOTE_POOL_ROLE') },
+      { all: mask('CONNECTION_ROLE') },
     ],
     [
       'detaching with a finality change',
-      connection({ allowedFinalityConfig: { flags: 1, blockDepth: 0 } }),
+      finality({ flags: 1, blockDepth: 0 }),
       true,
-      { all: mask('CONNECTION_ROLE', 'REMOTE_POOL_ROLE') | FINALITY_WRITE },
+      { all: mask('CONNECTION_ROLE') | FINALITY_WRITE },
     ],
-    ['dest gas', fee({ destGasOverhead: 300_000 }), false, { all: mask('DEST_OVERHEAD_ROLE') }],
-    ['bps fee', fee({ finalityBpsFee: 9 }), false, { all: mask('FEE_ROLE') }],
-    ['is_enabled', fee({ isEnabled: false }), false, { all: mask('FEE_ROLE') }],
     [
-      'fee and overhead',
-      fee({ finalityBpsFee: 9, destBytesOverhead: 99 }),
+      'dest gas',
+      {
+        destOverhead: { 0: { destGasOverhead: 300_000, destBytesOverhead: fee.destBytesOverhead } },
+      },
       false,
-      { all: mask('FEE_ROLE', 'DEST_OVERHEAD_ROLE') },
+      { all: mask('DEST_OVERHEAD_ROLE') },
     ],
-    ['nothing (fee)', fee({}), false, { any: mask('FEE_ROLE', 'DEST_OVERHEAD_ROLE') }],
+    ['bps fee', feeType({ finalityBpsFee: 9 }), false, { all: mask('FEE_ROLE') }],
+    ['is_enabled', feeType({ isEnabled: false }), false, { all: mask('FEE_ROLE') }],
+    ['nothing (fee)', feeType({}), false, { any: mask('FEE_ROLE') }],
+    ['detaching (fee)', feeType({}), true, { all: mask('FEE_ROLE') }],
     [
       'rate limits',
       {
@@ -316,6 +327,11 @@ describe('2g gates: field diffs (section_write_roles)', () => {
   )
   for (const [name, section, follows, needed] of cases)
     it(name, () => assert.deepEqual(sectionWriteRoles(current, section, follows), needed))
+  it('the retired class sections are refused (PolicySectionRetired)', () =>
+    assert.throws(
+      () => sectionWriteRoles(current, { fee: { 0: current.fee } }, false),
+      /PolicySectionRetired/,
+    ))
 })
 
 // ─── the ops' pre-flight ──────────────────────────────────────────────────────────────────────
@@ -400,10 +416,7 @@ describe('2g gates: op pre-flight', () => {
         ops.setPoolGroupChainPolicy.generate(chain, {
           ...asAuthority(k),
           remoteChainSelector: SEPOLIA,
-          section: {
-            policyClass: 'connection',
-            connection: { remotePools: [{ address: EVM_POOL, allowLegacyPoolData: false }] },
-          },
+          section: { recordType: 'remotePool', remotePools: [EVM_POOL], poolDataFormat: 'long' },
         }),
       ),
       ['CONFIG_ROLE', 'POLICY_ROLE', 'REMOTE_POOL_ROLE'],
@@ -417,10 +430,7 @@ describe('2g gates: op pre-flight', () => {
         ops.setPoolGroupChainPolicy.generate(chain, {
           ...asAuthority(k),
           remoteChainSelector: SEPOLIA,
-          section: {
-            policyClass: 'connection',
-            connection: { allowedFinality: { finalityDepth: 5 } },
-          },
+          section: { recordType: 'connection', allowedFinality: { finalityDepth: 5 } },
         }),
       ),
       ['CONFIG_ROLE'],
@@ -433,10 +443,7 @@ describe('2g gates: op pre-flight', () => {
       await preflight((k) =>
         ops.setPoolGroupDefault.generate(chain, {
           ...asAuthority(k),
-          section: {
-            policyClass: 'fee',
-            tokenTransferFeeConfig: { destGasOverhead: 400_000, destBytesOverhead: 64 },
-          },
+          section: { recordType: 'destOverhead', destGasOverhead: 400_000, destBytesOverhead: 64 },
         }),
       ),
       ['CONFIG_ROLE', 'POLICY_ROLE', 'DEST_OVERHEAD_ROLE'],
@@ -448,7 +455,7 @@ describe('2g gates: op pre-flight', () => {
     const op = POOL_GROUP_POLICY_OPERATIONS.createPoolGroupPolicy
     assert.deepEqual(
       await preflight((k) =>
-        op.generate(chain, { ...asAuthority(k), classes: ['rateLimit'], rateLimitDecimals: 9 }),
+        op.generate(chain, { ...asAuthority(k), recordTypes: ['rateLimit'], rateLimitDecimals: 9 }),
       ),
       ['CONFIG_ROLE', 'POLICY_ROLE', 'RATE_LIMIT_ROLE'],
     )
@@ -456,7 +463,7 @@ describe('2g gates: op pre-flight', () => {
       await preflight((k) =>
         op.generate(chain, {
           ...asAuthority(k),
-          classes: ['rateLimit', 'fee'],
+          recordTypes: ['rateLimit', 'fee'],
           rateLimitDecimals: 9,
         }),
       ),
@@ -748,15 +755,19 @@ describe('S8a back-compat B: writes need parity2h, the pause ops do not', () => 
     const param = (p: string) => (e: unknown) =>
       e instanceof CCTParamsInvalidError && e.context.param === p
     await assert.rejects(
-      op.generate(chain, { ...asAuthority(OWNER), classes: ['rateLimit'] }),
+      op.generate(chain, { ...asAuthority(OWNER), recordTypes: ['rateLimit'] }),
       param('rateLimitDecimals'),
     )
     await assert.rejects(
-      op.generate(chain, { ...asAuthority(OWNER), classes: ['fee'], rateLimitDecimals: 6 }),
+      op.generate(chain, { ...asAuthority(OWNER), recordTypes: ['fee'], rateLimitDecimals: 6 }),
       param('rateLimitDecimals'),
     )
     await assert.rejects(
-      op.generate(chain, { ...asAuthority(OWNER), classes: ['rateLimit'], rateLimitDecimals: 256 }),
+      op.generate(chain, {
+        ...asAuthority(OWNER),
+        recordTypes: ['rateLimit'],
+        rateLimitDecimals: 256,
+      }),
       param('rateLimitDecimals'),
     )
   })

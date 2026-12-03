@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
+import { type VersionedTransaction, Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 
 import '../../../index.ts'
 import {
@@ -42,6 +42,7 @@ import {
   groupChainData,
   lane,
 } from './fixtures.test.helpers.ts'
+import { POOL_GROUP_CHAIN_OPERATIONS } from './operations/chains.ts'
 import { POOL_GROUP_LANE_OPERATIONS } from './operations/lanes.ts'
 import {
   POOL_GROUP_MEMBER_ADMIN_OPERATIONS,
@@ -53,6 +54,7 @@ import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './operations/membership.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './operations/policies.ts'
 import { type RoleHolders, roleTable } from './roles.test.helpers.ts'
 import { type PoolGroupRole, POOL_GROUP_ROLES } from './types.ts'
+import type { AssignPoolGroupLanePoliciesParams } from './write-types.ts'
 
 const OWNER = Keypair.generate().publicKey
 const STRANGER = Keypair.generate().publicKey
@@ -94,18 +96,31 @@ function linkedChain(
     cc?: Buffer
     /** The group chain record's data (default: `groupChainData()`). */
     gcp?: Buffer
+    /** A revision-0 (2g) tail; default revision 1, RemotePool and DestOverhead as CONNECTION and FEE. */
+    rev0?: boolean
+    /** The revision-1 tail fields to set instead of the default ones. */
+    rev1?: { remotePool: number; destOverhead: number; trust?: number; ownPoolLegacy?: number }
+    /** The lane's named policy slots. */
+    slots?: PublicKey[]
+    /** Further accounts (named records). */
+    extra?: [PublicKey, Buffer][]
   } = {},
 ) {
+  const sources = opts.sources ?? [0, 0, 0, 0]
   const v2 = chainConfigV2Data({
     group: GROUP,
-    sources: opts.sources ?? [0, 0, 0, 0],
+    sources,
+    ...(opts.slots && { slots: opts.slots }),
     ...(opts.driven && { driven: true }),
+    ...(!opts.rev0 && {
+      rev1: opts.rev1 ?? { remotePool: sources[0], destOverhead: sources[1] },
+    }),
   })
   if (opts.finalityFlags !== undefined) v2.writeUInt16LE(opts.finalityFlags, 50)
   const accounts: Accounts = lane({
     cc: opts.cc ?? chainConfigData(opts.driven ? LANE_DRIVEN_MARKER : LANE_LINKED_MARKER),
     v2,
-    extra: [[GCP, opts.gcp ?? groupChainData()]],
+    extra: [[GCP, opts.gcp ?? groupChainData()], ...(opts.extra ?? [])],
   })
   const roles = Object.fromEntries(
     POOL_GROUP_ROLES.map((r) => [r, [...(holders[r] ?? []), ...(opts.extraHolders?.[r] ?? [])]]),
@@ -308,9 +323,11 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     const COMBO = Keypair.generate().publicKey
     const extraHolders = { CONNECTION_ROLE: [COMBO], REMOTE_POOL_ROLE: [COMBO] }
     const assign = POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies
-    const classSource = {
+    const typeSource = {
       connection: { kind: 'default' },
+      remotePool: { kind: 'inline' },
       fee: { kind: 'inline' },
+      destOverhead: { kind: 'inline' },
       rateLimit: { kind: 'inline' },
       security: { kind: 'inline' },
     } as const
@@ -319,7 +336,7 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
         ...asAuthority(k),
         remoteChainSelector: SEPOLIA,
         tokenAddresses: [MINT.toBase58()],
-        classSource,
+        typeSource,
       })
     // the lane's inline finality (flags 1) differs from the record's (0): a finality change
     const changes = linkedChain({ finalityFlags: 1, extraHolders })
@@ -435,20 +452,21 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     assert.equal((await ftf(limits.inbound, limits.outbound)).count, 0)
     assert.equal((await ftf(other, limits.outbound)).count, 1)
     assert.equal((await ftf(limits.inbound, other)).count, 1)
-    // review M8: equal FTF configs over a low override bucket are built (the write refills), logged
+    // 2h (G17): an unchanged config is never refilled, so equal FTF configs over a low override
+    // bucket build nothing, and the warning says the buckets stay low
     const low = await run(linkedChain({ override: await overrideData(limits, 5n) }), {
       kind: 'fastFinalityRateLimits',
       inbound: limits.inbound,
       outbound: limits.outbound,
     })
-    assert.equal(low.count, 1)
+    assert.equal(low.count, 0)
     assert.match(
-      low.infos.join('\n'),
-      /only refills the buckets \(inbound 5 → 100, outbound 5 → 100\)/,
+      low.warnings.join('\n'),
+      /not refilled \(program 2h\), so the buckets stay below capacity \(inbound 5 → 100, outbound 5 → 100\)/,
     )
   })
 
-  it('live PX-S1: equal configs over a low bucket are written (the write refills); over a full one, skipped', async () => {
+  it('live PX-S1 on 2h (G17): equal configs build nothing, over a low bucket or a full one', async () => {
     const outbound = { enabled: true, capacity: 1_000, rate: 1 }
     const now = Math.floor(Date.now() / 1000)
     const ccWith = (tokens: number) =>
@@ -484,8 +502,9 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
             throw e
           },
         )
-    // a source switch left the bucket at 10 of 1,000: the equal write is built, and refills it
-    assert.equal(await built(10), 1)
+    // a source switch left the bucket at 10 of 1,000: 2h refills only a changed config, so the
+    // equal write would do nothing and is not built
+    assert.equal(await built(10), 0)
     // full: nothing to refill, nothing built
     assert.equal(await built(1_000), 0)
   })
@@ -517,9 +536,11 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
           ...asAuthority(holder('CONFIG_ROLE')),
           remoteChainSelector: SEPOLIA,
           tokenAddresses: [MINT.toBase58()],
-          classSource: {
+          typeSource: {
             connection: { kind: 'default' },
+            remotePool: { kind: 'default' },
             fee: { kind: 'default' },
+            destOverhead: { kind: 'default' },
             rateLimit: { kind: rateLimit },
             security: { kind: 'default' },
           },
@@ -534,11 +555,12 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     assert.equal(low.length, 1)
     // 10 held at `now`, refilling 1/s while the build runs
     assert.match(low[0]!, /outbound bucket holds 1\d of 1000/)
-    assert.match(low[0]!, /setPoolGroupMemberLaneInline/)
+    assert.match(low[0]!, /setPoolGroupMemberLaneInline, rateLimitBucket/)
     // the carried tokens are capped by the old (record) config too: 1,000 stored is 100 after
     assert.match((await warningsFor(1_000, 'inline'))[0]!, /holds 100 of 1000/)
-    // inline back to the record: 1,000 held covers its capacity, no warning
-    assert.deepEqual(await warningsFor(1_000, 'default', 0), [])
+    // inline onto the record (2h, Q4): the lane joins the group's limits with empty buckets,
+    // whatever it held, so the warning says 0
+    assert.match((await warningsFor(1_000, 'default', 0))[0]!, /holds 0 of 100\b/)
     // no switch: no warning
     assert.deepEqual(await warningsFor(10, 'default'), [])
   })
@@ -574,9 +596,11 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
           ...asAuthority(holder('CONFIG_ROLE')),
           remoteChainSelector: SEPOLIA,
           tokenAddresses: [MINT.toBase58()],
-          classSource: {
+          typeSource: {
             connection: { kind: 'default' },
+            remotePool: { kind: 'default' },
             fee: { kind: 'default' },
+            destOverhead: { kind: 'default' },
             rateLimit: { kind: opts.to },
             security: { kind: 'default' },
           },
@@ -591,10 +615,11 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
       await run({ from: 1, to: 'inline', tokens: 1_000, gcp: { outboundDisabled: true } }),
       /outbound bucket holds 0 of 1000/,
     )
-    // M6: to a record, the new capacity is the record's (100), not the lane's own (1,000)
+    // M6: to a record, the new capacity is the record's (100), not the lane's own (1,000); 2h
+    // (Q4): a lane joining a record's limits starts empty
     assert.match(
       await run({ from: 0, to: 'default', tokens: 10 }),
-      /outbound bucket holds 10 of 100\b/,
+      /outbound bucket holds 0 of 100\b/,
     )
     // M9: the inbound bucket too (its old, inline config disabled: 0 of the record's 50)
     assert.match(
@@ -620,7 +645,8 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
         5n,
       ),
     })
-    assert.match(ftf, /fast-finality outbound bucket holds 5 of 300/)
+    // 2h: the override's buckets join the group's limits empty too (the governed override, Q4)
+    assert.match(ftf, /fast-finality outbound bucket holds 0 of 300/)
   })
 
   it('refuses rate limits from a policy, a remote write on a driven lane and an unlinked lane', async () => {
@@ -991,7 +1017,7 @@ describe('2g setPoolGroupLanePoolData on a linked lane: the token roles', () => 
       poolData.generate(chain, { ...base, payer, poolDataFormat: 'long', uid: null }),
       isParam(
         'poolDataFormat',
-        /takes CONNECTION from its group chain record, which sends 'legacy'/,
+        /takes RemotePool from its group chain record, which sends 'legacy'/,
       ),
     )
     // the record's own format: no refusal for this reason
@@ -1011,5 +1037,390 @@ describe('2g setPoolGroupLanePoolData on a linked lane: the token roles', () => 
       poolData.generate(chain, { ...base, payer: k.toBase58(), poolDataFormat: 'long', uid: null })
     assert.equal(await passes(() => set(POOL_OWNER)), true)
     assert.equal(await passes(() => set(holder('CONFIG_ROLE'))), false)
+  })
+})
+
+// ─── S8b: the 2h inline variants, the record bucket and the per-type inherit ──────────────────
+
+/**
+ * Captures the transactions an op simulates (the write guard's simulation, which the mock chain
+ * lacks) and returns their pool-program instructions, decoded, with their account keys.
+ */
+function captured(chain: ReturnType<typeof linkedChain>) {
+  const txs: VersionedTransaction[] = []
+  const conn = chain.connection as unknown as {
+    simulateTransaction: (tx: VersionedTransaction, c?: unknown) => Promise<unknown>
+  }
+  const original = conn.simulateTransaction.bind(conn)
+  conn.simulateTransaction = async (tx, c) => {
+    try {
+      return await original(tx, c)
+    } catch (e) {
+      if (e instanceof TypeError) txs.push(tx)
+      throw e
+    }
+  }
+  return () =>
+    txs.flatMap((tx) =>
+      tx.message.compiledInstructions.flatMap((ix) => {
+        const keys = tx.message.staticAccountKeys
+        if (!keys[ix.programIdIndex]!.equals(PROGRAM)) return []
+        const decoded = poolGroupsCoder.instruction.decode(Buffer.from(ix.data))
+        return decoded
+          ? [
+              {
+                name: decoded.name,
+                args: decoded.data,
+                data: Buffer.from(ix.data),
+                keys: ix.accountKeyIndexes.map((i) => keys[i]!),
+              },
+            ]
+          : []
+      }),
+    )
+}
+/** Runs an op to its simulation (where the mock chain stops it). */
+const build = (p: Promise<unknown>) =>
+  p.catch((e: unknown) => {
+    if (!(e instanceof TypeError && /simulateTransaction/.test(e.message))) throw e
+  })
+const field = (v: unknown, ...path: string[]): unknown =>
+  path.reduce<unknown>((o, k) => (o && typeof o === 'object' ? Reflect.get(o, k) : undefined), v)
+/** The `MemberLaneInlineUpdate` Borsh variant index (after the 8-byte discriminator, mint, selector). */
+const variantOf = (data: Buffer) => data[8 + 32 + 8]
+
+describe('S8b: set_member_lane_inline 2h variants (4-7)', () => {
+  it("remotePools (4): legacy bits per pool; an omitted trust re-encodes the lane's byte, never 0 (m14)", async () => {
+    const chain = linkedChain({ rev1: { remotePool: 0, destOverhead: 0, trust: 1 } })
+    const ixs = captured(chain)
+    await build(
+      inline.generate(chain, {
+        ...asAuthority(holder('REMOTE_POOL_ROLE')),
+        ...lanePart,
+        update: {
+          kind: 'remotePools',
+          pools: [{ address: EVM_POOL, allowLegacyPoolDataOnReceive: true }],
+        },
+      }),
+    )
+    const [ix] = ixs()
+    assert.equal(variantOf(ix!.data), 4)
+    const update = field(
+      poolGroupsCoder.instruction.decode(ix!.data),
+      'data',
+      'params',
+      'update',
+      'remotePools',
+    )
+    assert.equal(field(update, 'trustedPoolsSource'), 1)
+    assert.equal(field(update, 'pools', '0', 'allowLegacyPoolDataOnReceive'), true)
+    // the trust stays: no record account is passed
+    assert.equal(ix!.keys.length, 7)
+  })
+
+  it('remotePools: the gate is REMOTE_POOL (token gate); a trust record needs RemotePool inline and a slot', async () => {
+    const update = {
+      kind: 'remotePools' as const,
+      pools: [{ address: EVM_POOL, allowLegacyPoolDataOnReceive: false }],
+    }
+    assert.deepEqual(
+      await preflight((k) =>
+        inline.generate(linkedChain(), { ...asAuthority(k), ...lanePart, update }),
+      ),
+      ['CONFIG_ROLE', 'REMOTE_POOL_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+    // RemotePool from the group record: no trust record (InvalidClassSource)
+    await assert.rejects(
+      inline.generate(linkedChain({ sources: [1, 0, 0, 0] }), {
+        ...asAuthority(holder('CONFIG_ROLE')),
+        ...lanePart,
+        update: { ...update, trustedPoolsSource: { kind: 'default' } },
+      }),
+      isParam('update.trustedPoolsSource', /RemotePool is inline/),
+    )
+    // a named policy no slot holds: assign it instead
+    await assert.rejects(
+      inline.generate(linkedChain(), {
+        ...asAuthority(holder('CONFIG_ROLE')),
+        ...lanePart,
+        update: { ...update, trustedPoolsSource: { kind: 'policy', policyId: 0 } },
+      }),
+      isParam('update.trustedPoolsSource', /assignPoolGroupLanePolicies/),
+    )
+    // revision 0: LaneNotMigrated before any gate
+    await assert.rejects(
+      inline.generate(linkedChain({ rev0: true }), {
+        ...asAuthority(holder('CONFIG_ROLE')),
+        ...lanePart,
+        update,
+      }),
+      isParam('tokenAddress', /LaneNotMigrated/),
+    )
+  })
+
+  it('remotePools on a group-driven lane: removals and flag clears only', async () => {
+    await assert.rejects(
+      inline.generate(linkedChain({ driven: true }), {
+        ...asAuthority(holder('CONFIG_ROLE')),
+        ...lanePart,
+        update: {
+          kind: 'remotePools',
+          pools: [
+            {
+              address: '0x4444444444444444444444444444444444444444',
+              allowLegacyPoolDataOnReceive: false,
+            },
+          ],
+        },
+      }),
+      isParam('update', /LaneGroupDriven/),
+    )
+  })
+
+  it('rateLimitBucket (5): one bucket, RATE_LIMIT; the FTF bucket passes the override', async () => {
+    const chain = linkedChain()
+    const ixs = captured(chain)
+    await build(
+      inline.generate(chain, {
+        ...asAuthority(holder('RATE_LIMIT_ROLE')),
+        ...lanePart,
+        update: {
+          kind: 'rateLimitBucket',
+          direction: 'inbound',
+          fastFinality: true,
+          config: { enabled: true, capacity: 77n, rate: 1n },
+        },
+      }),
+    )
+    const [ix] = ixs()
+    assert.equal(variantOf(ix!.data), 5)
+    assert.ok(
+      ix!.keys.some((k) => k.equals(deriveTokenPoolChainConfigOverridePda(PROGRAM, SEPOLIA, MINT))),
+    )
+    assert.deepEqual(
+      await preflight((k) =>
+        inline.generate(linkedChain(), {
+          ...asAuthority(k),
+          ...lanePart,
+          update: {
+            kind: 'rateLimitBucket',
+            direction: 'outbound',
+            fastFinality: false,
+            config: { enabled: true, capacity: 77n, rate: 1n },
+          },
+        }),
+      ),
+      ['CONFIG_ROLE', 'RATE_LIMIT_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+  })
+
+  it('securityHooks (6): SECURITY; the owner alone for a blocklist-only change; the new list is passed', async () => {
+    const list = Keypair.generate().publicKey
+    const chain = linkedChain()
+    const ixs = captured(chain)
+    await build(
+      inline.generate(chain, {
+        ...asAuthority(holder('SECURITY_ROLE')),
+        ...lanePart,
+        update: { kind: 'securityHooks', blocklist: list.toBase58() },
+      }),
+    )
+    const [ix] = ixs()
+    assert.equal(variantOf(ix!.data), 6)
+    assert.ok(ix!.keys.some((k) => k.equals(list)))
+    const run = (k: PublicKey, update: Parameters<typeof inline.generate>[1]['update']) =>
+      inline.generate(linkedChain(), { ...asAuthority(k), ...lanePart, update })
+    assert.deepEqual(
+      await preflight((k) => run(k, { kind: 'securityHooks', blocklist: list.toBase58() })),
+      ['CONFIG_ROLE', 'SECURITY_ROLE', 'TOKEN_MANAGER_ROLE', 'OWNER'],
+    )
+    assert.deepEqual(
+      await preflight((k) => run(k, { kind: 'securityHooks', allowlist: list.toBase58() })),
+      ['CONFIG_ROLE', 'SECURITY_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+  })
+
+  it('securityPolicyEngine (7): the engine program and the hook authority are passed', async () => {
+    const engine = Keypair.generate().publicKey
+    const chain = linkedChain()
+    const ixs = captured(chain)
+    await build(
+      inline.generate(chain, {
+        ...asAuthority(holder('SECURITY_ROLE')),
+        ...lanePart,
+        update: {
+          kind: 'securityPolicyEngine',
+          engine: {
+            program: engine.toBase58(),
+            staticAccounts: [],
+            writableStatics: [],
+            onSend: true,
+            onReceive: false,
+          },
+        },
+      }),
+    )
+    const [ix] = ixs()
+    assert.equal(variantOf(ix!.data), 7)
+    assert.ok(ix!.keys.some((k) => k.equals(engine)))
+    assert.ok(ix!.keys.some((k) => k.equals(poolGroupPdas.hookAuthority(PROGRAM, GROUP))))
+  })
+})
+
+describe('S8b: setPoolGroupPolicyRateLimitBucket and the per-type inherit', () => {
+  const bucket = POOL_GROUP_POLICY_OPERATIONS.setPoolGroupPolicyRateLimitBucket
+  const config = { enabled: true, capacity: 500n, rate: 5n }
+  /** A 2h chain record following the default for the types of `bits` (`inherits_default`). */
+  const following = (bits: number) => groupChainData({ inherits: bits })
+
+  it('a record write on a record following its default needs detachFromDefault; the gate is RATE_LIMIT', async () => {
+    const chain = linkedChain({ gcp: following(0b100) })
+    await assert.rejects(
+      bucket.generate(chain, {
+        ...asAuthority(holder('RATE_LIMIT_ROLE')),
+        remoteChainSelector: SEPOLIA,
+        direction: 'outbound',
+        fastFinality: false,
+        config,
+      }),
+      isParam('detachFromDefault'),
+    )
+    const ixs = captured(chain)
+    await build(
+      bucket.generate(chain, {
+        ...asAuthority(holder('RATE_LIMIT_ROLE')),
+        remoteChainSelector: SEPOLIA,
+        direction: 'outbound',
+        fastFinality: true,
+        config,
+        detachFromDefault: true,
+      }),
+    )
+    const [ix] = ixs()
+    assert.equal(ix!.name, 'setPolicyRateLimitBucket')
+    assert.equal(field(ix, 'args', 'params', 'fastFinality'), true)
+    assert.ok(ix!.keys.some((k) => k.equals(GCP)))
+    assert.deepEqual(
+      await preflight((k) =>
+        bucket.generate(linkedChain(), {
+          ...asAuthority(k),
+          remoteChainSelector: SEPOLIA,
+          direction: 'inbound',
+          fastFinality: false,
+          config,
+        }),
+      ),
+      ['CONFIG_ROLE', 'POLICY_ROLE', 'RATE_LIMIT_ROLE'],
+    )
+  })
+
+  it("inherit 'fee' re-follows Fee and DestOverhead in one transaction, skipping one that follows", async () => {
+    const inherit = POOL_GROUP_CHAIN_OPERATIONS.inheritPoolGroupDefault
+    const run = async (bits: number) => {
+      const chain = linkedChain({ gcp: following(bits) })
+      const ixs = captured(chain)
+      await build(
+        inherit.generate(chain, {
+          ...asAuthority(holder('CONFIG_ROLE')),
+          remoteChainSelector: SEPOLIA,
+          recordType: 'fee',
+        }),
+      )
+      return ixs().map((ix) => Object.keys(field(ix, 'args', 'params', 'policyType') as object)[0])
+    }
+    assert.deepEqual(await run(0), ['fee', 'destOverhead'])
+    // DestOverhead (bit 5) follows already: only Fee
+    assert.deepEqual(await run(0b10_0000), ['fee'])
+    await assert.rejects(
+      inherit.generate(linkedChain({ gcp: following(0b10_0010) }), {
+        ...asAuthority(holder('CONFIG_ROLE')),
+        remoteChainSelector: SEPOLIA,
+        recordType: 'fee',
+      }),
+      isParam('recordType', /already follows/),
+    )
+    for (const recordType of ['connection', 'remotePool', 'security'] as const)
+      await assert.rejects(
+        inherit.generate(linkedChain(), {
+          ...asAuthority(holder('CONFIG_ROLE')),
+          remoteChainSelector: SEPOLIA,
+          recordType,
+        }),
+        isParam('recordType'),
+      )
+  })
+})
+
+describe('S8b: assignPoolGroupLanePolicies with six types and a trust record', () => {
+  const assign = POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies
+  const inlineAll = {
+    connection: { kind: 'inline' },
+    remotePool: { kind: 'inline' },
+    fee: { kind: 'inline' },
+    destOverhead: { kind: 'inline' },
+    rateLimit: { kind: 'inline' },
+    security: { kind: 'inline' },
+  } as const
+  const run = async (
+    chain: ReturnType<typeof linkedChain>,
+    extra: {
+      typeSource?: AssignPoolGroupLanePoliciesParams['typeSource']
+      trustedPoolsSource?: AssignPoolGroupLanePoliciesParams['trustedPoolsSource']
+    },
+  ) => {
+    const ixs = captured(chain)
+    await build(
+      assign.generate(chain, {
+        ...asAuthority(holder('CONFIG_ROLE')),
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: [MINT.toBase58()],
+        typeSource: inlineAll,
+        ...extra,
+      }),
+    )
+    return field(ixs()[0], 'args', 'params')
+  }
+
+  it('encodes type_source[6] by PolicyType index, and the trust byte (group record: 1)', async () => {
+    const params = await run(linkedChain(), {
+      typeSource: { ...inlineAll, fee: { kind: 'default' }, destOverhead: { kind: 'default' } },
+      trustedPoolsSource: { kind: 'default' },
+    })
+    // Connection 0, Fee 1, RateLimit 2, Security 3, RemotePool 4, DestOverhead 5
+    assert.deepEqual(field(params, 'typeSource'), [0, 1, 0, 0, 0, 1])
+    assert.equal(field(params, 'trustedPoolsSource'), 1)
+  })
+
+  it("an omitted trust keeps each lane's (None); a trust record needs RemotePool inline", async () => {
+    const params = await run(
+      linkedChain({ rev1: { remotePool: 0, destOverhead: 0, trust: 1 } }),
+      {},
+    )
+    assert.equal(field(params, 'trustedPoolsSource'), null)
+    await assert.rejects(
+      assign.generate(linkedChain(), {
+        ...asAuthority(holder('CONFIG_ROLE')),
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: [MINT.toBase58()],
+        typeSource: { ...inlineAll, remotePool: { kind: 'default' } },
+        trustedPoolsSource: { kind: 'default' },
+      }),
+      isParam('trustedPoolsSource', /RemotePool is inline/),
+    )
+  })
+
+  it('a trust change needs REMOTE_POOL_ROLE (M4)', async () => {
+    assert.deepEqual(
+      await preflight((k) =>
+        assign.generate(linkedChain({ finalityFlags: 0 }), {
+          ...asAuthority(k),
+          remoteChainSelector: SEPOLIA,
+          tokenAddresses: [MINT.toBase58()],
+          typeSource: inlineAll,
+          trustedPoolsSource: { kind: 'default' },
+        }),
+      ),
+      ['CONFIG_ROLE', 'REMOTE_POOL_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
   })
 })

@@ -170,6 +170,8 @@ export type Tail = {
   ccvPending?: { outbound: PublicKey[]; inbound: PublicKey[]; epoch: bigint; activatesAt: bigint }
   /** The body's threshold CCVs (`CCVConfig.threshold_*`). */
   thresholds?: { amount: bigint; outbound: PublicKey[] }
+  /** A 2h revision-1 tail: RemotePool and DestOverhead bytes, the trust byte, own-pool legacy bits. */
+  rev1?: { remotePool: number; destOverhead: number; trust?: number; ownPoolLegacy?: number }
 }
 
 /** A Borsh `Vec<Pubkey>`. */
@@ -198,6 +200,13 @@ export function chainConfigV2Data(tail?: Tail, mint = MINT): Buffer {
   ext[166] = tail.format ?? 0
   ext[175] = tail.driven ? 1 : 0
   ext.writeUInt32LE(tail.memberIndex ?? 0, 176)
+  if (tail.rev1) {
+    ext[180] = 1
+    ext[181] = tail.rev1.remotePool
+    ext[182] = tail.rev1.destOverhead
+    ext[183] = tail.rev1.trust ?? 0
+    ext.writeUInt32LE(tail.rev1.ownPoolLegacy ?? 0, 184)
+  }
   const uid = tail.uid ? Buffer.concat([Buffer.from([1]), tail.uid]) : Buffer.from([0])
   const p = tail.ccvPending
   const pending = p
@@ -208,7 +217,8 @@ export function chainConfigV2Data(tail?: Tail, mint = MINT): Buffer {
         return Buffer.concat([Buffer.from([1]), keyVec(p.outbound), keyVec(p.inbound), tail8])
       })()
     : Buffer.from([0])
-  return Buffer.concat([data, ext, uid, pending])
+  // revision 1: the trailer (`inline_hook: None`) follows
+  return Buffer.concat([data, ext, uid, pending, ...(tail.rev1 ? [Buffer.from([0])] : [])])
 }
 
 export type GroupChainOpts = {
@@ -226,6 +236,10 @@ export type GroupChainOpts = {
   securityGeneration?: number
   group?: PublicKey
   selector?: bigint
+  /** The record's account version; defaults to 2 (2h, migrated). */
+  recordVersion?: number
+  /** `inherits_default` (a `PolicyType` bit mask on version 2); defaults to 0. */
+  inherits?: number
   /** The cap the record mirrors (`max_bps_fee`, set). */
   maxBpsFee?: number
   /** The record's FEE BPS (finality tier). */
@@ -250,7 +264,8 @@ export type GroupChainOpts = {
 
 export function groupChainData(opts: GroupChainOpts = {}): Buffer {
   const body = encodeType('GroupChainPolicy', (v) => {
-    v.version = 1
+    v.version = opts.recordVersion ?? 2
+    v.inheritsDefault = opts.inherits ?? 0
     v.group = opts.group ?? GROUP
     v.remoteChainSelector = bn(opts.selector ?? SEPOLIA)
     v.groupPaused = !!opts.groupPaused
