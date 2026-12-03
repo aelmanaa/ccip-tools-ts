@@ -163,6 +163,8 @@ export class SetPoolGroupPause extends PoolGroupWriteOperation<
   ParsedGroupPause
 > {
   readonly name = 'setPoolGroupPause'
+  /** Identical encoding on 2g and 2h: allowed on both (back-compat B). */
+  protected override readonly writesTo2g = true
 
   /** @throws {@link CCTParamsInvalidError} if a param is invalid */
   protected override prepare(
@@ -309,6 +311,8 @@ export class SetPoolGroupChainPause extends PoolGroupWriteOperation<
   ParsedChainPause
 > {
   readonly name = 'setPoolGroupChainPause'
+  /** Identical encoding on 2g and 2h: allowed on both (back-compat B). */
+  protected override readonly writesTo2g = true
 
   /** @throws {@link CCTParamsInvalidError} if a param is invalid or no direction is given */
   protected override prepare(
@@ -471,6 +475,8 @@ export class SetPoolGroupLanePause extends PoolGroupWriteOperation<
   ParsedLanePause
 > {
   readonly name = 'setPoolGroupLanePause'
+  /** Identical encoding on 2g and 2h: allowed on both (back-compat B). */
+  protected override readonly writesTo2g = true
 
   /** @throws {@link CCTParamsInvalidError} if a param is invalid or no direction is given */
   protected override prepare(

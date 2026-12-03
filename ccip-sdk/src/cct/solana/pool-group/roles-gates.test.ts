@@ -446,12 +446,18 @@ describe('2g gates: op pre-flight', () => {
     const chain = groupChain()
     const op = POOL_GROUP_POLICY_OPERATIONS.createPoolGroupPolicy
     assert.deepEqual(
-      await preflight((k) => op.generate(chain, { ...asAuthority(k), classes: ['rateLimit'] })),
+      await preflight((k) =>
+        op.generate(chain, { ...asAuthority(k), classes: ['rateLimit'], rateLimitDecimals: 9 }),
+      ),
       ['CONFIG_ROLE', 'POLICY_ROLE', 'RATE_LIMIT_ROLE'],
     )
     assert.deepEqual(
       await preflight((k) =>
-        op.generate(chain, { ...asAuthority(k), classes: ['rateLimit', 'fee'] }),
+        op.generate(chain, {
+          ...asAuthority(k),
+          classes: ['rateLimit', 'fee'],
+          rateLimitDecimals: 9,
+        }),
       ),
       ['CONFIG_ROLE', 'POLICY_ROLE'],
     )

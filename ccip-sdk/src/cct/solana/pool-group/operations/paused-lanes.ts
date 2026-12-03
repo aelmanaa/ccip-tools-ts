@@ -16,10 +16,18 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
-import { type TransactionInstruction, PublicKey, SystemProgram } from '@solana/web3.js'
+import {
+  type AccountMeta,
+  type TransactionInstruction,
+  PublicKey,
+  SystemProgram,
+} from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
-import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
+import {
+  deriveTokenPoolChainConfigOverridePda,
+  deriveTokenPoolChainConfigV2Pda,
+} from '../../../../solana/token-pool.ts'
 import {
   deriveTokenPoolChainConfigPda,
   deriveTokenPoolConfigPda,
@@ -37,6 +45,29 @@ import { eventAccounts } from './write-common.ts'
  * the lane rent and must be the pool group owner or a `PAUSER_ROLE` holder).
  * @internal
  */
+/** Accounts per lane of `materialize_group_lanes` (2h `MATERIALIZE_ACCOUNTS`, `bm/.../members.rs:56-59`). @internal */
+export const MATERIALIZE_LANE_ACCOUNTS = 5
+
+/**
+ * One lane's remaining accounts of `materialize_group_lanes` (2h): `GroupMember` (w), the mint's
+ * pool `State`, `ChainConfig` (w), `ChainConfigV2` (w), the FTF override (w; created when the lane
+ * draws RATE_LIMIT from a record, G1).
+ * @internal
+ */
+export function materializeLaneMetas(
+  program: PublicKey,
+  selector: bigint,
+  mint: PublicKey,
+): AccountMeta[] {
+  return [
+    meta(poolGroupPdas.groupMember(program, mint), true),
+    meta(deriveTokenPoolConfigPda(program, mint), false),
+    meta(deriveTokenPoolChainConfigPda(program, selector, mint), true),
+    meta(deriveTokenPoolChainConfigV2Pda(program, selector, mint), true),
+    meta(deriveTokenPoolChainConfigOverridePda(program, selector, mint), true),
+  ]
+}
+
 export async function pausedLaneInstructions(
   chain: SolanaChain,
   ref: Pick<ParsedPoolGroupRef, 'program' | 'group'>,
@@ -64,11 +95,7 @@ export async function pausedLaneInstructions(
             systemProgram: SystemProgram.programId,
             ...eventAccounts(ref.program),
           })
-          .remainingAccounts([
-            meta(poolGroupPdas.groupMember(ref.program, mint), true),
-            meta(deriveTokenPoolChainConfigPda(ref.program, selector, mint), true),
-            meta(deriveTokenPoolChainConfigV2Pda(ref.program, selector, mint), true),
-          ])
+          .remainingAccounts(materializeLaneMetas(ref.program, selector, mint))
           .instruction(),
       )
     ixs.push(
@@ -126,10 +153,10 @@ export function pausedLanesOf(
   for (const d of decoded) {
     if (d.name !== 'materializeGroupLanes') continue
     const selector = BigInt(String(Reflect.get(Object(d.data), 'remoteChainSelector')))
-    // after the 7 fixed accounts: GroupMember, ChainConfig, ChainConfigV2 per lane
+    // after the 7 fixed accounts: GroupMember, State, ChainConfig, ChainConfigV2, override per lane
     const lanes = d.ix.keys.slice(7)
-    for (let i = 0; i + 2 < lanes.length; i += 3) {
-      const v2 = lanes[i + 2]!.pubkey
+    for (let i = 0; i + 4 < lanes.length; i += MATERIALIZE_LANE_ACCOUNTS) {
+      const v2 = lanes[i + 3]!.pubkey
       if (!paused.has(v2.toBase58())) continue
       const member = lanes[i]!.pubkey
       // the mint is the one whose ChainConfigV2 PDA this is: the proposal names it via set_lane_pause

@@ -19,7 +19,7 @@ import { sizedCoder } from '../../../solana/coder.ts'
 import {
   type BurnmintTokenPoolGroups,
   IDL as POOL_GROUPS_BURN_MINT_IDL,
-} from '../../../solana/idl/pool-groups-61671e4/BURN_MINT_TOKEN_POOL.ts'
+} from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
 import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-group-hook.ts'
 import { toLeArray } from '../../../utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'

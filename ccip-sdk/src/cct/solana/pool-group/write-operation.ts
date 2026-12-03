@@ -34,6 +34,7 @@ import {
   hasComputeBudget,
   packPoolGroupTransactions,
 } from './packer.ts'
+import { requireParity2h } from './program.ts'
 import { poolGroupTransactionsHash } from './snapshot.ts'
 import type { PoolGroupLaneKey } from './types.ts'
 import {
@@ -311,6 +312,12 @@ export abstract class PoolGroupWriteOperation<
   PoolGroupExecuteResult & X,
   Parsed
 > {
+  /**
+   * Whether the op also writes to a 2g program (no `parity2h`): only the pause ops, whose encoding
+   * is identical on both, so incident response works across the upgrade window (back-compat B).
+   */
+  protected readonly writesTo2g: boolean = false
+
   /** Plans the write from current chain state. */
   protected abstract plan(chain: SolanaChain, parsed: Parsed): Promise<PoolGroupWritePlan<X>>
 
@@ -361,6 +368,7 @@ export abstract class PoolGroupWriteOperation<
     chain: SolanaChain,
     parsed: Parsed,
   ): Promise<{ result: PoolGroupUnsignedResult; extra: X }> {
+    if (!this.writesTo2g) await requireParity2h(chain, parsed.program, this.name)
     let current = parsed
     const left: MultiTokenPoolLaneFinding[] = []
     let plan: PoolGroupWritePlan<X>

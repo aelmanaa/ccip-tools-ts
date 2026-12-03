@@ -37,7 +37,13 @@ import {
   decodePoolGroupIdlAccount,
   poolGroupPdas,
 } from '../accounts.ts'
-import { decodeClassBits, decodeSections, toBigInt } from '../decode.ts'
+import {
+  decodeClassBits,
+  decodeSections,
+  expandV1Classes,
+  toBigInt,
+  typeSourceOfClassSource,
+} from '../decode.ts'
 import { type PoolGroupLaneState, isUnread, laneSectionsFor } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
@@ -163,7 +169,12 @@ const item = (
 
 // ─── policies ────────────────────────────────────────────────────────────────────────────────
 
-type ParsedCreatePolicy = ParsedGroupWrite & { classes: number; policyId?: number }
+type ParsedCreatePolicy = ParsedGroupWrite & {
+  classes: number
+  policyId?: number
+  /** The RATE_LIMIT decimals, exactly when the policy carries `rateLimit`. */
+  rateLimitDecimals?: number
+}
 
 /** Creates a named policy at `nextPolicyId`. */
 export class CreatePoolGroupPolicy extends PoolGroupWriteOperation<
@@ -191,7 +202,28 @@ export class CreatePoolGroupPolicy extends PoolGroupWriteOperation<
         )
       bits |= classBit(cls)
     })
-    return { ...parseGroupWrite(this.name, params), classes: bits }
+    const carriesRateLimit = (bits & classBit('rateLimit')) !== 0
+    if (carriesRateLimit && params.rateLimitDecimals === undefined)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'rateLimitDecimals',
+        'a policy carrying rateLimit needs the decimals its records count in (RateLimitDecimalsRequired)',
+      )
+    if (!carriesRateLimit && params.rateLimitDecimals !== undefined)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'rateLimitDecimals',
+        'only a policy carrying rateLimit takes decimals (RateLimitDecimalsRequired)',
+      )
+    if (params.rateLimitDecimals !== undefined)
+      validateInteger(this.name, 'rateLimitDecimals', params.rateLimitDecimals, 0, 255)
+    return {
+      ...parseGroupWrite(this.name, params),
+      classes: bits,
+      ...(params.rateLimitDecimals !== undefined && {
+        rateLimitDecimals: params.rateLimitDecimals,
+      }),
+    }
   }
 
   /**
@@ -227,7 +259,12 @@ export class CreatePoolGroupPolicy extends PoolGroupWriteOperation<
       )
     const policy = poolGroupPdas.policy(ref.program, ref.group, policyId)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
-      .methods.createPolicy({ policyId, classes: parsed.classes })
+      .methods.createPolicy({
+        policyId,
+        // a class carries its 2h types: CONNECTION with RemotePool, FEE with DestOverhead
+        classes: expandV1Classes(parsed.classes),
+        rateLimitDecimals: parsed.rateLimitDecimals ?? null,
+      })
       .accountsStrict({
         group: ref.group,
         authority,
@@ -255,8 +292,11 @@ export class CreatePoolGroupPolicy extends PoolGroupWriteOperation<
     const [one] = decodeOne(this.name, instructions, ['createPolicy'])
     return {
       ...proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions),
-      classes: u32(one!.data, 'classes'),
+      classes: u32(one!.data, 'classes') & 0b1111,
       policyId: u32(one!.data, 'policyId'),
+      ...(typeof field(one!.data, 'params', 'rateLimitDecimals') === 'number' && {
+        rateLimitDecimals: Number(field(one!.data, 'params', 'rateLimitDecimals')),
+      }),
     }
   }
 }
@@ -1169,9 +1209,12 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       return client.methods
         .assignLanePolicies({
           remoteChainSelector: new BN(selector.toString()),
-          classSource: sources.classSource,
+          // the 2g four-class assignment as 2h types (RemotePool with CONNECTION, DestOverhead
+          // with FEE); no trust record
+          typeSource: typeSourceOfClassSource(sources.classSource),
           policySlots: sources.policySlots,
           recordCount: own.length,
+          trustedPoolsSource: null,
         })
         .accountsStrict({
           group: ref.group,
@@ -1236,7 +1279,7 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
   ): ParsedAssign {
     const ixs = decodeOne(this.name, instructions, ['assignLanePolicies'], false)
     const first = ixs[0]!
-    const raw = field(first.data, 'params', 'classSource')
+    const raw = field(first.data, 'params', 'typeSource')
     const slots = field(first.data, 'params', 'policySlots')
     return {
       ...proposalBase(ref, first.ix.keys[2]!.pubkey, guardOptions),
@@ -1252,7 +1295,8 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       },
       sources: {
         raw: {
-          classSource: Array.isArray(raw) ? raw.map(Number) : [],
+          // the four class bytes of the six type bytes
+          classSource: Array.isArray(raw) ? raw.slice(0, 4).map(Number) : [],
           policySlots: Array.isArray(slots)
             ? slots.map((_, i) =>
                 keyField(this.name, first.data, 'params', 'policySlots', String(i)),

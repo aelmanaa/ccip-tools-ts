@@ -46,7 +46,7 @@ import {
 } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
 import { decodePoolGroupChainConfigV2, poolGroupPdas } from '../accounts.ts'
-import { decodeSections } from '../decode.ts'
+import { decodeSections, typeSourceOfClassSource } from '../decode.ts'
 import { type PoolGroupLaneState, isUnread, laneFormat } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
@@ -251,7 +251,8 @@ function joinedFromInstruction(
   return {
     ...proposalBase(ref, first.ix.keys[3]!.pubkey, guardOptions),
     selector: bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n,
-    classSource: byteArrayField(field(first.data, 'params', 'classSource')),
+    // the four class bytes of the six type bytes
+    classSource: byteArrayField(field(first.data, 'params', 'typeSource')).slice(0, 4),
     ...(owner && { groupApprover: owner }),
   }
 }
@@ -384,7 +385,9 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
         client.methods
           .linkLanes({
             remoteChainSelector: new BN(selector.toString()),
-            classSource: parsed.classSource,
+            // 2h types from the four classes (RemotePool with CONNECTION, DestOverhead with FEE)
+            typeSource: typeSourceOfClassSource(parsed.classSource),
+            allowLegacyFromOwnPools: false,
           })
           .accountsStrict({
             group: ref.group,
@@ -704,6 +707,8 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
           meta(deriveTokenPoolChainConfigV2Pda(ref.program, selector, e.mint), true),
           meta(feeVaultTokenAccount(ref.program, pool), false),
           meta(deriveTokenAdminRegistryPda(pool.state.router, e.mint), false),
+          // 2h: the FTF override, always passed (created when RATE_LIMIT comes from the group)
+          meta(deriveTokenPoolChainConfigOverridePda(ref.program, selector, e.mint), true),
         ],
       }
     })
@@ -717,7 +722,10 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
         client.methods
           .initGroupLanes({
             remoteChainSelector: new BN(selector.toString()),
-            classSource: parsed.classSource,
+            typeSource: typeSourceOfClassSource(parsed.classSource),
+            allowLegacyFromOwnPools: false,
+            // the format a 2g creation wrote (`ChainConfigV2Ext::linked`)
+            poolDataFormat: { legacy32: {} },
             lanes: chunk.map((l) => l.entry),
           })
           .accountsStrict({

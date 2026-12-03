@@ -19,8 +19,10 @@ import type { RateLimitConfig } from '../../rate-limit.ts'
 /**
  * Pool-group features a pool program may have, probed per instruction: `groups` (pool groups and
  * policies), `hooks` (allowlists, blocklists and policy engines), `drivenLanes` (group-driven lanes),
- * `drivenLanesV2Layout` (the current `close_group_lanes` layout) and `roles` (the EVM-parity role
- * table: `grant_role`, `migrate_group`, the admin delay and the fee recipient).
+ * `drivenLanesV2Layout` (the current `close_group_lanes` layout), `roles` (the EVM-parity role
+ * table: `grant_role`, `migrate_group`, the admin delay and the fee recipient) and `parity2h` (the
+ * six EVM policy types, the decimals binding, the token pause and the parity cutover:
+ * `set_parity_cutover`). The SDK writes only to a program with `parity2h`, except the pause ops.
  */
 export const POOL_GROUP_FEATURES = [
   'groups',
@@ -28,6 +30,7 @@ export const POOL_GROUP_FEATURES = [
   'drivenLanes',
   'drivenLanesV2Layout',
   'roles',
+  'parity2h',
 ] as const
 /** One pool-group feature. */
 export type PoolGroupFeature = (typeof POOL_GROUP_FEATURES)[number]

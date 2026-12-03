@@ -365,6 +365,12 @@ export type CreatePoolGroupParams = PoolGroupProgramRef &
     openMembership?: boolean
     /** Minimum notice of a scheduled CCV change, in seconds, at most 30 days; defaults to 86,400. */
     minCCVActivationDelay?: number | bigint
+    /**
+     * The decimals the group's RATE_LIMIT records count in (an integer 0-255), required to create a
+     * group (2h `create_group`; a resume ignores it): the members' mint decimals. A token with other
+     * decimals takes RATE_LIMIT inline.
+     */
+    rateLimitDecimals?: number
     /** Roles to grant, each to at most 4 holders (`MAX_ROLE_HOLDERS`); none by default. */
     initialRoles?: Partial<Record<PoolGroupRole, string[]>>
     /** Chains to add (chain records, a copy of the default, lanes off); at most 24. */
@@ -714,8 +720,16 @@ export type SetPoolGroupDefaultParams = PoolGroupWriteParams & {
 }
 /** `create_policy`. `CONFIG_ROLE`, `POLICY_ROLE`, or every type role of the classes it carries. The id is `nextPolicyId` read now. */
 export type CreatePoolGroupPolicyParams = PoolGroupWriteParams & {
-  /** The classes the policy carries; at least one. */
+  /**
+   * The classes the policy carries; at least one. On a 2h program a class carries its types:
+   * `connection` with RemotePool, `fee` with DestOverhead.
+   */
   classes: PoolGroupPolicyClass[]
+  /**
+   * The decimals the policy's RATE_LIMIT records count in (an integer 0-255): required exactly
+   * when `classes` lists `rateLimit` (2h `RateLimitDecimalsRequired`).
+   */
+  rateLimitDecimals?: number
 }
 /** Result fields of `createPoolGroupPolicy`. */
 export type CreatePoolGroupPolicyResult = {

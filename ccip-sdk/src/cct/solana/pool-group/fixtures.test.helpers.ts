@@ -15,10 +15,15 @@ import {
 } from '@solana/web3.js'
 
 import { networkInfo } from '../../../networks.ts'
+import { sighash } from '../../../solana/coder.ts'
 import { SolanaChain } from '../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { deriveTokenAdminRegistryPda } from '../programs/router.ts'
-import { deriveTokenPoolChainConfigPda, deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
+import {
+  deriveTokenPoolChainConfigPda,
+  deriveTokenPoolConfigPda,
+  deriveTokenPoolProgramDataPda,
+} from '../programs/token-pool.ts'
 import { GROUP_CHAIN_POLICY_FIXED_LEN, poolGroupPdas, poolGroupsCoder } from './accounts.ts'
 import type { IdlPolicySections } from './lane.ts'
 
@@ -354,6 +359,45 @@ export function policyChainData(
 }
 
 export type Accounts = Map<string, { data: Buffer; owner: PublicKey }>
+
+/** The feature probes' instructions (`program.ts`), each run against a fresh group. */
+const PROBE_TAGS = [
+  'observe_group',
+  'create_allowlist',
+  'materialize_group_lanes',
+  'close_group_lanes',
+  'observe_group_role',
+  'set_parity_cutover',
+].map((n) => sighash('global', n))
+
+/**
+ * A `simulateTransaction` answer for a feature probe (`AccountNotInitialized`: present), or
+ * `undefined` when the transaction is no probe: its last instruction carries a probe tag and its
+ * first account (the fresh group) is not among `accounts`.
+ */
+function probeAnswer(accounts: Accounts, tx: VersionedTransaction, features: 'all' | '2g') {
+  const ixs = tx.message.compiledInstructions
+  const ix = ixs[ixs.length - 1]
+  if (!ix) return undefined
+  const tag = Buffer.from(ix.data).subarray(0, 8)
+  const at = PROBE_TAGS.findIndex((t) => t.equals(tag))
+  const first = tx.message.staticAccountKeys[ix.accountKeyIndexes[0] ?? -1]
+  if (at < 0 || !first || accounts.has(first.toBase58())) return undefined
+  // a 2g program (61671e4) answers set_parity_cutover with InstructionFallbackNotFound
+  const code = features === '2g' && at === PROBE_TAGS.length - 1 ? 101 : 3012
+  return {
+    context: { slot: 100 },
+    value: { err: { InstructionError: [ixs.length - 1, { Custom: code }] }, logs: [] },
+  }
+}
+
+/** A `ProgramData` header (variant 3, last-deploy slot 1): the probe cache key. */
+function programDataHeader(): Buffer {
+  const data = Buffer.alloc(45)
+  data.writeUInt32LE(3, 0)
+  data.writeBigUInt64LE(1n, 4)
+  return data
+}
 export type TypeAndVersion = () => Promise<[string, string, string]>
 
 export function chainWith(
@@ -369,12 +413,30 @@ export function chainWith(
     getProgramAccounts?: (program: PublicKey, config: unknown) => Promise<unknown>
     /** Counts `getMultipleAccountsInfo` calls. */
     calls?: { multi: number }
+    /**
+     * What the feature probes of `PROGRAM` answer: every feature (default, a 2h program), a 2g
+     * program (no `parity2h`), or `'none'`: no program data and no probe answers (the test mocks
+     * them itself). A test that puts `PROGRAM`'s program data in `accounts` probes on its own too.
+     */
+    features?: 'all' | '2g' | 'none'
   } = {},
 ): SolanaChain {
+  const programData = deriveTokenPoolProgramDataPda(PROGRAM).toBase58()
+  const features = accounts.has(programData) ? 'none' : (opts.features ?? 'all')
   const get = (key: PublicKey) => {
     if (opts.failOn?.equals(key)) throw new TypeError('fetch failed: 503')
     const a = accounts.get(key.toBase58())
+    if (!a && features !== 'none' && key.toBase58() === programData)
+      return { data: programDataHeader(), owner: PROGRAM, lamports: 1, executable: false }
     return a ? { ...a, lamports: 1, executable: false } : null
+  }
+  const simulate = opts.simulate
+  const simulateTransaction = async (tx: VersionedTransaction, config?: unknown) => {
+    const probe = features === 'none' ? undefined : probeAnswer(accounts, tx, features)
+    if (probe) return probe
+    // as an unmocked method fails
+    if (!simulate) throw new TypeError('connection.simulateTransaction is not a function')
+    return (simulate as (t: VersionedTransaction, c?: unknown) => Promise<unknown>)(tx, config)
   }
   const connection = {
     getAccountInfo: async (key: PublicKey) => get(key),
@@ -387,7 +449,7 @@ export function chainWith(
       return { context: { slot: 100 }, value: keys.map(get) }
     },
     getSignaturesForAddress: async () => [],
-    ...(opts.simulate && { simulateTransaction: opts.simulate }),
+    simulateTransaction,
     ...(opts.getProgramAccounts && { getProgramAccounts: opts.getProgramAccounts }),
   } as unknown as Connection
   const chain = new SolanaChain(connection, networkInfo(opts.network ?? 'solana-devnet'), {

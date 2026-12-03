@@ -239,6 +239,11 @@ export type PoolGroupOnboardingCreate = {
   /** Minimum notice of a scheduled CCV change, in seconds; defaults to 86,400. */
   minCCVActivationDelay?: number | bigint
   /**
+   * The decimals the new group's RATE_LIMIT records count in (2h `create_group`), required to
+   * create a group: the members' mint decimals.
+   */
+  rateLimitDecimals?: number
+  /**
    * Roles to grant at creation (at most 4 holders each): every initial holder, the creator included
    * only where listed. Omitted: `CONFIG_ROLE` for the actor when a new group is created with
    * chains (a new group's owner holds no role, and adding chains needs one); none otherwise, so a

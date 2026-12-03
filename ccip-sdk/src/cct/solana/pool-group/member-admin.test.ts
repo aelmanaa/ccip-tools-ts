@@ -532,7 +532,8 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     }
     const low = await warningsFor(10, 'inline')
     assert.equal(low.length, 1)
-    assert.match(low[0]!, /outbound bucket holds 10 of 1000/)
+    // 10 held at `now`, refilling 1/s while the build runs
+    assert.match(low[0]!, /outbound bucket holds 1\d of 1000/)
     assert.match(low[0]!, /setPoolGroupMemberLaneInline/)
     // the carried tokens are capped by the old (record) config too: 1,000 stored is 100 after
     assert.match((await warningsFor(1_000, 'inline'))[0]!, /holds 100 of 1000/)
@@ -771,7 +772,12 @@ describe('the token owner on a member mint, and the join fee rules', () => {
 
   it('a mock without program data reads as no pool-groups program: nothing appended', async () => {
     assert.deepEqual(
-      await groupMemberWithdrawAccounts('withdrawFeeTokens', chainWith(new Map()), PROGRAM, MINT),
+      await groupMemberWithdrawAccounts(
+        'withdrawFeeTokens',
+        chainWith(new Map(), { features: 'none' }),
+        PROGRAM,
+        MINT,
+      ),
       [],
     )
   })

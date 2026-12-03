@@ -9,7 +9,7 @@ import {
   SYSVAR_CLOCK_PUBKEY,
 } from '@solana/web3.js'
 
-import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-61671e4/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
   deriveTokenPoolChainConfigOverridePda,
@@ -18,7 +18,10 @@ import {
 import { getMultipleAccountsInfoPaged, simulateTransaction } from '../../../../solana/utils.ts'
 import { CCTDataDecodeError, CCTParamsInvalidError } from '../../../errors.ts'
 import { decodeRemoteAddress } from '../../../remote-address.ts'
-import { deriveTokenPoolChainConfigPda } from '../../programs/token-pool.ts'
+import {
+  deriveTokenPoolChainConfigPda,
+  deriveTokenPoolConfigPda,
+} from '../../programs/token-pool.ts'
 import { decodePoolGroupIdlAccount } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
 import {
@@ -168,6 +171,9 @@ export async function observeLane(
         state.selector,
         state.mint,
       ),
+      // 2h: the mint's pool `State` (its token pause and decimals); a 2g program takes it as an
+      // ignored remaining account, so the same view works on both
+      state: deriveTokenPoolConfigPda(state.program, state.mint),
     })
     .remainingAccounts(remaining)
   try {

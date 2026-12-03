@@ -20,13 +20,7 @@ import type { SolanaGenerateParams } from '../../operation.ts'
 import { MAX_POOL_GROUP_CHAINS, poolGroupPdas } from '../accounts.ts'
 import { decodeClassBits, toBigInt } from '../decode.ts'
 import { createPoolGroupProgram } from '../program.ts'
-import {
-  FINALITY_WRITE,
-  finalityDiffers,
-  policyClasses,
-  requireGate,
-  sectionWriteRoles,
-} from '../roles.ts'
+import { policyClasses, requireGate, sectionWriteRoles } from '../roles.ts'
 import {
   type SectionWrite,
   assertDefaultPoolsFit,
@@ -468,24 +462,17 @@ export class InheritPoolGroupDefault extends PoolGroupWriteOperation<
     parsed: ParsedInherit,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector, policyClass: cls } = parsed
-    const { group, address, record } = await readGroupChain(this.name, chain, ref, selector)
-    // re-following moves every field of the class; a finality the default does not share is
-    // CONFIG_ROLE's alone (D7, chains.rs inherit_group_default)
-    requireGate(this.name, group, authority, policyClasses([cls]), 'inherit_group_default')
-    if (
-      cls === 'connection' &&
-      finalityDiffers(
-        record.policy.connection.allowedFinalityConfig,
-        group.defaultPolicy.connection.allowedFinalityConfig,
-      )
-    )
-      requireGate(
+    // 2h: CONNECTION (and RemotePool) has no default to follow (NoDefaultForPolicyType)
+    if (cls === 'connection')
+      throw new CCTParamsInvalidError(
         this.name,
-        group,
-        authority,
-        { kind: 'policy', needed: { all: FINALITY_WRITE } },
-        'inherit_group_default (it changes the allowed finality)',
+        'policyClass',
+        'CONNECTION has no pool group default to follow on a 2h program (NoDefaultForPolicyType): write it per chain record',
       )
+    const { group, address, record } = await readGroupChain(this.name, chain, ref, selector)
+    // re-following moves every field of the type (CONNECTION, whose finality is CONFIG_ROLE's
+    // alone, is refused above)
+    requireGate(this.name, group, authority, policyClasses([cls]), 'inherit_group_default')
     if ((record.inheritsDefault & classBit(cls)) !== 0)
       throw new CCTParamsInvalidError(
         this.name,
@@ -495,7 +482,8 @@ export class InheritPoolGroupDefault extends PoolGroupWriteOperation<
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.inheritGroupDefault({
         remoteChainSelector: new BN(selector.toString()),
-        class: idlPolicyClass(cls),
+        // the 2h type of the same name (FEE re-follows the fee only, not DestOverhead)
+        policyType: idlPolicyClass(cls),
       })
       .accountsStrict({
         group: ref.group,
@@ -533,7 +521,7 @@ export class InheritPoolGroupDefault extends PoolGroupWriteOperation<
     guardOptions: PoolGroupGuardOptions,
   ): ParsedInherit {
     const [one] = decodeOne(this.name, instructions, ['inheritGroupDefault'])
-    const raw = field(one!.data, 'params', 'class')
+    const raw = field(one!.data, 'params', 'policyType')
     const cls = POOL_GROUP_POLICY_CLASSES.find(
       (c) => typeof raw === 'object' && raw !== null && c in raw,
     )

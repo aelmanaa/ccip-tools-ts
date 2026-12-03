@@ -15,7 +15,12 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
-import { type TransactionInstruction, PublicKey, SystemProgram } from '@solana/web3.js'
+import {
+  type AccountMeta,
+  type TransactionInstruction,
+  PublicKey,
+  SystemProgram,
+} from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
@@ -56,7 +61,6 @@ import {
 } from './common.ts'
 import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
-import { meta } from './lanes.ts'
 import {
   type CloseLaneEntry,
   chainRunsDriven,
@@ -67,7 +71,9 @@ import {
 } from './members-common.ts'
 import { closeLanesInstructions } from './membership.ts'
 import {
+  MATERIALIZE_LANE_ACCOUNTS,
   groupOfPausedLaneIx,
+  materializeLaneMetas,
   pausedLaneInstructions,
   pausedLanePdas,
   pausedLanesOf,
@@ -787,7 +793,7 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
     const lanes: {
       mint: PublicKey
       member: PoolGroupMemberAccount
-      metas: ReturnType<typeof meta>[]
+      metas: AccountMeta[]
     }[] = []
     const skipped: { tokenAddress: string; reason: string }[] = []
     members.forEach((m, i) => {
@@ -848,11 +854,7 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
       lanes.push({
         mint,
         member: m,
-        metas: [
-          meta(poolGroupPdas.groupMember(ref.program, mint), true),
-          meta(deriveTokenPoolChainConfigPda(ref.program, selector, mint), true),
-          meta(deriveTokenPoolChainConfigV2Pda(ref.program, selector, mint), true),
-        ],
+        metas: materializeLaneMetas(ref.program, selector, mint),
       })
     })
     const expected = {
@@ -934,7 +936,7 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
     return {
       ...proposalBase(ref, first.ix.keys[3]!.pubkey, guardOptions),
       selector: bigField(field(first.data, 'remoteChainSelector')) ?? 0n,
-      mints: { members: everyLane(ixs, 7, 3) },
+      mints: { members: everyLane(ixs, 7, MATERIALIZE_LANE_ACCOUNTS) },
       resync: false,
     }
   }

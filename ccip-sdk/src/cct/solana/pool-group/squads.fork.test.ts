@@ -103,6 +103,7 @@ describe(
           maxBpsFee: null,
           openMembership: false,
           minCcvActivationDelay: new BN(0),
+          rateLimitDecimals: 9,
         })
         .accountsStrict({
           group,

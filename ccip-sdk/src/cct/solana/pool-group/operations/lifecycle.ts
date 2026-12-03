@@ -237,6 +237,8 @@ type ParsedCreate = ParsedPoolGroupWrite & {
   maxBpsFee: number
   openMembership: boolean
   minCCVActivationDelay: bigint
+  /** The group's RATE_LIMIT decimals (2h `create_group`); `undefined` = not passed. */
+  rateLimitDecimals?: number
   grants: Partial<Record<PoolGroupRole, PublicKey[]>>
   chains: bigint[]
   /** What the caller passed explicitly: on a resume only these are compared and written. */
@@ -263,6 +265,8 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
     validateInteger(this.name, 'maxBpsFee', maxBpsFee, 0, MAX_FEE_BPS)
     if (params.openMembership !== undefined && typeof params.openMembership !== 'boolean')
       throw new CCTParamsInvalidError(this.name, 'openMembership', 'must be a boolean')
+    if (params.rateLimitDecimals !== undefined)
+      validateInteger(this.name, 'rateLimitDecimals', params.rateLimitDecimals, 0, 255)
     const grants =
       params.initialRoles === undefined
         ? {}
@@ -291,6 +295,9 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
         params.minCCVActivationDelay === undefined
           ? DEFAULT_MIN_CCV_ACTIVATION_DELAY
           : parseDelay(this.name, params.minCCVActivationDelay),
+      ...(params.rateLimitDecimals !== undefined && {
+        rateLimitDecimals: params.rateLimitDecimals,
+      }),
       grants,
       chains,
       requested: {
@@ -393,12 +400,19 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
     let judged = false
     let laterGrants = grants
     if (!decoded) {
+      if (parsed.rateLimitDecimals === undefined)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'rateLimitDecimals',
+          "a new pool group needs the decimals its RATE_LIMIT records count in (create_group, 2h): pass the members' mint decimals",
+        )
       const create = await client.methods
         .createGroup({
           groupId,
           maxBpsFee: parsed.maxBpsFee,
           openMembership: parsed.openMembership,
           minCcvActivationDelay: new BN(parsed.minCCVActivationDelay.toString()),
+          rateLimitDecimals: parsed.rateLimitDecimals,
         })
         .accountsStrict({
           group,
@@ -611,6 +625,7 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
     const delay = bigField(field(source?.data, 'params', 'minCcvActivationDelay'))
     const maxBpsFee = field(source?.data, 'params', 'maxBpsFee')
     const openMembership = field(source?.data, 'params', 'openMembership')
+    const rateLimitDecimals = field(create?.data, 'params', 'rateLimitDecimals')
     return {
       payer: authority,
       authority,
@@ -623,6 +638,7 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
       maxBpsFee: Number(maxBpsFee ?? DEFAULT_MAX_BPS_FEE),
       openMembership: openMembership === true,
       minCCVActivationDelay: delay ?? 0n,
+      ...(typeof rateLimitDecimals === 'number' && { rateLimitDecimals }),
       grants,
       chains: ixs
         .filter((i) => i.name === 'addGroupChain')

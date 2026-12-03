@@ -14,8 +14,8 @@ import { type TransactionInstruction, Keypair, PublicKey, SystemProgram } from '
 import { memoize } from 'micro-memoize'
 
 import { newProgram } from '../../../solana/coder.ts'
-import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-61671e4/BASE_TOKEN_POOL.ts'
-import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-61671e4/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-5c9cfb9/BASE_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import {
   SIMULATION_PAYER,
@@ -29,14 +29,21 @@ import { CCTOperationUnsupportedError } from '../../errors.ts'
 import { deriveEventAuthorityPda, deriveTokenPoolProgramDataPda } from '../programs/token-pool.ts'
 import { type PoolGroupFeature, POOL_GROUP_FEATURES } from './types.ts'
 
+/** Base-pool types the burn-mint IDL does not repeat (event-only types since 2h, e.g. `LaneMigrationCase`). */
+const BASE_ONLY_TYPES = POOL_GROUPS_BASE_IDL.types.filter(
+  (t) => !POOL_GROUPS_BURN_MINT_IDL.types.some((b) => b.name === t.name),
+)
+
 /**
- * The pool-groups IDL with the base pool's events and errors, composed as `composeTokenPoolIdl`
- * composes the canonical pools. It is not reused: that helper swaps in the 1.6 base types and
- * widens the type, which loses the typed `Program` methods; this IDL already carries its types.
+ * The pool-groups IDL with the base pool's events, errors and event-only types, composed as
+ * `composeTokenPoolIdl` composes the canonical pools. It is not reused: that helper swaps in the
+ * 1.6 base types and widens the type, which loses the typed `Program` methods; this IDL already
+ * carries its types.
  * @internal
  */
 export const POOL_GROUPS_PROGRAM_IDL = {
   ...POOL_GROUPS_BURN_MINT_IDL,
+  types: [...POOL_GROUPS_BURN_MINT_IDL.types, ...BASE_ONLY_TYPES],
   events: POOL_GROUPS_BASE_IDL.events,
   errors: [...POOL_GROUPS_BASE_IDL.errors, ...POOL_GROUPS_BURN_MINT_IDL.errors],
 }
@@ -119,6 +126,16 @@ async function probeInstruction(
       return program.methods
         .closeGroupLanes(new BN(1), { recordCount: 2 })
         .accountsStrict(lanes)
+        .instruction()
+    case 'parity2h':
+      return program.methods
+        .setParityCutover()
+        .accountsStrict({
+          group,
+          authority: SIMULATION_PAYER,
+          eventAuthority,
+          program: poolProgram,
+        })
         .instruction()
   }
 }
@@ -226,4 +243,32 @@ export async function getPoolGroupProgramFeatures(
     )
       present.push(feature)
   return present
+}
+
+/**
+ * Refuses a write to a program without `parity2h` (a 2g program, back-compat B): the SDK encodes
+ * pool-group writes for 2h only. The pause ops are byte-identical on both and skip this check.
+ *
+ * @param chain - The Solana chain.
+ * @param poolProgram - The pool program.
+ * @param operation - The write, for the error.
+ * @throws {@link CCTOperationUnsupportedError} if the program lacks `parity2h`, or a probe answers
+ *   neither present nor absent
+ * @throws the RPC's errors, unchanged
+ * @internal
+ */
+export async function requireParity2h(
+  chain: SolanaChain,
+  poolProgram: PublicKey,
+  operation: string,
+): Promise<void> {
+  if ((await getPoolGroupProgramFeatures(chain, poolProgram)).includes('parity2h')) return
+  throw new CCTOperationUnsupportedError(operation, 'missing', {
+    context: {
+      poolProgram: poolProgram.toBase58(),
+      feature: 'parity2h',
+      reason:
+        'the pool program is at stage 2g: upgrade it to 2h, or write with an SDK release from before pool-group 2h support',
+    },
+  })
 }

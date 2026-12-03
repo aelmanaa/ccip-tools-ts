@@ -741,6 +741,7 @@ export function expandOnboardingFrom(
           ...(poolGroupId && { poolGroupId }),
           ...(c.maxBpsFee !== undefined && { maxBpsFee: c.maxBpsFee }),
           ...(c.openMembership !== undefined && { openMembership: c.openMembership }),
+          ...(c.rateLimitDecimals !== undefined && { rateLimitDecimals: c.rateLimitDecimals }),
           ...(c.minCCVActivationDelay !== undefined && {
             minCCVActivationDelay: c.minCCVActivationDelay,
           }),

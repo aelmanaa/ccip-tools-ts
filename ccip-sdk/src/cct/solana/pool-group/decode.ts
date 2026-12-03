@@ -9,8 +9,8 @@ import { Buffer } from 'buffer'
 import type { IdlTypes } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
-import type { TokenTransferFeeConfig } from '../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-61671e4/BURN_MINT_TOKEN_POOL.ts'
+import type { LaneRecordType, TokenTransferFeeConfig } from '../../../chain.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
 import { decodeTokenPoolFinality } from '../../../solana/token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'
@@ -151,6 +151,74 @@ export function decodeSections(
 /** A `PolicyClass::bit` mask → its classes. @internal */
 export function decodeClassBits(bits: number): PoolGroupPolicyClass[] {
   return POOL_GROUP_POLICY_CLASSES.filter((_, i) => (bits >> i) & 1)
+}
+
+/**
+ * The six EVM policy types in the program's `PolicyType` index order (2h, `btp/groups.rs:129-152`):
+ * the index is the type's bit in a `classes` / `inherits_default` mask and its slot in a
+ * `type_source[6]`. Bits 0-3 are the four {@link POOL_GROUP_POLICY_CLASSES} bits.
+ * @internal
+ */
+export const POOL_GROUP_POLICY_TYPES = [
+  'connection',
+  'fee',
+  'rateLimit',
+  'security',
+  'remotePool',
+  'destOverhead',
+] as const satisfies readonly LaneRecordType[]
+
+/** `PolicyType::index` of each type. @internal */
+export const POLICY_TYPE_INDEX: Record<LaneRecordType, 0 | 1 | 2 | 3 | 4 | 5> = {
+  connection: 0,
+  fee: 1,
+  rateLimit: 2,
+  security: 3,
+  remotePool: 4,
+  destOverhead: 5,
+}
+
+/** `PolicyType::bit`. @internal */
+export const typeBit = (type: LaneRecordType): number => 1 << POLICY_TYPE_INDEX[type]
+
+/** A 6-bit `PolicyType` mask → its types, in index order. @internal */
+export function decodeTypeBits(bits: number): LaneRecordType[] {
+  return POOL_GROUP_POLICY_TYPES.filter((_, i) => (bits >> i) & 1)
+}
+
+/** The four class bits (`INHERIT_ALL_CLASSES`). */
+const CLASS_BITS = 0b1111
+
+/**
+ * A version-1 (2a-2g) `classes` mask read as version 2 (`expand_v1_classes`, `btp/groups.rs:190`): a
+ * policy carrying CONNECTION carries RemotePool, one carrying FEE carries DestOverhead. Idempotent
+ * on a 2h mask's class bits.
+ * @internal
+ */
+export function expandV1Classes(classes: number): number {
+  const c = classes & CLASS_BITS
+  return c | ((c & typeBit('connection')) << 4) | ((c & typeBit('fee')) << 4)
+}
+
+/**
+ * A version-1 `inherits_default` mask read as version 2 (`derive_v1_inherits`, `btp/groups.rs:199`):
+ * Connection never inherits (no default), RemotePool does not, DestOverhead follows Fee.
+ * @internal
+ */
+export function deriveV1Inherits(inherits: number): number {
+  const i = inherits & CLASS_BITS & ~typeBit('connection')
+  return i | ((i & typeBit('fee')) << 4)
+}
+
+/**
+ * The six `type_source` bytes a revision-0 lane reads (`type_source_byte`, `btp/groups.rs`):
+ * RemotePool follows CONNECTION's class byte and DestOverhead follows FEE's, the 2g rules. Also how
+ * the SDK encodes a 2g-style four-class assignment for a 2h instruction.
+ * @internal
+ */
+export function typeSourceOfClassSource(classSource: readonly number[]): number[] {
+  const [connection = 0, fee = 0, rateLimit = 0, security = 0] = classSource
+  return [connection, fee, rateLimit, security, connection, fee]
 }
 
 /** IDL `GroupLaneMode` → {@link PoolGroupLaneMode}. @internal */

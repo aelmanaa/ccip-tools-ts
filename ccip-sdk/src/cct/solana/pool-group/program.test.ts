@@ -15,6 +15,7 @@ const PROBES = {
   drivenLanes: sighash('global', 'materialize_group_lanes'),
   drivenLanesV2Layout: sighash('global', 'close_group_lanes'),
   roles: sighash('global', 'observe_group_role'),
+  parity2h: sighash('global', 'set_parity_cutover'),
 }
 type Feature = keyof typeof PROBES
 
@@ -66,12 +67,14 @@ describe('getPoolGroupProgramFeatures', () => {
       drivenLanes: 3012,
       drivenLanesV2Layout: 102,
       roles: 3012,
+      parity2h: 3012,
     })
     assert.deepEqual(await getPoolGroupProgramFeatures(chain, program), [
       'groups',
       'hooks',
       'drivenLanes',
       'roles',
+      'parity2h',
     ])
     const none = chainAnswering({})
     assert.deepEqual(await getPoolGroupProgramFeatures(none.chain, program), [])
@@ -92,6 +95,29 @@ describe('getPoolGroupProgramFeatures', () => {
     }
   })
 
+  it('a 2g program (61671e4) has every feature but parity2h', async () => {
+    const { chain } = chainAnswering({
+      groups: 3012,
+      hooks: 3012,
+      drivenLanes: 3012,
+      drivenLanesV2Layout: 3012,
+      roles: 3012,
+    })
+    assert.deepEqual(await getPoolGroupProgramFeatures(chain, program), [
+      'groups',
+      'hooks',
+      'drivenLanes',
+      'drivenLanesV2Layout',
+      'roles',
+    ])
+  })
+
+  it('every probe builds with the 5c9cfb9 IDL (m11)', async () => {
+    const { chain, calls } = chainAnswering({})
+    await getPoolGroupProgramFeatures(chain, Keypair.generate().publicKey)
+    assert.deepEqual(calls.sort(), (Object.keys(PROBES) as Feature[]).sort())
+  })
+
   it('a decoded group proves groups without its probe', async () => {
     const { chain, calls } = chainAnswering({ groups: 'AccountNotFound', hooks: 3012 })
     assert.deepEqual(await getPoolGroupProgramFeatures(chain, program, { groupExists: true }), [
@@ -106,11 +132,11 @@ describe('getPoolGroupProgramFeatures', () => {
     const { chain, calls } = chainAnswering({ groups: 3012 }, slot)
     await getPoolGroupProgramFeatures(chain, program)
     await getPoolGroupProgramFeatures(chain, program)
-    // one probe per feature (groups, hooks, drivenLanes, drivenLanesV2Layout, roles)
-    assert.equal(calls.length, 5)
+    // one probe per feature (groups, hooks, drivenLanes, drivenLanesV2Layout, roles, parity2h)
+    assert.equal(calls.length, 6)
     slot.value = 8n // an upgrade in place
     await getPoolGroupProgramFeatures(chain, program)
-    assert.equal(calls.length, 10)
+    assert.equal(calls.length, 12)
   })
 
   it('rethrows transport errors instead of reading them as an answer', async () => {
