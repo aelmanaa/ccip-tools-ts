@@ -27,7 +27,10 @@ import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.t
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
-import { deriveTokenPoolChainConfigPda } from '../../programs/token-pool.ts'
+import {
+  deriveTokenPoolChainConfigPda,
+  deriveTokenPoolConfigPda,
+} from '../../programs/token-pool.ts'
 import {
   type GroupChainPolicyAccount,
   type PoolGroupMemberAccount,
@@ -36,6 +39,8 @@ import {
   decodePoolGroupRegistry,
   poolGroupChainAdmits,
   poolGroupPdas,
+  poolGroupRecordView,
+  poolStateDecimals,
 } from '../accounts.ts'
 import { decodeSections } from '../decode.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
@@ -70,6 +75,7 @@ import {
   requireDrained,
 } from './members-common.ts'
 import { closeLanesInstructions } from './membership.ts'
+import { requireNoBindingSession, requireRateLimitDecimals } from './parity-guards.ts'
 import {
   MATERIALIZE_LANE_ACCOUNTS,
   groupOfPausedLaneIx,
@@ -749,12 +755,14 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
     parsed: ParsedMaterialize,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, selector } = parsed
-    const { address, record, data, registry } = await readChainRecord(
+    const { group, address, record, data, registry } = await readChainRecord(
       this.name,
       chain,
       ref,
       selector,
     )
+    // 2h: a binding session freezes materialization (RateLimitBindingInProgress)
+    requireNoBindingSession(this.name, group)
     const excluded = new Set((parsed.excludedLanes ?? []).map((l) => l.tokenAddress))
     const named = parsed.mints
     const explicit = Array.isArray(named)
@@ -794,6 +802,8 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
       mint: PublicKey
       member: PoolGroupMemberAccount
       metas: AccountMeta[]
+      /** The lane does not exist yet (the program creates it). */
+      created: boolean
     }[] = []
     const skipped: { tokenAddress: string; reason: string }[] = []
     members.forEach((m, i) => {
@@ -855,8 +865,47 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
         mint,
         member: m,
         metas: materializeLaneMetas(ref.program, selector, mint),
+        created: !s,
       })
     })
+    // G2: a new driven lane takes RATE_LIMIT from the chain record, which must be bound to the
+    // mint's decimals (members.rs:801-813); a crank leaves a mismatched member out with a warning
+    const binding = poolGroupRecordView(record).rateLimitDecimals
+    const created = lanes.filter((l) => l.created)
+    if (created.length) {
+      const stateInfos = await getMultipleAccountsInfoPaged(
+        chain.connection,
+        created.map((l) => deriveTokenPoolConfigPda(ref.program, l.mint)),
+      )
+      const refused = new Set<string>()
+      created.forEach((l, i) => {
+        const info = stateInfos[i]
+        const decimals = info?.owner.equals(ref.program) ? poolStateDecimals(info.data) : undefined
+        try {
+          if (decimals === undefined)
+            throw new CCTParamsInvalidError(
+              this.name,
+              'tokenAddresses',
+              `${l.mint.toBase58()} has no pool State under ${ref.program.toBase58()}`,
+            )
+          requireRateLimitDecimals(
+            this.name,
+            'tokenAddresses',
+            binding,
+            l.mint.toBase58(),
+            decimals,
+            `the pool group's chain record for ${selector}`,
+          )
+        } catch (err) {
+          // unbound refuses every new lane: a crank cannot work around it either
+          if (explicit || binding === null || !(err instanceof CCTParamsInvalidError)) throw err
+          refused.add(l.mint.toBase58())
+          skipped.push({ tokenAddress: l.mint.toBase58(), reason: err.message })
+        }
+      })
+      if (refused.size)
+        lanes.splice(0, lanes.length, ...lanes.filter((l) => !refused.has(l.mint.toBase58())))
+    }
     const expected = {
       [`groupChain.${selector}.admission`]: [
         modeOf(record),

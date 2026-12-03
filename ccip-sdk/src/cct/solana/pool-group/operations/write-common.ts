@@ -546,6 +546,15 @@ export const sealLanes = (name: string, lanes: readonly PoolGroupLaneKey[]) => (
   [sealedPath(name)]: [...new Set(lanes.map(laneId))].sort(),
 })
 
+/** A lane id ({@link laneId}) as its key; `undefined` when it is not one. @internal */
+export function laneKeyOf(id: string): PoolGroupLaneKey | undefined {
+  const at = id.lastIndexOf(':')
+  const selector = id.slice(at + 1)
+  return at > 0 && /^\d+$/.test(selector)
+    ? { tokenAddress: id.slice(0, at), remoteChainSelector: BigInt(selector) }
+    : undefined
+}
+
 /** The lanes a snapshot sealed under `name` (none when absent). @internal */
 export function unsealLanes(
   sealed: Readonly<Record<string, unknown>>,
@@ -554,12 +563,8 @@ export function unsealLanes(
   const v = sealed[sealedPath(name)]
   if (!Array.isArray(v)) return []
   return v.flatMap((id: unknown) => {
-    if (typeof id !== 'string') return []
-    const at = id.lastIndexOf(':')
-    const selector = id.slice(at + 1)
-    return at > 0 && /^\d+$/.test(selector)
-      ? [{ tokenAddress: id.slice(0, at), remoteChainSelector: BigInt(selector) }]
-      : []
+    const key = typeof id === 'string' ? laneKeyOf(id) : undefined
+    return key ? [key] : []
   })
 }
 

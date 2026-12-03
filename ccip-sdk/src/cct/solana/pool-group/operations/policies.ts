@@ -37,6 +37,7 @@ import {
   type PoolGroupClassSourceByte,
   type PoolGroupLaneExt,
   MAX_POOL_GROUP_CHAINS,
+  classSourceByte,
   decodePoolGroupIdlAccount,
   poolGroupPdas,
   poolGroupRecordView,
@@ -102,6 +103,12 @@ import {
   validateSelector,
 } from './common.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
+import {
+  bindingSessionOf,
+  flaggedRecordRemovals,
+  requireRateLimitDecimals,
+  requireTargetRefsUnchanged,
+} from './parity-guards.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -706,10 +713,23 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
         ...eventAccounts(ref.program),
       })
       .instruction()
+    // N5: a removal on a record with legacy-flagged pools leaves converted lanes trusting the
+    // removed pool (their copy): warned, with a removal follow-up per lane (S8 §3.3)
+    const removals = await flaggedRecordRemovals(
+      this.name,
+      chain,
+      ref.program,
+      ref.group,
+      selector,
+      record.sections,
+      arg,
+    )
     return {
       group: ref.group,
       items: [item(ix, group.owner, authority)],
       judge: sectionJudge(section),
+      ...(removals.findings.length && { findings: removals.findings }),
+      ...(removals.followUps.length && { followUps: () => removals.followUps }),
       expected: {
         [`policyChainRecord.${policyId}.${selector}.${type}`]: sectionValue(
           record.sections,
@@ -839,6 +859,36 @@ type RawSources = {
   /** `trusted_pools_source`: `null` keeps each lane's own. */
   trust: number | null
 }
+
+/**
+ * A lane's tail sources after an assignment, as `target_refs` reads them: the written type sources
+ * and slots, and the written trust (or the lane's own when the write keeps it).
+ */
+function sourcesAfter(ext: PoolGroupLaneExt, sources: RawSources): PoolGroupLaneExt {
+  const at = (t: LaneRecordType): PoolGroupClassSourceByte =>
+    classSourceByte(sources.typeSource[POLICY_TYPE_INDEX[t]]!) ?? { kind: 'inline' }
+  const trust = sources.trust === null ? ext.trustedPoolsSource : classSourceByte(sources.trust)
+  return {
+    ...ext,
+    extRevision: 1,
+    typeSource: {
+      connection: at('connection'),
+      remotePool: at('remotePool'),
+      rateLimit: at('rateLimit'),
+      fee: at('fee'),
+      destOverhead: at('destOverhead'),
+      security: at('security'),
+    },
+    trustedPoolsSource: trust && trust.kind !== 'inline' ? trust : null,
+    policySlots: sources.policySlots.map((p) =>
+      p.equals(PublicKey.default) ? null : p.toBase58(),
+    ),
+  }
+}
+
+/** The policy a source names through the tail's slots (`null` when not a named slot). */
+const namedPolicyOf = (ext: PoolGroupLaneExt, source: PoolGroupClassSourceByte) =>
+  source.kind === 'policy' ? ext.policySlots[source.slot] : null
 
 type ParsedAssign = ParsedGroupWrite & {
   selector: bigint
@@ -1176,6 +1226,20 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
         ref.program,
       ).sections
     }
+    /** The bound RATE_LIMIT decimals of the named record a source byte names (`null`: unbound). */
+    const namedBindingOf = (byte: number) => {
+      const at = named.findIndex((n) => n.slot === byte - SOURCE_FIRST_NAMED)
+      return at < 0
+        ? undefined
+        : poolGroupRecordView(
+            decodeOwned(
+              'policyChainRecord',
+              namedInfos[named.length + at]!,
+              slotRecords[named[at]!.slot]!,
+              ref.program,
+            ),
+          ).rateLimitDecimals
+    }
     /** The sections a source byte reads after the assignment (`null`: inline). */
     const sectionsAfter = (byte: number) =>
       byte === SOURCE_INLINE ? null : byte === SOURCE_DEFAULT ? gcp.policy : namedRecordOf(byte)
@@ -1203,6 +1267,20 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
     const rateLimitAfter: IdlRateLimitSection | null | undefined =
       rateLimitSections === null ? null : rateLimitSections?.rateLimit
     const before = new Set<string>()
+    // 2h: an open binding session freezes each lane's references to its target (Q10 / N4 b)
+    const session = bindingSessionOf(group)
+    const sessionTarget =
+      session &&
+      (session.targetPolicyId === null
+        ? null
+        : poolGroupPdas.policy(ref.program, ref.group, session.targetPolicyId).toBase58())
+    // G2: RATE_LIMIT moving to a record needs it bound to the mint's decimals (assign.rs:293-319)
+    const rateLimitBinding =
+      rateLimitByte === SOURCE_INLINE
+        ? undefined
+        : rateLimitByte === SOURCE_DEFAULT
+          ? poolGroupRecordView(gcp).rateLimitDecimals
+          : namedBindingOf(rateLimitByte)
     const lanes = linked.map(({ mint, where, s, ext }, i) => {
       const info = stateInfos[i]
       const stateAddress = deriveTokenPoolConfigPda(ref.program, mint)
@@ -1214,6 +1292,31 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
           this.name,
           'tokenAddresses',
           `${mint.toBase58()} has no pool State`,
+        )
+      const after = sourcesAfter(ext, sources)
+      requireTargetRefsUnchanged(
+        this.name,
+        'typeSource',
+        session ? sessionTarget : undefined,
+        ext,
+        after,
+        where,
+      )
+      const rateLimitMoves =
+        rateLimitByte !== SOURCE_INLINE &&
+        (sourceByte(ext.typeSource.rateLimit) !== rateLimitByte ||
+          namedPolicyOf(ext, ext.typeSource.rateLimit) !==
+            namedPolicyOf(after, after.typeSource.rateLimit))
+      if (rateLimitMoves && rateLimitBinding !== undefined)
+        requireRateLimitDecimals(
+          this.name,
+          'typeSource.rateLimit',
+          rateLimitBinding,
+          mint.toBase58(),
+          pool.state.decimals,
+          rateLimitByte === SOURCE_DEFAULT
+            ? `the pool group's chain record for ${selector}`
+            : 'the RATE_LIMIT policy record',
         )
       // the gate (`token_gate(assignment_roles)`, assign.rs): the role of every type whose source
       // changes, and the token-profile writers when the effective finality changes (D7)

@@ -75,6 +75,7 @@ import { engineMetas, optionalList, parseEngine } from './hook-writes.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { meta } from './lanes.ts'
 import { tokenAccountAmount } from './members-common.ts'
+import { CONFIRM_LEGACY_POOL_DATA, requireLegacyConfirmed } from './parity-guards.ts'
 import { parseTrustedPoolsSource, sourceByte } from './policies.ts'
 import {
   type ParsedGroupWrite,
@@ -83,9 +84,14 @@ import {
   eventAccounts,
   field,
   keyField,
+  laneId,
+  laneKeyOf,
   parseGroupWrite,
+  parseLaneKeys,
   proposalBase,
+  sealLanes,
   signerRole,
+  unsealLanes,
 } from './write-common.ts'
 
 // ─── fee vaults ──────────────────────────────────────────────────────────────────────────────
@@ -392,6 +398,8 @@ type ParsedLaneInline = ParsedGroupWrite & {
   mint: PublicKey
   selector: bigint
   request: InlineRequest
+  /** The lanes the caller confirms widening to legacy data (`confirmLegacyPoolData`), as ids. */
+  confirmedLegacy: string[]
 }
 
 const toIdlRateLimit = (c: { enabled: boolean; capacity: bigint; rate: bigint }): IdlRateLimit => ({
@@ -700,8 +708,33 @@ function remotePoolsUpdate(
     } satisfies IdlUpdate,
     remaining,
     unchanged,
+    // an own pool newly allowed to send legacy data (added with it, or its bit set)
+    widensLegacy: request.pools.some((p) => {
+      if (!p.legacy) return false
+      const j = old.findIndex((o) => o.equals(p.address))
+      return j < 0 || ((ext.ownPoolLegacy >>> j) & 1) === 0
+    }),
     expected: [old.map((o) => o.toString('hex')), ext.ownPoolLegacy, current],
   }
+}
+
+/**
+ * The named policy records an inline `configV2` write passes for the program's fee-coverage check:
+ * one per distinct slot named by RemotePool, DestOverhead and, while RemotePool is inline, the
+ * trust (`load_lane_named_records` with RemotePool and DestOverhead).
+ * @internal
+ */
+export function feeCoverageRecords(s: PoolGroupLaneState): PublicKey[] {
+  const ext = s.ext
+  if (!ext) return []
+  const sources = [ext.typeSource.remotePool, ext.typeSource.destOverhead]
+  if (ext.typeSource.remotePool.kind === 'inline' && ext.trustedPoolsSource)
+    sources.push(ext.trustedPoolsSource)
+  const slots = new Set(sources.flatMap((src) => (src.kind === 'policy' ? [src.slot] : [])))
+  return [...slots].flatMap((slot) => {
+    const named = s.named.get(slot)
+    return named ? [named.address] : []
+  })
 }
 
 /** Writes one inline record of a lane linked to the group (`set_member_lane_inline`). */
@@ -722,6 +755,11 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       mint: parsePublicKey(this.name, 'tokenAddress', params.tokenAddress),
       selector,
       request: parseInlineUpdate(this.name, params.update, selector, base.ref.program),
+      confirmedLegacy: parseLaneKeys(
+        this.name,
+        CONFIRM_LEGACY_POOL_DATA,
+        params.confirmLegacyPoolData,
+      ).map(laneId),
     }
   }
 
@@ -914,6 +952,20 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
         remaining.push(...built.remaining)
         unchanged = built.unchanged
         expected[`${at}.remotePools`] = built.expected
+        // a pool newly allowed to send legacy data widens the lane (S8 §3.3): confirmed, sealed
+        const lane = laneId({ tokenAddress: mint.toBase58(), remoteChainSelector: selector })
+        requireLegacyConfirmed(this.name, built.widensLegacy ? [lane] : [], parsed.confirmedLegacy)
+        Object.assign(
+          expected,
+          sealLanes(
+            CONFIRM_LEGACY_POOL_DATA,
+            parsed.confirmedLegacy.flatMap((id) => laneKeyOf(id) ?? []),
+          ),
+        )
+        if (built.widensLegacy && ext.uid !== null)
+          chain.logger.warn(
+            `${this.name}: ${where} has a factory UID, which refuses legacy pool data whatever the flag`,
+          )
       } else if (request.kind === 'rateLimitBucket') {
         needed |= roleBit('RATE_LIMIT_ROLE')
         const inline = ext.typeSource.rateLimit.kind === 'inline'
@@ -1062,11 +1114,12 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       )
         needed |= roleBit('SECURITY_ROLE')
       idl = { configV2: next }
-      // the fee-coverage check of an inline-FEE lane reads the chain record and a named CONNECTION record
+      // the fee-coverage check of an inline-FEE lane reads the chain record and the named records of
+      // RemotePool, DestOverhead and (RemotePool inline) the trust slot (`load_lane_named_records`,
+      // state.rs:1162; review S8b M1)
       remaining.push(meta(poolGroupPdas.groupChain(ref.program, ref.group, selector), false))
-      const src = ext.classSource.connection
-      const named = src.kind === 'policy' ? s.named.get(src.slot) : undefined
-      if (named) remaining.push(meta(named.address, false))
+      if (ext.typeSource.fee.kind === 'inline')
+        for (const address of feeCoverageRecords(s)) remaining.push(meta(address, false))
       expected[`${at}.configV2`] = [
         now.allowedFinalityConfig.flags,
         now.allowedFinalityConfig.blockDepth,
@@ -1148,6 +1201,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
   ): ParsedLaneInline {
     const [one] = decodeOne(this.name, instructions, ['setMemberLaneInline'])
     const update = field(one!.data, 'params', 'update')
@@ -1162,6 +1216,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       mint: keyField(this.name, one!.data, 'params', 'mint'),
       selector: bigField(field(one!.data, 'params', 'remoteChainSelector')) ?? 0n,
       request: { kind: 'exact', idl: update },
+      confirmedLegacy: unsealLanes(sealed, CONFIRM_LEGACY_POOL_DATA).map(laneId),
     }
   }
 }

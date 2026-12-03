@@ -45,7 +45,7 @@ import {
   deriveTokenPoolFeeVaultPda,
 } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
-import { decodePoolGroupChainConfigV2, poolGroupPdas } from '../accounts.ts'
+import { decodePoolGroupChainConfigV2, poolGroupPdas, poolGroupRecordView } from '../accounts.ts'
 import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, decodeSections } from '../decode.ts'
 import { type PoolGroupLaneState, isUnread, laneFormat } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
@@ -75,6 +75,13 @@ import {
 } from './common.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import {
+  CONFIRM_LEGACY_POOL_DATA,
+  requireLegacyConfirmed,
+  requireLegacyTowardStandardPools,
+  requireNoBindingSession,
+  requireRateLimitDecimals,
+} from './parity-guards.ts'
+import {
   type ParsedGroupWrite,
   bigField,
   byteArrayField,
@@ -84,15 +91,20 @@ import {
   field,
   fittedItems,
   keyField,
+  laneId,
+  laneKeyOf,
   membershipApprover,
   mintsOfPoolStates,
   optionalSigner,
   parseGroupWrite,
+  parseLaneKeys,
   poolGroupTrustOf,
   proposalBase,
   readPoolStates,
   requireExpectedGroupOwner,
+  sealLanes,
   signerRole,
+  unsealLanes,
 } from './write-common.ts'
 
 /** `CLASS_SOURCE_INLINE` and `CLASS_SOURCE_GROUP_DEFAULT` (groups.rs). */
@@ -231,6 +243,8 @@ type ParsedJoinedLanes = ParsedGroupWrite & {
   typeSource: number[]
   /** `allow_legacy_from_own_pools`. */
   allowLegacy: boolean
+  /** The lanes the caller confirms widening to legacy data (`confirmLegacyPoolData`), as ids. */
+  confirmedLegacy: string[]
   groupApprover?: PublicKey
 }
 
@@ -246,6 +260,11 @@ function parseJoinedLaneBase(
     selector: validateSelector(operation, 'remoteChainSelector', params.remoteChainSelector),
     typeSource: parseLinkTypeSource(operation, params.typeSource),
     allowLegacy: parseFlag(operation, 'allowLegacyFromOwnPools', params.allowLegacyFromOwnPools),
+    confirmedLegacy: parseLaneKeys(
+      operation,
+      CONFIRM_LEGACY_POOL_DATA,
+      params.confirmLegacyPoolData,
+    ).map(laneId),
     ...(params.groupApprover !== undefined && {
       groupApprover: parsePublicKey(operation, 'groupApprover', params.groupApprover),
     }),
@@ -257,6 +276,7 @@ function joinedFromInstruction(
   ref: ParsedPoolGroupRef,
   first: { ix: TransactionInstruction; data: unknown },
   guardOptions: PoolGroupGuardOptions,
+  sealed: Readonly<Record<string, unknown>>,
 ): ParsedJoinedLanes {
   const owner = optionalSigner(first.ix.keys[2]?.pubkey, ref.program)
   return {
@@ -264,13 +284,17 @@ function joinedFromInstruction(
     selector: bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n,
     typeSource: byteArrayField(field(first.data, 'params', 'typeSource')),
     allowLegacy: field(first.data, 'params', 'allowLegacyFromOwnPools') === true,
+    confirmedLegacy: unsealLanes(sealed, CONFIRM_LEGACY_POOL_DATA).map(laneId),
     ...(owner && { groupApprover: owner }),
   }
 }
 
 /**
  * Reads what a link or creation needs: the group (its owner must be `expectedOwner`, default
- * `authority`), the chain record, and the pools of `mints` (owned by `authority`).
+ * `authority`), the chain record, and the pools of `mints` (owned by `authority`); and runs the 2h
+ * pre-flights both share (S8 §3.3, §3.4): no open binding session; RATE_LIMIT from the group needs
+ * the chain record bound to each mint's decimals; own pools sending legacy data need every lane in
+ * `confirmLegacyPoolData`.
  */
 async function readJoinTarget(
   operation: string,
@@ -294,7 +318,28 @@ async function readJoinTarget(
       `the pool group has no chain record for ${selector}: add it with addPoolGroupChain`,
     )
   const gcp = decodeOwned('groupChainPolicy', gcpInfo, gcpAddress, ref.program)
+  requireNoBindingSession(operation, group)
   const pools = await readPoolStates(operation, chain, ref.program, mints, authority)
+  if (parsed.typeSource[POLICY_TYPE_INDEX.rateLimit] === SOURCE.default) {
+    const binding = poolGroupRecordView(gcp).rateLimitDecimals
+    pools.forEach((pool, i) =>
+      requireRateLimitDecimals(
+        operation,
+        `tokenAddresses[${i}]`,
+        binding,
+        mints[i]!.toBase58(),
+        pool.state.decimals,
+        `the pool group's chain record for ${selector}`,
+      ),
+    )
+  }
+  requireLegacyConfirmed(
+    operation,
+    parsed.allowLegacy
+      ? mints.map((m) => laneId({ tokenAddress: m.toBase58(), remoteChainSelector: selector }))
+      : [],
+    parsed.confirmedLegacy,
+  )
   // legacy data from own pools needs the approver even under open membership (Q8)
   const owner = membershipApprover(
     operation,
@@ -306,6 +351,13 @@ async function readJoinTarget(
   )
   return { group, gcp, gcpAddress, pools, owner }
 }
+
+/** The sealed legacy confirmation of a link or creation (S8 §3.3). */
+const legacySeal = (parsed: ParsedJoinedLanes) =>
+  sealLanes(
+    CONFIRM_LEGACY_POOL_DATA,
+    parsed.confirmedLegacy.flatMap((id) => laneKeyOf(id) ?? []),
+  )
 
 /** The signers of a link or creation: the pool owner, and the group owner while membership is closed. */
 const joinSigners = (authority: PublicKey, owner: PublicKey | null) => ({
@@ -433,6 +485,7 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
         'group.owner': group.owner.toBase58(),
         'group.openMembership': group.openMembership,
         [`lanes.${selector}.linked`]: mints.map((m) => [m.toBase58(), false]),
+        ...legacySeal(parsed),
       },
       extra: {
         poolGroupTrust: poolGroupTrustOf(group, [
@@ -447,10 +500,11 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
   ): ParsedLink {
     const ixs = decodeOne(this.name, instructions, ['linkLanes'], false)
     return {
-      ...joinedFromInstruction(ref, ixs[0]!, guardOptions),
+      ...joinedFromInstruction(ref, ixs[0]!, guardOptions, sealed),
       lanes: { states: everyLane(ixs, 7, LINK_LANE_ACCOUNTS) },
     }
   }
@@ -693,6 +747,21 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector, entries } = parsed
     const mints = entries.map((e) => e.mint)
+    // G4/G16: lanes sending 'legacy' from their own RemotePool must point at standard pools
+    if (
+      parsed.format === 'legacy' &&
+      parsed.typeSource[POLICY_TYPE_INDEX.remotePool] === SOURCE.inline
+    )
+      await requireLegacyTowardStandardPools(
+        this.name,
+        parsed.liveCheck?.getChain,
+        selector,
+        entries.map((e) => ({
+          mint: e.mint.toBase58(),
+          remoteToken: e.remoteToken,
+          remotePools: e.remotePools,
+        })),
+      )
     const { group, gcp, gcpAddress, pools, owner } = await readJoinTarget(
       this.name,
       chain,
@@ -787,6 +856,7 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
         'group.owner': group.owner.toBase58(),
         'group.openMembership': group.openMembership,
         [`lanes.${selector}.exists`]: mints.map((m) => [m.toBase58(), false]),
+        ...legacySeal(parsed),
       },
       extra: {
         poolGroupTrust: poolGroupTrustOf(group, [
@@ -801,9 +871,10 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
   ): ParsedInit {
     const ixs = decodeOne(this.name, instructions, ['initGroupLanes'], false)
-    const base = joinedFromInstruction(ref, ixs[0]!, guardOptions)
+    const base = joinedFromInstruction(ref, ixs[0]!, guardOptions, sealed)
     const rawFormat = field(ixs[0]!.data, 'params', 'poolDataFormat')
     const format: PoolDataFormat =
       typeof rawFormat === 'object' && rawFormat !== null && 'long' in rawFormat ? 'long' : 'legacy'

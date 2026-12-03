@@ -31,7 +31,7 @@ import {
   decodePoolGroupRegistry,
   poolGroupPdas,
 } from '../accounts.ts'
-import { decodeSections } from '../decode.ts'
+import { decodeParity, decodeSections } from '../decode.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { passesGate, requireGate, roleBit } from '../roles.ts'
@@ -78,6 +78,7 @@ import {
   requireOwnRemoteTokens,
   requireRentReceiver,
 } from './members-common.ts'
+import { requireNoBindingSession, requireRateLimitDecimals } from './parity-guards.ts'
 import {
   groupOfPausedLaneIx,
   pausedLaneInstructions,
@@ -270,6 +271,20 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       ref.program,
       entries.map((e) => e.mint),
       authority,
+    )
+    // 2h: a binding session freezes joins; group-driven lanes take RATE_LIMIT from the group,
+    // which must be bound to each joining mint's decimals (members.rs:300-309)
+    requireNoBindingSession(this.name, group)
+    const binding = decodeParity(group.parity).rateLimitDecimals
+    pools.forEach((pool, i) =>
+      requireRateLimitDecimals(
+        this.name,
+        `poolGroupMembers[${i}].tokenAddress`,
+        binding,
+        entries[i]!.mint.toBase58(),
+        pool.state.decimals,
+        'the pool group',
+      ),
     )
     requireJoinFees(this.name, group, await feeVaultBalances(chain, ref.program, pools))
     const next = registryInfo

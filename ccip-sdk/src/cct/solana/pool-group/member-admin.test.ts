@@ -1101,6 +1101,8 @@ describe('S8b: set_member_lane_inline 2h variants (4-7)', () => {
           kind: 'remotePools',
           pools: [{ address: EVM_POOL, allowLegacyPoolDataOnReceive: true }],
         },
+        // the pool newly sends legacy data: the lane is confirmed (S8 §3.3)
+        confirmLegacyPoolData: [{ tokenAddress: MINT.toBase58(), remoteChainSelector: SEPOLIA }],
       }),
     )
     const [ix] = ixs()

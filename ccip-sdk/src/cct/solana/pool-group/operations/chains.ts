@@ -42,6 +42,7 @@ import type {
   SetPoolGroupDefaultParams,
 } from '../write-types.ts'
 import { type ParsedPoolGroupRef, decodeOwned, readPoolGroup, validateSelector } from './common.ts'
+import { flaggedRecordRemovals } from './parity-guards.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -390,6 +391,17 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
         ...eventAccounts(ref.program),
       })
       .instruction()
+    // N5: a removal on a record with legacy-flagged pools leaves converted lanes trusting the
+    // removed pool (their copy): warned, with a removal follow-up per lane (S8 §3.3)
+    const removals = await flaggedRecordRemovals(
+      this.name,
+      chain,
+      ref.program,
+      ref.group,
+      selector,
+      record.policy,
+      arg,
+    )
     return {
       group: ref.group,
       items: [
@@ -400,6 +412,8 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
         },
       ],
       judge: sectionJudge(section),
+      ...(removals.findings.length && { findings: removals.findings }),
+      ...(removals.followUps.length && { followUps: () => removals.followUps }),
       expected: {
         [`chainRecord.${selector}.${type}`]: sectionValue(record.policy, type, selector),
         [`chainRecord.${selector}.inherits`]: view.inherits,
