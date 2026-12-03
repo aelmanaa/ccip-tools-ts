@@ -243,6 +243,10 @@ describe('getPoolGroupPolicy', () => {
     const op = new GetPoolGroupPolicy()
     const plain = await op.query(chainWith(accounts), { ...ref, policyId: 4 })
     assert.deepEqual(plain.classes, ['connection', 'fee'])
+    // 2h view of a version-1 policy: its classes carry their sibling types, nothing bound
+    assert.equal(plain.recordVersion, 1)
+    assert.deepEqual(plain.recordTypes, ['connection', 'fee', 'remotePool', 'destOverhead'])
+    assert.equal(plain.rateLimitDecimals, null)
     assert.equal(plain.chainRecords, undefined)
     await assert.rejects(
       op.query(chainWith(accounts), { ...ref, policyId: 4, withChainRecords: true }),
@@ -266,6 +270,9 @@ describe('getPoolGroupPolicy', () => {
       withChainRecords: true,
     })
     assert.equal(full.chainRecords?.[0]?.remoteChainSelector, SEPOLIA)
+    assert.equal(full.chainRecords?.[0]?.recordVersion, 1)
+    assert.deepEqual(full.chainRecords?.[0]?.binding, { session: 0, proved: 0, stranded: 0 })
+    assert.equal(full.chainRecords?.[0]?.hasLegacyFlaggedPools, false)
     await assert.rejects(op.query(chainWith(accounts), { ...ref, policyId: 5 }), /no policy 5/)
     await assert.rejects(
       op.query(chainWith(accounts), { ...ref, policyId: -1 }),

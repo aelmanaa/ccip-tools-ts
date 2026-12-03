@@ -19,6 +19,7 @@ import {
   type PoolGroupCCVSet,
   type PoolGroupHookConfig,
   type PoolGroupLaneMode,
+  type PoolGroupParityState,
   type PoolGroupPolicyClass,
   type PoolGroupSections,
   POOL_GROUP_POLICY_CLASSES,
@@ -219,6 +220,23 @@ export function deriveV1Inherits(inherits: number): number {
 export function typeSourceOfClassSource(classSource: readonly number[]): number[] {
   const [connection = 0, fee = 0, rateLimit = 0, security = 0] = classSource
   return [connection, fee, rateLimit, security, connection, fee]
+}
+
+/** IDL `GroupParity2h` → {@link PoolGroupParityState}. @internal */
+export function decodeParity(p: Types['GroupParity2h']): PoolGroupParityState {
+  return {
+    rateLimitDecimals: p.rateLimitDecimalsSet ? p.rateLimitDecimals : null,
+    parityCutover: p.parityCutover,
+    bindingSession: p.bindingActive
+      ? {
+          id: p.bindingSessionCounter,
+          targetPolicyId: p.bindingTargetIsPolicy ? p.bindingTargetPolicy : null,
+          decimals: p.bindingDecimals,
+          force: p.bindingForce,
+        }
+      : null,
+    bindingSessionCounter: p.bindingSessionCounter,
+  }
 }
 
 /** IDL `GroupLaneMode` → {@link PoolGroupLaneMode}. @internal */

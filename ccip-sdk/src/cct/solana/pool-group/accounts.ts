@@ -645,6 +645,37 @@ export type PoolGroupRecordView = {
 }
 
 /**
+ * The 2h read fields of a chain record or a policy chain record (S8 §2.5): its version view, the
+ * decimals binding counters and whether its CONNECTION pools accept legacy data.
+ * @internal
+ */
+export function poolGroupRecord2hFields(record: {
+  version: number
+  inheritsDefault: number
+  classes?: number
+  rateLimitDecimals: number
+  rateLimitDecimalsSet: boolean
+  bindingSession: number
+  bindingProved: number
+  bindingStranded: number
+  connection: { remotePools: readonly { allowLegacyPoolData: boolean }[] }
+}) {
+  const { recordVersion, inherits, recordTypes, rateLimitDecimals } = poolGroupRecordView(record)
+  return {
+    recordVersion,
+    inherits,
+    recordTypes,
+    rateLimitDecimals,
+    binding: {
+      session: record.bindingSession,
+      proved: record.bindingProved,
+      stranded: record.bindingStranded,
+    },
+    hasLegacyFlaggedPools: record.connection.remotePools.some((p) => p.allowLegacyPoolData),
+  }
+}
+
+/**
  * The 2h view of a chain record or policy of any version (`expand_v1_classes`,
  * `derive_v1_inherits`): version 1 derives the six-type masks from its four classes.
  * @internal
@@ -815,6 +846,20 @@ export const poolStateStdLen = (allowListLen: number): number =>
 
 /** Offset of `State.config.allow_list`'s length: discriminator, version, then `BaseConfig` up to it. */
 const STATE_ALLOW_LIST_AT = 8 + 1 + 32 + 32 + 1 + 32 * 8 + 1 + 1
+
+/** Offset of `State.config.decimals`: discriminator, version, token program, mint. */
+const STATE_DECIMALS_AT = 8 + 1 + 32 + 32
+
+/**
+ * The mint decimals a raw `State` holds.
+ * @throws {@link CCTDataDecodeError} if the account is too short to hold them
+ * @internal
+ */
+export function poolStateDecimals(data: Buffer): number {
+  if (data.length <= STATE_DECIMALS_AT)
+    throw new CCTDataDecodeError('State', { context: { reason: `length ${data.length}` } })
+  return data.readUInt8(STATE_DECIMALS_AT)
+}
 
 /**
  * The allowlist length of a raw `State` (for {@link poolStateStdLen}).

@@ -9,6 +9,7 @@ import {
   SYSVAR_CLOCK_PUBKEY,
 } from '@solana/web3.js'
 
+import type { LaneRecordType } from '../../../../chain.ts'
 import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
@@ -22,11 +23,19 @@ import {
   deriveTokenPoolChainConfigPda,
   deriveTokenPoolConfigPda,
 } from '../../programs/token-pool.ts'
-import { decodePoolGroupIdlAccount } from '../accounts.ts'
+import {
+  type PoolGroupClassSourceByte,
+  decodePoolGroupIdlAccount,
+  poolGroupRecordView,
+  poolStateAllowListLen,
+  poolStateDecimals,
+  readStateGroupTail,
+} from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
 import {
   type PoolGroupLaneState,
   type Unread,
+  OVERRIDE_GROUP_RATE_LIMITED,
   attachPoolGroupLaneRecords,
   clockUnixTimestamp,
   decodePoolGroupLaneBase,
@@ -43,7 +52,13 @@ import {
   type PoolGroupPolicyClass,
   POOL_GROUP_POLICY_CLASSES,
 } from '../types.ts'
-import { isViewRefusal, orThrow, simulationRefused } from './common.ts'
+import {
+  decodeOwned,
+  decodeOwnedData,
+  isViewRefusal,
+  orThrow,
+  simulationRefused,
+} from './common.ts'
 
 const deriveV2 = (state: PoolGroupLaneState): PublicKey =>
   deriveTokenPoolChainConfigV2Pda(state.program, state.selector, state.mint)
@@ -87,6 +102,22 @@ export async function readPolicyIds(
   return ids
 }
 
+/** A stored source in public form: a named slot with its policy account and id. */
+function publicSource(
+  state: PoolGroupLaneState,
+  source: PoolGroupClassSourceByte,
+  policyIds: ReadonlyMap<string, number>,
+): PoolGroupClassSource {
+  if (source.kind !== 'policy') return source
+  const named = state.named.get(source.slot)!
+  return {
+    kind: 'policy',
+    slot: source.slot,
+    policyAddress: named.policy.toBase58(),
+    policyId: policyIds.get(named.policy.toBase58())!,
+  }
+}
+
 /** Each class's source, with the named records' policy accounts and ids. @internal */
 export function classSources(
   state: PoolGroupLaneState,
@@ -95,21 +126,99 @@ export function classSources(
   const ext = state.ext
   if (!ext) return null
   const out = {} as Record<PoolGroupPolicyClass, PoolGroupClassSource>
-  for (const cls of POOL_GROUP_POLICY_CLASSES) {
-    const source = ext.classSource[cls]
-    if (source.kind !== 'policy') {
-      out[cls] = source
-      continue
-    }
-    const named = state.named.get(source.slot)!
-    out[cls] = {
-      kind: 'policy',
-      slot: source.slot,
-      policyAddress: named.policy.toBase58(),
-      policyId: policyIds.get(named.policy.toBase58())!,
-    }
-  }
+  for (const cls of POOL_GROUP_POLICY_CLASSES)
+    out[cls] = publicSource(state, ext.classSource[cls], policyIds)
   return out
+}
+
+/** Each type's source (2h; revision 0 derived), in public form. @internal */
+export function typeSources(
+  state: PoolGroupLaneState,
+  policyIds: ReadonlyMap<string, number>,
+): Record<LaneRecordType, PoolGroupClassSource> | null {
+  const ext = state.ext
+  if (!ext) return null
+  const at = (type: LaneRecordType) => publicSource(state, ext.typeSource[type], policyIds)
+  return {
+    connection: at('connection'),
+    remotePool: at('remotePool'),
+    rateLimit: at('rateLimit'),
+    fee: at('fee'),
+    destOverhead: at('destOverhead'),
+    security: at('security'),
+  }
+}
+
+/** The mint's pool `State` and the lane's FTF override, as one paged read returned them. */
+type LaneAccounts2h = {
+  state: AccountInfo<Buffer> | null
+  override: AccountInfo<Buffer> | null
+}
+
+/** The bound decimals of the record RATE_LIMIT comes from; `null` when inline or unbound. */
+function rateLimitDecimalsOf(state: PoolGroupLaneState): number | null {
+  const source = state.ext?.typeSource.rateLimit
+  if (!source || source.kind === 'inline') return null
+  const record =
+    source.kind === 'default' ? state.groupChain?.record : state.named.get(source.slot)?.record
+  return record ? poolGroupRecordView(record).rateLimitDecimals : null
+}
+
+/** The 2h lane facts (§2.5): tail revision, type sources, own-pool flags, token pause, FTF override. */
+function lane2hFields(
+  state: PoolGroupLaneState,
+  policyIds: ReadonlyMap<string, number>,
+  accounts: LaneAccounts2h,
+  ownPools: string[],
+) {
+  const where = `the lane of ${state.mint.toBase58()} toward ${state.selector}`
+  const ext = state.ext
+  if (!accounts.state)
+    throw new CCTDataDecodeError(where, { context: { reason: "the mint's pool State is missing" } })
+  const stateData = decodeOwnedData(
+    accounts.state,
+    deriveTokenPoolConfigPda(state.program, state.mint),
+    state.program,
+  )
+  const tail = readStateGroupTail(stateData, poolStateAllowListLen(stateData))
+  const override = accounts.override
+    ? decodeOwned(
+        'chainConfigOverride',
+        accounts.override,
+        deriveTokenPoolChainConfigOverridePda(state.program, state.selector, state.mint),
+        state.program,
+      )
+    : null
+  const revised = !!ext && ext.extRevision >= 1
+  const bit = (mask: number, i: number) => i < 32 && ((mask >>> i) & 1) === 1
+  const trusted = ext?.trustedPoolsSource
+    ? publicSource(state, ext.trustedPoolsSource, policyIds)
+    : null
+  return {
+    extRevision: ext ? ext.extRevision : null,
+    typeSource: typeSources(state, policyIds),
+    trustedPoolsSource: trusted && trusted.kind !== 'inline' ? trusted : null,
+    ownPools: ownPools.map((address, i) => ({
+      address,
+      allowLegacyPoolDataOnReceive: revised ? bit(ext.ownPoolLegacy, i) : null,
+      copiedByMigration: !!ext && bit(ext.ownPoolCopied, i),
+    })),
+    inlineHook: ext?.inlineHook ?? null,
+    tokenPause:
+      tail.layout === 'pause48'
+        ? { group: tail.group, outbound: tail.pausedOutbound, inbound: tail.pausedInbound }
+        : null,
+    tokenDecimals: poolStateDecimals(stateData),
+    rateLimitDecimals: rateLimitDecimalsOf(state),
+    parityCutover: !!state.groupChain?.record.parityCutover,
+    ftfOverride: !override
+      ? ('missing' as const)
+      : override.version === OVERRIDE_GROUP_RATE_LIMITED
+        ? ('governed' as const)
+        : ('standard' as const),
+    ftfOverridePaidByLane: !!ext?.ftfOverridePaidByLane,
+    rateLimitProofSession: ext?.rateLimitProofSession ?? 0,
+  }
 }
 
 /** What `observe_lane_group` returns: what a lane applies per class, as the program resolves it. @internal */
@@ -229,6 +338,7 @@ function toLaneResult(
   state: PoolGroupLaneState,
   policyIds: ReadonlyMap<string, number>,
   rateLimits: GetPoolGroupLaneResult['rateLimits'],
+  accounts: LaneAccounts2h,
 ): GetPoolGroupLaneResult {
   const where = `the lane of ${state.mint.toBase58()} toward ${state.selector}`
   const { remote } = state.chainConfig.base
@@ -236,6 +346,7 @@ function toLaneResult(
   const ccvCopy = orThrow(laneCcvSync(state), where)
   const decode = (bytes: Uint8Array) => decodeRemoteAddress(Buffer.from(bytes), state.selector)
   const { admitted, ...pauses } = lanePauses(state)
+  const ownRemotePools = remote.poolAddresses.map((p) => decode(p.address))
   return {
     tokenAddress: state.mint.toBase58(),
     remoteChainSelector: state.selector,
@@ -249,7 +360,8 @@ function toLaneResult(
     ccvCopy,
     remoteToken: decode(remote.tokenAddress.address),
     remoteTokenDecimals: remote.decimals,
-    ownRemotePools: remote.poolAddresses.map((p) => decode(p.address)),
+    ownRemotePools,
+    ...lane2hFields(state, policyIds, accounts, ownRemotePools),
     ...(rateLimits && { rateLimits }),
   }
 }
@@ -357,7 +469,20 @@ export async function readPoolGroupLanes(
       }
     }),
   )
-  return states.map((state, i) => toLaneResult(state, policyIds, buckets[i]))
+  // each lane's mint State (token pause, decimals) and FTF override, in one paged read
+  const extra = await getMultipleAccountsInfoPaged(
+    chain.connection,
+    states.flatMap((s) => [
+      deriveTokenPoolConfigPda(program, s.mint),
+      deriveTokenPoolChainConfigOverridePda(program, s.selector, s.mint),
+    ]),
+  )
+  return states.map((state, i) =>
+    toLaneResult(state, policyIds, buckets[i], {
+      state: extra[2 * i] ?? null,
+      override: extra[2 * i + 1] ?? null,
+    }),
+  )
 }
 
 /**

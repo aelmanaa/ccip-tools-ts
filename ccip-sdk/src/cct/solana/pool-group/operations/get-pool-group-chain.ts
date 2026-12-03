@@ -3,7 +3,13 @@ import type { PublicKey } from '@solana/web3.js'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaQuery } from '../../query.ts'
-import { GROUP_CHAIN_POLICY_FIXED_LEN, decodePoolGroupMember, poolGroupPdas } from '../accounts.ts'
+import {
+  type GroupChainPolicyAccount,
+  GROUP_CHAIN_POLICY_FIXED_LEN,
+  decodePoolGroupMember,
+  poolGroupPdas,
+  poolGroupRecord2hFields,
+} from '../accounts.ts'
 import { decodeClassBits, decodeLaneMode, decodeSections } from '../decode.ts'
 import type { GetPoolGroupChainParams, GetPoolGroupChainResult } from '../types.ts'
 import {
@@ -18,6 +24,15 @@ import {
 } from './common.ts'
 
 type Parsed = ParsedPoolGroupRef & { selector: bigint; mints?: PublicKey[] }
+
+/** The 2h fields of a group chain record (it carries every type, so no `recordTypes`). */
+function chainRecord2h(record: GroupChainPolicyAccount) {
+  const { recordTypes: _all, ...fields } = poolGroupRecord2hFields({
+    ...record,
+    connection: record.policy.connection,
+  })
+  return { ...fields, parityCutover: record.parityCutover }
+}
 
 /** The set bits of a subset bitmap: bit `i % 8` of byte `i / 8`. @internal */
 export function subsetIndices(bitmap: Uint8Array): number[] {
@@ -99,6 +114,7 @@ export class GetPoolGroupChain extends SolanaQuery<
       subsetMemberIndices: indices,
       staleSubsetMemberIndices: ref.mints ? [] : indices.filter((i) => !byIndex.has(i)),
       securityGeneration: record.securityGeneration,
+      ...chainRecord2h(record),
     }
   }
 }

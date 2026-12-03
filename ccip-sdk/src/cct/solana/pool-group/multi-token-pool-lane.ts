@@ -134,14 +134,23 @@ function laneSources(
   state: PoolGroupLaneState,
   policyIds: ReadonlyMap<string, number>,
 ): Record<LaneRecordType, MultiTokenPoolConfigSource> {
-  const of = (cls: PoolGroupClass): MultiTokenPoolConfigSource => {
-    const source = state.ext?.poolGroupAddress ? state.ext.classSource[cls] : undefined
+  // the tail's type sources: revision 1 stores RemotePool and DestOverhead apart; revision 0
+  // derives them from CONNECTION and FEE (`type_source_byte`), as `bySourceClass` maps them
+  const of = (type: LaneRecordType): MultiTokenPoolConfigSource => {
+    const source = state.ext?.poolGroupAddress ? state.ext.typeSource[type] : undefined
     if (!source || source.kind === 'inline') return { kind: 'inline' }
     if (source.kind === 'default') return { kind: 'default' }
     const named = state.named.get(source.slot)!
     return { kind: 'policy', policy: { id: policyIds.get(named.policy.toBase58())! } }
   }
-  return bySourceClass(of)
+  return {
+    connection: of('connection'),
+    remotePool: of('remotePool'),
+    rateLimit: of('rateLimit'),
+    fee: of('fee'),
+    destOverhead: of('destOverhead'),
+    security: of('security'),
+  }
 }
 
 /** The lane record types from their pool-group class (CONNECTION holds the remote pools, FEE the overheads). */

@@ -33,6 +33,7 @@ import {
   type PolicyChainRecordAccount,
   type PoolGroupChainConfigV2,
   type PoolGroupClass,
+  type PoolGroupClassSourceByte,
   type PoolGroupLaneExt,
   type PoolGroupLaneMarker,
   POOL_GROUP_MAX_ACCOUNT_VERSION,
@@ -44,7 +45,6 @@ import {
   poolGroupPdas,
 } from './accounts.ts'
 import { decodeFeeConfig } from './decode.ts'
-import { POOL_GROUP_POLICY_CLASSES } from './types.ts'
 
 /** A fact that could not be read: absent, or not as the program writes it. @internal */
 export type Unread = { status: 'missing' | 'unknown'; reason: string }
@@ -225,12 +225,17 @@ export function poolGroupLaneRecordKeys(state: PoolGroupLaneState): LaneRecordKe
   const group = new PublicKey(ext.poolGroupAddress)
   const gcpAddress = poolGroupPdas.groupChain(program, group, selector)
   const slots = new Map<number, PublicKey>()
-  for (const cls of POOL_GROUP_POLICY_CLASSES) {
-    const source = ext.classSource[cls]
-    if (source.kind !== 'policy') continue
+  // every type source (2h: RemotePool and DestOverhead may name their own slot) and the trust
+  // record (`validate_sources`: each used slot holds a policy)
+  const sources: [string, PoolGroupClassSourceByte | null][] = [
+    ...Object.entries(ext.typeSource),
+    ['the trusted pools', ext.trustedPoolsSource],
+  ]
+  for (const [type, source] of sources) {
+    if (source?.kind !== 'policy') continue
     const policy = ext.policySlots[source.slot]
     if (!policy)
-      return unknown(`the lane takes ${cls} from policy slot ${source.slot}, which is empty`)
+      return unknown(`the lane takes ${type} from policy slot ${source.slot}, which is empty`)
     slots.set(source.slot, new PublicKey(policy))
   }
   const entries = [...slots.entries()].map(([slot, policy]) => ({

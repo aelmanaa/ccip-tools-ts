@@ -4,7 +4,7 @@
  * @packageDocumentation
  */
 
-import type { ChainGetter, TokenTransferFeeConfig } from '../../../chain.ts'
+import type { ChainGetter, LaneRecordType, TokenTransferFeeConfig } from '../../../chain.ts'
 import type { FinalityAllowed, FinalityRequested } from '../../../extra-args.ts'
 import type { UnsignedSolanaTx } from '../../../solana/types.ts'
 import type {
@@ -245,6 +245,27 @@ export type PoolGroupAdminRules = {
   feeRecipient: string | null
 }
 
+/** A group's 2h parity state (`GroupParity2h`): the RATE_LIMIT decimals binding and the cutover. */
+export type PoolGroupParityState = {
+  /** The decimals the group's RATE_LIMIT records count in; `null` while unbound. */
+  rateLimitDecimals: number | null
+  /** The one-way parity cutover is set (every lane then follows the 2h rules). */
+  parityCutover: boolean
+  /** The open binding session, if any. */
+  bindingSession: {
+    /** Its id (the session counter when it began). */
+    id: number
+    /** The named policy it binds; `null` for the group default. */
+    targetPolicyId: number | null
+    /** The decimals it binds. */
+    decimals: number
+    /** Lanes with other decimals are stranded (they fail every transfer once it finishes). */
+    force: boolean
+  } | null
+  /** Sessions begun so far. */
+  bindingSessionCounter: number
+}
+
 /** Result of `getPoolGroup` (IDL account decode, a superset of `observe_group`). */
 export type GetPoolGroupResult = {
   /** The `Group` PDA. */
@@ -257,8 +278,13 @@ export type GetPoolGroupResult = {
   owner: string
   /** Proposed owner, if a transfer is pending. */
   proposedOwner: string | null
-  /** The account layout: 1 (before the role table; holds no role until `migratePoolGroup`) or 2 (the role table). */
+  /**
+   * The account layout: 1 (before the role table; holds no role until `migratePoolGroup`), 2 (the
+   * role table, 2g) or 3 (2h: the parity state; `migratePoolGroup` moves 1 and 2 here).
+   */
   version: number
+  /** The 2h parity state (unset below version 3). */
+  parity: PoolGroupParityState
   /** Role holders (empty on version 1). */
   roles: PoolGroupRoles
   /** The single keys `migratePoolGroup` maps (version 1 only; `null` once migrated). */
@@ -340,6 +366,25 @@ export type GetPoolGroupChainResult = {
   staleSubsetMemberIndices: number[]
   /** Mirror of the group's security generation. */
   securityGeneration: number
+  /** The account version: 1 (2a-2g: its six-type views are derived from four classes) or 2 (2h). */
+  recordVersion: number
+  /** Per type, whether the record follows its default (a version-1 mask derived: `derive_v1_inherits`). */
+  inherits: Record<LaneRecordType, boolean>
+  /** The RATE_LIMIT decimals the record is bound to (2h G2); `null` while unbound (always on version 1). */
+  rateLimitDecimals: number | null
+  /** The decimals binding counters (2h `set_rate_limit_decimals`). */
+  binding: {
+    /** The session that last counted this record. */
+    session: number
+    /** Lanes proved in it. */
+    proved: number
+    /** Lanes it found with other decimals (stranded). */
+    stranded: number
+  }
+  /** A pool of the record's CONNECTION accepts legacy pool data (2h refuses new ones; `clearPoolGroupRecordLegacyPools` after the cutover). */
+  hasLegacyFlaggedPools: boolean
+  /** Mirror of the group's parity cutover. */
+  parityCutover: boolean
 }
 
 /** Result of `getPoolGroupPolicyChainRecord`. */
@@ -362,6 +407,25 @@ export type GetPoolGroupPolicyChainRecordResult = {
   sections: PoolGroupSections
   /** Its security generation. */
   securityGeneration: number
+  /** The types the policy carries (a version-1 class mask expanded: `expand_v1_classes`). */
+  recordTypes: LaneRecordType[]
+  /** The account version: 1 (2a-2g: its six-type views are derived from four classes) or 2 (2h). */
+  recordVersion: number
+  /** Per type, whether the record follows its default (a version-1 mask derived: `derive_v1_inherits`). */
+  inherits: Record<LaneRecordType, boolean>
+  /** The RATE_LIMIT decimals the record is bound to (2h G2); `null` while unbound (always on version 1). */
+  rateLimitDecimals: number | null
+  /** The decimals binding counters (2h `set_rate_limit_decimals`). */
+  binding: {
+    /** The session that last counted this record. */
+    session: number
+    /** Lanes proved in it. */
+    proved: number
+    /** Lanes it found with other decimals (stranded). */
+    stranded: number
+  }
+  /** A pool of the record's CONNECTION accepts legacy pool data (2h refuses new ones; `clearPoolGroupRecordLegacyPools` after the cutover). */
+  hasLegacyFlaggedPools: boolean
 }
 
 /** Result of `getPoolGroupPolicy`. */
@@ -372,6 +436,12 @@ export type GetPoolGroupPolicyResult = {
   policyId: number
   /** Classes it carries. */
   classes: PoolGroupPolicyClass[]
+  /** The account version: 1 (2a-2g) or 2 (2h). */
+  recordVersion: number
+  /** The types it carries (a version-1 class mask expanded: `expand_v1_classes`). */
+  recordTypes: LaneRecordType[]
+  /** The RATE_LIMIT decimals it is bound to; `null` while unbound. */
+  rateLimitDecimals: number | null
   /** Its default sections. */
   defaultPolicy: PoolGroupSections
   /** Its security generation. */
@@ -490,6 +560,50 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
   remoteTokenDecimals: number
   /** The lane's own remote pools. */
   ownRemotePools: string[]
+  /**
+   * The tail revision: 0 for a lane written before 2h (the 2g rules), 1 once `migrate_lanes` or a
+   * 2h link wrote it; `null` on a standard lane.
+   */
+  extRevision: number | null
+  /** Per type, where the lane takes it from (revision 0 derived); `null` on a standard lane. */
+  typeSource: Record<LaneRecordType, PoolGroupClassSource> | null
+  /** Revision 1 with RemotePool inline: the record whose pools the lane also trusts; `null` for none. */
+  trustedPoolsSource: Exclude<PoolGroupClassSource, { kind: 'inline' }> | null
+  /** The lane's own remote pools with their 2h flags. */
+  ownPools: {
+    /** The pool, in the remote chain's spelling. */
+    address: string
+    /**
+     * Revision 1: the pool may send legacy pool data (`own_pool_legacy`, EVM
+     * `allowLegacyPoolDataOnReceive`); `null` before (the 2g rule applies).
+     */
+    allowLegacyPoolDataOnReceive: boolean | null
+    /** `migrate_lanes` copied it from the CONNECTION record (an unlink drops it). */
+    copiedByMigration: boolean
+  }[]
+  /** Revision 1: the hooks of the lane's inline SECURITY; `null` for none. */
+  inlineHook: PoolGroupHookConfig | null
+  /** The token pause the mint's pool `State` carries (2h `StatePauseTail`), whatever group holds it; `null` for none. */
+  tokenPause: {
+    /** The group that holds it (lanes linked to another group ignore it). */
+    group: string
+    /** Outbound paused. */
+    outbound: boolean
+    /** Inbound paused. */
+    inbound: boolean
+  } | null
+  /** The mint's decimals (its pool `State`). */
+  tokenDecimals: number
+  /** The bound decimals of the record RATE_LIMIT comes from; `null` when inline or unbound. */
+  rateLimitDecimals: number | null
+  /** The lane's group has set the parity cutover (its chain record's mirror). */
+  parityCutover: boolean
+  /** The lane's FTF override: none, a standard one, or one the group governs. */
+  ftfOverride: 'missing' | 'standard' | 'governed'
+  /** `materialize_group_lanes` created the FTF override, paid by the lane's payer. */
+  ftfOverridePaidByLane: boolean
+  /** The binding session that last counted this lane. */
+  rateLimitProofSession: number
   /**
    * Buckets as of now, from simulating `observe_lane_group`. Absent only on a standard lane, which
    * is not simulated; on a linked or driven lane a refused simulation throws.

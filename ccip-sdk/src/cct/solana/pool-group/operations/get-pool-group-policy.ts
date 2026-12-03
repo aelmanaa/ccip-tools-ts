@@ -5,7 +5,7 @@ import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaQuery } from '../../query.ts'
 import { U32_MAX, validateInteger } from '../../validate.ts'
-import { poolGroupPdas } from '../accounts.ts'
+import { poolGroupPdas, poolGroupRecord2hFields, poolGroupRecordView } from '../accounts.ts'
 import { decodeClassBits, decodeSections, toBigInt } from '../decode.ts'
 import type {
   GetPoolGroupPolicyChainRecordParams,
@@ -20,6 +20,12 @@ import {
   readPoolGroup,
   validateSelector,
 } from './common.ts'
+
+/** The 2h view of a `Policy` (its types expanded from a version-1 class mask). */
+function policyView(policy: Parameters<typeof poolGroupRecordView>[0]) {
+  const { recordVersion, recordTypes, rateLimitDecimals } = poolGroupRecordView(policy)
+  return { recordVersion, recordTypes, rateLimitDecimals }
+}
 
 /** Reads a named policy of `group` and its chain records. @internal */
 async function readPolicy(
@@ -69,6 +75,7 @@ async function readChainRecords(
       laneRefCount: record.laneRefCount,
       sections: decodeSections(record.sections, now, toBigInt(record.remoteChainSelector)),
       securityGeneration: record.securityGeneration,
+      ...poolGroupRecord2hFields({ ...record, connection: record.sections.connection }),
     }
   })
 }
@@ -101,6 +108,7 @@ export class GetPoolGroupPolicy extends SolanaQuery<
       address: address.toBase58(),
       policyId: policy.policyId,
       classes: decodeClassBits(policy.classes),
+      ...policyView(policy),
       defaultPolicy: decodeSections(policy.defaultPolicy, now),
       securityGeneration: policy.securityGeneration,
       remoteChainSelectors: selectors,

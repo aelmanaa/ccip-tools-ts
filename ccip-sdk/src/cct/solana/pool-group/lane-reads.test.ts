@@ -152,6 +152,17 @@ describe('getPoolGroupLane', () => {
       fastFinalityInbound: 4n,
     })
     assert.equal(r.pausedOutbound, false)
+    // 2h fields of a 2g-era (revision 0) lane: types derived, no trailer, flags unset
+    assert.equal(r.extRevision, 0)
+    assert.deepEqual(r.typeSource?.remotePool, r.classSource?.connection)
+    assert.deepEqual(r.typeSource?.destOverhead, r.classSource?.fee)
+    assert.equal(r.trustedPoolsSource, null)
+    assert.equal(r.inlineHook, null)
+    assert.ok(r.ownPools.every((p) => p.allowLegacyPoolDataOnReceive === null))
+    assert.equal(r.tokenPause, null)
+    assert.equal(typeof r.tokenDecimals, 'number')
+    assert.equal(r.rateLimitDecimals, null) // the default record is version 1: unbound
+    assert.equal(r.parityCutover, false)
     // the group record first, then the named record, as remaining accounts
     assert.ok(seen.includes(GCP.toBase58()) && seen.includes(RECORD.toBase58()))
   })
@@ -245,8 +256,9 @@ describe('getPoolGroupLanes', () => {
       (filters as { memcmp: { offset: number } }[]).map((f) => f.memcmp.offset),
       [0, 9, 10],
     )
-    // the group (with the clock), the lanes' accounts, their records: three paged reads, one policy read
-    assert.ok(calls.multi <= 4, `${calls.multi} multi-account reads`)
+    // the group (with the clock), the lanes' accounts, their records: three paged reads, one policy
+    // read, and (2h) one for every lane's mint State and FTF override
+    assert.ok(calls.multi <= 5, `${calls.multi} multi-account reads`)
     // driven only: none
     const driven = await new GetPoolGroupLanes().query(chain, {
       ...p,
