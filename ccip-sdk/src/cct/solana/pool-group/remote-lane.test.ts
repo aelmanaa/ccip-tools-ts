@@ -110,7 +110,12 @@ describe('readSolanaRemoteLaneFacts', () => {
     assert.equal(facts.back.remoteTokenDecimals, 18)
     assert.equal(facts.back.remoteDecimals, 9)
     assert.deepEqual(facts.back.remotePools, [
-      { address: getAddress(EVM_POOL), raw: EVM_POOL, source: 'own', allowLegacyPoolData: true },
+      {
+        address: getAddress(EVM_POOL),
+        raw: EVM_POOL,
+        source: 'own',
+        allowLegacyPoolDataOnReceive: true,
+      },
     ])
     assert.equal(facts.back.outboundRateLimiterState, null) // disabled stored bucket
     assert.equal(facts.back.failsClosed, undefined)
@@ -202,7 +207,7 @@ describe('readSolanaRemoteLaneFacts', () => {
       lane({ iface, cc: chainConfigData(LANE_LINKED_MARKER), v2: chainConfigV2Data({ format: 1 }) })
     const two = await known(own(2))
     assert.equal(two.readsLongData, true)
-    assert.equal(two.back?.remotePools[0]?.allowLegacyPoolData, false)
+    assert.equal(two.back?.remotePools[0]?.allowLegacyPoolDataOnReceive, false)
     assert.equal((await known(own(1))).readsLongData, false)
   })
 
@@ -212,7 +217,7 @@ describe('readSolanaRemoteLaneFacts', () => {
       lane({ cc: chainConfigData(LANE_LINKED_MARKER), v2: chainConfigV2Data({ uid }) }),
     )
     assert.equal(facts.uid, `0x${uid.toString('hex')}`)
-    assert.equal(facts.back?.remotePools[0]?.allowLegacyPoolData, false)
+    assert.equal(facts.back?.remotePools[0]?.allowLegacyPoolDataOnReceive, false)
   })
 
   it('resolves CONNECTION and RATE_LIMIT from the group record, with per-pool legacy flags', async () => {
@@ -230,7 +235,7 @@ describe('readSolanaRemoteLaneFacts', () => {
     assert.equal(long.readsLongData, true)
     assert.ok(long.back)
     assert.deepEqual(
-      long.back.remotePools.map((p) => [p.address, p.source, p.allowLegacyPoolData]),
+      long.back.remotePools.map((p) => [p.address, p.source, p.allowLegacyPoolDataOnReceive]),
       [
         [getAddress(EVM_POOL), 'own', false],
         [getAddress(POLICY_POOL), 'policy', false],
@@ -248,7 +253,7 @@ describe('readSolanaRemoteLaneFacts', () => {
     for (const policyPoolLegacy of [false, true]) {
       const legacy = await known(accounts({ format: 0, policyPoolLegacy }))
       assert.deepEqual(
-        legacy.back?.remotePools.map((p) => p.allowLegacyPoolData),
+        legacy.back?.remotePools.map((p) => p.allowLegacyPoolDataOnReceive),
         [true, policyPoolLegacy],
       )
     }
@@ -264,7 +269,7 @@ describe('readSolanaRemoteLaneFacts', () => {
       }),
     )
     assert.deepEqual(
-      facts.back?.remotePools.map((p) => [p.address, p.source, p.allowLegacyPoolData]),
+      facts.back?.remotePools.map((p) => [p.address, p.source, p.allowLegacyPoolDataOnReceive]),
       [
         [getAddress(EVM_POOL), 'own', true],
         [getAddress(POLICY_POOL), 'policy', false],
@@ -282,7 +287,11 @@ describe('readSolanaRemoteLaneFacts', () => {
         }),
       )
     const view = async (rev1: Parameters<typeof facts>[0]) =>
-      (await facts(rev1)).back?.remotePools.map((p) => [p.address, p.source, p.allowLegacyPoolData])
+      (await facts(rev1)).back?.remotePools.map((p) => [
+        p.address,
+        p.source,
+        p.allowLegacyPoolDataOnReceive,
+      ])
     // RemotePool from the record: only its pools, never legacy (flag ignored); own pools untrusted
     assert.deepEqual(await view({ remotePool: 1, destOverhead: 0 }), [
       [getAddress(POLICY_POOL), 'policy', false],

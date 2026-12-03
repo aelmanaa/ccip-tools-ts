@@ -308,9 +308,10 @@ export async function readSolanaMultiTokenPoolLane(
       ...base,
       exists: true,
       remoteToken: decodeRemoteAddress(tokenBytes, selector),
-      remotePools: remotePools.map(({ address, allowLegacyPoolData }) => ({
+      // the shared lane view keys the flag `allowLegacyPoolData` (EVM A8)
+      remotePools: remotePools.map(({ address, allowLegacyPoolDataOnReceive }) => ({
         address,
-        allowLegacyPoolData,
+        allowLegacyPoolData: allowLegacyPoolDataOnReceive,
       })),
       poolDataFormat,
       sources: laneSources(state, policyIds),

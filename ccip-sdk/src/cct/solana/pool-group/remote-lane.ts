@@ -41,6 +41,7 @@ import {
   laneFormat,
   laneOutboundRateLimiter,
   lanePauses,
+  laneRemoteLegacy,
   laneSectionsFor,
   laneTrustSections,
   missing,
@@ -83,7 +84,7 @@ export type SolanaRemoteLanePool = {
    * always from its own pools, and from a policy pool only with the record's
    * `allow_legacy_pool_data`.
    */
-  allowLegacyPoolData: boolean
+  allowLegacyPoolDataOnReceive: boolean
 }
 
 /** The Solana lane back toward the EVM chain. @internal */
@@ -117,10 +118,11 @@ export type SolanaRemoteLaneBack = {
   /** Group-driven lanes: whether the group's chain record admits the member now. */
   admitted?: boolean
   /**
-   * Set when every transfer on the lane reverts in both directions although it is not paused: a
-   * stale SECURITY record or an unsynced CCV copy. Treat the lane as not live. A send-only rule
-   * (the pool group's fee cap below the lane's FEE policy) is not reported: it does not stop
-   * transfers from the EVM chain.
+   * Set when every transfer from the EVM chain reverts on the lane although it is not paused (the
+   * first program error of its receive path): a stale SECURITY record, an unsynced CCV copy, and on
+   * 2h a revision-0 lane after the cutover, RATE_LIMIT decimals, or an empty RemotePool record.
+   * Treat the lane as not live. A send-only rule (the fee cap, G5) is not reported: it does not
+   * stop transfers from the EVM chain.
    */
   failsClosed?: string
 }
@@ -355,13 +357,10 @@ export function laneRemotePools(
   if (isUnread(record)) return record
   const trust = laneTrustSections(state)
   if (isUnread(trust)) return trust
-  const ext = state.ext?.poolGroupAddress ? state.ext : null
-  const revised = !!ext && ext.extRevision >= 1
-  const noUid = (state.ext?.uid ?? null) === null
-  const sendsLong = poolDataFormat === 'long'
-  const ownLegacy = (i: number) =>
-    noUid && (revised ? i < 32 && ((ext.ownPoolLegacy >>> i) & 1) === 1 : !sendsLong)
-  const recordLegacy = (flag: boolean) => noUid && !revised && !!ext && !sendsLong && flag
+  const revised = !!state.ext?.poolGroupAddress && state.ext.extRevision >= 1
+  const legacy = laneRemoteLegacy(state, poolDataFormat)
+  const ownLegacy = legacy.own
+  const recordLegacy = legacy.record
   const trustsOwn = !record || !revised
   const recordPools = (record ?? trust)?.connection.remotePools ?? []
   const remotePools: SolanaRemoteLanePool[] = []
@@ -383,14 +382,14 @@ export function laneRemotePools(
     // it (on revision 1 only the own entry can)
     const seen = remotePools.find((p) => p.address === address)
     if (seen) {
-      seen.allowLegacyPoolData ||= allow
+      seen.allowLegacyPoolDataOnReceive ||= allow
       continue
     }
     remotePools.push({
       address,
       raw: `0x${bytes.toString('hex')}`,
       source,
-      allowLegacyPoolData: allow,
+      allowLegacyPoolDataOnReceive: allow,
     })
   }
   return remotePools
@@ -434,6 +433,7 @@ async function readLane(
   }
   const failsClosed = laneFailsClosed(state)
   if (isUnread(failsClosed)) return failsClosed
+  const inboundFails = failsClosed.find((f) => f.directions.includes('inbound'))
   return {
     laneKind: state.kind,
     poolDataFormat,
@@ -448,7 +448,7 @@ async function readLane(
       ...outbound,
       // only what reverts transfers from the EVM chain (inbound here): a send-only rule (the fee
       // cap) leaves the lane open to them
-      ...(failsClosed?.directions.includes('inbound') && { failsClosed: failsClosed.reason }),
+      ...(inboundFails && { failsClosed: inboundFails.reason }),
     },
   }
 }

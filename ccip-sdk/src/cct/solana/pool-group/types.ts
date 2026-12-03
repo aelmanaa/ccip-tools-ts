@@ -533,7 +533,7 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
   poolGroupAddress: string | null
   /** Per class; `null` on a standard lane. */
   classSource: Record<PoolGroupPolicyClass, PoolGroupClassSource> | null
-  /** Effective outbound pause (group, chain record, lane, driven lanes). */
+  /** Effective outbound pause (group, token pause in this group, chain record, lane, driven lanes). */
   pausedOutbound: boolean
   /** Effective inbound pause. */
   pausedInbound: boolean
@@ -577,10 +577,12 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
     /** The pool, in the remote chain's spelling. */
     address: string
     /**
-     * Revision 1: the pool may send legacy pool data (`own_pool_legacy`, EVM
-     * `allowLegacyPoolDataOnReceive`); `null` before (the 2g rule applies).
+     * Whether the lane accepts legacy pool data from the pool (EVM `allowLegacyPoolDataOnReceive`):
+     * on revision 1, the stored `own_pool_legacy` bit (as an inline `remotePools` write takes it);
+     * before, what the lane's rule gives (`Linked2g` / `Unlinked2g`: unless the lane sends long
+     * or has a UID).
      */
-    allowLegacyPoolDataOnReceive: boolean | null
+    allowLegacyPoolDataOnReceive: boolean
     /** `migrate_lanes` copied it from the CONNECTION record (an unlink drops it). */
     copiedByMigration: boolean
   }[]
@@ -608,6 +610,32 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
   /** The binding session that last counted this lane. */
   rateLimitProofSession: number
   /**
+   * Per direction, why transfers revert although the lane is not paused: the first program error
+   * of that direction's path, with its values (`null` when they pass). Sends: `PolicySecurityStale`,
+   * `LaneNotMigrated` (revision 0 after the cutover), `BpsFeeAboveGroupMax`,
+   * `InvalidRateLimitPolicyDecimals` / `RateLimitDecimalsUnbound` (RATE_LIMIT from a record),
+   * `RemotePoolRecordNotFound`, `GroupCcvsNotSynced`, then G5 on a revision-1 lane
+   * (`LaneFeeNotFound`, `DestOverheadNotFound`, `InvalidTokenTransferFeeBps`,
+   * `InvalidTokenTransferFeeDestBytesOverhead`). Receives: the same without the fee rules.
+   */
+  failsClosed: {
+    /** Sends (and fee quotes, for the fee rules). */
+    outbound: PoolGroupLaneFailure | null
+    /** Receives. */
+    inbound: PoolGroupLaneFailure | null
+  }
+  /**
+   * Per direction, why faster-than-finality transfers revert while full-finality ones pass (G1,
+   * `FtfRateLimitBucketMissing`: a revision-1 lane with RATE_LIMIT from a record whose FTF limit is
+   * enabled, and no group-governed FTF override); `null` when they pass.
+   */
+  failsClosedFtf: {
+    /** Sends. */
+    outbound: string | null
+    /** Receives. */
+    inbound: string | null
+  }
+  /**
    * Buckets as of now, from simulating `observe_lane_group`. Absent only on a standard lane, which
    * is not simulated; on a linked or driven lane a refused simulation throws.
    */
@@ -621,6 +649,14 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
     /** Faster-than-finality outbound tokens, with an FTF override. */
     fastFinalityOutbound?: bigint
   }
+}
+
+/** Why a lane's transfers in one direction revert although it is not paused. */
+export type PoolGroupLaneFailure = {
+  /** The program error transfers hit (e.g. `LaneFeeNotFound`). */
+  code: string
+  /** The code with the values that cause it, and the record at fault. */
+  reason: string
 }
 
 /** A decoded hook list. */

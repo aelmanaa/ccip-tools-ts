@@ -23,6 +23,18 @@ export type SolanaPoolGroupRemoteView = {
   outboundStatus: LaneStatus
   /** The lane's status inbound. */
   inboundStatus: LaneStatus
+  /**
+   * Why every send (and fee quote) reverts although the lane is not paused: the program error and
+   * its values. The outbound status is then `'incomplete'`, naming the record at fault.
+   */
+  outboundFailsClosed?: { code: string; reason: string }
+  /** Why every receive reverts although the lane is not paused; likewise. */
+  inboundFailsClosed?: { code: string; reason: string }
+  /**
+   * Why faster-than-finality transfers revert in a direction (`FtfRateLimitBucketMissing`), while
+   * full-finality ones pass.
+   */
+  ftfFailsClosed?: { outbound?: string; inbound?: string }
 }
 
 /** The pool-group lane resolver `cct/solana` registers. @internal */
@@ -34,7 +46,11 @@ export type SolanaPoolGroupResolver = {
     mint: PublicKey,
     lanes: readonly { selector: bigint; chainConfig: Buffer; override: Buffer | null }[],
   ) => Promise<Map<bigint, SolanaPoolGroupRemoteView>>
-  /** A pool-group lane's allowed finality and fee from its records, or `null` for a standard lane. */
+  /**
+   * A pool-group lane's allowed finality and fee from its records, or `null` for a standard lane.
+   * `failsClosed`: why every send and fee quote of the lane reverts. Faster-than-finality sends
+   * that revert (`FtfRateLimitBucketMissing`) show as a full-finality-only allowed finality.
+   */
   laneConfig: (
     connection: Connection,
     program: PublicKey,
@@ -44,6 +60,7 @@ export type SolanaPoolGroupResolver = {
   ) => Promise<{
     allowedFinalityConfig?: { flags: number; blockDepth: number }
     tokenTransferFeeConfig?: TokenTransferFeeConfig
+    failsClosed?: { code: string; reason: string }
   } | null>
 }
 

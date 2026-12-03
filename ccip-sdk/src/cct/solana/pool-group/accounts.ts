@@ -19,7 +19,7 @@ import { Buffer } from 'buffer'
 import { type IdlAccounts, BN, BorshAccountsCoder } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
-import type { LaneRecordType } from '../../../chain.ts'
+import type { LaneRecordType, TokenTransferFeeConfig } from '../../../chain.ts'
 import { sizedCoder } from '../../../solana/coder.ts'
 import {
   type BurnmintTokenPoolGroups,
@@ -114,6 +114,8 @@ export type PoolGroupChainConfigV2 = {
   version: number
   remoteChainSelector: bigint
   mint: string
+  /** The body's `token_transfer_fee_config`: the lane's inline FEE and DestOverhead fields. */
+  fee: TokenTransferFeeConfig
   /** The body's base CCV lists: on a lane with SECURITY from a policy, its synced copy. */
   ccvs: { outbound: string[]; inbound: string[] }
   /**
@@ -170,6 +172,7 @@ class Cursor {
     throw new CCTDataDecodeError(this.account, { context: { reason } })
   }
   u8 = () => this.take(1).readUInt8(0)
+  u16 = () => this.take(2).readUInt16LE(0)
   u32 = () => this.take(4).readUInt32LE(0)
   u64 = () => this.take(8).readBigUInt64LE(0)
   i64 = () => this.take(8).readBigInt64LE(0)
@@ -205,8 +208,12 @@ export const POOL_GROUP_MAX_ACCOUNT_VERSION = {
 
 const POLICY_SLOTS = [0, 1, 2, 3] as const
 
-/** A stored `ClassSource` byte, or `undefined` when the program would refuse it. */
-function classSourceByte(byte: number): PoolGroupClassSourceByte | undefined {
+/**
+ * A stored `ClassSource` byte (0 inline, 1 the group default, `2 + slot` a named slot), or
+ * `undefined` when the program would refuse it.
+ * @internal
+ */
+export function classSourceByte(byte: number): PoolGroupClassSourceByte | undefined {
   if (byte === 0) return { kind: 'inline' }
   if (byte === 1) return { kind: 'default' }
   const slot = POLICY_SLOTS[byte - 2]
@@ -334,7 +341,16 @@ export function decodePoolGroupChainConfigV2(
   const remoteChainSelector = c.u64()
   const mint = c.pubkey()
   c.bytes(4) // allowed_finality_config
-  c.bytes(4 + 4 + 4 + 4 + 2 + 2 + 1) // token_transfer_fee_config
+  // token_transfer_fee_config: the lane's inline FEE and DestOverhead fields
+  const fee: TokenTransferFeeConfig = {
+    destGasOverhead: c.u32(),
+    destBytesOverhead: c.u32(),
+    finalityFeeUSDCents: c.u32(),
+    fastFinalityFeeUSDCents: c.u32(),
+    finalityTransferFeeBps: c.u16(),
+    fastFinalityTransferFeeBps: c.u16(),
+    isEnabled: c.bool(),
+  }
   const thresholdAmount = c.u64()
   const outbound = c.vec(c.pubkey)
   const thresholdOutbound = c.vec(c.pubkey)
@@ -348,7 +364,7 @@ export function decodePoolGroupChainConfigV2(
   }
   if (version === CHAIN_CONFIG_V2_STANDARD) {
     c.end()
-    return { version, remoteChainSelector, mint, ccvs, thresholds, ext: null }
+    return { version, remoteChainSelector, mint, fee, ccvs, thresholds, ext: null }
   }
   if (version !== CHAIN_CONFIG_V2_WITH_EXT) c.fail(`unknown ChainConfigV2 version ${version}`)
   const group = c.pubkey()
@@ -406,6 +422,7 @@ export function decodePoolGroupChainConfigV2(
     version,
     remoteChainSelector,
     mint,
+    fee,
     ccvs,
     thresholds,
     ext: {

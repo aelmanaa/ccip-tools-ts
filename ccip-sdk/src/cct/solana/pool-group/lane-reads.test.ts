@@ -158,10 +158,15 @@ describe('getPoolGroupLane', () => {
     assert.deepEqual(r.typeSource?.destOverhead, r.classSource?.fee)
     assert.equal(r.trustedPoolsSource, null)
     assert.equal(r.inlineHook, null)
-    assert.ok(r.ownPools.every((p) => p.allowLegacyPoolDataOnReceive === null))
+    // revision 0: the 2g rule (Linked2g) gives each own pool's acceptance: legacy unless long
+    assert.ok(
+      r.ownPools.every((p) => p.allowLegacyPoolDataOnReceive === (r.poolDataFormat !== 'long')),
+    )
+    assert.deepEqual(r.failsClosed, { outbound: null, inbound: null })
+    assert.deepEqual(r.failsClosedFtf, { outbound: null, inbound: null })
     assert.equal(r.tokenPause, null)
     assert.equal(typeof r.tokenDecimals, 'number')
-    assert.equal(r.rateLimitDecimals, null) // the default record is version 1: unbound
+    assert.equal(r.rateLimitDecimals, 9) // the fixture's chain record is bound to 9 decimals
     assert.equal(r.parityCutover, false)
     // the group record first, then the named record, as remaining accounts
     assert.ok(seen.includes(GCP.toBase58()) && seen.includes(RECORD.toBase58()))

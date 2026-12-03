@@ -755,7 +755,7 @@ async function readSolanaRemoteLane(
       mapsBackReason = `the remote lane back trusts none of the pools serving this token here (${servingPools.join(', ')}): inbound transfers revert there`
     else if (!exact.length)
       mapsBackReason = `the remote lane back stores the serving pool as ${serving.map((p) => p.raw).join(', ')}, but the OffRamp hands the pool the trailing ${length} bytes of the 32-byte form this chain sends: the pool compares the bytes, so every transfer reverts; store the ${length}-byte form`
-    else if (legacy && !exact.some((p) => p.allowLegacyPoolData))
+    else if (legacy && !exact.some((p) => p.allowLegacyPoolDataOnReceive))
       mapsBackReason =
         'the lane sends legacy pool data, but the remote lane back accepts legacy data from none of the serving pools (a long or UID lane, or a policy pool without allow_legacy_pool_data): every transfer reverts there'
   }

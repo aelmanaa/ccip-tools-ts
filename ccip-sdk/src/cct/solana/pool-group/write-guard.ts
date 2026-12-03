@@ -43,7 +43,7 @@ import type {
   MultiTokenPoolSnapshot,
 } from '../../multi-token-pool.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'
-import { deriveTokenPoolChainConfigPda } from '../programs/token-pool.ts'
+import { deriveTokenPoolChainConfigPda, deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import { parsePublicKey } from '../validate.ts'
 import {
   decodePoolGroupChainConfigV2,
@@ -94,7 +94,8 @@ type LaneView = {
   pools: { address: string; allowLegacyPoolData: boolean }[]
   outbound: boolean
   inbound: boolean
-  failsClosed?: LaneFailsClosed
+  /** Why transfers revert although the lane is not paused, per code with its directions. */
+  failsClosed?: LaneFailsClosed[]
   /** When transfers start failing closed although they do not now (a CCV set the lane lacks). */
   failsClosedAt?: bigint
 }
@@ -111,17 +112,18 @@ function viewOf(state: PoolGroupLaneState | null | Unread): LaneView | null | Un
   if (isUnread(fails)) return fails
   const sync = laneCcvSync(state)
   if (isUnread(sync)) return sync
-  const trusted = pools.map(({ address, allowLegacyPoolData }) => ({
+  // the shared drop rule keys the flag `allowLegacyPoolData` (EVM A8)
+  const trusted = pools.map(({ address, allowLegacyPoolDataOnReceive }) => ({
     address,
-    allowLegacyPoolData,
+    allowLegacyPoolData: allowLegacyPoolDataOnReceive,
   }))
   const { pausedOutbound, pausedInbound } = lanePauses(state)
-  const blocks = (d: 'outbound' | 'inbound') => !!fails?.directions.includes(d)
+  const blocks = (d: 'outbound' | 'inbound') => fails.some((f) => f.directions.includes(d))
   return {
     pools: trusted,
     outbound: !pausedOutbound && !blocks('outbound'),
     inbound: !pausedInbound && !blocks('inbound') && trusted.length > 0,
-    ...(fails !== undefined && { failsClosed: fails }),
+    ...(fails.length > 0 && { failsClosed: fails }),
     ...(sync?.failsClosedAt !== undefined && { failsClosedAt: sync.failsClosedAt }),
   }
 }
@@ -419,8 +421,13 @@ async function simulateWrite(
 }
 
 /** Whether an account (before or after) is one whose state a lane's transfers read. */
+/** A mint's pool `State`: its token pause tail (2h G9) is a lane fact of its linked lanes. */
+const STATE_DISCRIMINATOR = BorshAccountsCoder.accountDiscriminator('State')
+
 const isLaneAccount = (program: PublicKey, a: AccountInfo<Buffer> | null | undefined) =>
-  !!a && a.owner.equals(program) && LANE_ACCOUNTS.some((d) => a.data.subarray(0, 8).equals(d))
+  !!a &&
+  a.owner.equals(program) &&
+  [...LANE_ACCOUNTS, STATE_DISCRIMINATOR].some((d) => a.data.subarray(0, 8).equals(d))
 
 /** The accounts and the slot they were read at, at `confirmed`. */
 async function readBefore(
@@ -455,6 +462,8 @@ function laneAddresses(
     deriveTokenPoolChainConfigPda(program, selector, mint),
     deriveTokenPoolChainConfigV2Pda(program, selector, mint),
     poolGroupPdas.groupChain(program, group, selector),
+    // the mint's State: its token pause (only `set_token_pause` writes it among the group writes)
+    deriveTokenPoolConfigPda(program, mint),
     ...named,
   ].map((a) => a.toBase58())
 }
@@ -906,11 +915,22 @@ export async function judgePoolGroupWrite(
       dropped.push(
         ...droppedRemotePools([{ lane: key, before: before0.pools, after: after1.pools }]),
       )
-    const fails = v1?.failsClosed
-    if (fails && fails.code !== before0.failsClosed?.code) {
+    // a code (with its directions) the lane did not fail with before the write
+    const failsNow = (v1?.failsClosed ?? []).filter(
+      (f) =>
+        !before0.failsClosed?.some(
+          (b) => b.code === f.code && f.directions.every((d) => b.directions.includes(d)),
+        ),
+    )
+    for (const fails of failsNow) {
       failingClosed.push({ ...key, reason: fails.reason, code: fails.code })
       const { check, recordType, fix } = laneFailsClosedFinding(fails.code)
-      const what = fails.directions.length > 1 ? 'every transfer' : 'every send'
+      const what =
+        fails.directions.length > 1
+          ? 'every transfer'
+          : fails.directions[0] === 'outbound'
+            ? 'every send'
+            : 'every receive'
       findings.push({
         check,
         severity,
@@ -918,8 +938,10 @@ export async function judgePoolGroupWrite(
         recordType,
         reason: `after the write ${what} on the lane reverts: ${fails.reason}; ${fix}`,
       })
-    } else if (
-      !fails &&
+    }
+    if (
+      !failsNow.length &&
+      !v1?.failsClosed?.length &&
       v1?.failsClosedAt !== undefined &&
       v1.failsClosedAt !== before0.failsClosedAt
     ) {

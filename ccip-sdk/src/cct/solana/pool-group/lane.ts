@@ -24,15 +24,17 @@ import type {
   RateLimiterState,
   TokenTransferFeeConfig,
 } from '../../../chain.ts'
+import type { SolanaPoolGroupRemoteView } from '../../../solana/pool-group-hook.ts'
 import {
   type TokenPoolChainConfig,
   decodeTokenPoolChainConfig,
+  deriveTokenPoolChainConfigOverridePda,
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../solana/token-pool.ts'
 import { convertRateLimiter } from '../../../solana/utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
-import type { PoolDataFormat } from '../../multi-token-pool.ts'
-import { deriveTokenPoolChainConfigPda } from '../programs/token-pool.ts'
+import type { MultiTokenPoolLaneCheck, PoolDataFormat } from '../../multi-token-pool.ts'
+import { deriveTokenPoolChainConfigPda, deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import {
   type GroupChainPolicyAccount,
   type PolicyChainRecordAccount,
@@ -49,6 +51,9 @@ import {
   poolGroupChainAdmits,
   poolGroupPdas,
   poolGroupRecordView,
+  poolStateAllowListLen,
+  poolStateDecimals,
+  readStateGroupTail,
 } from './accounts.ts'
 import { decodeFeeConfig } from './decode.ts'
 
@@ -115,7 +120,21 @@ export type PoolGroupLaneState = {
   named: Map<number, NamedRecord>
   /** Cluster unix time, read with the records of a linked lane. */
   now?: bigint
+  /**
+   * The mint's pool `State` as transfers read it, read with the records of a linked lane: its
+   * decimals (`State.config.decimals`, the G2 check) and its token pause tail (`pause_tail`, G9),
+   * `null` when it carries none. Absent when it was not read or cannot be read.
+   */
+  token?: { decimals: number; pause: PoolGroupTokenPause | null }
+  /**
+   * The lane's FTF override (`ChainConfigOverride`), read with the records of a linked lane: none,
+   * a standard one, or one the group governs (`OVERRIDE_GROUP_RATE_LIMITED`). Absent when not read.
+   */
+  ftfOverride?: 'missing' | 'standard' | 'governed'
 }
+
+/** A mint's token pause in one group (2h `StatePauseTail`). @internal */
+export type PoolGroupTokenPause = { group: string; outbound: boolean; inbound: boolean }
 
 function owned(
   acc: AccountInfo<Buffer> | null | undefined,
@@ -323,19 +342,82 @@ export async function readPoolGroupLaneState(
   if (state === null || isUnread(state)) return state
   const keys = poolGroupLaneRecordKeys(state)
   if (keys === null || isUnread(keys)) return keys ?? state
-  const addresses = [keys.gcpAddress, ...keys.entries.map((e) => e.address)]
+  const token = poolGroupLaneTokenKeys(state)
+  const addresses = [
+    keys.gcpAddress,
+    ...keys.entries.map((e) => e.address),
+    token.state,
+    token.override,
+  ]
   const [clock, ...infos] = await connection.getMultipleAccountsInfo([
     SYSVAR_CLOCK_PUBKEY,
     ...addresses,
   ])
   const now = clockUnixTimestamp(clock)
   if (isUnread(now)) return now
-  return attachPoolGroupLaneRecords(
-    state,
-    keys,
-    new Map(addresses.map((a, i) => [a.toBase58(), infos[i] ?? null])),
-    now,
-  )
+  const accounts = new Map(addresses.map((a, i) => [a.toBase58(), infos[i] ?? null]))
+  const attached = attachPoolGroupLaneRecords(state, keys, accounts, now)
+  return isUnread(attached) ? attached : attachPoolGroupLaneToken(attached, accounts)
+}
+
+/**
+ * The accounts a linked lane's transfers read for its mint besides the group records: the pool
+ * `State` (decimals, token pause) and the lane's FTF override.
+ * @internal
+ */
+export function poolGroupLaneTokenKeys(state: PoolGroupLaneState): {
+  state: PublicKey
+  override: PublicKey
+} {
+  return {
+    state: deriveTokenPoolConfigPda(state.program, state.mint),
+    override: deriveTokenPoolChainConfigOverridePda(state.program, state.selector, state.mint),
+  }
+}
+
+/**
+ * Attaches the mint's pool `State` (decimals, token pause tail) and the lane's FTF override kind,
+ * from accounts already read. A `State` that is missing, not the program's or too short leaves
+ * `token` unset (the rules that need it then report the lane unreadable), never a guess; an
+ * override that does not decode leaves `ftfOverride` unset.
+ * @param accounts - The accounts read, by base58 address ({@link poolGroupLaneTokenKeys}).
+ * @internal
+ */
+export function attachPoolGroupLaneToken(
+  state: PoolGroupLaneState,
+  accounts: ReadonlyMap<string, AccountInfo<Buffer> | null | undefined>,
+): PoolGroupLaneState {
+  const keys = poolGroupLaneTokenKeys(state)
+  const info = accounts.get(keys.state.toBase58())
+  if (info?.owner.equals(state.program)) {
+    try {
+      const tail = readStateGroupTail(info.data, poolStateAllowListLen(info.data))
+      state.token = {
+        decimals: poolStateDecimals(info.data),
+        pause:
+          tail.layout === 'pause48'
+            ? { group: tail.group, outbound: tail.pausedOutbound, inbound: tail.pausedInbound }
+            : null,
+      }
+    } catch {
+      // too short to hold its decimals: left unset
+    }
+  }
+  const override = accounts.get(keys.override.toBase58())
+  if (override === null || override?.owner.equals(state.program) === false)
+    state.ftfOverride = 'missing'
+  else if (override)
+    try {
+      const o = decodePoolGroupIdlAccount(
+        'chainConfigOverride',
+        override.data,
+        keys.override.toBase58(),
+      )
+      state.ftfOverride = o.version === OVERRIDE_GROUP_RATE_LIMITED ? 'governed' : 'standard'
+    } catch {
+      // an override that does not decode: left unset
+    }
+  return state
 }
 
 const CLASS_BIT: Record<PoolGroupClass, number> = {
@@ -393,9 +475,57 @@ export function laneFormat(state: PoolGroupLaneState): PoolDataFormat | Unread {
 }
 
 /**
- * Pauses as transfers see them: on a linked lane the group, its chain record and the lane; on a
- * driven lane also `driven_lanes_paused` and a chain record that does not admit the member
- * (`GroupLaneNotEnabled` blocks both directions). An unlinked lane has none.
+ * The lane's legacy-data rule (`validate_source_pool_data`'s `LegacyRule`, 2h `mint_v2`): whether
+ * the lane accepts legacy (empty or 32-byte) pool data from an own pool `i`, and from a record pool
+ * with its `allow_legacy_pool_data` flag. Never on a lane with a UID. Otherwise:
+ * - unlinked (`Unlinked2g`): from own pools unless the lane sends long; record pools never;
+ * - linked revision 1 (`Linked2h`): only from an own pool flagged in `own_pool_legacy`, whatever
+ *   the send format; record pools never;
+ * - linked revision 0 (`Linked2g`, the 61671e4 rule until the cutover): unless the lane sends long,
+ *   from own pools, and from a record pool with its flag.
+ * @param format - The format the lane sends ({@link laneFormat}).
+ * @internal
+ */
+export function laneRemoteLegacy(
+  state: PoolGroupLaneState,
+  format: PoolDataFormat,
+): { own: (i: number) => boolean; record: (flag: boolean) => boolean; rule: LegacyRuleName } {
+  const ext = state.ext?.poolGroupAddress ? state.ext : null
+  const noUid = (state.ext?.uid ?? null) === null
+  const sendsLong = format === 'long'
+  if (ext && ext.extRevision >= 1)
+    return {
+      own: (i) => noUid && i < 32 && ((ext.ownPoolLegacy >>> i) & 1) === 1,
+      record: () => false,
+      rule: 'Linked2h',
+    }
+  return {
+    own: () => noUid && !sendsLong,
+    record: (flag) => noUid && !!ext && !sendsLong && flag,
+    rule: ext ? 'Linked2g' : 'Unlinked2g',
+  }
+}
+
+/** The program's `LegacyRule` variants. @internal */
+export type LegacyRuleName = 'Linked2h' | 'Linked2g' | 'Unlinked2g'
+
+/**
+ * The mint's token pause in `direction` as a linked lane's transfers see it
+ * (`require_lane_not_paused`, G9): only a tail of the lane's own group counts; an unlinked lane, or
+ * a tail of another group, has none.
+ * @internal
+ */
+export function laneTokenPaused(state: PoolGroupLaneState, direction: LaneDirection): boolean {
+  const group = state.ext?.poolGroupAddress
+  const pause = state.token?.pause
+  return !!group && !!pause && pause.group === group && pause[direction]
+}
+
+/**
+ * Pauses as transfers see them (`require_lane_not_paused`, order group → token → chain → lane): on
+ * a linked lane the group, the mint's token pause in this group (the `State` tail), its chain
+ * record and the lane; on a driven lane also `driven_lanes_paused` and a chain record that does not
+ * admit the member (`GroupLaneNotEnabled` blocks both directions). An unlinked lane has none.
  * @internal
  */
 export function lanePauses(state: PoolGroupLaneState): {
@@ -406,25 +536,28 @@ export function lanePauses(state: PoolGroupLaneState): {
   const { ext, groupChain } = state
   if (!ext?.poolGroupAddress || !groupChain) return { pausedOutbound: false, pausedInbound: false }
   const gcp = groupChain.record
+  const token = { out: laneTokenPaused(state, 'outbound'), in: laneTokenPaused(state, 'inbound') }
   if (state.kind !== 'driven')
     return {
-      pausedOutbound: gcp.groupPaused || gcp.pausedOutbound || ext.pausedOutbound,
-      pausedInbound: gcp.groupPaused || gcp.pausedInbound || ext.pausedInbound,
+      pausedOutbound: gcp.groupPaused || token.out || gcp.pausedOutbound || ext.pausedOutbound,
+      pausedInbound: gcp.groupPaused || token.in || gcp.pausedInbound || ext.pausedInbound,
     }
   const admitted = poolGroupChainAdmits(gcp, groupChain.data, ext.memberIndex)
   const blocked = gcp.drivenLanesPaused || !admitted
   return {
-    pausedOutbound: gcp.groupPaused || gcp.pausedOutbound || ext.pausedOutbound || blocked,
-    pausedInbound: gcp.groupPaused || gcp.pausedInbound || ext.pausedInbound || blocked,
+    pausedOutbound:
+      gcp.groupPaused || token.out || gcp.pausedOutbound || ext.pausedOutbound || blocked,
+    pausedInbound: gcp.groupPaused || token.in || gcp.pausedInbound || ext.pausedInbound || blocked,
     admitted,
   }
 }
 
 /**
- * The lane's pause in one direction, with the shared scope mapping: pool-group pause → `'global'`;
- * chain record pause, `drivenLanesPaused` or a chain record that does not admit a driven member →
- * `'chain'`; the lane's own pause → `'token'`. `undefined` when nothing pauses it (an unlinked lane
- * has no pause).
+ * The lane's pause in one direction, with the shared scope mapping, in the program's order: the
+ * pool-group pause → `'global'`; the mint's token pause in this group → `'token'`; the chain record
+ * pause, `drivenLanesPaused` or a chain record that does not admit a driven member → `'chain'`; the
+ * lane's own pause → `'token'` (this token on this chain). `undefined` when nothing pauses it (an
+ * unlinked lane has no pause). `get_fee` checks none of them: a quote still answers.
  * @internal
  */
 export function lanePauseStatus(
@@ -436,6 +569,7 @@ export function lanePauseStatus(
   const gcp = groupChain.record
   const out = direction === 'outbound'
   if (gcp.groupPaused) return { status: 'paused', scope: 'global', direction }
+  if (laneTokenPaused(state, direction)) return { status: 'paused', scope: 'token', direction }
   const { admitted } = lanePauses(state)
   if (
     (out ? gcp.pausedOutbound : gcp.pausedInbound) ||
@@ -517,21 +651,38 @@ export function laneRateLimiters(
 }
 
 /** What core's send pre-flight reads for a pool-group lane ({@link poolGroupRemoteBuckets}). */
-export type PoolGroupRemoteView = {
+export type PoolGroupRemoteView = SolanaPoolGroupRemoteView & {
   /** The buckets transfers consume, when RATE_LIMIT comes from a policy record; else `null` (the lane's own). */
   buckets: NonNullable<Exclude<ReturnType<typeof laneRateLimiters>, Unread>> | null
-  /** The lane's status each way: a pause, else `'ok'` (so core checks finality and the FTF bucket). */
-  outboundStatus: LaneStatus
-  inboundStatus: LaneStatus
+}
+
+/**
+ * The status a pool-group lane reports in one direction: its pause, else `'incomplete'` naming the
+ * record whose state makes the direction fail closed ({@link laneFailsClosed}; core's
+ * `CCIPLaneConfigIncompleteError`), else `'ok'`.
+ * @internal
+ */
+export function poolGroupLaneStatus(
+  state: PoolGroupLaneState,
+  direction: LaneDirection,
+  failsClosed: readonly LaneFailsClosed[],
+): LaneStatus {
+  const paused = lanePauseStatus(state, direction)
+  if (paused) return paused
+  const fails = failsClosed.find((f) => f.directions.includes(direction))
+  return fails
+    ? { status: 'incomplete', missing: [laneFailsClosedRecordType(fails.code)] }
+    : { status: 'ok' }
 }
 
 /**
  * What core's send pre-flight reads for each pool-group lane (a `ChainConfig` with a pool-group
- * marker, linked to a group; live P5-S2, review M1, docs review): its pause status each way, and,
- * with RATE_LIMIT from a policy record, the buckets transfers consume ({@link laneRateLimiters}).
- * A status makes core check the requested finality and the FTF bucket, as the pool does. Standard
- * and unlinked lanes are left out (core reads their own state), as is a lane that cannot be read
- * (the simulation judges it).
+ * marker, linked to a group; live P5-S2, review M1, docs review): its status each way (a pause, or
+ * `'incomplete'` when the direction fails closed, S8 §3.4), the fail-closed reasons per direction
+ * and for faster-than-finality transfers, and, with RATE_LIMIT from a policy record, the buckets
+ * transfers consume ({@link laneRateLimiters}). A status makes core check the requested finality
+ * and the FTF bucket, as the pool does. Standard and unlinked lanes are left out (core reads their
+ * own state), as is a lane that cannot be read (the simulation judges it).
  * @internal
  */
 export async function poolGroupRemoteBuckets(
@@ -548,13 +699,9 @@ export async function poolGroupRemoteBuckets(
 ): Promise<Map<bigint, PoolGroupRemoteView>> {
   const out = new Map<bigint, PoolGroupRemoteView>()
   // the group lanes, read in parallel (standard lanes cost no read)
-  const group = lanes.filter(({ selector, chainConfig }) => {
-    const base = decodeLaneChainConfig(
-      chainConfig,
-      deriveTokenPoolChainConfigPda(program, selector, mint),
-    )
-    return !isUnread(base) && decodePoolGroupLaneMarker(chainConfig, base) !== 'standard'
-  })
+  const group = lanes.filter(({ selector, chainConfig }) =>
+    isPoolGroupLane(program, mint, selector, chainConfig),
+  )
   const states = await Promise.all(
     group.map(({ selector }) => readPoolGroupLaneState(connection, program, mint, selector)),
   )
@@ -575,21 +722,53 @@ export async function poolGroupRemoteBuckets(
       }
     }
     const buckets = laneRateLimiters(state, decoded)
-    if (isUnread(buckets)) continue
+    const failsClosed = laneFailsClosed(state)
+    const ftf = laneFailsClosedFtf(state)
+    if (isUnread(buckets) || isUnread(failsClosed) || isUnread(ftf)) continue
+    const reasonOf = (d: LaneDirection) => {
+      const f = failsClosed.find((x) => x.directions.includes(d))
+      return f && { code: f.code, reason: f.reason }
+    }
+    const outboundFailsClosed = reasonOf('outbound')
+    const inboundFailsClosed = reasonOf('inbound')
     out.set(selector, {
       buckets,
-      outboundStatus: lanePauseStatus(state, 'outbound') ?? { status: 'ok' },
-      inboundStatus: lanePauseStatus(state, 'inbound') ?? { status: 'ok' },
+      outboundStatus: poolGroupLaneStatus(state, 'outbound', failsClosed),
+      inboundStatus: poolGroupLaneStatus(state, 'inbound', failsClosed),
+      ...(outboundFailsClosed && { outboundFailsClosed }),
+      ...(inboundFailsClosed && { inboundFailsClosed }),
+      ...((ftf.outbound || ftf.inbound) && { ftfFailsClosed: ftf }),
     })
   }
   return out
 }
 
+/** Whether core's `ChainConfig` data marks a pool-group lane (no RPC). */
+function isPoolGroupLane(
+  program: PublicKey,
+  mint: PublicKey,
+  selector: bigint,
+  chainConfig: Buffer,
+): boolean {
+  const base = decodeLaneChainConfig(
+    chainConfig,
+    deriveTokenPoolChainConfigPda(program, selector, mint),
+  )
+  return !isUnread(base) && decodePoolGroupLaneMarker(chainConfig, base) !== 'standard'
+}
+
+/** `WAIT_FOR_FINALITY` as an allowed finality config: full-finality transfers only. */
+const FULL_FINALITY_ONLY = { flags: 0, blockDepth: 0 } as const
+
 /**
- * The allowed finality and transfer fee a pool-group lane's transfers apply
- * (`resolve_lane_policy_with`): CONNECTION's finality and FEE's config from the record each class
- * comes from; `undefined` fields are inline (the lane's own `ChainConfigV2`). `null` for a lane
- * that is not linked to a group, or that cannot be read.
+ * The allowed finality and transfer fee a pool-group lane's sends apply
+ * (`resolve_lane_policy_with`): Connection's finality from its record; the fee fields from the Fee
+ * source and the destination overhead from the DestOverhead source, merged by value
+ * ({@link laneMergedFee}: a record Fee with an inline DestOverhead takes the lane's own overhead).
+ * `undefined` fields are inline (the lane's own `ChainConfigV2`). With `failsClosed`, sends and
+ * quotes revert ({@link laneFailsClosed}, outbound), whatever the fee says; with the G1 rule
+ * outbound ({@link laneFailsClosedFtf}) only full finality is allowed, since a faster one reverts.
+ * `null` for a lane that is not linked to a group, or that cannot be read.
  * @internal
  */
 export async function poolGroupLaneConfig(
@@ -602,35 +781,34 @@ export async function poolGroupLaneConfig(
 ): Promise<{
   allowedFinalityConfig?: { flags: number; blockDepth: number }
   tokenTransferFeeConfig?: TokenTransferFeeConfig
+  failsClosed?: { code: string; reason: string }
 } | null> {
-  const base = decodeLaneChainConfig(
-    chainConfig,
-    deriveTokenPoolChainConfigPda(program, selector, mint),
-  )
-  if (isUnread(base) || decodePoolGroupLaneMarker(chainConfig, base) === 'standard') return null
+  if (!isPoolGroupLane(program, mint, selector, chainConfig)) return null
   const state = await readPoolGroupLaneState(connection, program, mint, selector)
   if (!state || isUnread(state) || !state.ext?.poolGroupAddress) return null
   const connectionSection = laneSectionsFor(state, 'connection')
   const fee = laneSectionsFor(state, 'fee')
   const overhead = laneSectionsFor(state, 'destOverhead')
-  if (isUnread(connectionSection) || isUnread(fee) || isUnread(overhead)) return null
-  // 2h: the fee fields from the Fee source, the overhead from the DestOverhead source (a record
-  // Fee with an inline DestOverhead keeps the record's overhead fields here; S8c reads the lane's)
-  const over = overhead ? decodeFeeConfig(overhead.fee.tokenTransferFeeConfig) : undefined
-  const feeBase = fee ? decodeFeeConfig(fee.fee.tokenTransferFeeConfig) : undefined
-  const merged =
-    feeBase && over
-      ? {
-          ...feeBase,
-          destGasOverhead: over.destGasOverhead,
-          destBytesOverhead: over.destBytesOverhead,
-        }
-      : feeBase
+  const merged = laneMergedFee(state)
+  const failsClosed = laneFailsClosed(state)
+  const ftf = laneFailsClosedFtf(state)
+  if (
+    isUnread(connectionSection) ||
+    isUnread(fee) ||
+    isUnread(overhead) ||
+    isUnread(merged) ||
+    isUnread(failsClosed) ||
+    isUnread(ftf)
+  )
+    return null
+  const outbound = failsClosed.find((f) => f.directions.includes('outbound'))
+  const finality = ftf.outbound
+    ? FULL_FINALITY_ONLY
+    : connectionSection?.connection.allowedFinalityConfig
   return {
-    ...(connectionSection && {
-      allowedFinalityConfig: connectionSection.connection.allowedFinalityConfig,
-    }),
-    ...(merged && { tokenTransferFeeConfig: merged }),
+    ...(finality && { allowedFinalityConfig: finality }),
+    ...((fee || overhead) && merged && { tokenTransferFeeConfig: merged }),
+    ...(outbound && { failsClosed: { code: outbound.code, reason: outbound.reason } }),
   }
 }
 
@@ -697,76 +875,377 @@ export function laneCcvSync(
 /** A direction of a lane's transfers. @internal */
 export type LaneDirection = 'outbound' | 'inbound'
 
-const BOTH: readonly LaneDirection[] = ['outbound', 'inbound']
+/** The program errors a lane that is not paused fails its transfers with. @internal */
+export type LaneFailsClosedCode =
+  | 'BpsFeeAboveGroupMax'
+  | 'PolicySecurityStale'
+  | 'GroupCcvsNotSynced'
+  | 'LaneNotMigrated'
+  | 'RateLimitDecimalsUnbound'
+  | 'InvalidRateLimitPolicyDecimals'
+  | 'RemotePoolRecordNotFound'
+  | 'LaneFeeNotFound'
+  | 'DestOverheadNotFound'
+  | 'InvalidTokenTransferFeeBps'
+  | 'InvalidTokenTransferFeeDestBytesOverhead'
 
 /** Why a lane that is not paused reverts transfers, and in which directions. @internal */
 export type LaneFailsClosed = {
   /** The program error transfers hit. */
-  code: 'BpsFeeAboveGroupMax' | 'PolicySecurityStale' | 'GroupCcvsNotSynced'
+  code: LaneFailsClosedCode
   /** The code with the values that cause it. */
   reason: string
-  /** The directions that revert. */
+  /** The directions that revert with it. */
   directions: readonly LaneDirection[]
 }
 
 /**
- * Why every transfer on the lane reverts although it is not paused, if it does: SECURITY from a
- * named record of an older security generation than the group's (`PolicySecurityStale`), a CCV
- * copy out of step with its record (`GroupCcvsNotSynced`), or FEE from a policy whose BPS fee is
- * above the cap the chain record mirrors (`BpsFeeAboveGroupMax`, `resolve_lane_policy_with`,
- * chainlink-ccip-solana 7558722 `base-token-pool/src/groups.rs:903-911`: a cap lowered after the
- * fee was written applies at once). The fee rule blocks sends only: FEE is resolved on the send path
- * alone (`SEND_CLASSES` has it, `RECEIVE_CLASSES` does not, groups.rs:72-83). The SECURITY reasons
- * block both directions.
+ * Whether the 2h transfer-path rules of group 2 apply to the lane (`parity_rules_apply`): a linked
+ * lane at tail revision 1. A revision-0 lane is exempt until its group's cutover, after which it
+ * fails `LaneNotMigrated` first.
  * @internal
  */
-export function laneFailsClosed(state: PoolGroupLaneState): LaneFailsClosed | undefined | Unread {
+export const parityRulesApply = (state: PoolGroupLaneState): boolean =>
+  !!state.ext?.poolGroupAddress && state.ext.extRevision >= 1
+
+/** The group's parity cutover, as the lane's chain record mirrors it. */
+const cutoverOf = (state: PoolGroupLaneState): boolean => !!state.groupChain?.record.parityCutover
+
+/**
+ * The binding of the record RATE_LIMIT comes from (`NamedRecordView.rate_limit_decimals`): the
+ * bound decimals, `null` when unbound (always on a version-1 record), `undefined` when RATE_LIMIT is
+ * inline or the lane is not linked.
+ * @internal
+ */
+export function laneRateLimitBinding(state: PoolGroupLaneState): number | null | undefined {
+  const source = state.ext?.poolGroupAddress ? state.ext.typeSource.rateLimit : undefined
+  if (!source || source.kind === 'inline') return undefined
+  const record =
+    source.kind === 'default' ? state.groupChain?.record : state.named.get(source.slot)?.record
+  return record ? poolGroupRecordView(record).rateLimitDecimals : undefined
+}
+
+/**
+ * The fee config a linked lane's send and quote apply (`resolve_lane_policy_with` §5.5): the fee
+ * fields from the Fee source and the destination overhead from the DestOverhead source, each the
+ * record's or the lane's own `ChainConfigV2` fields. `null` when the Fee source has none (an
+ * inline Fee on a lane without `ChainConfigV2`).
+ * @internal
+ */
+export function laneMergedFee(state: PoolGroupLaneState): TokenTransferFeeConfig | null | Unread {
   const fee = laneSectionsFor(state, 'fee')
   if (isUnread(fee)) return fee
-  const gcp = state.groupChain?.record
-  if (fee && gcp?.maxBpsFeeSet) {
-    const { finalityBpsFee, fastFinalityBpsFee } = fee.fee.tokenTransferFeeConfig
-    const bps = Math.max(finalityBpsFee, fastFinalityBpsFee)
-    if (bps > gcp.maxBpsFee)
-      return {
-        code: 'BpsFeeAboveGroupMax',
-        reason: `BpsFeeAboveGroupMax: the lane's FEE policy charges ${bps} bps, above the pool group's cap of ${gcp.maxBpsFee} bps`,
-        directions: ['outbound'],
-      }
-  }
-  const source = state.ext?.poolGroupAddress ? state.ext.typeSource.security : undefined
-  if (source?.kind === 'policy') {
-    const record = state.named.get(source.slot)
-    const group = state.groupChain?.record.securityGeneration
-    if (record && group !== undefined && record.record.securityGeneration !== group)
-      return {
-        code: 'PolicySecurityStale',
-        reason: `PolicySecurityStale: the SECURITY record is of security generation ${record.record.securityGeneration}, the pool group's is ${group}`,
-        directions: BOTH,
-      }
-  }
-  const sync = laneCcvSync(state)
-  if (isUnread(sync)) return sync
-  if (sync && !sync.synced)
+  const overhead = laneSectionsFor(state, 'destOverhead')
+  if (isUnread(overhead)) return overhead
+  const inline = state.v2?.lane.fee ?? null
+  const base = fee ? decodeFeeConfig(fee.fee.tokenTransferFeeConfig) : inline
+  if (!base) return null
+  const over = overhead ? decodeFeeConfig(overhead.fee.tokenTransferFeeConfig) : inline
+  return over
+    ? { ...base, destGasOverhead: over.destGasOverhead, destBytesOverhead: over.destBytesOverhead }
+    : base
+}
+
+/** `MIN_TOKEN_TRANSFER_DEST_BYTES_OVERHEAD` (base-token-pool): the least non-zero bytes overhead. */
+const MIN_DEST_BYTES_OVERHEAD = 32
+
+/**
+ * G5 (`require_lane_fee`): on a revision-1 linked lane, the merged fee must exist and be enabled,
+ * have a gas overhead, both BPS fees below 10,000, and at least 32 bytes. Sends and quotes only.
+ */
+function laneFeeFailure(
+  state: PoolGroupLaneState,
+): { code: LaneFailsClosedCode; reason: string } | undefined | Unread {
+  if (!parityRulesApply(state)) return undefined
+  const fee = laneMergedFee(state)
+  if (isUnread(fee)) return fee
+  if (!fee?.isEnabled)
     return {
-      code: 'GroupCcvsNotSynced',
-      reason: "GroupCcvsNotSynced: the lane's CCV copy differs from its SECURITY record",
-      directions: BOTH,
+      code: 'LaneFeeNotFound',
+      reason:
+        "LaneFeeNotFound: the lane's merged fee is missing or disabled, so every send and fee quote reverts (no FeeQuoter fallback on a linked lane)",
+    }
+  if (fee.destGasOverhead === 0)
+    return {
+      code: 'DestOverheadNotFound',
+      reason: "DestOverheadNotFound: the lane's DestOverhead has no destination gas overhead",
+    }
+  const bps = Math.max(fee.finalityTransferFeeBps, fee.fastFinalityTransferFeeBps)
+  if (bps >= 10_000)
+    return {
+      code: 'InvalidTokenTransferFeeBps',
+      reason: `InvalidTokenTransferFeeBps: the lane's fee charges ${bps} bps, which must be below 10,000`,
+    }
+  if (fee.destBytesOverhead < MIN_DEST_BYTES_OVERHEAD)
+    return {
+      code: 'InvalidTokenTransferFeeDestBytesOverhead',
+      reason: `InvalidTokenTransferFeeDestBytesOverhead: the lane's DestOverhead has ${fee.destBytesOverhead} destination bytes, below ${MIN_DEST_BYTES_OVERHEAD}`,
     }
   return undefined
 }
 
+type Failure = { code: LaneFailsClosedCode; reason: string } | undefined | Unread
+
+/** RATE_LIMIT's decimals check at transfer time (`require_rate_limit_decimals`, G2). */
+function decimalsFailure(state: PoolGroupLaneState): Failure {
+  const binding = laneRateLimitBinding(state)
+  if (binding === undefined) {
+    // RATE_LIMIT from a record whose binding is unknown: the record could not be read
+    const source = state.ext?.poolGroupAddress ? state.ext.typeSource.rateLimit : undefined
+    return source && source.kind !== 'inline'
+      ? unknown("the lane's RATE_LIMIT record cannot be read")
+      : undefined
+  }
+  if (binding === null)
+    return cutoverOf(state)
+      ? {
+          code: 'RateLimitDecimalsUnbound',
+          reason:
+            "RateLimitDecimalsUnbound: the lane's RATE_LIMIT record is not bound to decimals and the group has passed its parity cutover",
+        }
+      : undefined
+  if (!state.token) return unknown("the mint's pool State cannot be read for its decimals")
+  return binding !== state.token.decimals
+    ? {
+        code: 'InvalidRateLimitPolicyDecimals',
+        reason: `InvalidRateLimitPolicyDecimals: the lane's RATE_LIMIT record is bound to ${binding} decimals, the mint has ${state.token.decimals}`,
+      }
+    : undefined
+}
+
+/** RemotePool from a record with no pools (`RemotePoolRecordNotFound`): revision 1, or after cutover. */
+function remotePoolFailure(state: PoolGroupLaneState): Failure {
+  const record = laneSectionsFor(state, 'remotePool')
+  if (isUnread(record)) return record
+  if (!record || !(parityRulesApply(state) || cutoverOf(state))) return undefined
+  return record.connection.remotePools.length
+    ? undefined
+    : {
+        code: 'RemotePoolRecordNotFound',
+        reason:
+          "RemotePoolRecordNotFound: the lane's RemotePool record holds no remote pool, so its transfers revert",
+      }
+}
+
+/** FEE from a record above the cap the chain record mirrors (`BpsFeeAboveGroupMax`). */
+function feeCapFailure(state: PoolGroupLaneState): Failure {
+  const fee = laneSectionsFor(state, 'fee')
+  if (isUnread(fee)) return fee
+  const gcp = state.groupChain?.record
+  if (!fee || !gcp?.maxBpsFeeSet) return undefined
+  const { finalityBpsFee, fastFinalityBpsFee } = fee.fee.tokenTransferFeeConfig
+  const bps = Math.max(finalityBpsFee, fastFinalityBpsFee)
+  return bps > gcp.maxBpsFee
+    ? {
+        code: 'BpsFeeAboveGroupMax',
+        reason: `BpsFeeAboveGroupMax: the lane's FEE policy charges ${bps} bps, above the pool group's cap of ${gcp.maxBpsFee} bps`,
+      }
+    : undefined
+}
+
+/** SECURITY from a named record of an older security generation (`PolicySecurityStale`). */
+function staleSecurityFailure(state: PoolGroupLaneState): Failure {
+  const source = state.ext?.poolGroupAddress ? state.ext.typeSource.security : undefined
+  if (source?.kind !== 'policy') return undefined
+  const record = state.named.get(source.slot)
+  const group = state.groupChain?.record.securityGeneration
+  return record && group !== undefined && record.record.securityGeneration !== group
+    ? {
+        code: 'PolicySecurityStale',
+        reason: `PolicySecurityStale: the SECURITY record is of security generation ${record.record.securityGeneration}, the pool group's is ${group}`,
+      }
+    : undefined
+}
+
+/** A revision-0 linked lane after its group's cutover (`LaneNotMigrated`, every transfer path). */
+function notMigratedFailure(state: PoolGroupLaneState): Failure {
+  return state.ext?.poolGroupAddress && cutoverOf(state) && state.ext.extRevision < 1
+    ? {
+        code: 'LaneNotMigrated',
+        reason:
+          'LaneNotMigrated: the lane is at tail revision 0 and its pool group has passed its parity cutover, so every transfer and fee quote reverts',
+      }
+    : undefined
+}
+
+/** The lane's CCV copy out of step with its SECURITY record (`GroupCcvsNotSynced`). */
+function ccvSyncFailure(state: PoolGroupLaneState): Failure {
+  const sync = laneCcvSync(state)
+  if (isUnread(sync)) return sync
+  return sync && !sync.synced
+    ? {
+        code: 'GroupCcvsNotSynced',
+        reason: "GroupCcvsNotSynced: the lane's CCV copy differs from its SECURITY record",
+      }
+    : undefined
+}
+
+/**
+ * The checks each direction's transfer runs, in the program's order. Send (`burn_v2`):
+ * `require_named_security_current`, then `resolve_lane_policy_with` over `SEND_TYPES` (cutover,
+ * Connection, Fee cap, RateLimit decimals, Security, RemotePool), `require_lane_ccvs_synced`, then
+ * `require_lane_fee` (G5). Receive (`mint_v2`): the same over `RECEIVE_TYPES` (RemotePool,
+ * RateLimit, Security), with no fee.
+ */
+const CHECKS: Record<LaneDirection, readonly ((state: PoolGroupLaneState) => Failure)[]> = {
+  outbound: [
+    staleSecurityFailure,
+    notMigratedFailure,
+    feeCapFailure,
+    decimalsFailure,
+    remotePoolFailure,
+    ccvSyncFailure,
+    laneFeeFailure,
+  ],
+  inbound: [
+    staleSecurityFailure,
+    notMigratedFailure,
+    remotePoolFailure,
+    decimalsFailure,
+    ccvSyncFailure,
+  ],
+}
+
+/**
+ * Why transfers on the lane revert although it is not paused, per direction: the first program
+ * error each direction's path hits, in the program's order ({@link CHECKS}). A code that is the
+ * first failure of both directions is one entry with both. On an unlinked lane, none.
+ *
+ * - SECURITY: a named record of an older security generation (`PolicySecurityStale`), or a CCV
+ *   copy out of step with its record (`GroupCcvsNotSynced`): both directions.
+ * - FEE from a policy whose BPS fee is above the cap the chain record mirrors
+ *   (`BpsFeeAboveGroupMax`, a cap lowered after the fee was written applies at once): sends only.
+ * - 2h: a revision-0 lane after the cutover (`LaneNotMigrated`, both); RATE_LIMIT from a record
+ *   bound to other decimals than the mint's (`InvalidRateLimitPolicyDecimals`, any revision, before
+ *   the cutover too) or unbound after the cutover (`RateLimitDecimalsUnbound`), both; RemotePool
+ *   from a record with no pools on a revision-1 lane or after the cutover
+ *   (`RemotePoolRecordNotFound`, both); G5 on a revision-1 lane (`LaneFeeNotFound`,
+ *   `DestOverheadNotFound`, `InvalidTokenTransferFeeBps`,
+ *   `InvalidTokenTransferFeeDestBytesOverhead`), sends and quotes only.
+ *
+ * Faster-than-finality transfers have their own rule ({@link laneFailsClosedFtf}).
+ * @returns The failures (empty when transfers pass), or why the lane cannot be judged.
+ * @internal
+ */
+export function laneFailsClosed(state: PoolGroupLaneState): LaneFailsClosed[] | Unread {
+  if (!state.ext?.poolGroupAddress) return []
+  const out: LaneFailsClosed[] = []
+  for (const direction of ['outbound', 'inbound'] as const) {
+    for (const check of CHECKS[direction]) {
+      const failure = check(state)
+      if (isUnread(failure)) return failure
+      if (!failure) continue
+      const same = out.find((f) => f.code === failure.code)
+      if (same) same.directions = [...same.directions, direction]
+      else out.push({ ...failure, directions: [direction] })
+      break
+    }
+  }
+  return out
+}
+
+/**
+ * G1 (`consume_rate_limit_in_group` with `ftf_required`): on a revision-1 linked lane with
+ * RATE_LIMIT from a record whose FTF config is enabled in a direction, a faster-than-finality
+ * transfer that way needs the lane's group-governed FTF override, else it reverts
+ * (`FtfRateLimitBucketMissing`). Full-finality transfers are unaffected; a revision-0 lane keeps
+ * the 2g fallback (the default bucket). Per direction, the reason, when it applies.
+ * @returns The reasons (empty when FTF transfers pass), or why it cannot be judged.
+ * @internal
+ */
+export function laneFailsClosedFtf(
+  state: PoolGroupLaneState,
+): { outbound?: string; inbound?: string } | Unread {
+  if (!parityRulesApply(state)) return {}
+  const rateLimit = laneSectionsFor(state, 'rateLimit')
+  if (isUnread(rateLimit)) return rateLimit
+  if (!rateLimit || state.ftfOverride === 'governed') return {}
+  if (state.ftfOverride === undefined) return unknown("the lane's FTF override cannot be read")
+  const why = (d: LaneDirection) =>
+    `FtfRateLimitBucketMissing: the lane's RATE_LIMIT record limits faster-than-finality ${d} transfers, and the lane has no group-governed FTF override (${state.ftfOverride === 'missing' ? 'none' : 'a standard one'}), so they revert: send with full finality, disable the record's FTF limit, or run initPoolGroupLaneFtfBuckets then resetPoolGroupLaneBuckets`
+  const r = rateLimit.rateLimit
+  return {
+    ...(r.ftfOutbound.enabled && { outbound: why('outbound') }),
+    ...(r.ftfInbound.enabled && { inbound: why('inbound') }),
+  }
+}
+
+/** The finding code, record type and fix of each {@link laneFailsClosed} code. */
+const FAILS_CLOSED_FINDINGS: Record<
+  LaneFailsClosedCode,
+  { check: MultiTokenPoolLaneCheck; recordType: LaneRecordType; fix: string }
+> = {
+  BpsFeeAboveGroupMax: {
+    check: 'TRANSFER_FEE_ABOVE_CAP',
+    recordType: 'fee',
+    fix: "lower the FEE policy's BPS fees to the cap",
+  },
+  PolicySecurityStale: { check: 'CCVS_NOT_SYNCED', recordType: 'security', fix: 'sync the lane' },
+  GroupCcvsNotSynced: { check: 'CCVS_NOT_SYNCED', recordType: 'security', fix: 'sync the lane' },
+  // proposed ids LANE_NOT_MIGRATED and DECIMALS_UNBOUND (S8 Q10): the shared tuple does not hold
+  // them yet, so they report through the generic id
+  LaneNotMigrated: {
+    check: 'LANE_UNREADABLE',
+    recordType: 'connection',
+    fix: 'run migratePoolGroupLanes (permissionless) for the chain',
+  },
+  RateLimitDecimalsUnbound: {
+    check: 'LANE_UNREADABLE',
+    recordType: 'rateLimit',
+    fix: 'bind the record with bindPoolGroupRateLimitDecimals',
+  },
+  InvalidRateLimitPolicyDecimals: {
+    check: 'LANE_UNREADABLE',
+    recordType: 'rateLimit',
+    fix: 'use RATE_LIMIT inline for this token, or a named RATE_LIMIT policy bound to its decimals',
+  },
+  RemotePoolRecordNotFound: {
+    check: 'NO_REMOTE_POOL',
+    recordType: 'remotePool',
+    fix: "give the record remote pools (in 'long'), or move RemotePool inline",
+  },
+  LaneFeeNotFound: {
+    check: 'NO_FEE_RECORD',
+    recordType: 'fee',
+    fix: "enable the fee on the lane's FEE source",
+  },
+  DestOverheadNotFound: {
+    check: 'DEST_GAS_OVERHEAD_TOO_LOW',
+    recordType: 'destOverhead',
+    fix: "set a destination gas overhead on the lane's DestOverhead source",
+  },
+  InvalidTokenTransferFeeBps: {
+    check: 'TRANSFER_FEE_ABOVE_CAP',
+    recordType: 'fee',
+    fix: "lower the lane's BPS fees below 10,000",
+  },
+  InvalidTokenTransferFeeDestBytesOverhead: {
+    check: 'DEST_BYTES_OVERHEAD_TOO_LOW',
+    recordType: 'destOverhead',
+    fix: "set at least 32 destination bytes on the lane's DestOverhead source",
+  },
+}
+
 /** The finding code, record type and fix of a {@link laneFailsClosed} code. @internal */
-export function laneFailsClosedFinding(code: LaneFailsClosed['code']): {
-  check: 'TRANSFER_FEE_ABOVE_CAP' | 'CCVS_NOT_SYNCED'
-  recordType: 'fee' | 'security'
+export function laneFailsClosedFinding(code: LaneFailsClosedCode): {
+  check: MultiTokenPoolLaneCheck
+  recordType: LaneRecordType
   fix: string
 } {
-  return code === 'BpsFeeAboveGroupMax'
-    ? {
-        check: 'TRANSFER_FEE_ABOVE_CAP',
-        recordType: 'fee',
-        fix: "lower the FEE policy's BPS fees to the cap",
-      }
-    : { check: 'CCVS_NOT_SYNCED', recordType: 'security', fix: 'sync the lane' }
+  return FAILS_CLOSED_FINDINGS[code]
 }
+
+/** The FTF finding (`FtfRateLimitBucketMissing`; proposed id FTF_BUCKET_MISSING, S8 Q10). @internal */
+export const FTF_FAILS_CLOSED_FINDING = {
+  check: 'LANE_UNREADABLE',
+  recordType: 'rateLimit',
+  fix: 'run initPoolGroupLaneFtfBuckets then resetPoolGroupLaneBuckets, or disable the record FTF limit',
+} as const satisfies ReturnType<typeof laneFailsClosedFinding>
+
+/**
+ * A fail-closed code as the record a send pre-flight reports missing (core's
+ * `CCIPLaneConfigIncompleteError`): the record type whose state reverts the transfer.
+ * @internal
+ */
+export const laneFailsClosedRecordType = (code: LaneFailsClosedCode): LaneRecordType =>
+  FAILS_CLOSED_FINDINGS[code].recordType

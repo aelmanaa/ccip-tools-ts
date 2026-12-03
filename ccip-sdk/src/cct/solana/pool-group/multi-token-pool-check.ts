@@ -48,10 +48,12 @@ import { readTokenMintAuthority } from '../token-admin-registry/mint-authority.t
 import { resolvePoolProgramTypeAndVersion } from '../validate.ts'
 import { checkLaneHooks, sendLockDelta } from './lane-hooks.ts'
 import {
+  FTF_FAILS_CLOSED_FINDING,
   isUnread,
   laneCcvSync,
   laneFailsClosed,
   laneFailsClosedFinding,
+  laneFailsClosedFtf,
   lanePauses,
 } from './lane.ts'
 import {
@@ -683,12 +685,25 @@ export async function checkSolanaMultiTokenPoolLane(
         "the pool group's chain record does not admit this member, so transfers revert (GroupLaneNotEnabled): admit it in the chain record's lane mode",
         'connection',
       )
-    const failsClosed = orThrow(laneFailsClosed(state), where)
-    if (failsClosed !== undefined) {
+    for (const failsClosed of orThrow(laneFailsClosed(state), where)) {
       const { check, recordType, fix } = laneFailsClosedFinding(failsClosed.code)
-      const what = failsClosed.directions.length > 1 ? 'every transfer' : 'every send'
+      const what =
+        failsClosed.directions.length > 1
+          ? 'every transfer'
+          : failsClosed.directions[0] === 'outbound'
+            ? 'every send'
+            : 'every receive'
       add(check, 'error', `${what} reverts: ${failsClosed.reason}; ${fix}`, recordType)
     }
+    // G1: faster-than-finality transfers only (full finality passes), so a warning
+    const ftf = orThrow(laneFailsClosedFtf(state), where)
+    for (const reason of new Set([ftf.outbound, ftf.inbound].filter((r) => r !== undefined)))
+      add(
+        FTF_FAILS_CLOSED_FINDING.check,
+        'warning',
+        `faster-than-finality transfers revert: ${reason}`,
+        FTF_FAILS_CLOSED_FINDING.recordType,
+      )
     const sync = orThrow(laneCcvSync(state), where)
     if (sync?.failsClosedAt !== undefined)
       add(

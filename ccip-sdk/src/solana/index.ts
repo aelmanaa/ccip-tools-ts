@@ -2310,6 +2310,11 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
       )
       if (group?.allowedFinalityConfig) allowedFinalityConfig = group.allowedFinalityConfig
       if (group?.tokenTransferFeeConfig) fee = group.tokenTransferFeeConfig
+      // a linked lane whose sends fail closed (S8 §3.4): its status says so; the reason is logged
+      if (group?.failsClosed)
+        this.logger.debug(
+          `the pool-group lane of ${config.mint.toBase58()} toward ${opts.destChainSelector} fails closed: ${group.failsClosed.reason}`,
+        )
     }
     return {
       ...poolConfig,
@@ -2527,6 +2532,13 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
       for (const [name] of overrides) {
         const r = resolved.get(networkInfo(name).chainSelector)
         if (!r) continue
+        // a direction that fails closed reports `'incomplete'` (core's pre-flight error); the
+        // program error behind it is logged (S8 §3.4)
+        for (const fails of [r.outboundFailsClosed, r.inboundFailsClosed])
+          if (fails)
+            this.logger.warn(
+              `the pool-group lane of ${config.mint.toBase58()} toward ${name} fails closed: ${fails.reason}`,
+            )
         remotes[name] = {
           ...remotes[name]!,
           // a status makes the send pre-flight check the requested finality and the FTF bucket

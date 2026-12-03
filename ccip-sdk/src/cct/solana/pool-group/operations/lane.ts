@@ -30,7 +30,6 @@ import {
 import {
   type PoolGroupClassSourceByte,
   decodePoolGroupIdlAccount,
-  poolGroupRecordView,
   poolStateAllowListLen,
   poolStateDecimals,
   readStateGroupTail,
@@ -41,13 +40,19 @@ import {
   type Unread,
   OVERRIDE_GROUP_RATE_LIMITED,
   attachPoolGroupLaneRecords,
+  attachPoolGroupLaneToken,
   clockUnixTimestamp,
   decodePoolGroupLaneBase,
   isUnread,
   laneCcvSync,
+  laneFailsClosed,
+  laneFailsClosedFtf,
   laneFormat,
   lanePauses,
+  laneRateLimitBinding,
+  laneRemoteLegacy,
   poolGroupLaneRecordKeys,
+  poolGroupLaneTokenKeys,
 } from '../lane.ts'
 import { createPoolGroupProgram, hasParity2h } from '../program.ts'
 import {
@@ -159,15 +164,6 @@ type LaneAccounts2h = {
   override: AccountInfo<Buffer> | null
 }
 
-/** The bound decimals of the record RATE_LIMIT comes from; `null` when inline or unbound. */
-function rateLimitDecimalsOf(state: PoolGroupLaneState): number | null {
-  const source = state.ext?.typeSource.rateLimit
-  if (!source || source.kind === 'inline') return null
-  const record =
-    source.kind === 'default' ? state.groupChain?.record : state.named.get(source.slot)?.record
-  return record ? poolGroupRecordView(record).rateLimitDecimals : null
-}
-
 /** The 2h lane facts (§2.5): tail revision, type sources, own-pool flags, token pause, FTF override. */
 function lane2hFields(
   state: PoolGroupLaneState,
@@ -193,8 +189,14 @@ function lane2hFields(
         state.program,
       )
     : null
-  const revised = !!ext && ext.extRevision >= 1
   const bit = (mask: number, i: number) => i < 32 && ((mask >>> i) & 1) === 1
+  const legacy = laneRemoteLegacy(state, orThrow(laneFormat(state), where))
+  const failsClosed = orThrow(laneFailsClosed(state), where)
+  const ftf = orThrow(laneFailsClosedFtf(state), where)
+  const failure = (d: 'outbound' | 'inbound') => {
+    const f = failsClosed.find((x) => x.directions.includes(d))
+    return f ? { code: f.code, reason: f.reason } : null
+  }
   const trusted = ext?.trustedPoolsSource
     ? publicSource(state, ext.trustedPoolsSource, policyIds)
     : null
@@ -204,7 +206,10 @@ function lane2hFields(
     trustedPoolsSource: trusted && trusted.kind !== 'inline' ? trusted : null,
     ownPools: ownPools.map((address, i) => ({
       address,
-      allowLegacyPoolDataOnReceive: revised ? bit(ext.ownPoolLegacy, i) : null,
+      // revision 1: the stored flag (it round-trips into an inline `remotePools` write); before,
+      // what the lane's legacy rule accepts from it
+      allowLegacyPoolDataOnReceive:
+        ext && ext.extRevision >= 1 ? bit(ext.ownPoolLegacy, i) : legacy.own(i),
       copiedByMigration: !!ext && bit(ext.ownPoolCopied, i),
     })),
     inlineHook: ext?.inlineHook ?? null,
@@ -213,7 +218,7 @@ function lane2hFields(
         ? { group: tail.group, outbound: tail.pausedOutbound, inbound: tail.pausedInbound }
         : null,
     tokenDecimals: poolStateDecimals(stateData),
-    rateLimitDecimals: rateLimitDecimalsOf(state),
+    rateLimitDecimals: laneRateLimitBinding(state) ?? null,
     parityCutover: !!state.groupChain?.record.parityCutover,
     ftfOverride: !override
       ? ('missing' as const)
@@ -222,6 +227,8 @@ function lane2hFields(
         : ('standard' as const),
     ftfOverridePaidByLane: !!ext?.ftfOverridePaidByLane,
     rateLimitProofSession: ext?.rateLimitProofSession ?? 0,
+    failsClosed: { outbound: failure('outbound'), inbound: failure('inbound') },
+    failsClosedFtf: { outbound: ftf.outbound ?? null, inbound: ftf.inbound ?? null },
   }
 }
 
@@ -467,10 +474,13 @@ export async function readPoolGroupLaneStates(
   })
   const recordKeys = states.map((s) => (s && !isUnread(s) ? poolGroupLaneRecordKeys(s) : null))
   const addresses = new Map<string, PublicKey>()
-  for (const k of recordKeys)
-    if (k && !isUnread(k))
-      for (const a of [k.gcpAddress, ...k.entries.map((e) => e.address)])
-        addresses.set(a.toBase58(), a)
+  recordKeys.forEach((k, i) => {
+    if (!k || isUnread(k)) return
+    // a linked lane's mint State (decimals, token pause) and FTF override, read with its records
+    const token = poolGroupLaneTokenKeys(states[i] as PoolGroupLaneState)
+    for (const a of [k.gcpAddress, ...k.entries.map((e) => e.address), token.state, token.override])
+      addresses.set(a.toBase58(), a)
+  })
   if (!addresses.size) return states.map((s, i) => (isUnread(recordKeys[i]) ? recordKeys[i]! : s))
   const list = [...addresses.values()]
   const [clock, ...infos] = await read([SYSVAR_CLOCK_PUBKEY, ...list])
@@ -482,7 +492,8 @@ export async function readPoolGroupLaneStates(
     if (isUnread(k)) return k
     if (k === null) return state
     if (isUnread(now)) return now
-    return attachPoolGroupLaneRecords(state, k, byAddress, now)
+    const attached = attachPoolGroupLaneRecords(state, k, byAddress, now)
+    return isUnread(attached) ? attached : attachPoolGroupLaneToken(attached, byAddress)
   })
 }
 

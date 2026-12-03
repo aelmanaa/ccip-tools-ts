@@ -222,6 +222,10 @@ export function chainConfigV2Data(tail?: Tail, mint = MINT): Buffer {
 }
 
 export type GroupChainOpts = {
+  /** The RATE_LIMIT decimals binding (default 9, the fixture mint's); `null`: unbound. */
+  rateLimitDecimals?: number | null
+  /** The group's parity cutover, as the record mirrors it. */
+  parityCutover?: boolean
   /** The record's outbound RATE_LIMIT config disabled. */
   outboundDisabled?: boolean
   /** The record's inbound RATE_LIMIT config (default: disabled). */
@@ -272,6 +276,13 @@ export function groupChainData(opts: GroupChainOpts = {}): Buffer {
     v.drivenLanesPaused = !!opts.drivenLanesPaused
     v.securityGeneration = opts.securityGeneration ?? 0
     v.laneMode = { [opts.laneMode ?? 'off']: {} }
+    // a 2h record is bound to the fixture mint's 9 decimals unless the test says otherwise
+    const binding = opts.rateLimitDecimals === undefined ? 9 : opts.rateLimitDecimals
+    Object.assign(v, {
+      rateLimitDecimals: binding ?? 0,
+      rateLimitDecimalsSet: binding !== null,
+      parityCutover: !!opts.parityCutover,
+    })
     if (opts.maxBpsFee !== undefined)
       Object.assign(v, { maxBpsFee: opts.maxBpsFee, maxBpsFeeSet: true })
     if (opts.feeBps !== undefined)
