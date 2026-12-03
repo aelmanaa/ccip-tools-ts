@@ -117,8 +117,8 @@ export function applyTokenPause(current: Flags, write: Write): Flags {
   }
 }
 
-/** What one mint looks like to `set_token_pause`, read before the write. */
-type MintFacts = {
+/** What one mint looks like to `set_token_pause`, read before the write. @internal */
+export type MintFacts = {
   mint: PublicKey
   state: PublicKey
   /** The token owner (`State.config.owner`). */
