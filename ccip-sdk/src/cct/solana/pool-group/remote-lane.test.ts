@@ -272,6 +272,36 @@ describe('readSolanaRemoteLaneFacts', () => {
     )
   })
 
+  it('2h revision 1 (Linked2h): record pools never take legacy data; inline own pools only by their bit; trust record', async () => {
+    const facts = (rev1: NonNullable<Parameters<typeof chainConfigV2Data>[0]>['rev1']) =>
+      known(
+        lane({
+          cc: chainConfigData(LANE_LINKED_MARKER),
+          v2: chainConfigV2Data({ group: GROUP, sources: [1, 0, 1, 0], format: 0, rev1 }),
+          extra: [[GCP, groupChainData({ remotePools: [POLICY_POOL], policyPoolLegacy: true })]],
+        }),
+      )
+    const view = async (rev1: Parameters<typeof facts>[0]) =>
+      (await facts(rev1)).back?.remotePools.map((p) => [p.address, p.source, p.allowLegacyPoolData])
+    // RemotePool from the record: only its pools, never legacy (flag ignored); own pools untrusted
+    assert.deepEqual(await view({ remotePool: 1, destOverhead: 0 }), [
+      [getAddress(POLICY_POOL), 'policy', false],
+    ])
+    // RemotePool inline, no trust record, own pool flagged: legacy from it, whatever the format
+    assert.deepEqual(await view({ remotePool: 0, destOverhead: 0, ownPoolLegacy: 1 }), [
+      [getAddress(EVM_POOL), 'own', true],
+    ])
+    // not flagged: no legacy (the 2g "own pools accept legacy" rule is gone)
+    assert.deepEqual(await view({ remotePool: 0, destOverhead: 0 }), [
+      [getAddress(EVM_POOL), 'own', false],
+    ])
+    // trust record = the group record: its pools trusted too, never for legacy
+    assert.deepEqual(await view({ remotePool: 0, destOverhead: 0, trust: 1, ownPoolLegacy: 1 }), [
+      [getAddress(EVM_POOL), 'own', true],
+      [getAddress(POLICY_POOL), 'policy', false],
+    ])
+  })
+
   it("resolves CONNECTION from a named policy record and checks it is the lane's", async () => {
     const tail: Tail = { sources: [2, 0, 0, 0], slots: [POLICY] }
     assert.equal(
@@ -280,7 +310,7 @@ describe('readSolanaRemoteLaneFacts', () => {
     )
     assert.match(
       await unknownReason(linked(tail, [[RECORD, policyChainData(2, 1)]])),
-      /does not carry connection/,
+      /does not carry remotePool/,
     )
     assert.match(
       await unknownReason(linked(tail, [[RECORD, policyChainData(1, 1, { group: POLICY })]])),

@@ -27,7 +27,7 @@ import { keccak256 } from 'ethers'
 import { CCIPError, CCIPHttpError } from '../../../errors/index.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
-import { MAX_COMPUTE_UNIT_LIMIT } from '../../../solana/utils.ts'
+import { MAX_COMPUTE_UNIT_LIMIT, rawCustomErrorCode } from '../../../solana/utils.ts'
 import { jsonStringify } from '../../../utils.ts'
 import { canonicalHash, sealMultiTokenPoolSnapshot } from '../../canonical.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
@@ -63,6 +63,7 @@ import {
   laneFormat,
   lanePauses,
   laneSectionsFor,
+  laneTrustSections,
 } from './lane.ts'
 import { checkSolanaMultiTokenPoolLane } from './multi-token-pool-check.ts'
 import { listPoolGroupLaneRequests } from './operations/get-pool-group-lane.ts'
@@ -71,7 +72,7 @@ import {
   type PoolGroupPostState,
   readPoolGroupLaneStates,
 } from './operations/lane.ts'
-import { customCodeOf, poolGroupProgramError } from './program-errors.ts'
+import { poolGroupProgramError } from './program-errors.ts'
 import { laneRemotePools } from './remote-lane.ts'
 import { rateLimitsOf as sectionRateLimits, sectionValue } from './sections.ts'
 import type { PoolGroupLaneKey } from './types.ts'
@@ -131,33 +132,67 @@ const openOf = (v: LaneView): ('outbound' | 'inbound')[] => [
   ...(v.inbound ? (['inbound'] as const) : []),
 ]
 
+/** The policy types a class's fingerprint covers (2h: `PolicyClass::type_bits`). */
+const CLASS_TYPES = {
+  connection: ['connection', 'remotePool'],
+  fee: ['fee', 'destOverhead'],
+  security: ['security'],
+} as const
+
 /**
- * The lane's effective configuration of one class, as a stable hash: the record section it resolves
- * (decoded), or its own inline fields; `'unread'` when the record cannot be read.
+ * The lane's effective configuration of one class, as a stable hash: per type the class stores, the
+ * record section it resolves (decoded), or its own inline fields (RemotePool inline: its own pools
+ * with their legacy bits, the format, the UID and the trust record's pools); `'unread'` when a
+ * record cannot be read.
  */
 function classFingerprint(
   state: PoolGroupLaneState,
   cls: 'connection' | 'fee' | 'security',
 ): string {
-  const sections = laneSectionsFor(state, cls)
-  if (isUnread(sections)) return 'unread'
-  if (sections) return canonicalHash({ [cls]: sectionValue(sections, cls, state.selector) })
-  if (cls === 'fee') return 'inline'
-  // inline SECURITY: the lane's own CCV configuration; it has no hook (S4 H1)
-  if (cls === 'security') return canonicalHash({ inline: effectiveCcvs(state) })
-  const { remote } = state.chainConfig.base
-  return canonicalHash({
-    token: Buffer.from(remote.tokenAddress.address).toString('hex'),
-    decimals: remote.decimals,
-    pools: remote.poolAddresses.map((p) => Buffer.from(p.address).toString('hex')),
-    format: state.ext?.poolDataFormat ?? 'legacy',
-    uid: state.ext?.uid ?? null,
-  })
+  const parts: Record<string, unknown> = {}
+  for (const type of CLASS_TYPES[cls]) {
+    const sections = laneSectionsFor(state, type)
+    if (isUnread(sections)) return 'unread'
+    if (sections) {
+      parts[type] = sectionValue(sections, type, state.selector)
+      continue
+    }
+    const { remote } = state.chainConfig.base
+    switch (type) {
+      case 'fee':
+      case 'destOverhead':
+        parts[type] = 'inline'
+        break
+      // inline SECURITY: the lane's own CCV configuration; it has no hook (S4 H1)
+      case 'security':
+        parts[type] = { inline: effectiveCcvs(state) }
+        break
+      case 'connection':
+        parts[type] = {
+          token: Buffer.from(remote.tokenAddress.address).toString('hex'),
+          decimals: remote.decimals,
+        }
+        break
+      case 'remotePool': {
+        const trust = laneTrustSections(state)
+        if (isUnread(trust)) return 'unread'
+        parts[type] = {
+          pools: remote.poolAddresses.map((p) => Buffer.from(p.address).toString('hex')),
+          legacy: state.ext?.extRevision ? state.ext.ownPoolLegacy : null,
+          format: state.ext?.poolDataFormat ?? 'legacy',
+          uid: state.ext?.uid ?? null,
+          trust: trust ? sectionValue(trust, 'remotePool', state.selector) : null,
+        }
+        break
+      }
+    }
+  }
+  return canonicalHash(parts)
 }
 
 /** Where a lane takes SECURITY from (kind, and the named record). */
 function securitySource(state: PoolGroupLaneState): string {
-  const source = state.ext?.poolGroupAddress ? state.ext.classSource.security : undefined
+  const source = state.ext?.poolGroupAddress ? state.ext.typeSource.security : undefined
   if (!source || source.kind !== 'policy') return source?.kind ?? 'inline'
   return `policy:${state.named.get(source.slot)?.address.toBase58() ?? source.slot}`
 }
@@ -351,7 +386,7 @@ async function simulateWrite(
     accounts: { encoding: 'base64', addresses: addresses.map((a) => a.toBase58()) },
   })
   if (value.err) {
-    const code = customCodeOf(value.err)
+    const code = rawCustomErrorCode(value.err)
     const known = code !== undefined ? poolGroupProgramError(code, value.logs) : undefined
     throw new CCTParamsInvalidError(
       operation,

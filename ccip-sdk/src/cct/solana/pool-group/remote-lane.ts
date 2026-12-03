@@ -42,6 +42,7 @@ import {
   laneOutboundRateLimiter,
   lanePauses,
   laneSectionsFor,
+  laneTrustSections,
   missing,
   readPoolGroupLaneState,
   tryDecode,
@@ -331,26 +332,46 @@ export async function readRegistry(
 }
 
 /**
- * The remote pools a lane trusts for inbound transfers, as `validate_source_pool_data` reads them:
- * its own list, then its CONNECTION policy record's, each with its stored bytes and whether legacy
- * data from it is accepted (never on a long or UID lane; from a policy pool only with the record's
- * `allow_legacy_pool_data`). A pool on both lists, by canonical address, is listed once.
+ * The remote pools a lane trusts for inbound transfers, as the 2h `mint_v2` path reads them
+ * (`resolve_lane_policy_with` §5.4, then `validate_source_pool_data` with its `LegacyRule`), each
+ * with its stored bytes and whether legacy data from it is accepted. A pool on both lists, by
+ * canonical address, is listed once.
+ *
+ * Trust: an unlinked lane and an inline RemotePool trust the lane's own pools; a revision-1 lane
+ * adds its trust record's pools; RemotePool from a record trusts that record's pools, and at
+ * revision 0 the own pools too (the 2g union). Legacy data (never on a UID lane):
+ * - unlinked (`Unlinked2g`): from any trusted pool unless the lane sends long;
+ * - linked revision 1 (`Linked2h`): only from an own pool flagged in `own_pool_legacy`, whatever the
+ *   send format; record pools never;
+ * - linked revision 0 (`Linked2g`): unless the lane sends long, from own pools, and from a record
+ *   pool with its `allow_legacy_pool_data` flag.
  * @internal
  */
 export function laneRemotePools(
   state: PoolGroupLaneState,
   poolDataFormat: PoolDataFormat,
 ): SolanaRemoteLanePool[] | Unread {
-  const connection = laneSectionsFor(state, 'connection')
-  if (isUnread(connection)) return connection
-  const legacyOk = poolDataFormat !== 'long' && (state.ext?.uid ?? null) === null
+  const record = laneSectionsFor(state, 'remotePool')
+  if (isUnread(record)) return record
+  const trust = laneTrustSections(state)
+  if (isUnread(trust)) return trust
+  const ext = state.ext?.poolGroupAddress ? state.ext : null
+  const revised = !!ext && ext.extRevision >= 1
+  const noUid = (state.ext?.uid ?? null) === null
+  const sendsLong = poolDataFormat === 'long'
+  const ownLegacy = (i: number) =>
+    noUid && (revised ? i < 32 && ((ext.ownPoolLegacy >>> i) & 1) === 1 : !sendsLong)
+  const recordLegacy = (flag: boolean) => noUid && !revised && !!ext && !sendsLong && flag
+  const trustsOwn = !record || !revised
+  const recordPools = (record ?? trust)?.connection.remotePools ?? []
   const remotePools: SolanaRemoteLanePool[] = []
   for (const [bytes, source, allow] of [
-    ...state.chainConfig.base.remote.poolAddresses.map(
-      (p) => [Buffer.from(p.address), 'own', true] as const,
+    ...(trustsOwn ? state.chainConfig.base.remote.poolAddresses : []).map(
+      (p, i) => [Buffer.from(p.address), 'own', ownLegacy(i)] as const,
     ),
-    ...(connection?.connection.remotePools ?? []).map(
-      (p) => [Buffer.from(p.address.address), 'policy', p.allowLegacyPoolData] as const,
+    ...recordPools.map(
+      (p) =>
+        [Buffer.from(p.address.address), 'policy', recordLegacy(p.allowLegacyPoolData)] as const,
     ),
   ]) {
     const address = tryDecode("the lane's remote pool", () =>
@@ -358,19 +379,18 @@ export function laneRemotePools(
     )
     if (isUnread(address)) return address
     // a pool listed on the lane and on its record (or stored as 20 and as 32 bytes) is one pool:
-    // the canonical spelling is the key, and legacy data from it is accepted when either entry
-    // accepts it, as `validate_source_pool_data` does (an own pool, or a policy pool with its flag;
-    // campaign F3)
+    // the canonical spelling is the key; legacy data from it is accepted when either entry accepts
+    // it (on revision 1 only the own entry can)
     const seen = remotePools.find((p) => p.address === address)
     if (seen) {
-      seen.allowLegacyPoolData ||= legacyOk && allow
+      seen.allowLegacyPoolData ||= allow
       continue
     }
     remotePools.push({
       address,
       raw: `0x${bytes.toString('hex')}`,
       source,
-      allowLegacyPoolData: legacyOk && allow,
+      allowLegacyPoolData: allow,
     })
   }
   return remotePools

@@ -18,7 +18,12 @@ import { type AccountInfo, type Connection, PublicKey, SYSVAR_CLOCK_PUBKEY } fro
 
 const SYSVAR_PROGRAM_ID = new PublicKey('Sysvar1111111111111111111111111111111111111')
 
-import type { LaneStatus, RateLimiterState, TokenTransferFeeConfig } from '../../../chain.ts'
+import type {
+  LaneRecordType,
+  LaneStatus,
+  RateLimiterState,
+  TokenTransferFeeConfig,
+} from '../../../chain.ts'
 import {
   type TokenPoolChainConfig,
   decodeTokenPoolChainConfig,
@@ -43,6 +48,7 @@ import {
   decodePoolGroupLaneMarker,
   poolGroupChainAdmits,
   poolGroupPdas,
+  poolGroupRecordView,
 } from './accounts.ts'
 import { decodeFeeConfig } from './decode.ts'
 
@@ -343,26 +349,44 @@ const CLASS_BIT: Record<PoolGroupClass, number> = {
 export const classBit = (cls: PoolGroupClass): number => CLASS_BIT[cls]
 
 /**
- * The record a lane takes `cls` from: `undefined` when inline (or not linked), else the sections of
- * the group chain record or the named record (which must carry the class).
+ * The record a lane takes policy type `type` from (`resolve_lane_policy_with`): `undefined` when
+ * inline (or not linked), else the sections of the group chain record or the named record (which
+ * must carry the type). A revision-0 lane's RemotePool and DestOverhead follow CONNECTION and FEE.
  * @internal
  */
 export function laneSectionsFor(
   state: PoolGroupLaneState,
-  cls: PoolGroupClass,
+  type: LaneRecordType,
 ): IdlPolicySections | undefined | Unread {
-  const source = state.ext?.poolGroupAddress ? state.ext.classSource[cls] : undefined
+  const source = state.ext?.poolGroupAddress ? state.ext.typeSource[type] : undefined
   if (!source || source.kind === 'inline') return undefined
   if (source.kind === 'default') return state.groupChain?.record.policy
   const record = state.named.get(source.slot)
-  if (!record || (record.record.classes & CLASS_BIT[cls]) === 0)
-    return unknown(`the policy record in slot ${source.slot} does not carry ${cls}`)
+  if (!record || !poolGroupRecordView(record.record).recordTypes.includes(type))
+    return unknown(`the policy record in slot ${source.slot} does not carry ${type}`)
   return record.record.sections
 }
 
-/** The format a lane sends (effective CONNECTION); a lane with a UID always sends long. @internal */
+/**
+ * The record a revision-1 lane trusts besides its own pools while RemotePool is inline
+ * (`trust_source`, §5.4); `undefined` for none (always on revision 0).
+ * @internal
+ */
+export function laneTrustSections(
+  state: PoolGroupLaneState,
+): IdlPolicySections | undefined | Unread {
+  const trust = state.ext?.poolGroupAddress ? state.ext.trustedPoolsSource : null
+  if (!trust) return undefined
+  if (trust.kind === 'default') return state.groupChain?.record.policy
+  const record = state.named.get(trust.slot)
+  if (!record || !poolGroupRecordView(record.record).recordTypes.includes('remotePool'))
+    return unknown(`the trusted policy record in slot ${trust.slot} does not carry remotePool`)
+  return record.record.sections
+}
+
+/** The format a lane sends (effective RemotePool); a lane with a UID always sends long. @internal */
 export function laneFormat(state: PoolGroupLaneState): PoolDataFormat | Unread {
-  const connection = laneSectionsFor(state, 'connection')
+  const connection = laneSectionsFor(state, 'remotePool')
   if (isUnread(connection)) return connection
   if (connection) return 'long' in connection.connection.poolDataFormat ? 'long' : 'legacy'
   return state.ext?.poolDataFormat ?? 'legacy'
@@ -588,12 +612,25 @@ export async function poolGroupLaneConfig(
   if (!state || isUnread(state) || !state.ext?.poolGroupAddress) return null
   const connectionSection = laneSectionsFor(state, 'connection')
   const fee = laneSectionsFor(state, 'fee')
-  if (isUnread(connectionSection) || isUnread(fee)) return null
+  const overhead = laneSectionsFor(state, 'destOverhead')
+  if (isUnread(connectionSection) || isUnread(fee) || isUnread(overhead)) return null
+  // 2h: the fee fields from the Fee source, the overhead from the DestOverhead source (a record
+  // Fee with an inline DestOverhead keeps the record's overhead fields here; S8c reads the lane's)
+  const over = overhead ? decodeFeeConfig(overhead.fee.tokenTransferFeeConfig) : undefined
+  const feeBase = fee ? decodeFeeConfig(fee.fee.tokenTransferFeeConfig) : undefined
+  const merged =
+    feeBase && over
+      ? {
+          ...feeBase,
+          destGasOverhead: over.destGasOverhead,
+          destBytesOverhead: over.destBytesOverhead,
+        }
+      : feeBase
   return {
     ...(connectionSection && {
       allowedFinalityConfig: connectionSection.connection.allowedFinalityConfig,
     }),
-    ...(fee && { tokenTransferFeeConfig: decodeFeeConfig(fee.fee.tokenTransferFeeConfig) }),
+    ...(merged && { tokenTransferFeeConfig: merged }),
   }
 }
 
@@ -697,7 +734,7 @@ export function laneFailsClosed(state: PoolGroupLaneState): LaneFailsClosed | un
         directions: ['outbound'],
       }
   }
-  const source = state.ext?.poolGroupAddress ? state.ext.classSource.security : undefined
+  const source = state.ext?.poolGroupAddress ? state.ext.typeSource.security : undefined
   if (source?.kind === 'policy') {
     const record = state.named.get(source.slot)
     const group = state.groupChain?.record.securityGeneration
