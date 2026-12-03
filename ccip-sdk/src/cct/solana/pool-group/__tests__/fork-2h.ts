@@ -1,0 +1,290 @@
+/**
+ * The shared 2h setup of the pool-group fork suites (S8 §5.2, M6): upgrade the Devnet pool-groups
+ * program in place ON THE FORK to the 2h binary (5c9cfb9), then migrate the fixture groups with the
+ * program's permissionless instructions (`migrate_group`, `migrate_records`, `migrate_lanes`),
+ * raw, until the S8d ops exist. After the real Devnet upgrade the probe finds `parity2h` and the
+ * upgrade does nothing.
+ *
+ * The binary is not in the repository: `POOL_GROUPS_2H_SO` names it (default: the artifact in
+ * `~/projects/docs-cct-foundry-notes`); the suites skip when it is missing.
+ */
+
+import assert from 'node:assert/strict'
+import { existsSync, readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+
+import { BN } from '@coral-xyz/anchor'
+import {
+  type Connection,
+  type TransactionInstruction,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+} from '@solana/web3.js'
+
+import {
+  type ForkUpgrade,
+  pollFork,
+  upgradeForkProgram,
+} from '../../../../solana/__tests__/surfpool.ts'
+import type { SolanaChain } from '../../../../solana/index.ts'
+import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
+import { deriveTokenPoolChainConfigPda } from '../../programs/token-pool.ts'
+import {
+  decodePoolGroupChainConfigV2,
+  decodePoolGroupIdlAccount,
+  poolGroupPdas,
+} from '../accounts.ts'
+import { decodePoolGroupEvents } from '../events.ts'
+import { listPoolGroupLaneRequests } from '../operations/get-pool-group-lane.ts'
+import { eventAccounts } from '../operations/write-common.ts'
+import { createPoolGroupProgram, getPoolGroupProgramFeatures } from '../program.ts'
+
+/** The pool-groups program of record on Devnet. */
+export const POOL_GROUPS_PROGRAM = new PublicKey('22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7')
+
+/**
+ * The 2h binary: chainlink-ccip-solana 5c9cfb9 built with the Devnet program id (the one source hunk
+ * every Devnet build applies: `declare_id!` in `burnmint-token-pool/src/lib.rs`), with Solana
+ * 3.1.14's `cargo-build-sbf`. The same build without the hunk reproduces the program's
+ * `5c9cfb9-local` artifact byte for byte (sha256 `b39f4975…bba5f5bca`). The local build itself cannot
+ * run at the Devnet address: Anchor refuses it (`DeclaredProgramIdMismatch`), and the id is also
+ * inlined in code and in compile-time PDAs, so it cannot be patched.
+ */
+export const POOL_GROUPS_2H_SO =
+  process.env.POOL_GROUPS_2H_SO ??
+  join(
+    homedir(),
+    'projects/docs-cct-foundry-notes/solana-groups/artifacts/burnmint_token_pool-devnet-5c9cfb9-s8a.so',
+  )
+/** Its pinned sha256 (2,411,480 bytes). */
+export const POOL_GROUPS_2H_SHA256 =
+  'd32983368c6a6256be07c4fb23043f505d5795bdccbb94a18603be657748343a'
+
+/** Whether the 2h binary is present (the suites skip without it). */
+export const has2hBinary = (): boolean => existsSync(POOL_GROUPS_2H_SO)
+
+/** The Devnet groups the existing suites read or write: G2 and the BDiS linked-lane group. */
+export const FORK_FIXTURE_GROUPS = [
+  new PublicKey('AgaDKRcgS8HhC3ZxphuKGouFqHUgx6yyj2z3vaX31nmY'),
+  new PublicKey('BDiSFAren1qkqK5BjT3JpFNbbTbawoC6YxVghrAwDGbt'),
+]
+
+/**
+ * Upgrades the fork's pool-groups program to 2h unless it has `parity2h` already.
+ * @returns What the upgrade did; `null` when the program was 2h already.
+ */
+export async function upgradeForkTo2h(
+  chain: SolanaChain,
+  program: PublicKey = POOL_GROUPS_PROGRAM,
+): Promise<ForkUpgrade | null> {
+  if ((await getPoolGroupProgramFeatures(chain, program)).includes('parity2h')) return null
+  const authority = Keypair.generate()
+  const sig = await chain.connection.requestAirdrop(authority.publicKey, 100 * LAMPORTS_PER_SOL)
+  await chain.connection.confirmTransaction(sig, 'confirmed')
+  return upgradeForkProgram(chain.connection, {
+    program,
+    so: readFileSync(POOL_GROUPS_2H_SO),
+    authority,
+    sha256: POOL_GROUPS_2H_SHA256,
+    ready: async () => (await getPoolGroupProgramFeatures(chain, program)).includes('parity2h'),
+  })
+}
+
+/** One transaction, the payer signing: its signature, or the refusal. */
+async function trySend(
+  connection: Connection,
+  payer: Keypair,
+  ix: TransactionInstruction,
+): Promise<{ signature: string } | { refused: string }> {
+  try {
+    return {
+      signature: await sendAndConfirmTransaction(connection, new Transaction().add(ix), [payer], {
+        commitment: 'confirmed',
+      }),
+    }
+  } catch (err) {
+    return { refused: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+/** The refusal of a send, or `null` when it landed. */
+const refusalOf = (r: { signature: string } | { refused: string }) =>
+  'refused' in r ? r.refused : null
+
+/** What {@link migrateForkGroupTo2h} did to one group. */
+export type ForkGroupMigration = {
+  group: string
+  groupMigrated: boolean
+  records: number
+  lanesMigrated: number
+  /** Each converted lane's case and copied pool count (`LaneMigrated2h`). */
+  cases: { mint: string; selector: bigint; case: string; copiedPools: number; signature: string }[]
+  /** Lanes `migrate_lanes` refused (each with the refusal), left at revision 0. */
+  lanesRefused: { mint: string; selector: bigint; reason: string }[]
+}
+
+/**
+ * Migrates one group to the 2h layouts with the permissionless instructions, raw: `migrate_group`
+ * (v1/v2 → v3), `migrate_records` for the group's chain records and each named policy with its
+ * records, then `migrate_lanes` one linked revision-0 lane at a time with the records its slots
+ * name. A lane the program refuses stays at revision 0 and is reported.
+ */
+export async function migrateForkGroupTo2h(
+  chain: SolanaChain,
+  group: PublicKey,
+  payer: Keypair,
+  program: PublicKey = POOL_GROUPS_PROGRAM,
+): Promise<ForkGroupMigration> {
+  const { connection } = chain
+  const client = createPoolGroupProgram(chain, program, payer.publicKey)
+  const events = eventAccounts(program)
+  const meta = (pubkey: PublicKey, isWritable = true) => ({ pubkey, isSigner: false, isWritable })
+  const out: ForkGroupMigration = {
+    group: group.toBase58(),
+    groupMigrated: false,
+    records: 0,
+    lanesMigrated: 0,
+    cases: [],
+    lanesRefused: [],
+  }
+  const read = async () => {
+    const info = await connection.getAccountInfo(group)
+    if (!info) assert.fail(`no group at ${group.toBase58()}`)
+    return decodePoolGroupIdlAccount('group', info.data, group.toBase58())
+  }
+  let decoded = await read()
+  if (decoded.version < 3) {
+    const refused = refusalOf(
+      await trySend(
+        connection,
+        payer,
+        await client.methods
+          .migrateGroup()
+          .accountsStrict({
+            group,
+            payer: payer.publicKey,
+            systemProgram: SystemProgram.programId,
+            ...events,
+          })
+          .instruction(),
+      ),
+    )
+    if (refused) assert.fail(`migrate_group ${group.toBase58()}: ${refused}`)
+    out.groupMigrated = true
+    decoded = await pollFork(read, (g) => g.version === 3)
+  }
+  const selectors = decoded.chainSelectors.map((s) => BigInt(s.toString()))
+  const records = async (policyId: number | null, remaining: PublicKey[]) => {
+    const refused = refusalOf(
+      await trySend(
+        connection,
+        payer,
+        await client.methods
+          .migrateRecords({ policyId })
+          .accountsStrict({ group, ...events })
+          .remainingAccounts(remaining.map((k) => meta(k)))
+          .instruction(),
+      ),
+    )
+    if (refused) assert.fail(`migrate_records ${group.toBase58()} ${policyId}: ${refused}`)
+    out.records += remaining.length
+  }
+  if (selectors.length)
+    await records(
+      null,
+      selectors.map((s) => poolGroupPdas.groupChain(program, group, s)),
+    )
+  for (let id = 0; id < decoded.nextPolicyId; id++) {
+    const policy = poolGroupPdas.policy(program, group, id)
+    const info = await connection.getAccountInfo(policy)
+    if (!info) continue
+    const p = decodePoolGroupIdlAccount('policy', info.data, policy.toBase58())
+    await records(id, [
+      policy,
+      ...p.chainSelectors.map((s) =>
+        poolGroupPdas.policyChain(program, policy, BigInt(s.toString())),
+      ),
+    ])
+  }
+  const lanes = await listPoolGroupLaneRequests('fork', chain, { program, group }, { fix: 'none' })
+  for (const lane of lanes) {
+    const v2 = deriveTokenPoolChainConfigV2Pda(program, lane.selector, lane.mint)
+    const info = await connection.getAccountInfo(v2)
+    if (!info) continue
+    const ext = decodePoolGroupChainConfigV2(info.data, v2.toBase58()).ext
+    if (!ext || ext.extRevision >= 1) continue
+    const named = ext.policySlots.flatMap((p) =>
+      p ? [poolGroupPdas.policyChain(program, new PublicKey(p), lane.selector)] : [],
+    )
+    const sent = await trySend(
+      connection,
+      payer,
+      await client.methods
+        .migrateLanes({
+          remoteChainSelector: new BN(lane.selector.toString()),
+          recordCount: named.length,
+        })
+        .accountsStrict({
+          group,
+          groupChainPolicy: poolGroupPdas.groupChain(program, group, lane.selector),
+          payer: payer.publicKey,
+          systemProgram: SystemProgram.programId,
+          ...events,
+        })
+        .remainingAccounts([
+          ...named.map((k) => meta(k)),
+          meta(deriveTokenPoolChainConfigPda(program, lane.selector, lane.mint)),
+          meta(v2),
+        ])
+        .instruction(),
+    )
+    if ('refused' in sent) {
+      out.lanesRefused.push({
+        mint: lane.mint.toBase58(),
+        selector: lane.selector,
+        reason: sent.refused,
+      })
+      continue
+    }
+    // what the program converted, from its LaneMigrated2h events
+    const tx = await pollFork(
+      () => chain.getTransaction(sent.signature).catch(() => null),
+      (t) => t !== null,
+    )
+    for (const e of tx ? decodePoolGroupEvents(tx, program) : [])
+      if (e.name === 'LaneMigrated2h') {
+        out.lanesMigrated++
+        out.cases.push({
+          mint: e.data.mint.toBase58(),
+          selector: BigInt(e.data.remoteChainSelector.toString()),
+          case: Object.keys(e.data.case)[0] ?? '?',
+          copiedPools: e.data.copiedPools.length,
+          signature: sent.signature,
+        })
+      }
+  }
+  return out
+}
+
+/**
+ * The shared `before` of the pool-group fork suites: upgrade the fork to 2h, then migrate the
+ * fixture groups. A funded payer is made here (the instructions are permissionless).
+ */
+export async function forkTo2h(chain: SolanaChain): Promise<{
+  upgrade: ForkUpgrade | null
+  groups: ForkGroupMigration[]
+}> {
+  const upgrade = await upgradeForkTo2h(chain)
+  const payer = Keypair.generate()
+  const sig = await chain.connection.requestAirdrop(payer.publicKey, 20 * LAMPORTS_PER_SOL)
+  await chain.connection.confirmTransaction(sig, 'confirmed')
+  const groups: ForkGroupMigration[] = []
+  for (const group of FORK_FIXTURE_GROUPS)
+    groups.push(await migrateForkGroupTo2h(chain, group, payer))
+  return { upgrade, groups }
+}

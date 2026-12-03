@@ -45,6 +45,7 @@ import { CCTParamsInvalidError, CCTTxFailedError, CCTTxNotConfirmedError } from 
 import type { SolanaDurableNonce } from '../serialize.ts'
 import { createCCTSubmitError } from '../submit.ts'
 import { parsePublicKey } from '../validate.ts'
+import { poolGroupErrorContext } from './program-errors.ts'
 import type {
   PoolGroupExecuteResult,
   PoolGroupRequiredSigner,
@@ -796,7 +797,7 @@ async function sendOne(
     })
   } catch (err) {
     // refused before sending: nothing landed, the write fails as it would on chain
-    throw createCCTSubmitError(operation, err, context)
+    throw createCCTSubmitError(operation, err, { ...context, ...poolGroupErrorContext(err) })
   }
   const built = await connection.getLatestBlockhash('confirmed')
   const message = new TransactionMessage({
@@ -833,10 +834,14 @@ async function sendOne(
     if (!found) return { landed: false, reason: `${signature} expired without landing` }
     err = found.err
   }
-  if (err)
-    throw new CCTTxFailedError(operation, `transaction ${signature} failed on chain`, {
-      context: { ...context, txHash: signature, transactionError: err },
-    })
+  if (err) {
+    const program = poolGroupErrorContext(err)
+    throw new CCTTxFailedError(
+      operation,
+      `transaction ${signature} failed on chain${program.programError ? ` (${program.programError}${program.recovery ? `: ${program.recovery}` : ''})` : ''}`,
+      { context: { ...context, txHash: signature, transactionError: err, ...program } },
+    )
+  }
   return { landed: true, hash: signature }
 }
 

@@ -9,7 +9,10 @@ import { BN } from '@coral-xyz/anchor'
 import { type AccountMeta, type TransactionInstruction, PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
-import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
+import {
+  customInstructionErrorCode,
+  getMultipleAccountsInfoPaged,
+} from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { deriveEventAuthorityPda, deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
@@ -18,6 +21,7 @@ import { poolGroupPdas, poolGroupsCoder } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
 import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
+import { poolGroupProgramError } from '../program-errors.ts'
 import { type PoolState, poolState } from '../remote-lane.ts'
 import {
   type GroupRoleFacts,
@@ -264,12 +268,21 @@ export async function fittedItems<E>(
       const lines = Array.isArray(logs)
         ? logs.filter((l): l is string => typeof l === 'string')
         : []
-      const named = lines.join('\n').match(/Error Code: (\w+)/)?.[1]
+      const code = customInstructionErrorCode(err)
+      const known = code !== undefined ? poolGroupProgramError(code, lines) : undefined
+      const named = known?.text ?? lines.join('\n').match(/Error Code: (\w+)/)?.[1]
       throw new CCTParamsInvalidError(
         operation,
         'simulation',
         `the write fails when simulated: ${named ?? (err instanceof Error ? err.message : String(err))}`,
-        { cause: err instanceof Error ? err : undefined, context: { logs: lines } },
+        {
+          cause: err instanceof Error ? err : undefined,
+          context: {
+            logs: lines,
+            ...(known && { programError: known.name }),
+            ...(known?.recovery && { recovery: known.recovery }),
+          },
+        },
       )
     }
   }

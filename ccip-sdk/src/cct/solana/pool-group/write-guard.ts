@@ -71,7 +71,7 @@ import {
   type PoolGroupPostState,
   readPoolGroupLaneStates,
 } from './operations/lane.ts'
-import { POOL_GROUPS_PROGRAM_IDL } from './program.ts'
+import { customCodeOf, poolGroupProgramError } from './program-errors.ts'
 import { laneRemotePools } from './remote-lane.ts'
 import { rateLimitsOf as sectionRateLimits, sectionValue } from './sections.ts'
 import type { PoolGroupLaneKey } from './types.ts'
@@ -87,21 +87,6 @@ export const POOL_GROUP_GUARD_OPTIONS_PATH = 'guard.options'
 
 /** A placeholder blockhash; the simulation replaces it. */
 const PLACEHOLDER_BLOCKHASH = PublicKey.default.toBase58()
-
-/** The name and message of a pool-program error code, from the vendored IDL. */
-function programErrorName(code: number): string {
-  const e = POOL_GROUPS_PROGRAM_IDL.errors.find((x) => x.code === code)
-  return e ? `${e.name} (${e.msg})` : `Custom(${code})`
-}
-
-/** The `Custom` code of a simulation's `InstructionError`, if any. */
-function customErrorCode(err: unknown): number | undefined {
-  if (typeof err !== 'object' || err === null || !('InstructionError' in err)) return
-  const pair = err.InstructionError
-  const failed: unknown = Array.isArray(pair) ? pair[1] : undefined
-  if (typeof failed !== 'object' || failed === null || !('Custom' in failed)) return
-  return typeof failed.Custom === 'number' ? failed.Custom : undefined
-}
 
 /** What one lane looks like to transfers. */
 type LaneView = {
@@ -366,13 +351,21 @@ async function simulateWrite(
     accounts: { encoding: 'base64', addresses: addresses.map((a) => a.toBase58()) },
   })
   if (value.err) {
-    const code = customErrorCode(value.err)
-    const name = code !== undefined ? programErrorName(code) : JSON.stringify(value.err)
+    const code = customCodeOf(value.err)
+    const known = code !== undefined ? poolGroupProgramError(code, value.logs) : undefined
     throw new CCTParamsInvalidError(
       operation,
-      name.startsWith('Unauthorized') ? 'authority' : 'simulation',
-      `the write fails when simulated: ${name}`,
-      { context: { transactionError: value.err, errorCode: code, logs: value.logs } },
+      known?.name.startsWith('Unauthorized') ? 'authority' : 'simulation',
+      `the write fails when simulated: ${known?.text ?? JSON.stringify(value.err)}`,
+      {
+        context: {
+          transactionError: value.err,
+          errorCode: code,
+          logs: value.logs,
+          ...(known && { programError: known.name }),
+          ...(known?.recovery && { recovery: known.recovery }),
+        },
+      },
     )
   }
   // an account the write closes reads back with no lamports (system-owned, empty): it is gone

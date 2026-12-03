@@ -1,11 +1,15 @@
 /**
  * Decoders and PDA derivations for the accounts of the Solana pool-groups program (the
- * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-61671e4`).
+ * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-5c9cfb9`, stage 2h).
  *
- * The IDL accounts decode with the vendored IDL coder. `GroupMember`, `GroupRegistry` and the
- * `ChainConfigV2` tail are not IDL accounts and are decoded by hand, with offsets after the 8-byte
- * discriminator taken from the program's `state.rs` and `groups.rs`. Every decoder throws
- * `CCTDataDecodeError` on bytes the program would not have written.
+ * The IDL accounts decode with the vendored IDL coder. `GroupMember`, `GroupRegistry`, the
+ * `ChainConfigV2` tail and the `State` pause tail are not IDL accounts and are decoded by hand, with
+ * offsets after the 8-byte discriminator taken from the program's `state.rs` and `groups.rs`. Every
+ * decoder throws `CCTDataDecodeError` on bytes the program would not have written.
+ *
+ * Reads cover every account version a 2h program holds (back-compat B): `Group` 1-3 through
+ * {@link GROUP_LAYOUTS}, records 1-2 (a version-1 record reads its 2h fields as unset), lane tails
+ * at revision 0 (2g) and 1 (2h, with the `inline_hook` trailer).
  *
  * @packageDocumentation
  */
@@ -15,6 +19,7 @@ import { Buffer } from 'buffer'
 import { type IdlAccounts, BN, BorshAccountsCoder } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
+import type { LaneRecordType } from '../../../chain.ts'
 import { sizedCoder } from '../../../solana/coder.ts'
 import {
   type BurnmintTokenPoolGroups,
@@ -24,7 +29,8 @@ import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-gro
 import { toLeArray } from '../../../utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
 import type { PoolDataFormat } from '../../multi-token-pool.ts'
-import type { PoolGroupPolicyClass } from './types.ts'
+import { decodeHookConfig, decodeTypeBits, deriveV1Inherits, expandV1Classes } from './decode.ts'
+import type { PoolGroupHookConfig, PoolGroupPolicyClass } from './types.ts'
 
 /** Borsh coder of the pool-groups program's IDL. @internal */
 export const poolGroupsCoder = sizedCoder(POOL_GROUPS_BURN_MINT_IDL)
@@ -60,6 +66,31 @@ export type PoolGroupLaneMarker = 'standard' | 'linked' | 'driven'
 
 /** A decoded `ChainConfigV2Ext` (the tail of a version-2 `ChainConfigV2`). @internal */
 export type PoolGroupLaneExt = {
+  /**
+   * The tail revision (2h `ext_revision`): 0 for a lane written before 2h (the 2g rules), 1 once
+   * `migrate_lanes` or a 2h link wrote it.
+   */
+  extRevision: number
+  /**
+   * Per policy type: where the lane reads it from. Revision 0 derives RemotePool from CONNECTION
+   * and DestOverhead from FEE (`type_source_byte`).
+   */
+  typeSource: Record<LaneRecordType, PoolGroupClassSourceByte>
+  /**
+   * Revision 1, while RemotePool is inline: the record whose pools the lane trusts besides its own
+   * (`trusted_pools_source`); `null` for none, and always on revision 0.
+   */
+  trustedPoolsSource: Exclude<PoolGroupClassSourceByte, { kind: 'inline' }> | null
+  /** Bit `i`: own pool `i` may send legacy pool data (`own_pool_legacy`; revision 1). */
+  ownPoolLegacy: number
+  /** Bit `i`: own pool `i` was copied from the CONNECTION record by `migrate_lanes` (`own_pool_copied`). */
+  ownPoolCopied: number
+  /** The binding session that last counted this lane (`rate_limit_proof_session`). */
+  rateLimitProofSession: number
+  /** `materialize_group_lanes` created the lane's FTF override, paid by the lane's payer. */
+  ftfOverridePaidByLane: boolean
+  /** Revision 1: the hooks of the lane's inline SECURITY (the trailer's `inline_hook`); `null` for none. */
+  inlineHook: PoolGroupHookConfig | null
   /** The `Group` account, or `null` for a lane with only its own pool-data settings. */
   poolGroupAddress: string | null
   /** Per class, in `POOL_GROUP_POLICY_CLASSES` order. */
@@ -160,18 +191,82 @@ class Cursor {
 
 const DEFAULT_KEY = PublicKey.default.toBase58()
 
-/** Highest account versions the program writes (`MAX_*_V`; all 1 at 61671e4 but `Group`, 2). @internal */
-export const POOL_GROUP_MAX_ACCOUNT_VERSION = 1
+/**
+ * Highest account versions the 2h program writes (`MAX_*_V`): a higher one is an SDK older than the
+ * program, refused as `CCTDataDecodeError`.
+ * @internal
+ */
+export const POOL_GROUP_MAX_ACCOUNT_VERSION = {
+  group: 3,
+  groupChainPolicy: 2,
+  policy: 2,
+  policyChainRecord: 2,
+} as const
 
 const POLICY_SLOTS = [0, 1, 2, 3] as const
 
-function classSourceOf(cursor: Cursor): PoolGroupClassSourceByte {
-  const byte = cursor.u8()
+/** A stored `ClassSource` byte, or `undefined` when the program would refuse it. */
+function classSourceByte(byte: number): PoolGroupClassSourceByte | undefined {
   if (byte === 0) return { kind: 'inline' }
   if (byte === 1) return { kind: 'default' }
   const slot = POLICY_SLOTS[byte - 2]
-  if (slot === undefined) return cursor.fail(`invalid class source ${byte}`)
-  return { kind: 'policy', slot }
+  return slot === undefined ? undefined : { kind: 'policy', slot }
+}
+
+function classSourceOf(cursor: Cursor): PoolGroupClassSourceByte {
+  const byte = cursor.u8()
+  return classSourceByte(byte) ?? cursor.fail(`invalid class source ${byte}`)
+}
+
+/** `LANE_EXT_REVISION_2H`: the tail revision 2h writers and `migrate_lanes` write. */
+const LANE_EXT_REVISION_2H = 1
+
+/**
+ * The fixed tail fields carved from 2g's `reserved[27]` (2h, `ChainConfigV2Ext`), in order: one
+ * table so a later carve (group 3's `member_counted`) is a row. `reserved` keeps what is left.
+ */
+const LANE_TAIL_CARVED = [
+  ['extRevision', 1],
+  ['typeSourceExt', 2],
+  ['trustedPoolsSource', 1],
+  ['ownPoolLegacy', 4],
+  ['rateLimitProofSession', 4],
+  ['ownPoolCopied', 4],
+  ['ftfOverridePaidByLane', 1],
+  ['reserved', 10],
+] as const
+
+/** Reads the carved tail fields by {@link LANE_TAIL_CARVED}. */
+function laneTailCarved(c: Cursor) {
+  const raw = new Map(LANE_TAIL_CARVED.map(([name, len]) => [name, c.bytes(len)]))
+  const field = (name: (typeof LANE_TAIL_CARVED)[number][0]) => raw.get(name)!
+  const ftf = field('ftfOverridePaidByLane').readUInt8(0)
+  if (ftf > 1) c.fail(`invalid bool ${ftf} (ftf_override_paid_by_lane)`)
+  return {
+    extRevision: field('extRevision').readUInt8(0),
+    typeSourceExt: [...field('typeSourceExt')],
+    trustedPoolsSource: field('trustedPoolsSource').readUInt8(0),
+    ownPoolLegacy: field('ownPoolLegacy').readUInt32LE(0),
+    rateLimitProofSession: field('rateLimitProofSession').readUInt32LE(0),
+    ownPoolCopied: field('ownPoolCopied').readUInt32LE(0),
+    ftfOverridePaidByLane: ftf === 1,
+  }
+}
+
+/** A Borsh `HookConfig` (the lane trailer's `inline_hook`), as the IDL decodes it. */
+function hookConfigOf(c: Cursor) {
+  const key = () => new PublicKey(c.bytes(32))
+  return {
+    allowlist: c.option(key),
+    blocklist: c.option(key),
+    policyEngine: c.option(() => ({
+      program: key(),
+      staticAccounts: c.vec(key),
+      writableStatics: c.u8(),
+      onSend: c.bool(),
+      onReceive: c.bool(),
+    })),
+  }
 }
 
 /** The part of a decoded `ChainConfig` its length depends on. @internal */
@@ -217,7 +312,9 @@ export function decodePoolGroupLaneMarker(
 
 /**
  * Decodes a `ChainConfigV2` with its tail. Version 1 is the body alone at its exact length;
- * version 2 is the body followed by a `ChainConfigV2Ext`, also at its exact length.
+ * version 2 is the body followed by a `ChainConfigV2Ext`, then, at tail revision 1 (2h), the
+ * `ChainConfigV2ExtTrailer` (`inline_hook: Option<HookConfig>`, 1-235 bytes), at the exact length
+ * `LaneConfigV2::store` writes.
  *
  * @param data - Raw `ChainConfigV2` account data.
  * @param account - Its address, for errors.
@@ -274,7 +371,7 @@ export function decodePoolGroupChainConfigV2(
   const ccvEpoch = c.u64()
   const groupDriven = c.bool()
   const memberIndex = c.u32()
-  c.bytes(27) // reserved
+  const carved = laneTailCarved(c)
   const uid = c.option(() => `0x${c.bytes(32).toString('hex')}`)
   const ccvPending = c.option(() => ({
     outbound: c.vec(c.pubkey),
@@ -282,7 +379,28 @@ export function decodePoolGroupChainConfigV2(
     epoch: c.u64(),
     activatesAt: c.i64(),
   }))
+  const revised = carved.extRevision >= LANE_EXT_REVISION_2H
+  // the trailer follows only at revision 1 (`LaneConfigV2::decode`); a revision-0 lane ends here
+  const inlineHook = revised ? c.option(() => hookConfigOf(c)) : null
   c.end()
+  const extSource = (i: number): PoolGroupClassSourceByte => {
+    const byte = carved.typeSourceExt[i]!
+    return classSourceByte(byte) ?? c.fail(`invalid type source ${byte}`)
+  }
+  const typeSource: Record<LaneRecordType, PoolGroupClassSourceByte> = {
+    ...classSource,
+    remotePool: revised ? extSource(0) : classSource.connection,
+    destOverhead: revised ? extSource(1) : classSource.fee,
+  }
+  // `trust_source`: none at revision 0, for byte 0, or while RemotePool is not inline
+  const trust = carved.trustedPoolsSource
+  const trustByte = trust === 0 ? null : classSourceByte(trust)
+  if (trust !== 0 && (!trustByte || trustByte.kind === 'inline'))
+    c.fail(`invalid trusted pools source ${trust}`)
+  const trustedPoolsSource =
+    revised && typeSource.remotePool.kind === 'inline' && trustByte && trustByte.kind !== 'inline'
+      ? trustByte
+      : null
   return {
     version,
     remoteChainSelector,
@@ -301,6 +419,14 @@ export function decodePoolGroupChainConfigV2(
       memberIndex,
       uid,
       ccvPending,
+      extRevision: carved.extRevision,
+      typeSource,
+      trustedPoolsSource,
+      ownPoolLegacy: carved.ownPoolLegacy,
+      ownPoolCopied: carved.ownPoolCopied,
+      rateLimitProofSession: carved.rateLimitProofSession,
+      ftfOverridePaidByLane: carved.ftfOverridePaidByLane,
+      inlineHook: inlineHook ? decodeHookConfig(inlineHook) : null,
     },
   }
 }
@@ -368,25 +494,99 @@ export function decodePoolGroupRegistry(data: Buffer, account: string): PoolGrou
   }
 }
 
-/** `GROUP_V1`: a 2a-2f `Group`, without the role table and admin rules (stage 2g layout). */
-const GROUP_V1 = 1
-const GROUP_V2_TAIL = new Set(['roles', 'admin'])
-/** A coder of the version-1 `Group`: the version-2 layout without its two trailing fields. */
-const groupV1Coder = new BorshAccountsCoder({
-  ...POOL_GROUPS_BURN_MINT_IDL,
-  accounts: POOL_GROUPS_BURN_MINT_IDL.accounts
-    .filter((a) => a.name === 'group')
-    .map((a) => ({
-      ...a,
-      type: { ...a.type, fields: a.type.fields.filter((f) => !GROUP_V2_TAIL.has(f.name)) },
-    })),
+type GroupField =
+  (typeof POOL_GROUPS_BURN_MINT_IDL.accounts)[number]['type']['fields'][number]['name']
+
+/**
+ * The `Group` layout of each account version, as the fields it lacks of the version-3 type (2h
+ * `GroupV1`, `GroupV2`, `Group`): version 1 (2a-2f) has no role table, admin rules or parity state;
+ * version 2 (2g) no parity state. A version-1 or -2 group decodes only through its row, never with the
+ * full coder, which would read the bytes past its end (stale padding left after chains were
+ * removed) as `parity`.
+ * @internal
+ */
+export const GROUP_LAYOUTS: Readonly<Record<1 | 2 | 3, readonly GroupField[]>> = {
+  1: ['roles', 'admin', 'parity'],
+  2: ['parity'],
+  3: [],
+}
+
+/** A coder of the `Group` without `dropped` (its trailing fields). */
+function groupCoderWithout(dropped: readonly GroupField[]): BorshAccountsCoder {
+  return new BorshAccountsCoder({
+    ...POOL_GROUPS_BURN_MINT_IDL,
+    accounts: POOL_GROUPS_BURN_MINT_IDL.accounts
+      .filter((a) => a.name === 'group')
+      .map((a) => ({
+        ...a,
+        type: { ...a.type, fields: a.type.fields.filter((f) => !dropped.includes(f.name)) },
+      })),
+  })
+}
+
+const GROUP_CODERS = {
+  1: groupCoderWithout(GROUP_LAYOUTS[1]),
+  2: groupCoderWithout(GROUP_LAYOUTS[2]),
+} as const
+
+/** IDL-decoded `Group` (every version reads with the version-3 shape). @internal */
+export type GroupAccount = IdlAccounts<BurnmintTokenPoolGroups>['group']
+
+/** The unset 2h parity state (`GroupParity2h::default`): unbound, no cutover, no session. */
+const unsetParity = (): GroupAccount['parity'] => ({
+  rateLimitDecimals: 0,
+  rateLimitDecimalsSet: false,
+  parityCutover: false,
+  bindingSessionCounter: 0,
+  bindingActive: false,
+  bindingTargetPolicy: 0,
+  bindingTargetIsPolicy: false,
+  bindingDecimals: 0,
+  bindingForce: false,
+  reserved: Array.from({ length: 49 }, () => 0),
 })
+
+/** What a version-1 group reads for the fields it lacks: an empty role table, unset admin rules. */
+function unsetRolesAndAdmin(): Pick<GroupAccount, 'roles' | 'admin'> {
+  const zero = new BN(0)
+  return {
+    roles: { sets: Array.from({ length: 12 }, () => ({ count: 0, holders: [] })) },
+    admin: {
+      delay: zero,
+      pendingDelay: zero,
+      pendingDelayAt: zero,
+      transferAt: zero,
+      feeRecipient: PublicKey.default,
+    },
+  }
+}
+
+/** The account version byte (after the discriminator) of an IDL account. */
+const versionByte = (data: Buffer): number | undefined => data[8]
+
+/** The highest version of each versioned IDL account. */
+const MAX_VERSIONS = new Map<string, number>(Object.entries(POOL_GROUP_MAX_ACCOUNT_VERSION))
+
+/**
+ * The 2h fields of a version-1 record (2a-2g), carved from `reserved` in the same length: read as
+ * unset, never as the reserved bytes. `null` for an account that is no record.
+ */
+function unsetRecord2h(name: string): Record<string, number | boolean> | null {
+  const decimals = { rateLimitDecimals: 0, rateLimitDecimalsSet: false }
+  const binding = { bindingSession: 0, bindingProved: 0, bindingStranded: 0 }
+  if (name === 'policy') return decimals
+  if (name === 'policyChainRecord') return { ...decimals, ...binding }
+  if (name === 'groupChainPolicy') return { ...decimals, ...binding, parityCutover: false }
+  return null
+}
 
 /**
  * Decodes an IDL account of the pool-groups program, mapping coder failures to
- * `CCTDataDecodeError`. A version-1 `Group` (2a-2f, before `migrate_group`) decodes with its own
- * layout and reads an empty role table and unset admin rules, as the program treats it (`has_role`
- * needs version 2).
+ * `CCTDataDecodeError`. A `Group` decodes through its version's {@link GROUP_LAYOUTS} row: version 1
+ * (2a-2f) reads an empty role table and unset admin rules, as the program treats it (`has_role`
+ * needs version 2), and versions 1-2 read the parity state unset. A version-1 record reads its 2h
+ * fields unset. A version above {@link POOL_GROUP_MAX_ACCOUNT_VERSION} is refused (an SDK older
+ * than the program).
  *
  * @param name - The IDL account name.
  * @param data - Raw account data.
@@ -399,28 +599,90 @@ export function decodePoolGroupIdlAccount<N extends keyof IdlAccounts<BurnmintTo
   data: Buffer,
   account: string,
 ): IdlAccounts<BurnmintTokenPoolGroups>[N] {
-  try {
-    if (name !== 'group' || data[8] !== GROUP_V1)
-      return poolGroupsCoder.accounts.decode<IdlAccounts<BurnmintTokenPoolGroups>[N]>(name, data)
-    const v1 = groupV1Coder.decode<IdlAccounts<BurnmintTokenPoolGroups>[N]>(name, data)
-    const zero = new BN(0)
-    return Object.assign(v1, {
-      roles: {
-        sets: Array.from({ length: 12 }, () => ({ count: 0, holders: [] })),
-      },
-      admin: {
-        delay: zero,
-        pendingDelay: zero,
-        pendingDelayAt: zero,
-        transferAt: zero,
-        feeRecipient: PublicKey.default,
+  const version = versionByte(data)
+  const max = MAX_VERSIONS.get(name)
+  if (max !== undefined && version !== undefined && version > max)
+    throw new CCTDataDecodeError(account, {
+      context: {
+        reason: `a ${name} at version ${version}, newer than this SDK reads (${max}): upgrade the SDK`,
       },
     })
+  try {
+    if (name === 'group' && (version === 1 || version === 2)) {
+      const decoded = GROUP_CODERS[version].decode<IdlAccounts<BurnmintTokenPoolGroups>[N]>(
+        name,
+        data,
+      )
+      return Object.assign(decoded, version === 1 ? unsetRolesAndAdmin() : {}, {
+        parity: unsetParity(),
+      })
+    }
+    const decoded = poolGroupsCoder.accounts.decode<IdlAccounts<BurnmintTokenPoolGroups>[N]>(
+      name,
+      data,
+    )
+    const unset = version === 1 ? unsetRecord2h(name) : null
+    if (unset) Object.assign(decoded, unset)
+    return decoded
   } catch (err) {
     throw new CCTDataDecodeError(account, {
       cause: err instanceof Error ? err : undefined,
       context: { reason: `not a ${name} account` },
     })
+  }
+}
+
+/** The version-neutral view of a chain record or a `Policy` (2h §1.4 note 4). @internal */
+export type PoolGroupRecordView = {
+  /** The account version (1: 2a-2g; 2: 2h). */
+  recordVersion: number
+  /** Per type, whether the record follows the group default (a version-1 mask is derived). */
+  inherits: Record<LaneRecordType, boolean>
+  /** The types the record or policy carries (a version-1 class mask is expanded). */
+  recordTypes: LaneRecordType[]
+  /** The bound RATE_LIMIT decimals; `null` when unbound (always on version 1). */
+  rateLimitDecimals: number | null
+}
+
+/**
+ * The 2h view of a chain record or policy of any version (`expand_v1_classes`,
+ * `derive_v1_inherits`): version 1 derives the six-type masks from its four classes.
+ * @internal
+ */
+export function poolGroupRecordView(record: {
+  version: number
+  inheritsDefault?: number
+  classes?: number
+  rateLimitDecimals: number
+  rateLimitDecimalsSet: boolean
+}): PoolGroupRecordView {
+  const v1 = record.version < 2
+  const inheritsBits =
+    record.inheritsDefault === undefined
+      ? 0
+      : v1
+        ? deriveV1Inherits(record.inheritsDefault)
+        : record.inheritsDefault & 0b11_1111
+  // a group chain record carries every type
+  const classBits =
+    record.classes === undefined
+      ? 0b11_1111
+      : v1
+        ? expandV1Classes(record.classes)
+        : record.classes & 0b11_1111
+  const on = (type: LaneRecordType) => decodeTypeBits(inheritsBits).includes(type)
+  return {
+    recordVersion: record.version,
+    inherits: {
+      connection: on('connection'),
+      remotePool: on('remotePool'),
+      rateLimit: on('rateLimit'),
+      fee: on('fee'),
+      destOverhead: on('destOverhead'),
+      security: on('security'),
+    },
+    recordTypes: decodeTypeBits(classBits),
+    rateLimitDecimals: !v1 && record.rateLimitDecimalsSet ? record.rateLimitDecimals : null,
   }
 }
 
@@ -531,6 +793,96 @@ export function normalizeBlocklistAddress(address: Buffer): Buffer {
   return address.length === 32 && address.subarray(0, 12).every((b) => b === 0)
     ? address.subarray(12)
     : address
+}
+
+/**
+ * The first 8 bytes of sha256("ccip_tokenpool:state_group_pause"): marks a `State` pause tail (2h
+ * `STATE_GROUP_PAUSE_MARKER`, `btp/groups.rs:2287`).
+ * @internal
+ */
+export const STATE_GROUP_PAUSE_MARKER = Buffer.from([82, 238, 169, 203, 203, 226, 224, 77])
+
+/** `State::INIT_SPACE` (version and `BaseConfig` with an empty allowlist). */
+const STATE_INIT_SPACE = 360
+
+/**
+ * `State::std_len`: the length every upstream writer gives a pool's `State` (discriminator, fixed
+ * space, allowlist).
+ * @internal
+ */
+export const poolStateStdLen = (allowListLen: number): number =>
+  8 + STATE_INIT_SPACE + 32 * allowListLen
+
+/** Offset of `State.config.allow_list`'s length: discriminator, version, then `BaseConfig` up to it. */
+const STATE_ALLOW_LIST_AT = 8 + 1 + 32 + 32 + 1 + 32 * 8 + 1 + 1
+
+/**
+ * The allowlist length of a raw `State` (for {@link poolStateStdLen}).
+ * @throws {@link CCTDataDecodeError} if the account is too short to hold it
+ * @internal
+ */
+export function poolStateAllowListLen(data: Buffer): number {
+  if (data.length < STATE_ALLOW_LIST_AT + 4)
+    throw new CCTDataDecodeError('State', { context: { reason: `length ${data.length}` } })
+  return data.readUInt32LE(STATE_ALLOW_LIST_AT)
+}
+
+/**
+ * What follows a mint's `State` past its standard length (2h §4.4): nothing; the 48-byte token pause
+ * tail of one group (`StatePauseTail`); or bytes no tail explains (`invalid`: slack, which
+ * `set_token_pause` refuses with `InvalidStateLayout`, and transfers read as no pause).
+ * @internal
+ */
+export type PoolGroupStateTail =
+  | { layout: 'none' }
+  | { layout: 'pause48'; group: string; pausedOutbound: boolean; pausedInbound: boolean }
+  | { layout: 'invalid'; extraBytes: number }
+
+/**
+ * The tail rows, keyed by (extra length, marker): group 3 adds its 64-byte `StateGroupTail` as a
+ * row. A row whose marker or flags do not match reads as no tail, as the program's `read` does.
+ */
+const STATE_TAIL_ROWS: readonly {
+  extra: number
+  marker: Buffer
+  decode: (tail: Buffer) => PoolGroupStateTail | null
+}[] = [
+  {
+    extra: 48,
+    marker: STATE_GROUP_PAUSE_MARKER,
+    // marker[8], group, paused_outbound, paused_inbound, reserved[6] (`StatePauseTail`)
+    decode: (tail) => {
+      const [outbound, inbound] = [tail.readUInt8(40), tail.readUInt8(41)]
+      if (outbound > 1 || inbound > 1) return null
+      return {
+        layout: 'pause48',
+        group: new PublicKey(tail.subarray(8, 40)).toBase58(),
+        pausedOutbound: outbound === 1,
+        pausedInbound: inbound === 1,
+      }
+    },
+  },
+]
+
+/**
+ * Reads the group tail of a mint's `State` account (2h `StatePauseTail::read`, `pause_layout`): by
+ * the bytes past {@link poolStateStdLen} and the row's marker. Anchor's `State` decode ignores
+ * trailing bytes, so the core pool reads are unchanged.
+ *
+ * @param data - The raw `State` account data.
+ * @param allowListLen - Its decoded allowlist length.
+ * @returns The tail.
+ * @internal
+ */
+export function readStateGroupTail(data: Buffer, allowListLen: number): PoolGroupStateTail {
+  const std = poolStateStdLen(allowListLen)
+  const extra = data.length - std
+  if (extra === 0) return { layout: 'none' }
+  const row = STATE_TAIL_ROWS.find((r) => r.extra === extra)
+  if (!row) return { layout: 'invalid', extraBytes: extra }
+  const tail = data.subarray(std)
+  if (!tail.subarray(0, 8).equals(row.marker)) return { layout: 'none' }
+  return row.decode(tail) ?? { layout: 'none' }
 }
 
 /** `MAX_GROUP_CHAINS` (base-token-pool `groups.rs:40`): chains per pool group, records per policy. @internal */

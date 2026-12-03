@@ -34,8 +34,10 @@ import {
 type Types = IdlTypes<BurnmintTokenPoolGroups>
 type GroupAccount = IdlAccounts<BurnmintTokenPoolGroups>['group']
 
-/** `MAX_GROUP_V`: the layout with the role table; a version-1 group holds no role. @internal */
+/** The first `Group` version with the role table (2g); a version-1 group holds no role. @internal */
 export const MIGRATED_GROUP_VERSION = 2
+/** `MAX_GROUP_V` at 2h: the version-3 `Group` (the role table and the 2h parity state). @internal */
+export const PARITY_GROUP_VERSION = 3
 /** `MAX_ROLE_HOLDERS`. @internal */
 export const MAX_ROLE_HOLDERS = 4
 
@@ -80,9 +82,13 @@ const satisfiedBy = (needed: SectionRoles, held: number): boolean =>
 const writesFinality = (needed: SectionRoles): boolean =>
   'all' in needed && (needed.all & FINALITY_WRITE) !== 0
 
-/** Whether the group is migrated to the role table (`version == MAX_GROUP_V`). @internal */
+/** Whether the group has the role table (version 2, 2g, or 3, 2h). @internal */
 export const isMigrated = (group: Pick<GroupAccount, 'version'>): boolean =>
-  group.version === MIGRATED_GROUP_VERSION
+  group.version >= MIGRATED_GROUP_VERSION
+
+/** Whether the group is at the 2h layout (version 3: the parity state). @internal */
+export const isParityGroup = (group: Pick<GroupAccount, 'version'>): boolean =>
+  group.version >= PARITY_GROUP_VERSION
 
 /** `Group::roles_of`: the roles `key` holds, as a mask (none on version 1). @internal */
 export function rolesOf(group: GroupRoleFacts, key: PublicKey): number {

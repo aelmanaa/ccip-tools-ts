@@ -53,6 +53,7 @@ import {
   decodeRoleTable,
   idlGroupRole,
   isMigrated,
+  isParityGroup,
   migratedRoles,
   parsePoolGroupRole,
   passesGate,
@@ -868,12 +869,14 @@ export class MigratePoolGroup extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<MigratePoolGroupResult>> {
     const { ref, payer } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)
-    if (isMigrated(group))
+    if (isParityGroup(group))
       throw new CCTParamsInvalidError(
         this.name,
         'poolGroupAddress',
         `the pool group is migrated already (version ${group.version}, GroupAlreadyMigrated)`,
       )
+    // 2h: a version-2 group keeps its role table and gains the parity state (v2 → v3)
+    const fromV2 = isMigrated(group)
     const features = await getPoolGroupProgramFeatures(chain, ref.program, { groupExists: true })
     if (!features.includes('roles'))
       throw new CCTOperationUnsupportedError(this.name, 'missing', {
@@ -881,7 +884,7 @@ export class MigratePoolGroup extends PoolGroupWriteOperation<
       })
     const legacy = decodeLegacyRoles(group.legacyRoles)
     const owner = group.owner.toBase58()
-    const roles = migratedRoles(owner, legacy)
+    const roles = fromV2 ? decodeRoleTable(group) : migratedRoles(owner, legacy)
     const ix = await createPoolGroupProgram(chain, ref.program, payer)
       .methods.migrateGroup()
       .accountsStrict({
@@ -904,7 +907,8 @@ export class MigratePoolGroup extends PoolGroupWriteOperation<
         'group.legacyRoles': legacy,
       },
       extra: { migratedRoles: roles },
-      followUps: () => postMigrationFollowUps(owner, legacy, null),
+      // the 2g runbook only for a version-1 group; a version-2 one has its fee collector already
+      followUps: () => (fromV2 ? [] : postMigrationFollowUps(owner, legacy, null)),
     }
   }
 

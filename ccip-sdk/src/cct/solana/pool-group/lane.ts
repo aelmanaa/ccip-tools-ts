@@ -267,7 +267,7 @@ export function attachPoolGroupLaneRecords(
   if (isUnread(record)) return record
   if (!record.group.equals(group) || BigInt(record.remoteChainSelector.toString()) !== selector)
     return unknown(`the group chain record ${gcpAddress.toBase58()} is not the lane's`)
-  if (record.version > POOL_GROUP_MAX_ACCOUNT_VERSION)
+  if (record.version > POOL_GROUP_MAX_ACCOUNT_VERSION.groupChainPolicy)
     return unknown(`the group chain record has version ${record.version}, newer than this SDK`)
   state.groupChain = { address: gcpAddress, data: gcpAccount.data, record }
 
@@ -284,7 +284,7 @@ export function attachPoolGroupLaneRecords(
       BigInt(named.remoteChainSelector.toString()) !== selector
     )
       return unknown(`the policy chain record ${address.toBase58()} is not the lane's`)
-    if (named.version > POOL_GROUP_MAX_ACCOUNT_VERSION)
+    if (named.version > POOL_GROUP_MAX_ACCOUNT_VERSION.policyChainRecord)
       return unknown(`the policy chain record has version ${named.version}, newer than this SDK`)
     state.named.set(slot, { address, policy, record: named })
   }
