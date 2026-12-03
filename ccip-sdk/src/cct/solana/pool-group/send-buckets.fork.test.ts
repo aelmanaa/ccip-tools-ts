@@ -298,16 +298,18 @@ describe(
       // a depth below the allowed one: refused before any simulation
       await assert.rejects(check(10n, 2), CCIPFinalityNotAllowedError)
       // review C3: the record's FTF fee is deducted before the bucket check (the lane's own fee
-      // is not): 110,000 less 20% is 88,000, under the FTF bucket of 100,000
-      await assert.rejects(check(110_000n, 5), CCIPRateLimitExceededError)
-      await setRecordFtf(5, 1_000n, 100_000n, 2_000)
+      // is not): 100,300 less 0.4% is 99,899, under the FTF bucket of 100,000. The fee stays
+      // within the group's 40 bps cap: above it every send fails closed (BpsFeeAboveGroupMax,
+      // S8c reports it as the lane's status)
+      await assert.rejects(check(100_300n, 5), CCIPRateLimitExceededError)
+      await setRecordFtf(5, 1_000n, 100_000n, 40)
       const fastBps = async () =>
         (await chain.getTokenPoolConfig(pool, { destChainSelector: SEPOLIA }))
           .tokenTransferFeeConfig?.fastFinalityTransferFeeBps
-      for (let i = 0; i < 20 && (await fastBps()) !== 2_000; i++)
+      for (let i = 0; i < 20 && (await fastBps()) !== 40; i++)
         await new Promise((r) => setTimeout(r, 500))
-      assert.equal(await fastBps(), 2_000)
-      assert.equal(await check(110_000n, 5), true)
+      assert.equal(await fastBps(), 40)
+      assert.equal(await check(100_300n, 5), true)
     })
   },
 )
