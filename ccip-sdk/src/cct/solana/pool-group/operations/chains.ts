@@ -25,7 +25,9 @@ import { policyTypes, requireGate, sectionWriteRoles } from '../roles.ts'
 import {
   type SectionWrite,
   exactSection,
+  mergedPoolDataFee,
   parseSectionUpdate,
+  requirePoolDataFee,
   sectionArg,
   sectionJudge,
   sectionType,
@@ -170,7 +172,7 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
       // `Legacy32` and full finality, so its lanes need both written before they carry transfers
       {
         operation: 'setPoolGroupChainPolicy',
-        reason: `the new chain record has no remote pools and full finality (Connection and RemotePool have no default): write recordType 'remotePool' (pools in 'long') and, if needed, 'connection' for chain ${selector}`,
+        reason: `the new chain record has no remote pools and full finality (Connection and RemotePool have no default): write recordType 'remotePool' (pools in 'long') and, if needed, 'connection' for chain ${selector}; a long record needs an enabled fee with destBytesOverhead >= 192 (224 when a member lane has a factory UID) first, or the RemotePool write is refused (LongPoolDataNeedsDestBytesOverhead)`,
         inputs: { remoteChainSelector: selector },
       },
       ...tables.map((lookupTable) => ({
@@ -366,6 +368,14 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
     const view = poolGroupRecordView(record)
     const follows = view.inherits[type]
     const arg = sectionArg(this.name, section, record.policy, group.maxBpsFee)
+    // review S8b M3: the record after the write must cover the long pool data it serves
+    if (section.kind === 'update')
+      requirePoolDataFee(
+        this.name,
+        mergedPoolDataFee(record.policy, arg),
+        record.poolDataDemand,
+        true,
+      )
     requireGate(
       this.name,
       group,
@@ -611,6 +621,9 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
     const type = sectionType(section)
     const { group } = await readPoolGroup(this.name, chain, ref)
     const arg = sectionArg(this.name, section, group.defaultPolicy, group.maxBpsFee)
+    // review S8b M3: the default after the write (no members of its own)
+    if (section.kind === 'update')
+      requirePoolDataFee(this.name, mergedPoolDataFee(group.defaultPolicy, arg), undefined, true)
     requireGate(
       this.name,
       group,

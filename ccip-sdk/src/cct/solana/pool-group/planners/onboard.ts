@@ -1331,7 +1331,13 @@ export function expandOnboardingFrom(
   // link/init with RATE_LIMIT from the group, join and materialize refuse it meanwhile
   const frozen = specs
     .filter((sp) =>
-      ['joinPoolGroup', 'initPoolGroupLanes', 'materializePoolGroupLanes'].includes(sp.step.name),
+      [
+        'joinPoolGroup',
+        'initPoolGroupLanes',
+        // review S8b m5: a link with RATE_LIMIT from the group is frozen alike
+        'linkPoolGroupLanes',
+        'materializePoolGroupLanes',
+      ].includes(sp.step.name),
     )
     .map((sp) => sp.step.id)
   if (state.group && state.group.parity.rateLimitDecimals === null && frozen.length)
@@ -1339,6 +1345,24 @@ export function expandOnboardingFrom(
       reason:
         "rateLimitDecimalsUnbound: the pool group's RATE_LIMIT decimals are not bound (a group created before program 2h), so joins and lane creations refuse it (RateLimitDecimalsUnbound): bind them with bindPoolGroupRateLimitDecimals first",
       actor: groupSigner(ctx, policyRole('RATE_LIMIT_ROLE')),
+      steps: frozen,
+    })
+  // review S8b m4: a mint whose decimals differ from the group's binding (bound, or the explicit
+  // create.rateLimitDecimals of a new group) is refused by joins and lane creations
+  // (InvalidRateLimitPolicyDecimals)
+  const binding = state.group
+    ? state.group.parity.rateLimitDecimals
+    : parsed.create?.rateLimitDecimals
+  const mismatched =
+    binding === null || binding === undefined
+      ? []
+      : parsed.tokens.filter((t) => {
+          const d = mintDecimals?.get(t.mint)
+          return d !== undefined && d !== binding
+        })
+  if (mismatched.length && frozen.length)
+    blocks.push({
+      reason: `rateLimitDecimalsMismatch: the pool group's RATE_LIMIT counts in ${binding} decimals, but ${mismatched.map((t) => `${t.mint} has ${mintDecimals!.get(t.mint)}`).join(', ')}, so its joins and lane creations refuse it (InvalidRateLimitPolicyDecimals): onboard those tokens into a group bound to their decimals, or give them RATE_LIMIT inline`,
       steps: frozen,
     })
   if (state.group?.parity.bindingSession && frozen.length)

@@ -173,6 +173,8 @@ function classFingerprint(
         parts[type] = {
           token: Buffer.from(remote.tokenAddress.address).toString('hex'),
           decimals: remote.decimals,
+          // review S8b m6: the inline allowed finality is CONNECTION too
+          allowedFinality: state.v2?.lane.allowedFinality ?? null,
         }
         break
       case 'remotePool': {

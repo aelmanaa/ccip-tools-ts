@@ -23,6 +23,7 @@ import {
   type MultiTokenPoolPlanBlock,
   type MultiTokenPoolRateLimits,
   POOL_DATA_FORMATS,
+  longPoolDataBytes,
 } from '../../../multi-token-pool.ts'
 import { parseRemoteAddress, parseUniqueRemoteAddresses } from '../../../remote-address.ts'
 import { submit } from '../../submit.ts'
@@ -202,6 +203,17 @@ export function parseEnablement(params: GenerateEnableMultiTokenPoolChainParams)
   })
   const rateLimit: Partial<MultiTokenPoolRateLimits> = { ...remote.rateLimits }
   const { destGasOverhead, destBytesOverhead, ...feeFields } = remote.tokenTransferFeeConfig
+  // review S8b M3: a long record sends only with an enabled fee whose bytes cover long pool data
+  // (`validate_pool_data_fee`, 192 bytes): refused before any step lands, never half a chain
+  if ((remote.poolDataFormat ?? 'long') === 'long') {
+    const needed = longPoolDataBytes(0)
+    if (!feeFields.isEnabled || !(Number(destBytesOverhead) >= needed))
+      throw new CCTParamsInvalidError(
+        NAME,
+        'remoteChain.tokenTransferFeeConfig',
+        `the chain record sends long pool data (${needed} bytes), so its fee must be enabled with destBytesOverhead >= ${needed} (224 with a factory UID) (LongPoolDataNeedsDestBytesOverhead): got ${feeFields.isEnabled ? 'enabled' : 'disabled'}, ${String(destBytesOverhead)} bytes`,
+      )
+  }
   // 2h: one section per type; RemotePool always written (a new record has none, G14), in 'long'
   // unless the caller asks for legacy (a record gains pools only in 'long', G8)
   const sections: PoolGroupSectionUpdate[] = orderSections([

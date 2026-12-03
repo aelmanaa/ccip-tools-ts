@@ -114,6 +114,8 @@ export type PoolGroupChainConfigV2 = {
   version: number
   remoteChainSelector: bigint
   mint: string
+  /** The body's `allowed_finality_config`: the lane's inline CONNECTION. */
+  allowedFinality: { flags: number; blockDepth: number }
   /** The body's `token_transfer_fee_config`: the lane's inline FEE and DestOverhead fields. */
   fee: TokenTransferFeeConfig
   /** The body's base CCV lists: on a lane with SECURITY from a policy, its synced copy. */
@@ -340,7 +342,8 @@ export function decodePoolGroupChainConfigV2(
   const version = c.u8()
   const remoteChainSelector = c.u64()
   const mint = c.pubkey()
-  c.bytes(4) // allowed_finality_config
+  // allowed_finality_config: the lane's inline CONNECTION
+  const allowedFinality = { flags: c.u16(), blockDepth: c.u16() }
   // token_transfer_fee_config: the lane's inline FEE and DestOverhead fields
   const fee: TokenTransferFeeConfig = {
     destGasOverhead: c.u32(),
@@ -364,7 +367,16 @@ export function decodePoolGroupChainConfigV2(
   }
   if (version === CHAIN_CONFIG_V2_STANDARD) {
     c.end()
-    return { version, remoteChainSelector, mint, fee, ccvs, thresholds, ext: null }
+    return {
+      version,
+      remoteChainSelector,
+      mint,
+      allowedFinality,
+      fee,
+      ccvs,
+      thresholds,
+      ext: null,
+    }
   }
   if (version !== CHAIN_CONFIG_V2_WITH_EXT) c.fail(`unknown ChainConfigV2 version ${version}`)
   const group = c.pubkey()
@@ -422,6 +434,7 @@ export function decodePoolGroupChainConfigV2(
     version,
     remoteChainSelector,
     mint,
+    allowedFinality,
     fee,
     ccvs,
     thresholds,

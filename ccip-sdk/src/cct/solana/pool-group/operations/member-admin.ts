@@ -48,7 +48,12 @@ import {
 } from '../../token-pool/operations/chain-config-v2.ts'
 import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate-limit.ts'
 import { U64_MAX, parsePublicKey, validateBigInt, validateInteger } from '../../validate.ts'
-import { decodePoolGroupIdlAccount, decodePoolGroupMember, poolGroupPdas } from '../accounts.ts'
+import {
+  decodePoolGroupIdlAccount,
+  decodePoolGroupMember,
+  poolGroupPdas,
+  poolGroupRecordView,
+} from '../accounts.ts'
 import { isPoolGroupsProgram } from '../lane-gate.ts'
 import { type PoolGroupLaneState, OVERRIDE_GROUP_RATE_LIMITED, isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
@@ -61,6 +66,7 @@ import {
   requireGate,
   roleBit,
 } from '../roles.ts'
+import { requireInlineFeeConfig } from '../sections.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
 import type {
   PoolGroupGuardOptions,
@@ -652,6 +658,16 @@ function remotePoolsUpdate(
       )
     trust = 2 + slot
   }
+  // review S8b m2: a named trust record must carry RemotePool (`load_lane_named_records`)
+  if (trust >= 2) {
+    const named = s.named.get(trust - 2)
+    if (named && !poolGroupRecordView(named.record).recordTypes.includes('remotePool'))
+      throw new CCTParamsInvalidError(
+        operation,
+        'update.trustedPoolsSource',
+        `${where}'s trust names policy ${named.policy.toBase58()}, which does not carry remotePool (PolicyClassNotCarried)`,
+      )
+  }
   if (trust !== 0 && ext.typeSource.remotePool.kind !== 'inline')
     throw new CCTParamsInvalidError(
       operation,
@@ -1106,6 +1122,13 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
               }
             : now
       needed |= feeConfigWriteRoles(now.tokenTransferFeeConfig, next.tokenTransferFeeConfig)
+      // review S8b m1: G7 on the lane's inline fee when it changes (`require_policy_fee_config`)
+      if (
+        parsed.request.kind !== 'exact' &&
+        Object.values(now.tokenTransferFeeConfig).join() !==
+          Object.values(next.tokenTransferFeeConfig).join()
+      )
+        requireInlineFeeConfig(this.name, 'update.fee', next.tokenTransferFeeConfig)
       if (finalityDiffers(now.allowedFinalityConfig, next.allowedFinalityConfig))
         needed |= FINALITY_WRITE
       if (

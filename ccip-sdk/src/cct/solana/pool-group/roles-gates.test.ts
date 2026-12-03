@@ -410,7 +410,8 @@ describe('2g gates: op pre-flight', () => {
   })
 
   it('setPoolGroupChainPolicy: remote pools are REMOTE_POOL; FEE and CONNECTION are refused', async () => {
-    const chain = groupChain()
+    // a long record needs a fee that covers long data (review S8b M3)
+    const chain = groupChain(undefined, { longFee: true })
     assert.deepEqual(
       await preflight((k) =>
         ops.setPoolGroupChainPolicy.generate(chain, {

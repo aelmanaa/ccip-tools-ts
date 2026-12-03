@@ -52,6 +52,7 @@ import type { PoolGroupPackItem } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { type SectionRoles, requireGate, roleBit } from '../roles.ts'
+import { requireInlineFeeConfig } from '../sections.ts'
 import {
   type ParsedPoolGroupWrite,
   type PoolGroupWritePlan,
@@ -430,6 +431,26 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
           `tokenAddresses[${i}]`,
           `${where} is already linked to the pool group ${s.ext.poolGroupAddress} (LaneAlreadyLinked)`,
         )
+      // review S8b m1: G7 on the fee parts the lane keeps inline, which go live at link
+      // (`require_linkable_inline_fee`)
+      const f = s.v2.lane.fee
+      requireInlineFeeConfig(
+        this.name,
+        `tokenAddresses[${i}]`,
+        {
+          destGasOverhead: f.destGasOverhead,
+          destBytesOverhead: f.destBytesOverhead,
+          finalityFee: f.finalityFeeUSDCents,
+          fastFinalityFee: f.fastFinalityFeeUSDCents,
+          finalityBpsFee: f.finalityTransferFeeBps,
+          fastFinalityBpsFee: f.fastFinalityTransferFeeBps,
+          isEnabled: f.isEnabled,
+        },
+        {
+          fee: parsed.typeSource[POLICY_TYPE_INDEX.fee] === SOURCE.inline,
+          overhead: parsed.typeSource[POLICY_TYPE_INDEX.destOverhead] === SOURCE.inline,
+        },
+      )
       const pool = pools[i]!
       return {
         mint,

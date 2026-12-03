@@ -805,11 +805,6 @@ export type PoolGroupClassSourceInputEntry =
 /** Where a lane should take each of the six policy types from. */
 export type PoolGroupTypeSource = Record<LaneRecordType, PoolGroupClassSourceInputEntry>
 /**
- * Where a lane should take each type from.
- * @deprecated Use {@link PoolGroupTypeSource} (six types since program 2h).
- */
-export type PoolGroupClassSourceInput = PoolGroupTypeSource
-/**
  * The record whose pools a lane trusts besides its own while its RemotePool is inline (EVM inline
  * remote pool record with a trust record): none, the group chain record, or a named policy's record
  * (which must carry `remotePool`).
@@ -1476,11 +1471,6 @@ export type ExecuteSetPoolGroupPolicyEngineResult = PoolGroupExecuteResult
 
 /** Where a linked lane takes each policy type from: its own fields, or the pool group default. */
 export type PoolGroupLinkTypeSource = Record<LaneRecordType, 'inline' | 'default'>
-/**
- * Where a linked lane takes each type from.
- * @deprecated Use {@link PoolGroupLinkTypeSource} (six types since program 2h).
- */
-export type PoolGroupLinkClassSource = PoolGroupLinkTypeSource
 
 /**
  * `link_lanes`: links existing lanes (each with a `ChainConfigV2`) of one chain to the pool group

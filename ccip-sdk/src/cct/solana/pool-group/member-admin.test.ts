@@ -14,8 +14,10 @@ import '../../../index.ts'
 import {
   decodeTokenPoolChainConfig,
   deriveTokenPoolChainConfigOverridePda,
+  deriveTokenPoolChainConfigV2Pda,
 } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
+import { deriveTokenPoolChainConfigPda, deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import {
   LANE_DRIVEN_MARKER,
   LANE_LINKED_MARKER,
@@ -28,9 +30,12 @@ import {
   GCP,
   GROUP,
   MINT,
+  POLICY,
   PROGRAM,
+  RECORD,
   SEPOLIA,
   STATE,
+  V2_ADDR,
   account,
   bn,
   chainConfigData,
@@ -41,6 +46,8 @@ import {
   encodeType,
   groupChainData,
   lane,
+  policyChainData,
+  stateData,
 } from './fixtures.test.helpers.ts'
 import { POOL_GROUP_CHAIN_OPERATIONS } from './operations/chains.ts'
 import { POOL_GROUP_LANE_OPERATIONS } from './operations/lanes.ts'
@@ -52,6 +59,7 @@ import {
 import { requireJoinFees, tokenAccountAmount } from './operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './operations/membership.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './operations/policies.ts'
+import { POOL_GROUP_TOKEN_PAUSE_OPERATIONS } from './operations/token-pause.ts'
 import { type RoleHolders, roleTable } from './roles.test.helpers.ts'
 import { type PoolGroupRole, POOL_GROUP_ROLES } from './types.ts'
 import type { AssignPoolGroupLanePoliciesParams } from './write-types.ts'
@@ -104,6 +112,8 @@ function linkedChain(
     slots?: PublicKey[]
     /** Further accounts (named records). */
     extra?: [PublicKey, Buffer][]
+    /** Patches the group account. */
+    group?: (v: Record<string, unknown>) => void
   } = {},
 ) {
   const sources = opts.sources ?? [0, 0, 0, 0]
@@ -126,7 +136,10 @@ function linkedChain(
     POOL_GROUP_ROLES.map((r) => [r, [...(holders[r] ?? []), ...(opts.extraHolders?.[r] ?? [])]]),
   )
   accounts.set(GROUP.toBase58(), {
-    data: groupAccount((v) => Object.assign(v, { roles: roleTable(roles) })),
+    data: groupAccount((v) => {
+      Object.assign(v, { roles: roleTable(roles) })
+      opts.group?.(v)
+    }),
     owner: PROGRAM,
   })
   accounts.set(SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER })
@@ -238,7 +251,7 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
   it('ConfigV2: no change any type role; fee + overhead CONFIG/TOKEN_MANAGER; finality CONFIG/TOKEN_MANAGER; CCVs SECURITY', async () => {
     const chain = linkedChain()
     const fee = {
-      destGasOverhead: 0,
+      destGasOverhead: 90_000,
       destBytesOverhead: 64,
       finalityFeeUSDCents: 5,
       fastFinalityFeeUSDCents: 0,
@@ -1423,6 +1436,180 @@ describe('S8b: assignPoolGroupLanePolicies with six types and a trust record', (
         }),
       ),
       ['CONFIG_ROLE', 'REMOTE_POOL_ROLE', 'TOKEN_MANAGER_ROLE'],
+    )
+  })
+})
+
+describe('S8c: pre-flights and review S8b fixes on the ops', () => {
+  const assign = POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies
+  const inlineAll = {
+    connection: { kind: 'inline' },
+    remotePool: { kind: 'inline' },
+    fee: { kind: 'inline' },
+    destOverhead: { kind: 'inline' },
+    rateLimit: { kind: 'inline' },
+    security: { kind: 'inline' },
+  } as const
+  const config = asAuthority(holder('CONFIG_ROLE'))
+
+  it('review M2: a kept named trust no type source names refuses a batch with a lane without it', async () => {
+    const MINT2 = Keypair.generate().publicKey
+    const chain = linkedChain({
+      rev1: { remotePool: 0, destOverhead: 0, trust: 2 },
+      slots: [POLICY],
+      extra: [
+        [RECORD, policyChainData(0b1, 1)],
+        [deriveTokenPoolConfigPda(PROGRAM, MINT2), stateData(MINT2)],
+        [
+          deriveTokenPoolChainConfigPda(PROGRAM, SEPOLIA, MINT2),
+          chainConfigData(LANE_LINKED_MARKER),
+        ],
+        [
+          deriveTokenPoolChainConfigV2Pda(PROGRAM, SEPOLIA, MINT2),
+          chainConfigV2Data(
+            { group: GROUP, sources: [0, 0, 0, 0], rev1: { remotePool: 0, destOverhead: 0 } },
+            MINT2,
+          ),
+        ],
+      ],
+    })
+    await assert.rejects(
+      assign.generate(chain, {
+        ...config,
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: [MINT.toBase58(), MINT2.toBase58()],
+        typeSource: inlineAll,
+      }),
+      isParam('trustedPoolsSource', /InvalidClassSource/),
+    )
+  })
+
+  it('G2: RATE_LIMIT moving to an unbound record is refused; a binding session freezes the refs', async () => {
+    await assert.rejects(
+      assign.generate(linkedChain({ gcp: groupChainData({ rateLimitDecimals: null }) }), {
+        ...config,
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: [MINT.toBase58()],
+        typeSource: { ...inlineAll, rateLimit: { kind: 'default' } },
+      }),
+      isParam('typeSource.rateLimit', /RateLimitDecimalsUnbound/),
+    )
+    await assert.rejects(
+      assign.generate(linkedChain({ gcp: groupChainData({ rateLimitDecimals: 6 }) }), {
+        ...config,
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: [MINT.toBase58()],
+        typeSource: { ...inlineAll, rateLimit: { kind: 'default' } },
+      }),
+      isParam('typeSource.rateLimit', /InvalidRateLimitPolicyDecimals/),
+    )
+    const session = (v: Record<string, unknown>) =>
+      Object.assign(v, {
+        version: 3,
+        parity: { ...(v.parity as object), bindingActive: true, bindingDecimals: 9 },
+      })
+    await assert.rejects(
+      assign.generate(linkedChain({ group: session }), {
+        ...config,
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: [MINT.toBase58()],
+        typeSource: { ...inlineAll, rateLimit: { kind: 'default' } },
+      }),
+      isParam('typeSource', /RateLimitBindingInProgress/),
+    )
+  })
+
+  it('review m2: a trust record that does not carry RemotePool is refused (PolicyClassNotCarried)', async () => {
+    const chain = linkedChain({
+      rev1: { remotePool: 0, destOverhead: 0, trust: 2 },
+      slots: [POLICY],
+      extra: [[RECORD, policyChainData(0b100, 1)]],
+    })
+    await assert.rejects(
+      inline.generate(chain, {
+        ...asAuthority(holder('REMOTE_POOL_ROLE')),
+        ...lanePart,
+        update: { kind: 'remotePools', pools: [] },
+      }),
+      isParam('update.trustedPoolsSource', /PolicyClassNotCarried/),
+    )
+  })
+
+  it('review m3: a trust-only slot cannot be emptied inline; a changed trust passes the slot records', async () => {
+    const only = linkedChain({
+      rev1: { remotePool: 0, destOverhead: 0, trust: 2 },
+      slots: [POLICY],
+      extra: [[RECORD, policyChainData(0b1, 1)]],
+    })
+    await assert.rejects(
+      inline.generate(only, {
+        ...asAuthority(holder('REMOTE_POOL_ROLE')),
+        ...lanePart,
+        update: { kind: 'remotePools', pools: [], trustedPoolsSource: { kind: 'default' } },
+      }),
+      isParam('update.trustedPoolsSource', /only use of its policy slot/),
+    )
+    // RATE_LIMIT from slot 0 keeps the slot used; the trust moves from the group record to none
+    const shared = linkedChain({
+      sources: [0, 0, 2, 0],
+      rev1: { remotePool: 0, destOverhead: 0, trust: 1 },
+      slots: [POLICY],
+      extra: [[RECORD, policyChainData(0b100, 1)]],
+    })
+    const ixs = captured(shared)
+    await build(
+      inline.generate(shared, {
+        ...asAuthority(holder('REMOTE_POOL_ROLE')),
+        ...lanePart,
+        update: { kind: 'remotePools', pools: [], trustedPoolsSource: { kind: 'none' } },
+      }),
+    )
+    const [ix] = ixs()
+    assert.ok(
+      ix!.keys.some((k) => k.equals(RECORD)),
+      'the slot record is passed',
+    )
+  })
+
+  it('a pool newly sending legacy data needs confirmLegacyPoolData', async () => {
+    await assert.rejects(
+      inline.generate(linkedChain({ rev1: { remotePool: 0, destOverhead: 0 } }), {
+        ...asAuthority(holder('REMOTE_POOL_ROLE')),
+        ...lanePart,
+        update: {
+          kind: 'remotePools',
+          pools: [{ address: EVM_POOL, allowLegacyPoolDataOnReceive: true }],
+        },
+      }),
+      isParam('confirmLegacyPoolData'),
+    )
+  })
+
+  it('setPoolGroupTokenPause: State then the lane as proof; no token owner (program id)', async () => {
+    const chain = linkedChain()
+    const ixs = captured(chain)
+    await build(
+      POOL_GROUP_TOKEN_PAUSE_OPERATIONS.setPoolGroupTokenPause.generate(chain, {
+        ...asAuthority(holder('PAUSER_ROLE')),
+        tokenAddresses: [MINT.toBase58()],
+        pausedOutbound: true,
+      }),
+    )
+    const [ix] = ixs()
+    assert.equal(ix!.name, 'setTokenPause')
+    assert.deepEqual(field(ix!.args, 'params', 'paused'), true)
+    assert.ok(field(ix!.args, 'params', 'direction', 'outbound'))
+    assert.ok(ix!.keys[2]!.equals(PROGRAM))
+    assert.ok(ix!.keys[6]!.equals(STATE))
+    assert.ok(ix!.keys[7]!.equals(V2_ADDR))
+    // a stranger holds no pause role
+    await assert.rejects(
+      POOL_GROUP_TOKEN_PAUSE_OPERATIONS.setPoolGroupTokenPause.generate(chain, {
+        ...asAuthority(STRANGER),
+        tokenAddresses: [MINT.toBase58()],
+        pausedOutbound: true,
+      }),
+      isParam('authority'),
     )
   })
 })

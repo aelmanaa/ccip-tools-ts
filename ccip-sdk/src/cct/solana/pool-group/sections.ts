@@ -20,6 +20,7 @@ import type { LaneRecordType } from '../../../chain.ts'
 import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
 import { getAddressBytes } from '../../../utils.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
+import { longPoolDataBytes } from '../../multi-token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import { decodeRemoteAddress, parseRemoteAddress } from '../../remote-address.ts'
 import { parseAllowedFinality } from '../token-pool/operations/chain-config-v2.ts'
@@ -104,6 +105,13 @@ export type IdlPolicySection = IdlTypes<BurnmintTokenPoolGroups>['PolicySection'
 /** A section to write: an update to merge, or the exact section a proposal carries. @internal */
 export type SectionWrite =
   | { kind: 'update'; update: ParsedSectionUpdate }
+  /**
+   * A proposal's exact section (the snapshot re-check of a built proposal): sent as encoded, so
+   * the merge-time checks (G7 fee bounds and the group cap, G8 RemotePool write rules, the
+   * record's long-data fee coverage) do not run again against the record as it is now; the
+   * program re-checks them all when the proposal executes, and the re-check's simulation reports
+   * a refusal by name.
+   */
   | { kind: 'exact'; recordType: WritableType; idl: IdlPolicySection }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -309,11 +317,83 @@ export function requireRemotePoolWriteAllowed(
 }
 
 /**
+ * G7 `require_policy_bps`: a BPS fee of a record or a linked lane is below 100%.
+ * @throws {@link CCTParamsInvalidError} (`InvalidTokenTransferFeeBps`)
+ * @internal
+ */
+export function requirePolicyBps(operation: string, param: string, bps: number): void {
+  if (bps >= BPS_DIVIDER)
+    throw new CCTParamsInvalidError(
+      operation,
+      param,
+      `a BPS fee of ${bps} is not below 100% (InvalidTokenTransferFeeBps)`,
+    )
+}
+
+/**
+ * G7 `require_policy_overhead`: a destination overhead is cleared `(0, 0)`, or has a non-zero gas
+ * overhead and at least 32 bytes.
+ * @throws {@link CCTParamsInvalidError} (`InvalidTokenTransferFeeDestGasOverhead`,
+ *   `InvalidTokenTransferFeeDestBytesOverhead`)
+ * @internal
+ */
+export function requirePolicyOverhead(
+  operation: string,
+  param: string,
+  gas: number,
+  bytes: number,
+): void {
+  if (gas === 0 && bytes === 0) return
+  if (gas === 0)
+    throw new CCTParamsInvalidError(
+      operation,
+      `${param}.destGasOverhead`,
+      'a destination overhead with bytes needs a non-zero gas overhead (InvalidTokenTransferFeeDestGasOverhead)',
+    )
+  if (bytes < MIN_DEST_BYTES_OVERHEAD)
+    throw new CCTParamsInvalidError(
+      operation,
+      `${param}.destBytesOverhead`,
+      `must be at least ${MIN_DEST_BYTES_OVERHEAD} (InvalidTokenTransferFeeDestBytesOverhead)`,
+    )
+}
+
+/**
+ * G7 on a linked lane's inline fee (`require_policy_fee_config`): the all-zero default passes;
+ * any other needs both BPS fees below 100% and a valid overhead. `fee` / `overhead` select the
+ * parts checked (a link checks only the parts that go live inline).
+ * @throws {@link CCTParamsInvalidError} as {@link requirePolicyBps} and {@link requirePolicyOverhead}
+ * @internal
+ */
+export function requireInlineFeeConfig(
+  operation: string,
+  param: string,
+  config: {
+    destGasOverhead: number
+    destBytesOverhead: number
+    finalityFee: number
+    fastFinalityFee: number
+    finalityBpsFee: number
+    fastFinalityBpsFee: number
+    isEnabled: boolean
+  },
+  parts: { fee: boolean; overhead: boolean } = { fee: true, overhead: true },
+): void {
+  if (Object.values(config).every((v) => v === 0 || v === false)) return
+  if (parts.fee)
+    requirePolicyBps(operation, param, Math.max(config.finalityBpsFee, config.fastFinalityBpsFee))
+  if (parts.overhead)
+    requirePolicyOverhead(operation, param, config.destGasOverhead, config.destBytesOverhead)
+}
+
+/**
  * The `PolicySection` instruction argument a write sends: an update merged over the record's
  * current fields (omitted fields keep their value), or a proposal's exact section. Mirrors the
  * program's per-type checks: a BPS fee below 10,000 and within the group's cap (G7,
  * `BpsFeeAboveGroupMax`), an overhead `(0, 0)` or with gas and at least 32 bytes, and the
- * RemotePool write rules ({@link requireRemotePoolWriteAllowed}).
+ * RemotePool write rules ({@link requireRemotePoolWriteAllowed}). A proposal's exact section is
+ * returned as encoded: these checks do not run against the current record (the program re-checks
+ * them when the proposal executes).
  * @throws {@link CCTParamsInvalidError} if the merged section is invalid
  * @internal
  */
@@ -323,6 +403,7 @@ export function sectionArg(
   current: IdlPolicySections,
   maxBpsFee: number,
 ): IdlPolicySection {
+  // a proposal's exact section skips the merge-time checks; the program re-checks on execution
   if (write.kind === 'exact') return write.idl
   const u = write.update
   const fee = current.fee.tokenTransferFeeConfig
@@ -354,12 +435,7 @@ export function sectionArg(
         isEnabled: u.fee.isEnabled ?? fee.isEnabled,
       }
       const bps = Math.max(merged.finalityBpsFee, merged.fastFinalityBpsFee)
-      if (bps >= BPS_DIVIDER)
-        throw new CCTParamsInvalidError(
-          operation,
-          'section',
-          `a BPS fee of ${bps} is not below 100% (InvalidTokenTransferFeeBps)`,
-        )
+      requirePolicyBps(operation, 'section', bps)
       if (bps > maxBpsFee)
         throw new CCTParamsInvalidError(
           operation,
@@ -371,20 +447,7 @@ export function sectionArg(
     case 'destOverhead': {
       const gas = u.overhead.destGasOverhead ?? fee.destGasOverhead
       const bytes = u.overhead.destBytesOverhead ?? fee.destBytesOverhead
-      if (!(gas === 0 && bytes === 0)) {
-        if (gas === 0)
-          throw new CCTParamsInvalidError(
-            operation,
-            'section.destGasOverhead',
-            'a destination overhead with bytes needs a non-zero gas overhead (InvalidTokenTransferFeeDestGasOverhead)',
-          )
-        if (bytes < MIN_DEST_BYTES_OVERHEAD)
-          throw new CCTParamsInvalidError(
-            operation,
-            'section.destBytesOverhead',
-            `must be at least ${MIN_DEST_BYTES_OVERHEAD} (InvalidTokenTransferFeeDestBytesOverhead)`,
-          )
-      }
+      requirePolicyOverhead(operation, 'section', gas, bytes)
       return { destOverhead: { 0: { destGasOverhead: gas, destBytesOverhead: bytes } } }
     }
     case 'rateLimit': {
@@ -516,3 +579,67 @@ export const sectionJudge = (write: SectionWrite) =>
   sectionType(write) === 'rateLimit'
     ? ({ scope: 'loosened', failsClosedSeverity: 'error' } as const)
     : ({ failsClosedSeverity: 'error' } as const)
+
+/** A record's `PoolDataDemand` as the IDL decodes it (absent on a default: no members). */
+type PoolDataDemand = { feeInlineLong: number; feeUid: number; connectionUid: number }
+
+/**
+ * The record's pool-data format and fee config after `arg` is merged over `current` (what
+ * `validate_pool_data_fee_of` reads after `PolicySections::set`).
+ * @internal
+ */
+export function mergedPoolDataFee(
+  current: IdlPolicySections,
+  arg: IdlPolicySection,
+): { long: boolean; fee: IdlPolicySections['fee']['tokenTransferFeeConfig'] } {
+  const remotePool = 'remotePool' in arg ? arg.remotePool?.[0] : undefined
+  const feeType = 'feeType' in arg ? arg.feeType?.[0] : undefined
+  const overhead = 'destOverhead' in arg ? arg.destOverhead?.[0] : undefined
+  const fee = { ...current.fee.tokenTransferFeeConfig, ...feeType, ...overhead }
+  const format = remotePool ? remotePool.poolDataFormat : current.connection.poolDataFormat
+  return { long: 'long' in format, fee }
+}
+
+/**
+ * `validate_pool_data_fee_of` (`base-token-pool/src/groups.rs:869-905`) on a record after a write
+ * (review S8b M3): a long record that carries FEE needs an enabled fee whose destination bytes
+ * overhead covers long pool data (192 bytes), or 224 when a member lane with a UID takes
+ * DestOverhead from it; members sending long from their own RemotePool need 192; a record
+ * carrying DestOverhead without FEE needs only the bytes (its lanes' fee is checked at transfer
+ * time); a member with a UID taking RemotePool from it needs the record in `'long'`.
+ * @param demand - The record's member demand; `undefined` for a default (no members).
+ * @param carriesFee - Whether the record carries FEE (a chain record always does).
+ * @throws {@link CCTParamsInvalidError} (`LongPoolDataNeedsDestBytesOverhead`,
+ *   `UidRequiresLongPoolData`), naming what to write first
+ * @internal
+ */
+export function requirePoolDataFee(
+  operation: string,
+  after: ReturnType<typeof mergedPoolDataFee>,
+  demand: PoolDataDemand | undefined,
+  carriesFee: boolean,
+): void {
+  const d = demand ?? { feeInlineLong: 0, feeUid: 0, connectionUid: 0 }
+  if (!after.long && d.connectionUid > 0)
+    throw new CCTParamsInvalidError(
+      operation,
+      'section.poolDataFormat',
+      `${d.connectionUid} member lane(s) with a factory UID take RemotePool from the record, so it must stay 'long' (UidRequiresLongPoolData)`,
+    )
+  const needed =
+    d.feeUid > 0
+      ? longPoolDataBytes(32)
+      : (carriesFee && after.long) || d.feeInlineLong > 0
+        ? longPoolDataBytes(0)
+        : undefined
+  if (needed === undefined) return
+  const covered = carriesFee
+    ? after.fee.isEnabled && after.fee.destBytesOverhead >= needed
+    : after.fee.destBytesOverhead >= needed
+  if (!covered)
+    throw new CCTParamsInvalidError(
+      operation,
+      'section',
+      `the record would send long pool data (${needed} bytes) without ${carriesFee ? 'an enabled fee whose' : 'a'} destination bytes overhead covering it (it has ${after.fee.destBytesOverhead}${carriesFee ? `, ${after.fee.isEnabled ? 'enabled' : 'disabled'}` : ''}; LongPoolDataNeedsDestBytesOverhead): write the fee (enabled) and a destOverhead with destBytesOverhead >= ${needed} first`,
+    )
+}

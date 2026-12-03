@@ -72,7 +72,9 @@ import {
 import {
   type SectionWrite,
   exactSection,
+  mergedPoolDataFee,
   parseSectionUpdate,
+  requirePoolDataFee,
   sectionArg,
   sectionJudge,
   sectionType,
@@ -686,6 +688,15 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
     const view = poolGroupRecordView(record)
     const follows = view.inherits[type]
     const arg = sectionArg(this.name, section, record.sections, group.maxBpsFee)
+    // review S8b M3: the record after the write must cover the long pool data it serves
+    // (`PolicyChainRecord::validate_pool_data`: FEE read only when the record carries it)
+    if (section.kind === 'update')
+      requirePoolDataFee(
+        this.name,
+        mergedPoolDataFee(record.sections, arg),
+        record.poolDataDemand,
+        view.recordTypes.includes('fee'),
+      )
     requireGate(
       this.name,
       group,
@@ -792,6 +803,14 @@ export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
     const { group, address, policy } = await readPolicy(this.name, chain, ref, policyId)
     requireCarried(this.name, policy, type, policyId)
     const arg = sectionArg(this.name, section, policy.defaultPolicy, group.maxBpsFee)
+    // review S8b M3: the policy default after the write (no members of its own)
+    if (section.kind === 'update')
+      requirePoolDataFee(
+        this.name,
+        mergedPoolDataFee(policy.defaultPolicy, arg),
+        undefined,
+        poolGroupRecordView(policy).recordTypes.includes('fee'),
+      )
     requireGate(
       this.name,
       group,
@@ -1178,6 +1197,28 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
             )
           reserved = { slot: t.slot, policy }
         }
+      // review S8b M2: a kept trust slot that no type source names is in the one slot table the
+      // whole batch writes, so a lane without that trust would hold an unused slot
+      // (`validate_sources`: InvalidClassSource); every lane must keep the same trust
+      if (reserved) {
+        const named = POOL_GROUP_POLICY_TYPES.some((type) => {
+          const src = input[type]
+          return (
+            src.kind === 'policy' &&
+            poolGroupPdas.policy(ref.program, ref.group, src.policyId).equals(reserved.policy)
+          )
+        })
+        const without = linked.find(({ ext }) => {
+          const t = ext.trustedPoolsSource
+          return t?.kind !== 'policy' || ext.policySlots[t.slot] !== reserved.policy.toBase58()
+        })
+        if (!named && without)
+          throw new CCTParamsInvalidError(
+            this.name,
+            'trustedPoolsSource',
+            `the batch keeps the trust record of policy ${reserved.policy.toBase58()} (slot ${reserved.slot}), which ${without.where} does not trust: its lanes would hold an unused slot (InvalidClassSource); assign the lanes that keep the trust separately from the others, or pass trustedPoolsSource explicitly`,
+          )
+      }
       sources = rawSources(ref.program, ref.group, input, trust, reserved)
     }
 

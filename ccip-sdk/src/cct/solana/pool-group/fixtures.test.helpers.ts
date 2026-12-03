@@ -222,6 +222,8 @@ export function chainConfigV2Data(tail?: Tail, mint = MINT): Buffer {
 }
 
 export type GroupChainOpts = {
+  /** The record's fee is enabled with 192 bytes: it covers long pool data. */
+  longFee?: boolean
   /** The RATE_LIMIT decimals binding (default 9, the fixture mint's); `null`: unbound. */
   rateLimitDecimals?: number | null
   /** The group's parity cutover, as the record mirrors it. */
@@ -285,6 +287,12 @@ export function groupChainData(opts: GroupChainOpts = {}): Buffer {
     })
     if (opts.maxBpsFee !== undefined)
       Object.assign(v, { maxBpsFee: opts.maxBpsFee, maxBpsFeeSet: true })
+    if (opts.longFee)
+      Object.assign(
+        (v.policy as { fee: { tokenTransferFeeConfig: Record<string, unknown> } }).fee
+          .tokenTransferFeeConfig,
+        { destGasOverhead: 90_000, destBytesOverhead: 192, isEnabled: true },
+      )
     if (opts.feeBps !== undefined)
       Object.assign(
         (v.policy as { fee: { tokenTransferFeeConfig: Record<string, unknown> } }).fee
