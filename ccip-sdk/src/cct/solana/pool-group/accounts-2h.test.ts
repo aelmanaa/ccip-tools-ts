@@ -47,6 +47,7 @@ import {
   typeSourceOfClassSource,
 } from './decode.ts'
 import { POOL_GROUP_LOG_EVENTS, decodePoolGroupEvents } from './events.ts'
+import { encodeType } from './fixtures.test.helpers.ts'
 import { POOL_GROUP_PROGRAM_ERROR_RECOVERY, poolGroupProgramError } from './program-errors.ts'
 import { POOL_GROUPS_PROGRAM_IDL } from './program.ts'
 
@@ -421,6 +422,34 @@ describe('S8a: events', () => {
     )
     assert.ok(e)
     assert.equal(String(Reflect.get(Object(e.data), 'amount')), '1000')
+  })
+})
+
+describe('S8a: observations (prefix decode, note 6)', () => {
+  it('a 2g-length LaneGroupObservation, padded as observeLane pads it, reads its 2h fields as zero', () => {
+    const full = encodeType('LaneGroupObservation', (v) => {
+      v.mint = new PublicKey(Buffer.alloc(32, 5))
+      v.extRevision = 1
+      v.tokenDecimals = 9
+      v.parityCutover = true
+    })
+    // the 2h fields with inline_hook and rate_limit_decimals None: 55 bytes
+    const twoG = full.subarray(0, full.length - 55)
+    const coder = sizedCoder(POOL_GROUPS_PROGRAM_IDL)
+    const decode = (raw: Buffer) =>
+      coder.types.decode<Record<string, unknown>>(
+        'LaneGroupObservation',
+        Buffer.concat([raw, Buffer.alloc(2048)]),
+      )
+    const old = decode(twoG)
+    assert.equal(old.extRevision, 0)
+    assert.equal(old.tokenDecimals, 0)
+    assert.equal(old.parityCutover, false)
+    assert.equal(old.inlineHook, null)
+    const now = decode(full)
+    assert.equal(now.extRevision, 1)
+    assert.equal(now.tokenDecimals, 9)
+    assert.equal(now.parityCutover, true)
   })
 })
 
