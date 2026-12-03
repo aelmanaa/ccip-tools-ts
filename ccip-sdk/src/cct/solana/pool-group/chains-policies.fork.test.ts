@@ -21,7 +21,7 @@ import { Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { reachableRpcEndpoint, rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
-import type { ChainGetter } from '../../../chain.ts'
+import type { ChainGetter, LaneRecordType } from '../../../chain.ts'
 import { EVMChain } from '../../../evm/index.ts'
 import { networkInfo } from '../../../networks.ts'
 import {
@@ -146,24 +146,23 @@ describe(
       assert.ok(!(await cct.getPoolGroup(g)).remoteChainSelectors.includes(THIRD))
     })
 
-    it('the default: a merged FEE write reaches every chain record that follows it', async () => {
+    it('the default: merged Fee and DestOverhead writes reach every chain record that follows them', async () => {
       const g = { ...ref, poolGroupAddress }
+      // 2h: the fee and the destination overhead are separate types (two sections)
       await cct.setPoolGroupDefault({
         ...g,
-        section: {
-          policyClass: 'fee',
-          tokenTransferFeeConfig: {
-            isEnabled: true,
-            destBytesOverhead: 64,
-            finalityTransferFeeBps: 10,
-          },
-        },
+        section: { recordType: 'destOverhead', destGasOverhead: 90_000, destBytesOverhead: 64 },
+        wallet: wallet(),
+      })
+      await cct.setPoolGroupDefault({
+        ...g,
+        section: { recordType: 'fee', isEnabled: true, finalityTransferFeeBps: 10 },
         wallet: wallet(),
       })
       // merged: the next write keeps the earlier fields
       await cct.setPoolGroupDefault({
         ...g,
-        section: { policyClass: 'fee', tokenTransferFeeConfig: { fastFinalityTransferFeeBps: 15 } },
+        section: { recordType: 'fee', fastFinalityTransferFeeBps: 15 },
         wallet: wallet(),
       })
       const chainRecord = await cct.getPoolGroupChain({ ...g, remoteChainSelector: SEPOLIA })
@@ -175,20 +174,26 @@ describe(
       await assert.rejects(
         cct.generateUnsignedSetPoolGroupDefault({
           ...g,
-          section: {
-            policyClass: 'fee',
-            tokenTransferFeeConfig: { finalityTransferFeeBps: 1_001 },
-          },
+          section: { recordType: 'fee', finalityTransferFeeBps: 1_001 },
           payer: owner.publicKey.toBase58(),
         }),
-        isParam('section.tokenTransferFeeConfig'),
+        isParam('section'),
+      )
+      // a default has no RemotePool or Connection (NoDefaultForPolicyType), refused before any RPC
+      await assert.rejects(
+        cct.generateUnsignedSetPoolGroupDefault({
+          ...g,
+          section: { recordType: 'remotePool', remotePools: [] },
+          payer: owner.publicKey.toBase58(),
+        }),
+        isParam('section.recordType'),
       )
     })
 
     it('a chain record: detaching is explicit; re-attaching copies the default', async () => {
       const g = { ...ref, poolGroupAddress, remoteChainSelector: FUJI }
       const outbound = { enabled: true, capacity: 1_000n, rate: 10n }
-      const section = { policyClass: 'rateLimit', rateLimit: { outbound } } as const
+      const section = { recordType: 'rateLimit', rateLimit: { outbound } } as const
       await assert.rejects(
         cct.setPoolGroupChainPolicy({ ...g, section, wallet: wallet() }),
         isParam('detachFromPoolGroupDefault'),
@@ -205,7 +210,7 @@ describe(
       // the snapshot check of a section write holds while nothing moved
       const unsigned = await cct.generateUnsignedSetPoolGroupChainPolicy({
         ...g,
-        section: { policyClass: 'rateLimit', rateLimit: { inbound: outbound } },
+        section: { recordType: 'rateLimit', rateLimit: { inbound: outbound } },
         payer: owner.publicKey.toBase58(),
       })
       const check = await cct.checkPoolGroupSnapshot({
@@ -215,18 +220,56 @@ describe(
         transaction: unsigned.transactions[0]!,
       })
       assert.equal(check.ok, true, JSON.stringify(check.changed))
-      await cct.inheritPoolGroupDefault({ ...g, policyClass: 'rateLimit', wallet: wallet() })
+      await cct.inheritPoolGroupDefault({ ...g, recordType: 'rateLimit', wallet: wallet() })
       record = await cct.getPoolGroupChain(g)
-      assert.ok(record.inheritsDefault.includes('rateLimit'))
+      assert.ok(record.inherits.rateLimit)
       await assert.rejects(
-        cct.inheritPoolGroupDefault({ ...g, policyClass: 'security', wallet: wallet() }),
-        isParam('policyClass'),
+        cct.inheritPoolGroupDefault({ ...g, recordType: 'security', wallet: wallet() }),
+        isParam('recordType'),
       )
+      // a bucket write (G17): a record write detaches, so it is explicit; it lands and keeps the
+      // other buckets
+      const ftf = { enabled: true, capacity: 500n, rate: 5n }
+      await assert.rejects(
+        cct.setPoolGroupPolicyRateLimitBucket({
+          ...g,
+          direction: 'inbound',
+          fastFinality: true,
+          config: ftf,
+          wallet: wallet(),
+        }),
+        isParam('detachFromDefault'),
+      )
+      await cct.setPoolGroupPolicyRateLimitBucket({
+        ...g,
+        direction: 'inbound',
+        fastFinality: true,
+        config: ftf,
+        detachFromDefault: true,
+        wallet: wallet(),
+      })
+      record = await cct.getPoolGroupChain(g)
+      assert.ok(!record.inherits.rateLimit)
+      assert.deepEqual(record.policy.rateLimit.fastFinalityInbound, ftf)
+      // re-follow the whole fee config: Fee and DestOverhead in one transaction
+      await cct.setPoolGroupChainPolicy({
+        ...g,
+        section: { recordType: 'fee', finalityTransferFeeBps: 1 },
+        detachFromPoolGroupDefault: true,
+        wallet: wallet(),
+      })
+      await cct.inheritPoolGroupDefault({ ...g, recordType: 'fee', wallet: wallet() })
+      record = await cct.getPoolGroupChain(g)
+      assert.ok(record.inherits.fee && record.inherits.destOverhead)
     })
 
     it('a named policy: create, record, default, edit (detach explicit), close', async () => {
       const g = { ...ref, poolGroupAddress }
-      const created = await cct.createPoolGroupPolicy({ ...g, classes: ['fee'], wallet: wallet() })
+      const created = await cct.createPoolGroupPolicy({
+        ...g,
+        recordTypes: ['fee', 'destOverhead'],
+        wallet: wallet(),
+      })
       const { policyId } = created
       assert.equal(policyId, 0)
       await cct.initPoolGroupPolicyChainRecord({
@@ -238,20 +281,16 @@ describe(
       await cct.setPoolGroupPolicyDefault({
         ...g,
         policyId,
-        section: {
-          policyClass: 'fee',
-          tokenTransferFeeConfig: {
-            isEnabled: true,
-            destBytesOverhead: 64,
-            finalityTransferFeeBps: 25,
-          },
-        },
+        section: { recordType: 'destOverhead', destGasOverhead: 90_000, destBytesOverhead: 64 },
         wallet: wallet(),
       })
-      const section = {
-        policyClass: 'fee',
-        tokenTransferFeeConfig: { finalityTransferFeeBps: 30 },
-      } as const
+      await cct.setPoolGroupPolicyDefault({
+        ...g,
+        policyId,
+        section: { recordType: 'fee', isEnabled: true, finalityTransferFeeBps: 25 },
+        wallet: wallet(),
+      })
+      const section = { recordType: 'fee', finalityTransferFeeBps: 30 } as const
       await assert.rejects(
         cct.editPoolGroupPolicyChainRecord({
           ...g,
@@ -277,15 +316,15 @@ describe(
       })
       assert.equal(record.sections.fee.tokenTransferFeeConfig.finalityTransferFeeBps, 30)
       assert.equal(record.sections.fee.tokenTransferFeeConfig.destBytesOverhead, 64)
-      // a class the policy does not carry is refused before simulation
+      // a type the policy does not carry is refused before simulation
       await assert.rejects(
         cct.generateUnsignedSetPoolGroupPolicyDefault({
           ...g,
           policyId,
-          section: { policyClass: 'rateLimit', rateLimit: { outbound: { enabled: false } } },
+          section: { recordType: 'rateLimit', rateLimit: { outbound: { enabled: false } } },
           payer: owner.publicKey.toBase58(),
         }),
-        isParam('section.policyClass'),
+        isParam('section.recordType'),
       )
       await assert.rejects(
         cct.closePoolGroupPolicy({ ...g, policyId, wallet: wallet() }),
@@ -301,7 +340,7 @@ describe(
       // the id is never reused
       const next = await cct.generateUnsignedCreatePoolGroupPolicy({
         ...g,
-        classes: ['rateLimit'],
+        recordTypes: ['rateLimit'],
         rateLimitDecimals: 9,
         payer: owner.publicKey.toBase58(),
       })
@@ -330,12 +369,12 @@ describe(
           ...g,
           remoteChainSelector: lane.remoteChainSelector,
         })
-        const detach = record.inheritsDefault.includes('rateLimit')
+        const detach = record.inherits.rateLimit
         const r = await cct.generateUnsignedSetPoolGroupChainPolicy({
           ...g,
           remoteChainSelector: lane.remoteChainSelector,
           section: {
-            policyClass: 'rateLimit',
+            recordType: 'rateLimit',
             rateLimit: { outbound: { enabled: true, capacity: 1n, rate: 1n } },
           },
           ...(detach && { detachFromPoolGroupDefault: true }),
@@ -345,25 +384,31 @@ describe(
         assert.deepEqual(r.goingLive, [])
       })
 
-      it('a CONNECTION drop of trusted pools is refused, then built with confirmDropped (sealed, re-checked)', async (t) => {
-        const lane = lanes.find((l) => l.classSource?.connection.kind === 'default')
-        if (!lane) return t.skip('no lane takes CONNECTION from the group')
+      it('a RemotePool drop of trusted pools is refused, then built with confirmDropped (sealed, re-checked)', async (t) => {
+        // 2h: the group record's pools reach a lane through its RemotePool source, or (inline) as
+        // its trust record (what migrate_lanes made of a lane on the CONNECTION record, case ii)
+        const lane = lanes.find(
+          (l) =>
+            l.typeSource?.remotePool.kind === 'default' || l.trustedPoolsSource?.kind === 'default',
+        )
+        if (!lane) return t.skip("no lane trusts the group record's pools")
         const chainRecord = await cct.getPoolGroupChain({
           ...g,
           remoteChainSelector: lane.remoteChainSelector,
         })
         // a pool only the record trusts: add one, then drop it
-        const detach = chainRecord.inheritsDefault.includes('connection')
-        const kept = chainRecord.policy.connection.remotePools
+        // RemotePool has no default (G14): a record write never detaches it
+        const kept = chainRecord.policy.connection.remotePools.map((p) => p.address)
         const extra = `0x${Buffer.from(Keypair.generate().publicKey.toBytes().subarray(0, 20)).toString('hex')}`
         const add = {
           ...g,
           remoteChainSelector: lane.remoteChainSelector,
+          // a record gains pools in the long format only (G8)
           section: {
-            policyClass: 'connection',
-            connection: { remotePools: [...kept, { address: extra, allowLegacyPoolData: false }] },
+            recordType: 'remotePool',
+            remotePools: [...kept, extra],
+            poolDataFormat: 'long',
           } satisfies PoolGroupSectionUpdate,
-          ...(detach && { detachFromPoolGroupDefault: true }),
         }
         // a CONNECTION change on a live lane runs the lane check (A23): without getChain its remote
         // side cannot be read, so it fails closed
@@ -383,10 +428,7 @@ describe(
           )
         await cct.setPoolGroupChainPolicy({ ...add, getChain, wallet: wallet() })
         // drop the added pool again
-        const drop: PoolGroupSectionUpdate = {
-          policyClass: 'connection',
-          connection: { remotePools: kept },
-        }
+        const drop: PoolGroupSectionUpdate = { recordType: 'remotePool', remotePools: kept }
         const params = {
           ...g,
           remoteChainSelector: lane.remoteChainSelector,
@@ -423,12 +465,12 @@ describe(
       })
 
       it('A23 fan-out: a shared FEE default too low for the release reaches every following live lane and is refused by the lane check', async (t) => {
-        const following = lanes.filter((l) => l.classSource?.fee.kind === 'default')
-        if (!following.length) return t.skip('no lane takes FEE from the group')
+        const following = lanes.filter((l) => l.typeSource?.destOverhead.kind === 'default')
+        if (!following.length) return t.skip('no lane takes DestOverhead from the group')
         const selector = following[0]!.remoteChainSelector
         const record = await cct.getPoolGroupChain({ ...g, remoteChainSelector: selector })
-        if (!record.inheritsDefault.includes('fee'))
-          return t.skip('the chain record does not follow the default for FEE')
+        if (!record.inherits.destOverhead)
+          return t.skip('the chain record does not follow the default for DestOverhead')
         const live: typeof following = []
         for (const l of following.filter((f) => f.remoteChainSelector === selector)) {
           const v = await cct.getMultiTokenPoolLane({ ...l, poolAddress: PROGRAM })
@@ -439,7 +481,7 @@ describe(
         await assert.rejects(
           cct.generateUnsignedSetPoolGroupDefault({
             ...g,
-            section: { policyClass: 'fee', tokenTransferFeeConfig: { destGasOverhead: 1 } },
+            section: { recordType: 'destOverhead', destGasOverhead: 1 },
             getChain,
             payer: owner.publicKey.toBase58(),
           }),
@@ -462,9 +504,11 @@ describe(
             ...g,
             remoteChainSelector: lane.remoteChainSelector,
             tokenAddresses: [lane.tokenAddress],
-            classSource: {
+            typeSource: {
               connection: { kind: 'default' },
+              remotePool: { kind: 'default' },
               fee: { kind: 'default' },
+              destOverhead: { kind: 'default' },
               rateLimit: { kind: 'default' },
               security: { kind: 'inline' },
             },
@@ -472,14 +516,16 @@ describe(
           }),
           isParam('authority'),
         )
-        const current = lane.classSource!
-        const keep = (k: 'connection' | 'fee' | 'rateLimit' | 'security') =>
+        const current = lane.typeSource!
+        const keep = (k: LaneRecordType) =>
           current[k].kind === 'policy'
             ? { kind: 'policy' as const, policyId: current[k].policyId }
             : { kind: current[k].kind }
         const sources = {
           connection: keep('connection'),
+          remotePool: keep('remotePool'),
           fee: keep('fee'),
+          destOverhead: keep('destOverhead'),
           rateLimit: keep('rateLimit'),
           security: keep('security'),
         }
@@ -493,7 +539,7 @@ describe(
         await assert.rejects(
           cct.generateUnsignedAssignPoolGroupLanePolicies({
             ...base,
-            classSource: sources,
+            typeSource: sources,
             expectedOwner: other.publicKey.toBase58(),
           }),
           isParam('expectedOwner'),
@@ -501,21 +547,16 @@ describe(
         await assert.rejects(
           cct.generateUnsignedAssignPoolGroupLanePolicies({
             ...base,
-            classSource: { ...sources, fee: { kind: 'policy', policyId: 4_000_000 } },
+            typeSource: { ...sources, fee: { kind: 'policy', policyId: 4_000_000 } },
           }),
-          isParam('classSource'),
+          isParam('typeSource'),
         )
         // the same sources again: a no-op assignment that still runs every check
         const assigned = await cct.generateUnsignedAssignPoolGroupLanePolicies({
           ...g,
           remoteChainSelector: lane.remoteChainSelector,
           tokenAddresses: [lane.tokenAddress],
-          classSource: {
-            connection: keep('connection'),
-            fee: keep('fee'),
-            rateLimit: keep('rateLimit'),
-            security: keep('security'),
-          },
+          typeSource: sources,
           payer: owner.publicKey.toBase58(),
         })
         assert.equal(assigned.transactions.length, 1)
@@ -546,8 +587,8 @@ describe(
         if (view.outboundStatus.status !== 'ok' && view.inboundStatus.status !== 'ok')
           return t.skip('the lane is not live')
         // the State owner is the test key (the assignment case rewrote it)
-        const current = lane.classSource!
-        const keep = (k: 'connection' | 'fee' | 'rateLimit') =>
+        const current = lane.typeSource!
+        const keep = (k: Exclude<LaneRecordType, 'security'>) =>
           current[k].kind === 'policy'
             ? { kind: 'policy' as const, policyId: current[k].policyId }
             : { kind: current[k].kind }
@@ -559,7 +600,9 @@ describe(
         }
         const sources = (security: { kind: 'inline' } | { kind: 'default' }) => ({
           connection: keep('connection'),
+          remotePool: keep('remotePool'),
           fee: keep('fee'),
+          destOverhead: keep('destOverhead'),
           rateLimit: keep('rateLimit'),
           security,
         })
@@ -570,7 +613,7 @@ describe(
         if (current.security.kind !== 'inline')
           await cct.assignPoolGroupLanePolicies({
             ...base,
-            classSource: sources({ kind: 'inline' }),
+            typeSource: sources({ kind: 'inline' }),
             confirmCCVChanges: [laneKey],
             wallet: wallet(),
           })
@@ -610,14 +653,14 @@ describe(
         await assert.rejects(
           cct.generateUnsignedAssignPoolGroupLanePolicies({
             ...base,
-            classSource: sources({ kind: 'default' }),
+            typeSource: sources({ kind: 'default' }),
             payer: owner.publicKey.toBase58(),
           }),
           isParam('confirmCCVChanges'),
         )
         const confirmed = await cct.generateUnsignedAssignPoolGroupLanePolicies({
           ...base,
-          classSource: sources({ kind: 'default' }),
+          typeSource: sources({ kind: 'default' }),
           confirmCCVChanges: [laneKey],
           payer: owner.publicKey.toBase58(),
         })

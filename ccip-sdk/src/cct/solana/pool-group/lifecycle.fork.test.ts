@@ -787,7 +787,7 @@ describe(
     it('accept keeps a pending CCV set lanes synced (D6): no finding, no sync follow-up', async (t) => {
       const connection = fork.connection!
       const lanes = await cct.getPoolGroupLanes({ ...ref, poolGroupAddress: LINKED_GROUP })
-      const synced = lanes.filter((l) => l.classSource?.security.kind === 'default')
+      const synced = lanes.filter((l) => l.typeSource?.security.kind === 'default')
       if (!synced.length) return t.skip('no lane of the Devnet group takes SECURITY from the group')
       const group = await cct.getPoolGroup({ ...ref, poolGroupAddress: LINKED_GROUP })
       // the current owner (`next`, from the test above) grants itself SECURITY_ROLE and schedules

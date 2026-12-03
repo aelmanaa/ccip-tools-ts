@@ -92,7 +92,7 @@ describe(
         (l) =>
           l.remoteChainSelector === SEPOLIA &&
           l.kind === 'linked' &&
-          l.classSource?.rateLimit.kind !== 'inline',
+          l.typeSource?.rateLimit.kind !== 'inline',
       )
       assert.ok(lane, 'a linked lane with RATE_LIMIT from the group')
       const payer = (

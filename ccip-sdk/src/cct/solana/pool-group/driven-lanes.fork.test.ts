@@ -382,9 +382,11 @@ describe(
         pausedInbound: true,
         wallet: wallet(),
       })
-      const classSource = {
+      const typeSource = {
         connection: 'default',
+        remotePool: 'default',
         fee: 'default',
+        destOverhead: 'default',
         rateLimit: 'default',
         security: 'default',
       } as const
@@ -398,7 +400,7 @@ describe(
             remotePoolAddresses: [],
           },
         ],
-        classSource,
+        typeSource,
         getChain,
         wallet: wallet(),
       })
@@ -408,16 +410,22 @@ describe(
       assert.equal(l.poolGroupAddress, G2)
       // long data with a UID needs a FEE destBytesOverhead of 224 on the record the lane uses
       // (the test key holds DEST_OVERHEAD_ROLE among every role)
-      await cct.setPoolGroupChainPolicy({
-        ...c,
-        section: {
-          policyClass: 'fee',
-          tokenTransferFeeConfig: { isEnabled: true, destBytesOverhead: 224 },
+      const recordFee = (await cct.getPoolGroupChain(c)).policy.fee.tokenTransferFeeConfig
+      for (const section of [
+        {
+          recordType: 'destOverhead',
+          destGasOverhead: recordFee.destGasOverhead || 90_000,
+          destBytesOverhead: 224,
         },
-        detachFromPoolGroupDefault: true,
-        getChain,
-        wallet: wallet(),
-      })
+        { recordType: 'fee', isEnabled: true },
+      ] as const)
+        await cct.setPoolGroupChainPolicy({
+          ...c,
+          section,
+          detachFromPoolGroupDefault: true,
+          getChain,
+          wallet: wallet(),
+        })
       const uid = `0x${'ab'.repeat(32)}`
       await cct.setPoolGroupLanePoolData({
         poolProgramAddress: PROGRAM,
@@ -486,9 +494,11 @@ describe(
       const c = { ...g, remoteChainSelector: SEPOLIA }
       const record = await cct.getPoolGroupChain(c)
       const pools = record.policy.connection.remotePools.map((p) => p.address)
-      const classSource = {
+      const typeSource = {
         connection: 'default',
+        remotePool: 'default',
         fee: 'default',
+        destOverhead: 'default',
         rateLimit: 'default',
         security: 'default',
       } as const
@@ -502,7 +512,7 @@ describe(
             remotePoolAddresses: pools,
           },
         ],
-        classSource,
+        typeSource,
         getChain,
         wallet: wallet(),
       })
@@ -540,7 +550,7 @@ describe(
       await cct.linkPoolGroupLanes({
         ...c,
         tokenAddresses: [E],
-        classSource,
+        typeSource,
         getChain,
         wallet: wallet(),
       })

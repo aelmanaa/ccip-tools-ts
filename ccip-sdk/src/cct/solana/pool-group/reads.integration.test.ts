@@ -112,7 +112,7 @@ describe('pool-group reads on Devnet', { skip, timeout: 180_000 }, () => {
     })
     assert.equal(lane.kind, 'linked')
     assert.equal(lane.poolGroupAddress, LINKED_GROUP)
-    assert.equal(lane.classSource?.connection.kind, 'default')
+    assert.equal(lane.typeSource?.connection.kind, 'default')
     assert.equal(lane.poolDataFormat, 'long')
     assert.match(lane.remoteToken, /^0x[0-9a-fA-F]{40}$/)
     assert.ok(lane.rateLimits, 'observe_lane_group simulated')

@@ -228,7 +228,7 @@ describe(
       const g = { ...ref, poolGroupAddress }
       const { policyId } = await cct.createPoolGroupPolicy({
         ...g,
-        classes: ['security'],
+        recordTypes: ['security'],
         wallet: wallet(),
       })
       await cct.initPoolGroupPolicyChainRecord({

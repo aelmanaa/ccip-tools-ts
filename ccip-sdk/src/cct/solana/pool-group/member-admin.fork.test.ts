@@ -150,8 +150,9 @@ describe(
     })
 
     it('an enabled fee: FEE_ROLE alone is refused (the overhead changes too); CONFIG_ROLE writes it', async () => {
+      // G7 (2h): an overhead with bytes needs a non-zero gas overhead
       const tokenTransferFeeConfig = {
-        destGasOverhead: 0,
+        destGasOverhead: 90_000,
         destBytesOverhead: 64,
         finalityFeeUSDCents: 7,
         fastFinalityFeeUSDCents: 0,
@@ -252,7 +253,7 @@ describe(
       )
     })
 
-    it('live PX-S1: a switch to inline RATE_LIMIT warns of low buckets; the equal inline write then refills them', async () => {
+    it('live PX-S1 on 2h: a switch to inline RATE_LIMIT warns of low buckets; an equal write builds nothing, a changed bucket refills', async () => {
       const { connection } = fork
       assert.ok(connection)
       const wallet = new AnchorWallet(config)
@@ -295,8 +296,8 @@ describe(
         await new Promise((r) => setTimeout(r, 500))
       }
       const current = await cct.getPoolGroupLane({ ...ref, ...lane })
-      const src = current.classSource
-      assert.ok(src, 'a linked lane has class sources')
+      const src = current.typeSource
+      assert.ok(src, 'a linked lane has type sources')
       const asInput = (c: (typeof src)['connection']) =>
         c.kind === 'policy' ? { kind: 'policy' as const, policyId: c.policyId } : { kind: c.kind }
       // the lane takes RATE_LIMIT from a record: switch it to inline (a no-op switch first if inline)
@@ -305,9 +306,11 @@ describe(
           ...ref,
           remoteChainSelector: lane.remoteChainSelector,
           tokenAddresses: [lane.tokenAddress],
-          classSource: {
+          typeSource: {
             connection: asInput(src.connection),
+            remotePool: asInput(src.remotePool),
             fee: asInput(src.fee),
+            destOverhead: asInput(src.destOverhead),
             rateLimit: { kind: 'default' },
             security: asInput(src.security),
           },
@@ -318,9 +321,11 @@ describe(
         ...ref,
         remoteChainSelector: lane.remoteChainSelector,
         tokenAddresses: [lane.tokenAddress],
-        classSource: {
+        typeSource: {
           connection: asInput(src.connection),
+          remotePool: asInput(src.remotePool),
           fee: asInput(src.fee),
+          destOverhead: asInput(src.destOverhead),
           rateLimit: { kind: 'inline' },
           security: asInput(src.security),
         },
@@ -334,7 +339,8 @@ describe(
         ),
         warnings.join('\n'),
       )
-      // the inline limits the operator wants equal the stored ones: built anyway (the bucket is low)
+      // the inline limits equal to the stored ones: 2h refills only a changed config (G17), so the
+      // write would do nothing and none is built
       const stored = decodeTokenPoolChainConfig(
         Buffer.from((await connection.getAccountInfo(address))!.data),
       )
@@ -343,31 +349,41 @@ describe(
         capacity: BigInt(b.cfg.capacity.toString()),
         rate: BigInt(b.cfg.rate.toString()),
       })
-      const update = {
-        kind: 'rateLimits' as const,
-        inbound: cfg(stored.inboundRateLimit),
-        outbound: cfg(stored.outboundRateLimit),
-      }
-      const write = await cct.setPoolGroupMemberLaneInline({ ...ref, ...lane, update, wallet })
+      const equal = await cct.generateUnsignedSetPoolGroupMemberLaneInline({
+        ...ref,
+        ...lane,
+        update: {
+          kind: 'rateLimits' as const,
+          inbound: cfg(stored.inboundRateLimit),
+          outbound: cfg(stored.outboundRateLimit),
+        },
+        payer: config.publicKey.toBase58(),
+      })
+      assert.deepEqual(equal.transactions, [])
+      // a changed outbound bucket (one bucket, rateLimitBucket) is refilled to its new capacity
+      const capacity = BigInt(stored.outboundRateLimit.cfg.capacity.toString()) + 1n
+      const write = await cct.setPoolGroupMemberLaneInline({
+        ...ref,
+        ...lane,
+        update: {
+          kind: 'rateLimitBucket',
+          direction: 'outbound',
+          fastFinality: false,
+          config: { ...cfg(stored.outboundRateLimit), enabled: true, capacity },
+        },
+        wallet,
+      })
       assert.ok(write.transactions.length > 0)
-      // full now: the same write builds nothing
       let after = decodeTokenPoolChainConfig(
         Buffer.from((await connection.getAccountInfo(address))!.data),
       ).outboundRateLimit
-      for (let i = 0; i < 20 && after.tokens.toString() !== '1000000'; i++) {
+      for (let i = 0; i < 20 && after.tokens.toString() !== capacity.toString(); i++) {
         await new Promise((r) => setTimeout(r, 500))
         after = decodeTokenPoolChainConfig(
           Buffer.from((await connection.getAccountInfo(address))!.data),
         ).outboundRateLimit
       }
-      assert.equal(after.tokens.toString(), '1000000')
-      const again = await cct.generateUnsignedSetPoolGroupMemberLaneInline({
-        ...ref,
-        ...lane,
-        update,
-        payer: config.publicKey.toBase58(),
-      })
-      assert.deepEqual(again.transactions, [])
+      assert.equal(after.tokens.toString(), capacity.toString())
     })
   },
 )

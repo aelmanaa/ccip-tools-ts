@@ -48,14 +48,18 @@ describe(
         cct.generateUnsignedSetPoolGroupChainPolicy({
           ...ref,
           remoteChainSelector,
-          section: { policyClass: 'rateLimit', rateLimit: { outbound: { enabled: false } } },
+          section: { recordType: 'rateLimit', rateLimit: { outbound: { enabled: false } } },
           detachFromPoolGroupDefault: true,
           payer: stranger,
         }),
         param('authority'),
       )
       await assert.rejects(
-        cct.generateUnsignedCreatePoolGroupPolicy({ ...ref, classes: ['fee'], payer: stranger }),
+        cct.generateUnsignedCreatePoolGroupPolicy({
+          ...ref,
+          recordTypes: ['fee'],
+          payer: stranger,
+        }),
         param('authority'),
       )
     })
@@ -70,12 +74,10 @@ describe(
         ...ref,
         remoteChainSelector: lane.remoteChainSelector,
         section: {
-          policyClass: 'rateLimit',
+          recordType: 'rateLimit',
           rateLimit: { outbound: { enabled: true, capacity: 1n, rate: 1n } },
         },
-        ...(chainRecord.inheritsDefault.includes('rateLimit') && {
-          detachFromPoolGroupDefault: true,
-        }),
+        ...(chainRecord.inherits.rateLimit && { detachFromPoolGroupDefault: true }),
         payer: owner,
       })
       assert.equal(unsigned.transactions.length, 1)
@@ -93,7 +95,8 @@ describe(
       const group = await cct.getPoolGroup(ref)
       const created = await cct.generateUnsignedCreatePoolGroupPolicy({
         ...ref,
-        classes: ['fee', 'rateLimit'],
+        recordTypes: ['fee', 'rateLimit'],
+        rateLimitDecimals: 9,
         payer: owner,
       })
       assert.equal(created.policyId, group.nextPolicyId)
@@ -103,9 +106,11 @@ describe(
           ...ref,
           remoteChainSelector: lanes[0]!.remoteChainSelector,
           tokenAddresses: [lanes[0]!.tokenAddress],
-          classSource: {
+          typeSource: {
             connection: { kind: 'default' },
+            remotePool: { kind: 'default' },
             fee: { kind: 'default' },
+            destOverhead: { kind: 'default' },
             rateLimit: { kind: 'default' },
             security: { kind: 'default' },
           },

@@ -109,10 +109,19 @@ describe(
               {
                 remoteChainSelector: SEPOLIA,
                 laneMode: 'all-members' as const,
+                // 2h: a record gains pools in the long format only (G8), whose pool data the
+                // enabled fee's destination overhead must cover
                 sections: [
                   {
-                    policyClass: 'connection' as const,
-                    connection: { remotePools: [{ address: POOL, allowLegacyPoolData: false }] },
+                    recordType: 'destOverhead' as const,
+                    destGasOverhead: 90_000,
+                    destBytesOverhead: 224,
+                  },
+                  { recordType: 'fee' as const, isEnabled: true },
+                  {
+                    recordType: 'remotePool' as const,
+                    remotePools: [POOL],
+                    poolDataFormat: 'long' as const,
                   },
                 ],
               },
@@ -146,47 +155,52 @@ describe(
       const wallet = new AnchorWallet(admin)
       const opts = { ...ref, getChain, wallet }
       // S2 as in the live run: RATE_LIMIT inline, FEE from a named policy
-      const policy = await cct.createPoolGroupPolicy({ ...opts, classes: ['fee'] })
+      const policy = await cct.createPoolGroupPolicy({
+        ...opts,
+        recordTypes: ['fee', 'destOverhead'],
+      })
       const policyId = Number(Reflect.get(policy, 'policyId'))
       await cct.initPoolGroupPolicyChainRecord({ ...opts, policyId, remoteChainSelector: SEPOLIA })
       // the policy's fee covers the long pool data the lane sends, as the record's does
       const { fee } = (await cct.getPoolGroupChain({ ...ref, remoteChainSelector: SEPOLIA })).policy
-      await cct.editPoolGroupPolicyChainRecord({
-        ...opts,
-        policyId,
-        remoteChainSelector: SEPOLIA,
-        section: { policyClass: 'fee', tokenTransferFeeConfig: fee.tokenTransferFeeConfig },
-        detachFromPolicyDefault: true,
-      })
+      const { destGasOverhead, destBytesOverhead, ...feeFields } = fee.tokenTransferFeeConfig
+      for (const section of [
+        { recordType: 'destOverhead', destGasOverhead, destBytesOverhead },
+        { recordType: 'fee', ...feeFields },
+      ] as const)
+        await cct.editPoolGroupPolicyChainRecord({
+          ...opts,
+          policyId,
+          remoteChainSelector: SEPOLIA,
+          section,
+          detachFromPolicyDefault: true,
+        })
       await cct.assignPoolGroupLanePolicies({
         ...opts,
         remoteChainSelector: SEPOLIA,
         tokenAddresses: [MINTS[1]!],
-        classSource: {
+        typeSource: {
           connection: { kind: 'default' },
+          remotePool: { kind: 'default' },
           fee: { kind: 'policy', policyId },
+          destOverhead: { kind: 'policy', policyId },
           rateLimit: { kind: 'inline' },
           security: { kind: 'default' },
         },
       })
       const record = await cct.getPoolGroupChain({ ...ref, remoteChainSelector: SEPOLIA })
-      const pools = record.policy.connection.remotePools
+      const pools = record.policy.connection.remotePools.map((p) => p.address)
       await cct.setPoolGroupChainPolicy({
         ...opts,
         remoteChainSelector: SEPOLIA,
-        section: {
-          policyClass: 'connection',
-          connection: {
-            remotePools: [...pools, { address: EXTRA_POOL, allowLegacyPoolData: false }],
-          },
-        },
+        section: { recordType: 'remotePool', remotePools: [...pools, EXTRA_POOL] },
       })
       const refusal = await cct
         .generateUnsignedSetPoolGroupChainPolicy({
           ...ref,
           getChain,
           remoteChainSelector: SEPOLIA,
-          section: { policyClass: 'connection', connection: { remotePools: pools } },
+          section: { recordType: 'remotePool', remotePools: pools },
           payer: admin.publicKey.toBase58(),
         })
         .then(
