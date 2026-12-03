@@ -6,7 +6,22 @@
  * upgrade does nothing.
  *
  * The binary is not in the repository: `POOL_GROUPS_2H_SO` names it (default: the artifact in
- * `~/projects/docs-cct-foundry-notes`); the suites skip when it is missing.
+ * `~/projects/docs-cct-foundry-notes`, provenance in its `.BUILD.md` sidecar); the suites skip when
+ * it is missing, unless fork tests are requested (`FORK_TESTS=1` or `POOL_GROUPS_2H_SO` set): then
+ * {@link has2hBinary} throws, so a missing binary fails loudly.
+ *
+ * How these stand-ins differ from what the S8d ops must do (review S8a minor 5):
+ * - `migrate_lanes` passes the named records each lane's slots hold, one lane per call; S8d passes
+ *   exactly the records a batch uses (type sources and the old CONNECTION / FEE sources), batched by
+ *   measured CU and heap;
+ * - the binding enumerates lanes with the group's own GPA and takes every linked lane of the group;
+ *   S8d ports `target_refs` (named targets, trust slots) with the Rust vectors;
+ * - `Prove` goes one chain per call with no wave sizing and no re-read of
+ *   `rate_limit_proof_session`; S8d re-reads before each wave and on resume, with disjoint waves;
+ * - the decimals default to 9 when a group has no lane drawing RATE_LIMIT from it; S8d binds only
+ *   when asked (or warns), never with a guessed value;
+ * - RATE_LIMIT_ROLE comes from a role-table cheatcode (`surfnet_setAccount`) for the session; S8d
+ *   uses the real role holder as the binding actor.
  */
 
 import assert from 'node:assert/strict'
@@ -73,8 +88,17 @@ export const POOL_GROUPS_2H_SO =
 export const POOL_GROUPS_2H_SHA256 =
   'd32983368c6a6256be07c4fb23043f505d5795bdccbb94a18603be657748343a'
 
-/** Whether the 2h binary is present (the suites skip without it). */
-export const has2hBinary = (): boolean => existsSync(POOL_GROUPS_2H_SO)
+/**
+ * Whether the 2h binary is present (the suites skip without it).
+ * @throws when fork tests are requested (`FORK_TESTS=1` or `POOL_GROUPS_2H_SO` set) and it is
+ *   missing: a requested run never skips silently (review S8a minor 12)
+ */
+export const has2hBinary = (): boolean => {
+  if (existsSync(POOL_GROUPS_2H_SO)) return true
+  if (process.env.FORK_TESTS || process.env.POOL_GROUPS_2H_SO)
+    throw new Error(`fork tests requested, but the 2h binary is missing: ${POOL_GROUPS_2H_SO}`)
+  return false
+}
 
 /** The Devnet groups the existing suites read or write: G2 and the BDiS linked-lane group. */
 export const FORK_FIXTURE_GROUPS = [
@@ -378,6 +402,11 @@ export async function bindForkGroupDecimals(
       ),
     )
     finished = true
+  } catch (err) {
+    // leave no open session behind (it would freeze the group for every later suite): Cancel
+    // (RATE_LIMIT_ROLE, held for the session), then rethrow the failure
+    await step({ cancel: {} }, []).catch(() => undefined)
+    throw err
   } finally {
     // the restore rewrites the whole account from a read: wait until the read shows the bound
     // group, or it would write the group back as it was before Finish (reads trail confirmations;
@@ -413,8 +442,14 @@ export async function forkTo2h(chain: SolanaChain): Promise<{
   const groups: ForkGroupMigration[] = []
   const bindings: ForkGroupBinding[] = []
   for (const group of FORK_FIXTURE_GROUPS) {
-    groups.push(await migrateForkGroupTo2h(chain, group, payer))
-    bindings.push(await bindForkGroupDecimals(chain, group, payer))
+    const migration = await migrateForkGroupTo2h(chain, group, payer)
+    // every fixture lane converts (review S8a minor 4): a refused lane stays revision 0 and the
+    // suites would test 2g rules
+    assert.deepEqual(migration.lanesRefused, [], `${group.toBase58()}: lanes refused migrate_lanes`)
+    groups.push(migration)
+    const binding = await bindForkGroupDecimals(chain, group, payer)
+    assert.notEqual(binding.decimals, null, `${group.toBase58()} is not bound: ${binding.reason}`)
+    bindings.push(binding)
   }
   return { upgrade, groups, bindings }
 }

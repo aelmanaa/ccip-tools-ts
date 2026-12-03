@@ -440,7 +440,9 @@ export async function upgradeForkProgram(
           ),
           [authority],
         )
-      } catch {
+      } catch (err) {
+        // only "the loader does not know instruction 9" falls back to the plain extend
+        if (!/invalid instruction data|InvalidInstructionData/i.test(String(err))) throw err
         extendSlot = await sendIx(
           connection,
           loaderIx(
@@ -473,6 +475,9 @@ export async function upgradeForkProgram(
       [authority],
     )
   } catch (err) {
+    // the cheatcode writes the ELF without the loader path the Devnet upgrade takes: an explicit
+    // opt-in only (a Surfpool that refuses the loader), never a silent fallback (review S8a minor 3)
+    if (!process.env.FORK_UPGRADE_ALLOW_WRITE_PROGRAM) throw err
     if (VERBOSE) console.log('loader upgrade refused, using surfnet_writeProgram:', err)
     method = 'writeProgram'
     await surfnetRequest(connection, 'surfnet_writeProgram', [

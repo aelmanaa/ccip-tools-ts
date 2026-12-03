@@ -138,12 +138,33 @@ describe(
         paused: !decoded.paused,
       })
       assert.ok(pause.transactions.length >= 1)
+      // and a lane pause (review S8a minor 11): byte-identical on 2g, so it builds there too
+      const lanes = await listPoolGroupLaneRequests(
+        'fork',
+        chain,
+        { program: POOL_GROUPS_PROGRAM, group },
+        { fix: 'none' },
+      )
+      const lane = lanes[0]!
+      const lanePause = await cct.generateUnsignedSetPoolGroupLanePause({
+        ...ref(group),
+        payer: groupOwner,
+        tokenAddress: lane.mint.toBase58(),
+        remoteChainSelectors: [lane.selector],
+        pausedOutbound: true,
+      })
+      assert.ok(lanePause.transactions.length >= 1)
     })
 
     let upgrade: Awaited<ReturnType<typeof upgradeForkTo2h>>
     it('upgrades in place with the loader (extend, then upgrade a slot later); the ELF hash is pinned', async () => {
       upgrade = await upgradeForkTo2h(chain)
       assert.ok(upgrade, 'the fork was 2g')
+      // the real loader path the Devnet upgrade takes, not the cheatcode (review S8a minor 3)
+      if (!process.env.FORK_UPGRADE_ALLOW_WRITE_PROGRAM) {
+        assert.equal(upgrade.method, 'loader')
+        assert.ok(upgrade.extendedBy > 0, 'the 2h binary is larger: the ProgramData was extended')
+      }
       console.log(
         `upgrade: method ${upgrade.method}, extended by ${upgrade.extendedBy} B, sha256 ${upgrade.sha256.slice(0, 12)}…`,
       )
