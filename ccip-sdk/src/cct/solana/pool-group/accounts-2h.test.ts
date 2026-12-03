@@ -542,8 +542,7 @@ describe('S8b: real 2h accounts captured on the fork (review S8a minor 11)', () 
 
   it('a State with the 48 B pause tail: the group and both directions paused', () => {
     const tail = readStateGroupTail(STATE_PAUSED, poolStateAllowListLen(STATE_PAUSED))
-    assert.equal(tail.layout, 'pause48')
-    assert.ok(tail.layout === 'pause48')
+    assert.ok(tail.layout === 'pause48', tail.layout)
     assert.equal(tail.pausedOutbound, true)
     assert.equal(tail.pausedInbound, true)
     assert.equal(STATE_PAUSED.length, STATE.length + 48)
