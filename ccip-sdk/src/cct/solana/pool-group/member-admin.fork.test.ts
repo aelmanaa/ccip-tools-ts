@@ -53,6 +53,7 @@ import {
   deriveTokenPoolFeeVaultPda,
 } from '../programs/token-pool.ts'
 import { readTokenPoolChainConfigV2 } from '../token-pool/operations/chain-config-v2.ts'
+import { forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
 import { decodePoolGroupIdlAccount } from './accounts.ts'
 import { listPoolGroupMemberFeeBalances } from './operations/member-admin.ts'
 import { setGroupRolesOnFork } from './roles.test.helpers.ts'
@@ -68,7 +69,7 @@ const isParam = (param: string, text?: RegExp) => (e: unknown) =>
 
 describe(
   '2g token side: member lane inline, fee withdrawals (Devnet fork)',
-  { skip: !isSurfpoolAvailable(), timeout: 600_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 600_000 },
   () => {
     const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
     let cct: SolanaTokenManager
@@ -87,6 +88,8 @@ describe(
         logger: { ...chain.logger, warn: (...a: unknown[]) => void warnings.push(a.join(' ')) },
       })
       cct = SolanaTokenManager.fromChain(chain)
+      // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
+      await forkTo2h(chain)
       for (const key of [config, fee, poolOwner]) {
         const sig = await connection.requestAirdrop(key.publicKey, 10 * LAMPORTS_PER_SOL)
         await connection.confirmTransaction(sig)

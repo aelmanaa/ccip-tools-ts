@@ -48,6 +48,7 @@ import {
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { has2hBinary } from '../__tests__/fork-2h.ts'
 import { withPoolGroupDurableNonce } from '../packer.ts'
 import { allRoles, patchGroupData, roleTable, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
@@ -96,7 +97,7 @@ const counts: Record<string, Counts> = {}
 
 describe(
   'shared planners, signed (wallet), on the Devnet fork',
-  { skip: !isSurfpoolAvailable(), timeout: 1_200_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 1_200_000 },
   () => {
     const owner = Keypair.generate()
     const wallet = () => new AnchorWallet(owner)
@@ -327,7 +328,7 @@ describe(
 
 describe(
   'shared planners, unsigned (Squads v4 vault), on the Devnet fork',
-  { skip: !isSurfpoolAvailable(), timeout: 1_200_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 1_200_000 },
   () => {
     const [creator, m1, m2, m3] = [
       Keypair.generate(),
@@ -527,7 +528,7 @@ describe(
 
 describe(
   'live P4-S1: a closed pool group with a separate approver (Devnet fork)',
-  { skip: !isSurfpoolAvailable(), timeout: 1_200_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 1_200_000 },
   () => {
     const owner = Keypair.generate()
     const approver = Keypair.generate()
@@ -624,7 +625,7 @@ describe(
 
 describe(
   'live P6-S1: an unsigned planner wave built with room for a durable nonce (Devnet fork)',
-  { skip: !isSurfpoolAvailable(), timeout: 1_200_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 1_200_000 },
   () => {
     const owner = Keypair.generate()
     const nonceAccount = Keypair.generate()
@@ -703,7 +704,7 @@ describe(
 
 describe(
   'docs review 2: under Squads, a mint whose token steps the vault signs onboards through the batcher (Devnet fork)',
-  { skip: !isSurfpoolAvailable(), timeout: 1_800_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 1_800_000 },
   () => {
     const owner = Keypair.generate()
     let fx: Awaited<ReturnType<typeof forkFixture>>

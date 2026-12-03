@@ -41,6 +41,7 @@ import {
 import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
+import { forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
 import { poolGroupsCoder } from './accounts.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
@@ -98,7 +99,7 @@ function v2BodyEnd(data: Buffer): number {
 
 describe(
   'pool-group lifecycle and roles (Devnet fork)',
-  { skip: !isSurfpoolAvailable(), timeout: 600_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 600_000 },
   () => {
     const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
     let cct: SolanaTokenManager
@@ -118,6 +119,8 @@ describe(
         apiClient: null,
       })
       cct = SolanaTokenManager.fromChain(chain)
+      // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
+      await forkTo2h(chain)
       for (const key of [owner, next, other]) {
         const sig = await started.connection.requestAirdrop(key.publicKey, 10 * LAMPORTS_PER_SOL)
         await started.connection.confirmTransaction(sig)
@@ -129,6 +132,7 @@ describe(
       // chains need a CONFIG_ROLE or POLICY_ROLE holder: a new group's owner holds no role
       await assert.rejects(
         cct.generateUnsignedCreatePoolGroup({
+          rateLimitDecimals: 9,
           ...ref,
           initialChains: [SEPOLIA],
           payer: owner.publicKey.toBase58(),
@@ -136,6 +140,7 @@ describe(
         (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'initialRoles',
       )
       const r = await cct.createPoolGroup({
+        rateLimitDecimals: 9,
         ...ref,
         initialRoles: {
           CONFIG_ROLE: [owner.publicKey.toBase58()],
@@ -168,10 +173,16 @@ describe(
     it('refuses an id someone else owns; completes only missing chains for its owner', async () => {
       const poolGroupId = (await cct.getPoolGroup({ ...ref, poolGroupAddress })).poolGroupId
       await assert.rejects(
-        cct.createPoolGroup({ ...ref, poolGroupId, wallet: new AnchorWallet(other) }),
+        cct.createPoolGroup({
+          rateLimitDecimals: 9,
+          ...ref,
+          poolGroupId,
+          wallet: new AnchorWallet(other),
+        }),
         (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'poolGroupId',
       )
       const unsigned = await cct.generateUnsignedCreatePoolGroup({
+        rateLimitDecimals: 9,
         ...ref,
         poolGroupId,
         initialChains: [SEPOLIA, FUJI],
@@ -430,7 +441,11 @@ describe(
 
     it('migrates a version-1 group: the 2f keys mapped, the runbook in followUps', async () => {
       const connection = fork.connection!
-      const created = await cct.createPoolGroup({ ...ref, wallet: new AnchorWallet(owner) })
+      const created = await cct.createPoolGroup({
+        rateLimitDecimals: 9,
+        ...ref,
+        wallet: new AnchorWallet(owner),
+      })
       const address = new PublicKey(created.poolGroupAddress)
       const info = (await connection.getAccountInfo(address))!
       const policyAdmin = Keypair.generate().publicKey
@@ -495,7 +510,11 @@ describe(
 
     it('the post-migration runbook: migrate, grant FEE_COLLECTOR_ROLE, set the recipient', async () => {
       const connection = fork.connection!
-      const created = await cct.createPoolGroup({ ...ref, wallet: new AnchorWallet(owner) })
+      const created = await cct.createPoolGroup({
+        rateLimitDecimals: 9,
+        ...ref,
+        wallet: new AnchorWallet(owner),
+      })
       const info = (await connection.getAccountInfo(new PublicKey(created.poolGroupAddress)))!
       const policyAdmin = Keypair.generate().publicKey
       await surfnetRequest(connection, 'surfnet_setAccount', [
@@ -551,6 +570,7 @@ describe(
     it('live P2 O-S1: a proposal made stale by moved state is reported by the snapshot check, not thrown', async () => {
       const wallet = new AnchorWallet(owner)
       const created = await cct.createPoolGroup({
+        rateLimitDecimals: 9,
         ...ref,
         initialRoles: { FEE_COLLECTOR_ROLE: [owner.publicKey.toBase58()] },
         wallet,
@@ -642,6 +662,7 @@ describe(
     it('resume: a partial landing is completed with the same id; missing grants are written', async () => {
       const chains = Array.from({ length: 20 }, (_, i) => BigInt(1_000 + i))
       const unsigned = await cct.generateUnsignedCreatePoolGroup({
+        rateLimitDecimals: 9,
         ...ref,
         initialChains: chains,
         initialRoles: { CONFIG_ROLE: [owner.publicKey.toBase58()] },
@@ -667,6 +688,7 @@ describe(
       await connection.confirmTransaction(await connection.sendTransaction(tx))
       const landed = await cct.getPoolGroup({ ...ref, poolGroupAddress: unsigned.poolGroupAddress })
       const resumed = await cct.createPoolGroup({
+        rateLimitDecimals: 9,
         ...ref,
         poolGroupId: unsigned.poolGroupId,
         initialChains: chains,
@@ -687,6 +709,7 @@ describe(
       assert.deepEqual(g.roles.PAUSER_ROLE, [ops.publicKey.toBase58()])
       // N3: a lowered notice is scheduled once; a rerun with the same value builds nothing
       const lower = await cct.createPoolGroup({
+        rateLimitDecimals: 9,
         ...ref,
         poolGroupId: unsigned.poolGroupId,
         minCCVActivationDelay: 3_600,
@@ -694,6 +717,7 @@ describe(
       })
       assert.equal(lower.transactions.length, 1)
       const again = await cct.generateUnsignedCreatePoolGroup({
+        rateLimitDecimals: 9,
         ...ref,
         poolGroupId: unsigned.poolGroupId,
         minCCVActivationDelay: 3_600,
@@ -703,6 +727,7 @@ describe(
       // a higher cap on resume is refused, naming the fix
       await assert.rejects(
         cct.generateUnsignedCreatePoolGroup({
+          rateLimitDecimals: 9,
           ...ref,
           poolGroupId: unsigned.poolGroupId,
           maxBpsFee: 2_000,
@@ -715,6 +740,7 @@ describe(
     it('signed: a create with more chains than one transaction holds adds them all', async () => {
       const chains = Array.from({ length: 24 }, (_, i) => BigInt(2_000 + i))
       const r = await cct.createPoolGroup({
+        rateLimitDecimals: 9,
         ...ref,
         initialChains: chains,
         initialRoles: { POLICY_ROLE: [other.publicKey.toBase58()] },
@@ -730,7 +756,11 @@ describe(
     })
 
     it('the snapshot check refuses a proposal of another pool group', async () => {
-      const fresh = await cct.createPoolGroup({ ...ref, wallet: new AnchorWallet(next) })
+      const fresh = await cct.createPoolGroup({
+        rateLimitDecimals: 9,
+        ...ref,
+        wallet: new AnchorWallet(next),
+      })
       const unsigned = await cct.generateUnsignedGrantPoolGroupRole({
         ...ref,
         poolGroupAddress: fresh.poolGroupAddress,
@@ -738,7 +768,11 @@ describe(
         account: ops.publicKey.toBase58(),
         payer: next.publicKey.toBase58(),
       })
-      const other = await cct.createPoolGroup({ ...ref, wallet: new AnchorWallet(next) })
+      const other = await cct.createPoolGroup({
+        rateLimitDecimals: 9,
+        ...ref,
+        wallet: new AnchorWallet(next),
+      })
       await assert.rejects(
         cct.checkPoolGroupSnapshot({
           ...ref,

@@ -35,6 +35,7 @@ import {
   type ForkGroupMigration,
   FORK_FIXTURE_GROUPS,
   POOL_GROUPS_PROGRAM,
+  bindForkGroupDecimals,
   has2hBinary,
   migrateForkGroupTo2h,
   upgradeForkTo2h,
@@ -268,10 +269,34 @@ describe(
         writeFileSync(process.env.DUMP_2H_VECTORS, JSON.stringify(dump, null, 1))
     })
 
-    it('reads every fixture group through the public reads after the migration', async () => {
+    it('binds the fixture groups (uniform decimals) and reads the binding back', async () => {
       for (const group of FORK_FIXTURE_GROUPS) {
-        const g = await cct.getPoolGroup(ref(group))
+        const b = await bindForkGroupDecimals(chain, group, payer)
+        console.log(
+          `${b.group}: decimals ${b.decimals} (${b.proved} lanes proved) ${b.reason ?? ''}`,
+        )
+        assert.notEqual(b.decimals, null, b.reason ?? 'unbound')
+        const g = await pollFork(
+          () => cct.getPoolGroup(ref(group)),
+          (r) => r.parity.rateLimitDecimals !== null,
+        )
         assert.ok(g.features.includes('parity2h'))
+        assert.equal(g.version, 3)
+        assert.equal(g.parity.rateLimitDecimals, b.decimals)
+        assert.equal(g.parity.bindingSession, null)
+        for (const s of g.remoteChainSelectors) {
+          const record = await cct.getPoolGroupChain({ ...ref(group), remoteChainSelector: s })
+          assert.equal(record.recordVersion, 2)
+          assert.equal(record.rateLimitDecimals, b.decimals)
+        }
+        const lanes = await cct.getPoolGroupLanes(ref(group))
+        for (const lane of lanes) {
+          assert.equal(lane.extRevision, 1)
+          assert.ok(['missing', 'standard', 'governed'].includes(lane.ftfOverride))
+          assert.equal(typeof lane.tokenDecimals, 'number')
+          if (lane.typeSource?.rateLimit.kind === 'default')
+            assert.equal(lane.rateLimitDecimals, b.decimals)
+        }
       }
     })
   },

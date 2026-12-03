@@ -36,6 +36,7 @@ import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { jsonStringify } from '../../../utils.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
+import { forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
 import { poolGroupsCoder } from './accounts.ts'
 import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 import type { PoolGroupSectionUpdate } from './write-types.ts'
@@ -54,7 +55,7 @@ const isParam = (param: string) => (e: unknown) =>
 
 describe(
   'pool-group chain records and policies (Devnet fork)',
-  { skip: !isSurfpoolAvailable(), timeout: 900_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 900_000 },
   () => {
     const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
     let cct: SolanaTokenManager
@@ -90,6 +91,8 @@ describe(
         apiClient: null,
       })
       cct = SolanaTokenManager.fromChain(chain)
+      // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
+      await forkTo2h(chain)
       const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
       getChain = async (selector) => {
         if (selector === SEPOLIA) return sepolia
@@ -101,7 +104,7 @@ describe(
       }
       // a new 2g group has no role holder, not even its owner: create it bare, give the test key
       // every role on the fork, then add the chains as CONFIG
-      const r = await cct.createPoolGroup({ ...ref, wallet: wallet() })
+      const r = await cct.createPoolGroup({ rateLimitDecimals: 9, ...ref, wallet: wallet() })
       poolGroupAddress = r.poolGroupAddress
       await setGroupRolesOnFork(
         started.connection,
@@ -299,6 +302,7 @@ describe(
       const next = await cct.generateUnsignedCreatePoolGroupPolicy({
         ...g,
         classes: ['rateLimit'],
+        rateLimitDecimals: 9,
         payer: owner.publicKey.toBase58(),
       })
       assert.equal(next.policyId, 1)

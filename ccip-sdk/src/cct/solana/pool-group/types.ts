@@ -567,8 +567,11 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
   extRevision: number | null
   /** Per type, where the lane takes it from (revision 0 derived); `null` on a standard lane. */
   typeSource: Record<LaneRecordType, PoolGroupClassSource> | null
-  /** Revision 1 with RemotePool inline: the record whose pools the lane also trusts; `null` for none. */
-  trustedPoolsSource: Exclude<PoolGroupClassSource, { kind: 'inline' }> | null
+  /**
+   * Revision 1 with RemotePool inline: the record whose pools the lane also trusts (the group
+   * default or a named policy, never `inline`); `null` for none.
+   */
+  trustedPoolsSource: PoolGroupClassSource | null
   /** The lane's own remote pools with their 2h flags. */
   ownPools: {
     /** The pool, in the remote chain's spelling. */

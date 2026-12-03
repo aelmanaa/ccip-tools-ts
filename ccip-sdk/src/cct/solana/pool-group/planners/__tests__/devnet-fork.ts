@@ -20,6 +20,7 @@ import {
 import { SolanaChain } from '../../../../../solana/index.ts'
 import type { SolanaTokenManager } from '../../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../../programs/token-pool.ts'
+import { forkTo2h } from '../../__tests__/fork-2h.ts'
 import { allRoles, setGroupRolesOnFork } from '../../roles.test.helpers.ts'
 import type { SolanaMultiTokenPoolRemoteChainConfig } from '../types.ts'
 
@@ -45,6 +46,8 @@ export async function forkFixture(port: number, owner: PublicKey) {
   const chain = new SolanaChain(started.connection, networkInfo('solana-devnet'), {
     apiClient: null,
   })
+  // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
+  await forkTo2h(chain)
   const rewrite = async (address: string, offset: number) => {
     const info = await started.connection.getAccountInfo(new PublicKey(address))
     assert.ok(info, `${address} exists`)

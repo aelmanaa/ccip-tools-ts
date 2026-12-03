@@ -30,6 +30,7 @@ import {
 import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
+import { forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
 import { POOL_GROUP_ROLES } from './types.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
@@ -40,7 +41,7 @@ const PORT = 18_979
 
 describe(
   'live P5-S4: the A21 refusal names every dropping lane (Devnet fork, own pool group)',
-  { skip: !isSurfpoolAvailable(), timeout: 1_800_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 1_800_000 },
   () => {
     const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
     const admin = Keypair.generate()
@@ -55,6 +56,8 @@ describe(
         apiClient: null,
       })
       cct = SolanaTokenManager.fromChain(chain)
+      // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
+      await forkTo2h(chain)
       const sig = await started.connection.requestAirdrop(admin.publicKey, 50 * LAMPORTS_PER_SOL)
       await started.connection.confirmTransaction(sig)
       const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
@@ -98,6 +101,7 @@ describe(
         wallet,
         solana: {
           create: {
+            rateLimitDecimals: 9,
             initialRoles: Object.fromEntries(
               POOL_GROUP_ROLES.map((r) => [r, [admin.publicKey.toBase58()]]),
             ),

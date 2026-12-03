@@ -38,6 +38,7 @@ import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
+import { forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
 import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
@@ -57,7 +58,7 @@ const isParam = (param: string) => (e: unknown) =>
 
 describe(
   'pool-group membership and driven lanes (Devnet fork, G2 with D and E)',
-  { skip: !isSurfpoolAvailable(), timeout: 1_200_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 1_200_000 },
   () => {
     const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
     let cct: SolanaTokenManager
@@ -91,6 +92,8 @@ describe(
       Object.assign(fork, started)
       chain = new SolanaChain(started.connection, networkInfo('solana-devnet'), { apiClient: null })
       cct = SolanaTokenManager.fromChain(chain)
+      // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
+      await forkTo2h(chain)
       const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
       getChain = async (selector) => {
         if (selector === SEPOLIA) return sepolia

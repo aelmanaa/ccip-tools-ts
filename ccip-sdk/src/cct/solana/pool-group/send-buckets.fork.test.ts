@@ -36,6 +36,7 @@ import {
   deriveTokenPoolChainConfigOverridePda,
 } from '../../../solana/token-pool.ts'
 import { deriveTokenPoolChainConfigPda } from '../programs/token-pool.ts'
+import { forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
 import { poolGroupPdas, poolGroupsCoder } from './accounts.ts'
 import { OVERRIDE_GROUP_RATE_LIMITED } from './lane.ts'
 
@@ -51,7 +52,7 @@ const BUCKET = 8 + 8 + 1 + 8 + 8
 
 describe(
   'live P5-S2: the send pre-flight checks the buckets the group resolves (Devnet fork)',
-  { skip: !isSurfpoolAvailable(), timeout: 600_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 600_000 },
   () => {
     const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
     let chain: SolanaChain
@@ -59,6 +60,8 @@ describe(
       const started = await startFork({ upstreamUrl: rpcEndpoint('RPC_SOLANA_DEVNET'), port: PORT })
       Object.assign(fork, started)
       chain = new SolanaChain(started.connection, networkInfo('solana-devnet'), { apiClient: null })
+      // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
+      await forkTo2h(chain)
     })
     after(() => stopFork(fork))
 

@@ -269,10 +269,12 @@ describe('getPoolGroupPolicy', () => {
       policyId: 4,
       withChainRecords: true,
     })
-    assert.equal(full.chainRecords?.[0]?.remoteChainSelector, SEPOLIA)
-    assert.equal(full.chainRecords?.[0]?.recordVersion, 1)
-    assert.deepEqual(full.chainRecords?.[0]?.binding, { session: 0, proved: 0, stranded: 0 })
-    assert.equal(full.chainRecords?.[0]?.hasLegacyFlaggedPools, false)
+    const [rec] = full.chainRecords ?? []
+    assert.ok(rec)
+    assert.equal(rec.remoteChainSelector, SEPOLIA)
+    assert.equal(rec.recordVersion, 1)
+    assert.deepEqual(rec.binding, { session: 0, proved: 0, stranded: 0 })
+    assert.equal(rec.hasLegacyFlaggedPools, false)
     await assert.rejects(op.query(chainWith(accounts), { ...ref, policyId: 5 }), /no policy 5/)
     await assert.rejects(
       op.query(chainWith(accounts), { ...ref, policyId: -1 }),

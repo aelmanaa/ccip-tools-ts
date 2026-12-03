@@ -36,6 +36,7 @@ import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
+import { forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
 import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
@@ -53,7 +54,7 @@ const isParam = (param: string) => (e: unknown) =>
 
 describe(
   'pool-group pauses, SECURITY, hooks and lookup tables (Devnet fork)',
-  { skip: !isSurfpoolAvailable(), timeout: 900_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 900_000 },
   () => {
     const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
     let cct: SolanaTokenManager
@@ -88,6 +89,8 @@ describe(
         apiClient: null,
       })
       cct = SolanaTokenManager.fromChain(chain)
+      // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
+      await forkTo2h(chain)
       const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
       getChain = async (selector) => {
         if (selector === SEPOLIA) return sepolia
@@ -99,7 +102,12 @@ describe(
       }
       // a new 2g group has no role holder: create it bare, give the test key every role on the
       // fork, then add the chains as CONFIG
-      const r = await cct.createPoolGroup({ ...ref, minCCVActivationDelay: 60, wallet: wallet() })
+      const r = await cct.createPoolGroup({
+        rateLimitDecimals: 9,
+        ...ref,
+        minCCVActivationDelay: 60,
+        wallet: wallet(),
+      })
       poolGroupAddress = r.poolGroupAddress
       await setGroupRolesOnFork(
         started.connection,

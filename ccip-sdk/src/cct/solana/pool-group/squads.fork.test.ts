@@ -37,6 +37,7 @@ import {
 import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { deriveEventAuthorityPda } from '../programs/token-pool.ts'
+import { forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
 import { poolGroupPdas } from './accounts.ts'
 import { GetPoolGroup } from './operations/index.ts'
 import {
@@ -56,7 +57,7 @@ const PORT = 18_921
 
 describe(
   'Squads v4 execution of pool-group writes (Devnet fork)',
-  { skip: !isSurfpoolAvailable(), timeout: 600_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary(), timeout: 600_000 },
   () => {
     const fork: { surfpool?: SurfpoolInstance; connection?: SolanaChain['connection'] } = {}
     let chain: SolanaChain
@@ -72,6 +73,8 @@ describe(
       const started = await startFork({ upstreamUrl: rpcEndpoint('RPC_SOLANA_DEVNET'), port: PORT })
       Object.assign(fork, started)
       chain = new SolanaChain(started.connection, networkInfo('solana-devnet'), { apiClient: null })
+      // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
+      await forkTo2h(chain)
       for (const key of [creator, m1, m2, m3]) {
         const sig = await started.connection.requestAirdrop(key.publicKey, 10 * LAMPORTS_PER_SOL)
         await started.connection.confirmTransaction(sig)

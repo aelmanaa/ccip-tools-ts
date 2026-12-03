@@ -41,6 +41,7 @@ import { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { forkTo2h, has2hBinary } from '../__tests__/fork-2h.ts'
 import { allRoles, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
 import { toPoolGroupSquadsBatch } from '../squads.ts'
@@ -58,7 +59,7 @@ type Row = { flow: string; steps: number; txs: number; signatures: number; round
 
 describe(
   'planner scaling on the Devnet fork',
-  { skip: !isSurfpoolAvailable() || !process.env.SCALING, timeout: 7_200_000 },
+  { skip: !isSurfpoolAvailable() || !has2hBinary() || !process.env.SCALING, timeout: 7_200_000 },
   () => {
     for (const N of SIZES)
       it(`N = ${N}`, async () => {
@@ -68,6 +69,8 @@ describe(
         try {
           const chain = new SolanaChain(conn, networkInfo('solana-devnet'), { apiClient: null })
           const cct = SolanaTokenManager.fromChain(chain)
+          // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
+          await forkTo2h(chain)
           const sepolia = await EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
           const getChain: ChainGetter = async (selector) => {
             if (selector === SEPOLIA) return sepolia

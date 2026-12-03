@@ -16,6 +16,7 @@ import { join } from 'node:path'
 
 import { BN } from '@coral-xyz/anchor'
 import {
+  type AccountMeta,
   type Connection,
   type TransactionInstruction,
   Keypair,
@@ -33,16 +34,23 @@ import {
 } from '../../../../solana/__tests__/surfpool.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
-import { deriveTokenPoolChainConfigPda } from '../../programs/token-pool.ts'
+import {
+  deriveTokenPoolChainConfigPda,
+  deriveTokenPoolConfigPda,
+} from '../../programs/token-pool.ts'
 import {
   decodePoolGroupChainConfigV2,
   decodePoolGroupIdlAccount,
   poolGroupPdas,
+  poolStateDecimals,
 } from '../accounts.ts'
 import { decodePoolGroupEvents } from '../events.ts'
 import { listPoolGroupLaneRequests } from '../operations/get-pool-group-lane.ts'
 import { eventAccounts } from '../operations/write-common.ts'
 import { createPoolGroupProgram, getPoolGroupProgramFeatures } from '../program.ts'
+import { setGroupRolesOnFork } from '../roles.test.helpers.ts'
+import { decodeRoleTable } from '../roles.ts'
+import { type PoolGroupRole, POOL_GROUP_ROLES } from '../types.ts'
 
 /** The pool-groups program of record on Devnet. */
 export const POOL_GROUPS_PROGRAM = new PublicKey('22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7')
@@ -271,20 +279,130 @@ export async function migrateForkGroupTo2h(
   return out
 }
 
+/** What {@link bindForkGroupDecimals} did to one group. */
+export type ForkGroupBinding = {
+  group: string
+  /** The decimals bound, or why the group was left unbound. */
+  decimals: number | null
+  reason?: string
+  /** Lanes proved, per chain. */
+  proved: number
+}
+
+/**
+ * Binds a migrated group's default RATE_LIMIT decimals (G2) with the raw binding steps, as the
+ * migration does for a uniform target right after the records (2h §2.7.2 step 5b): `Begin` (no
+ * force) at the decimals every lane drawing RATE_LIMIT from the default uses, `Prove` per chain with
+ * every linked lane, `Finish`. A test key holds RATE_LIMIT_ROLE for the session only (the role
+ * table is restored). A group whose lanes disagree, or that is bound already, is left as it is.
+ */
+export async function bindForkGroupDecimals(
+  chain: SolanaChain,
+  group: PublicKey,
+  payer: Keypair,
+  program: PublicKey = POOL_GROUPS_PROGRAM,
+): Promise<ForkGroupBinding> {
+  const { connection } = chain
+  const read = async () =>
+    decodePoolGroupIdlAccount(
+      'group',
+      (await connection.getAccountInfo(group))!.data,
+      group.toBase58(),
+    )
+  const decoded = await read()
+  const out: ForkGroupBinding = { group: group.toBase58(), decimals: null, proved: 0 }
+  if (decoded.parity.rateLimitDecimalsSet) {
+    out.decimals = decoded.parity.rateLimitDecimals
+    out.reason = 'bound already'
+    return out
+  }
+  const lanes = await listPoolGroupLaneRequests('fork', chain, { program, group }, { fix: 'none' })
+  const byChain = new Map<bigint, { state: PublicKey; v2: PublicKey }[]>()
+  const decimals = new Set<number>()
+  for (const lane of lanes) {
+    const state = deriveTokenPoolConfigPda(program, lane.mint)
+    const v2 = deriveTokenPoolChainConfigV2Pda(program, lane.selector, lane.mint)
+    const ext = decodePoolGroupChainConfigV2(Buffer.from(lane.v2!.data), v2.toBase58()).ext
+    if (ext?.typeSource.rateLimit.kind === 'default')
+      decimals.add(poolStateDecimals((await connection.getAccountInfo(state))!.data))
+    byChain.set(lane.selector, [...(byChain.get(lane.selector) ?? []), { state, v2 }])
+  }
+  if (decimals.size > 1) {
+    out.reason = `mixed decimals ${[...decimals].join(', ')}: needs the fix-first path`
+    return out
+  }
+  const bound = [...decimals][0] ?? 9
+  const roles = decodeRoleTable(decoded)
+  const holders = (role: PoolGroupRole) => roles[role].map((h) => new PublicKey(h))
+  const restore = Object.fromEntries(POOL_GROUP_ROLES.map((r) => [r, holders(r)]))
+  await setGroupRolesOnFork(connection, group, {
+    ...restore,
+    RATE_LIMIT_ROLE: [...holders('RATE_LIMIT_ROLE').slice(0, 3), payer.publicKey],
+  })
+  await pollFork(read, (g) =>
+    g.roles.sets.some((set) => set.holders.some((h) => h.equals(payer.publicKey))),
+  )
+  const client = createPoolGroupProgram(chain, program, payer.publicKey)
+  const events = eventAccounts(program)
+  const meta = (pubkey: PublicKey, isWritable = true) => ({ pubkey, isSigner: false, isWritable })
+  const step = async (
+    params: Parameters<typeof client.methods.setRateLimitDecimals>[0]['step'],
+    remaining: AccountMeta[],
+  ) => {
+    const sent = await trySend(
+      connection,
+      payer,
+      await client.methods
+        .setRateLimitDecimals({ policyId: null, step: params })
+        .accountsStrict({ group, authority: payer.publicKey, ...events })
+        .remainingAccounts(remaining)
+        .instruction(),
+    )
+    if ('refused' in sent)
+      assert.fail(`set_rate_limit_decimals ${group.toBase58()}: ${sent.refused}`)
+  }
+  try {
+    await step({ begin: { decimals: bound, force: false } }, [])
+    for (const [selector, pairs] of byChain) {
+      await step({ prove: { remoteChainSelector: new BN(selector.toString()) } }, [
+        meta(poolGroupPdas.groupChain(program, group, selector)),
+        ...pairs.flatMap((p) => [meta(p.state, false), meta(p.v2)]),
+      ])
+      out.proved += pairs.length
+    }
+    await step(
+      { finish: { acceptProved: false } },
+      decoded.chainSelectors.map((s) =>
+        meta(poolGroupPdas.groupChain(program, group, BigInt(s.toString()))),
+      ),
+    )
+  } finally {
+    await setGroupRolesOnFork(connection, group, restore)
+  }
+  await pollFork(read, (g) => g.parity.rateLimitDecimalsSet)
+  out.decimals = bound
+  return out
+}
+
 /**
  * The shared `before` of the pool-group fork suites: upgrade the fork to 2h, then migrate the
- * fixture groups. A funded payer is made here (the instructions are permissionless).
+ * fixture groups and bind their decimals (uniform targets bind right after the records, 2h
+ * §2.7.2). A funded payer is made here.
  */
 export async function forkTo2h(chain: SolanaChain): Promise<{
   upgrade: ForkUpgrade | null
   groups: ForkGroupMigration[]
+  bindings: ForkGroupBinding[]
 }> {
   const upgrade = await upgradeForkTo2h(chain)
   const payer = Keypair.generate()
   const sig = await chain.connection.requestAirdrop(payer.publicKey, 20 * LAMPORTS_PER_SOL)
   await chain.connection.confirmTransaction(sig, 'confirmed')
   const groups: ForkGroupMigration[] = []
-  for (const group of FORK_FIXTURE_GROUPS)
+  const bindings: ForkGroupBinding[] = []
+  for (const group of FORK_FIXTURE_GROUPS) {
     groups.push(await migrateForkGroupTo2h(chain, group, payer))
-  return { upgrade, groups }
+    bindings.push(await bindForkGroupDecimals(chain, group, payer))
+  }
+  return { upgrade, groups, bindings }
 }

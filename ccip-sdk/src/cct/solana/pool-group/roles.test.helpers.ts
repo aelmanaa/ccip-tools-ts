@@ -67,8 +67,9 @@ export function groupWithRoles(
 }
 
 /**
- * On a Surfpool fork: sets the group's role table to `roles` (and its owner, when given) in place.
- * The group must be at version 2 (Devnet groups are migrated since the 2g upgrade).
+ * On a Surfpool fork: sets the group's role table to `roles` (and its owner, when given) in place,
+ * keeping its version. The group must be at version 3 (decoded with the 2h layout): run the
+ * shared 2h `before` (`forkTo2h`) first.
  */
 export async function setGroupRolesOnFork(
   connection: Connection,
@@ -83,7 +84,11 @@ export async function setGroupRolesOnFork(
       'group',
       `no group at ${group.toBase58()}`,
     )
-  const data = groupWithRoles(Buffer.from(info.data), roles, owner ? { owner } : {})
+  // the group keeps its version (3 once the fork is upgraded to 2h and the group migrated)
+  const data = groupWithRoles(Buffer.from(info.data), roles, {
+    version: info.data[8] ?? 2,
+    ...(owner && { owner }),
+  })
   await surfnetRequest(connection, 'surfnet_setAccount', [
     group.toBase58(),
     {
