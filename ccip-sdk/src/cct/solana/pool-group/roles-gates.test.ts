@@ -10,7 +10,7 @@ import { describe, it } from 'node:test'
 import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 
 import '../../../index.ts'
-import { CCTParamsInvalidError } from '../../errors.ts'
+import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../errors.ts'
 import {
   type Accounts,
   EVM_POOL,
@@ -326,6 +326,7 @@ const SYSVAR_OWNER = new PublicKey('Sysvar1111111111111111111111111111111111111'
 function groupChain(
   patch: (v: Record<string, unknown>) => void = () => {},
   record: Parameters<typeof groupChainData>[0] = {},
+  features: 'all' | '2g' = 'all',
 ) {
   const accounts: Accounts = new Map([
     [
@@ -350,7 +351,7 @@ function groupChain(
     [GCP.toBase58(), { data: groupChainData(record), owner: PROGRAM }],
     [SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER }],
   ])
-  return chainWith(accounts)
+  return chainWith(accounts, { features })
 }
 
 const ref = { poolProgramAddress: PROGRAM.toBase58(), poolGroupAddress: GROUP.toBase58() }
@@ -676,6 +677,98 @@ describe('review S7 M5: op-level gate wiring', () => {
         renounce.generate(withAdmin(PublicKey.default, OWNER), asAuthority(k)),
       ),
       ['OWNER'],
+    )
+  })
+})
+
+describe('S8a back-compat B: writes need parity2h, the pause ops do not', () => {
+  const on2g = () => groupChain(() => {}, {}, '2g')
+  const isMissing2h = (e: unknown) =>
+    e instanceof CCTOperationUnsupportedError &&
+    e.context.feature === 'parity2h' &&
+    /upgrade it to 2h/.test(String(e.context.reason))
+
+  it('a write to a 2g program is refused before planning, naming the upgrade', async () => {
+    const owner = asAuthority(OWNER)
+    await assert.rejects(
+      POOL_GROUP_LIFECYCLE_OPERATIONS.setPoolGroupSettings.generate(on2g(), {
+        ...owner,
+        maxBpsFee: 10,
+      }),
+      isMissing2h,
+    )
+    await assert.rejects(
+      POOL_GROUP_CHAIN_OPERATIONS.addPoolGroupChain.generate(on2g(), {
+        ...asAuthority(holder('CONFIG_ROLE')),
+        remoteChainSelector: 5009297550715157269n,
+      }),
+      isMissing2h,
+    )
+  })
+
+  it('the group and chain pauses are not refused on a 2g program', async () => {
+    // the mock has no packing simulation: anything past the parity2h gate counts
+    const pastGate = (p: Promise<unknown>) =>
+      p.then(
+        () => true,
+        (e: unknown) => !isMissing2h(e),
+      )
+    assert.ok(
+      await pastGate(
+        POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupPause.generate(on2g(), {
+          ...asAuthority(OWNER),
+          paused: true,
+        }),
+      ),
+    )
+    assert.ok(
+      await pastGate(
+        POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupChainPause.generate(on2g(), {
+          ...asAuthority(OWNER),
+          remoteChainSelector: SEPOLIA,
+          pausedOutbound: true,
+        }),
+      ),
+    )
+    // the same mock refuses a write: the gate did run
+    assert.equal(
+      await pastGate(
+        POOL_GROUP_LIFECYCLE_OPERATIONS.setPoolGroupSettings.generate(on2g(), {
+          ...asAuthority(OWNER),
+          maxBpsFee: 10,
+        }),
+      ),
+      false,
+    )
+  })
+
+  it('createPoolGroupPolicy takes rateLimitDecimals exactly with rateLimit (RateLimitDecimalsRequired)', async () => {
+    const op = POOL_GROUP_POLICY_OPERATIONS.createPoolGroupPolicy
+    const chain = groupChain()
+    const param = (p: string) => (e: unknown) =>
+      e instanceof CCTParamsInvalidError && e.context.param === p
+    await assert.rejects(
+      op.generate(chain, { ...asAuthority(OWNER), classes: ['rateLimit'] }),
+      param('rateLimitDecimals'),
+    )
+    await assert.rejects(
+      op.generate(chain, { ...asAuthority(OWNER), classes: ['fee'], rateLimitDecimals: 6 }),
+      param('rateLimitDecimals'),
+    )
+    await assert.rejects(
+      op.generate(chain, { ...asAuthority(OWNER), classes: ['rateLimit'], rateLimitDecimals: 256 }),
+      param('rateLimitDecimals'),
+    )
+  })
+
+  it('createPoolGroup needs rateLimitDecimals to create a group', async () => {
+    const op = POOL_GROUP_LIFECYCLE_OPERATIONS.createPoolGroup
+    await assert.rejects(
+      op.generate(chainWith(new Map()), {
+        poolProgramAddress: PROGRAM.toBase58(),
+        payer: OWNER.toBase58(),
+      }),
+      (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'rateLimitDecimals',
     )
   })
 })
