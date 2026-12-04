@@ -144,9 +144,21 @@ describe(
 
     it('after the upgrade: the vault migrates, binds and cuts over in batches; the record table carries the 24-record writers inside vaultTransactionExecute', async () => {
       await upgradeForkTo2h(chain)
-      // S9c: the live lanes of mints that are not bound members stop at the cutover (rule 6),
-      // acknowledged exactly (S9d's planner resolves them)
-      const stoppedLanes = await cutoverMembershipStops(chain, POOL_GROUPS_PROGRAM, O)
+      // S9c review M2: the live hand-linked lane of a mint that never joined O (2g scenario b) stops
+      // at the cutover (rule 6): pinned from the Devnet fixture, and the rule port checked against it.
+      // The plan computes the cutover's list itself (S9d); the acknowledgement resolves the lane.
+      const stoppedLanes = [
+        {
+          tokenAddress: '5aTnnxveKVjb67GcnCZP1s3A4nsAjjsB9hosDirnFfbf',
+          remoteChainSelector: SEPOLIA,
+        },
+      ]
+      assert.deepEqual(
+        (await cutoverMembershipStops(chain, POOL_GROUPS_PROGRAM, O)).map(
+          (l) => `${l.tokenAddress}:${l.remoteChainSelector}`,
+        ),
+        stoppedLanes.map((l) => `${l.tokenAddress}:${l.remoteChainSelector}`),
+      )
       const vault = squads.vault.toBase58()
       const lookupTableAddresses: string[] = []
       const landed: string[] = []
@@ -165,9 +177,7 @@ describe(
           actors: { 'pool-group-owner': vault, 'pool-group-role': vault },
           cutover: true,
           confirmIrreversible: true,
-          ...(stoppedLanes.length && {
-            acknowledge: { cutover: { [O.toBase58()]: { stoppedLanes } } },
-          }),
+          acknowledge: { cutover: { [O.toBase58()]: { stoppedLanes } } },
           landedStepIds: landed,
           ...(runId && { runId }),
           solana: {

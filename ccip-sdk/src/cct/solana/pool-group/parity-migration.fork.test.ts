@@ -275,18 +275,54 @@ describe(
       return !!m.membership?.member && m.membership.group === group.toBase58()
     }
 
-    /** Per group not cut over yet: the live lanes its cutover stops (rule 6 or 7), exactly. */
+    /**
+     * S9c review M2: the fixture groups' live hand-linked lanes of mints that never joined (2g
+     * scenario b), pinned from Devnet: E's L lanes are all non-members (two live, the others paused
+     * by the scenarios), O's one lane too. While a group is not cut over the rule port must find
+     * exactly these; once it is, none (they fail rule 6 already). Returned as the cutover's
+     * acknowledgement (the plan computes the op's exact list itself, S9d).
+     */
     async function cutoverAcks() {
+      const pinned: Record<string, string[]> = {
+        [E.toBase58()]: [
+          'HpongYG1XEfaSsYHnYTFuQUcgArnH29emwNehPnSSYfb',
+          'EXCXC2VMafwtosNjmB8jMPmebUPCTAoCMuSFuUCDJjFV',
+        ],
+        [O.toBase58()]: ['5aTnnxveKVjb67GcnCZP1s3A4nsAjjsB9hosDirnFfbf'],
+      }
       const out: Record<
         string,
         { stoppedLanes: { tokenAddress: string; remoteChainSelector: bigint }[] }
       > = {}
       for (const g of [E, O]) {
-        const stoppedLanes = await cutoverMembershipStops(chain, POOL_GROUPS_PROGRAM, g)
-        if (stoppedLanes.length) out[g.toBase58()] = { stoppedLanes }
+        const cutOver = (await readGroup(g)()).parity.parityCutover
+        const want = cutOver ? [] : pinned[g.toBase58()]!.map((m) => `${m}:${SEPOLIA}`)
+        assert.deepEqual(
+          (await cutoverMembershipStops(chain, POOL_GROUPS_PROGRAM, g))
+            .map((l) => `${l.tokenAddress}:${l.remoteChainSelector}`)
+            .sort(),
+          [...want].sort(),
+        )
+        if (!cutOver)
+          out[g.toBase58()] = {
+            stoppedLanes: pinned[g.toBase58()]!.map((tokenAddress) => ({
+              tokenAddress,
+              remoteChainSelector: SEPOLIA,
+            })),
+          }
       }
       return out
     }
+    /** S9d (5a, Q11): every scenario-(b) lane of E and O is left to stop at the cutover. */
+    const resolve = () => ({
+      acknowledgeStop: [
+        ...L.map((_, i) => lane(i)),
+        {
+          tokenAddress: '5aTnnxveKVjb67GcnCZP1s3A4nsAjjsB9hosDirnFfbf',
+          remoteChainSelector: SEPOLIA,
+        },
+      ],
+    })
 
     async function drive(over: Record<string, unknown> = {}) {
       const names: PoolGroupParityMigrationStepName[] = []
@@ -796,6 +832,7 @@ describe(
       const cut = await drive({
         cutover: true,
         confirmIrreversible: true,
+        resolve: resolve(),
         bindingDecimals: { [E.toBase58()]: { group: 9 } },
         acknowledge: {
           failClosedLanes: [lane(1)],
@@ -814,6 +851,7 @@ describe(
         ...params({
           cutover: true,
           confirmIrreversible: true,
+          resolve: resolve(),
           bindingDecimals: { [E.toBase58()]: { group: 9 } },
           acknowledge: {
             failClosedLanes: [lane(1)],
@@ -835,10 +873,7 @@ describe(
       // the cut-over revision-0 lanes now fail closed, as acknowledged
       // (S9c: a lane of a mint that is not a bound member fails the membership rule first, rule 6)
       const l2 = await cct.getPoolGroupLane({ poolProgramAddress: program, ...lane(2) })
-      assert.equal(
-        l2.failsClosed.outbound?.code,
-        (await boundIn(L[2]!, E)) ? 'LaneNotMigrated' : 'LaneMintNotMember',
-      )
+      assert.equal(l2.failsClosed.outbound?.code, 'LaneMintNotMember')
     })
 
     it('the fixes unblock it; after the cutover the lanes migrate and the legacy flags are cleared', async () => {
@@ -877,12 +912,15 @@ describe(
       const stops = await cutoverAcks()
       // S9c: after the cutover, L0's mint (never a member) fails rule 6 whatever its fee; the
       // planner still lists it for G5 (judged alone), and the acknowledgement stands
-      const l0Bound = await boundIn(L[0]!, E)
+      // pinned (S9c review M2): no L mint is a member of E
+      assert.equal(await boundIn(L[0]!, E), false)
+      assert.equal(await boundIn(L[2]!, E), false)
       const failClosedLanes = [lane(0)]
       const migrated = await drive({
         cutover: true,
         confirmIrreversible: true,
         clearLegacyPools: false,
+        resolve: resolve(),
         acknowledge: { failClosedLanes, cutover: stops },
       })
       assert.equal(migrated.blockedBy, undefined, migrated.blockedBy?.reason ?? '')
@@ -891,13 +929,14 @@ describe(
       assert.equal(l0.extRevision, 1)
       assert.equal(
         l0.failsClosed.outbound?.code,
-        l0Bound ? 'DestOverheadNotFound' : 'LaneMintNotMember',
+        'LaneMintNotMember',
         'acknowledged: it fails closed',
       )
       await fixFee(0)
       const done = await drive({
         cutover: true,
         confirmIrreversible: true,
+        resolve: resolve(),
         acknowledge: { failClosedLanes, cutover: stops },
       })
       assert.equal(done.blockedBy, undefined, done.blockedBy?.reason ?? '')

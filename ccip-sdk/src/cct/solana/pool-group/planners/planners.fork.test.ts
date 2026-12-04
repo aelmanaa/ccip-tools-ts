@@ -24,11 +24,7 @@ import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
 import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
-import {
-  ASSOCIATED_TOKEN_PROGRAM_ID,
-  createMint,
-  getAssociatedTokenAddressSync,
-} from '@solana/spl-token'
+import { createMint } from '@solana/spl-token'
 import {
   Keypair,
   LAMPORTS_PER_SOL,
@@ -53,8 +49,6 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { has2hBinary } from '../__tests__/fork-2h.ts'
-import { poolGroupPdas } from '../accounts.ts'
-import { listedFeeVault } from '../operations/fee-tokens.ts'
 import { withPoolGroupDurableNonce } from '../packer.ts'
 import { allRoles, patchGroupData, roleTable, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
@@ -71,6 +65,7 @@ import {
   forkFixture,
   sepoliaConfig,
 } from './__tests__/devnet-fork.ts'
+import { leaveTableAddresses } from './remove-token.ts'
 import type { GeneratePoolGroupPlanResult } from './types.ts'
 
 const onboardingTokens = [
@@ -223,9 +218,10 @@ describe(
       assert.deepEqual(plan.steps, [])
     })
 
-    it('remove D: pause outbound, await the drain until confirmed, drop and close in one tx, close the member', async () => {
+    it('remove D (bound, S9 revision 2): no group pause; await the remote stop and the drain, one owner transaction, the outbound drain, the leave', async () => {
       const lane = { tokenAddress: D, remoteChainSelector: SEPOLIA }
-      // read through getChain, the Sepolia side still sends: blocked at the remote stop
+      // read through getChain, the Sepolia side still sends: blocked at the remote stop, nothing
+      // paused (a bound member's leave pauses nothing)
       const blocked = await cct.removeMultiTokenPoolToken({
         ...g,
         tokenAddress: D,
@@ -234,7 +230,7 @@ describe(
       })
       assert.deepEqual(
         blocked.steps.map((s) => s.name),
-        ['pauseLaneOutbound'],
+        [],
       )
       assert.match(blocked.blockedBy?.reason ?? '', /still sends/)
       // M4: the drain attestation never stands in for the remote stop of a readable remote
@@ -260,7 +256,8 @@ describe(
       // a getChain that cannot serve Sepolia leaves the remote unread: the caller attests it
       const unreachable: ChainGetter = (selector) =>
         Promise.reject(new CCTParamsInvalidError('test', 'getChain', `unreachable ${selector}`))
-      const r = await cct.removeMultiTokenPoolToken({
+      // the outbound drain waits for its attestation once the lanes are left
+      const outbound = await cct.removeMultiTokenPoolToken({
         ...g,
         tokenAddress: D,
         getChain: unreachable,
@@ -270,11 +267,28 @@ describe(
         },
         wallet: wallet(),
       })
+      assert.deepEqual(
+        outbound.steps.map((s) => s.name),
+        ['dropAndUnlink'],
+      )
+      assert.match(outbound.blockedBy?.reason ?? '', /solana\.confirmOutboundDrained/)
+      const r = await cct.removeMultiTokenPoolToken({
+        ...g,
+        tokenAddress: D,
+        getChain: unreachable,
+        solana: {
+          confirmRemoteOutboundStopped: [lane],
+          confirmInFlightDrained: [lane],
+          confirmOutboundDrained: [lane],
+        },
+        wallet: wallet(),
+      })
       assert.equal(r.blockedBy, undefined, r.blockedBy?.reason ?? '')
       assert.deepEqual(
         r.steps.map((s) => s.name),
-        ['dropChainsAndCloseLanes', 'closePoolGroupMembers'],
+        ['closePoolGroupMembers'],
       )
+      r.steps.unshift(...outbound.steps)
       tally('remove 1 token (wallet)', [...blocked.steps, ...r.steps])
       const { poolGroupMembers } = await cct.getPoolGroupMembers(g)
       const mints = poolGroupMembers.map((m) => m.tokenAddress)
@@ -484,7 +498,8 @@ describe(
         Promise.reject(new CCTParamsInvalidError('test', 'getChain', `unreachable ${selector}`))
       // S9b: G2 lists fee tokens (the shared 2h setup), so D's leave takes 4 more accounts per
       // listed token: inside a Squads vault transaction it fits only with a lookup table holding
-      // them (S9d's removal planner makes it; here the test does)
+      // them; the planner makes it with the lookup-table payer (units), here the test makes it with
+      // the planner's address list, since its creator is not the vault
       const leaveTable = await leaveLookupTable(cct, creator, G2, D)
       const removed = await waves('remove 1 token (Squads)', () =>
         cct.generateUnsignedRemoveMultiTokenPoolToken({
@@ -498,6 +513,7 @@ describe(
             budget: { ...budget, lookupTableAddresses: [leaveTable] },
             confirmRemoteOutboundStopped: [lane],
             confirmInFlightDrained: [lane],
+            confirmOutboundDrained: [lane],
           },
         }),
       )
@@ -847,21 +863,13 @@ async function leaveLookupTable(
   const conn = cct.chain.connection
   const fees = [mint, ...(registry?.feeTokens ?? [])].map((m) => new PublicKey(m))
   const owners = await Promise.all(fees.map(async (m) => (await conn.getAccountInfo(m))!.owner))
-  const addresses = [
-    new PublicKey(group),
-    poolGroupPdas.groupRegistry(program, new PublicKey(group)),
-    poolGroupPdas.groupMember(program, new PublicKey(mint)),
-    PublicKey.findProgramAddressSync([Buffer.from('__event_authority')], program)[0],
-    program,
-    ASSOCIATED_TOKEN_PROGRAM_ID,
-    recipient,
-    ...fees.flatMap((m, i) => [
-      m,
-      owners[i]!,
-      listedFeeVault(program, new PublicKey(mint), m, owners[i]!),
-      getAssociatedTokenAddressSync(m, recipient, true, owners[i]!),
-    ]),
-  ]
+  // the planner's own address list (S9d: the removal makes this table itself under Squads)
+  const addresses = leaveTableAddresses(program, new PublicKey(group), recipient, [
+    {
+      mint: new PublicKey(mint),
+      feeMints: fees.map((m, i) => ({ mint: m, tokenProgram: owners[i]! })),
+    },
+  ])
   const { lookupTableAddress } = await cct.createLookupTable({
     tokenAddress: mint,
     poolProgramAddress: PROGRAM,

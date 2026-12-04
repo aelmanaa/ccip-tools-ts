@@ -35,8 +35,12 @@ import {
 } from '../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
+import { decodeRemoteAddress } from '../../remote-address.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { forkTo2h, has2hBinary, trimForkStateToRent } from './__tests__/fork-2h.ts'
+import { allowStandInOffRamp, poolStateOf, receiveOutcome } from './__tests__/receive-outcome.ts'
+import { isUnread } from './lane.ts'
+import { readPoolGroupLaneStates } from './operations/lane.ts'
 import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
@@ -635,6 +639,40 @@ describe(
       assert.equal(dLane.poolGroupAddress, null)
       assert.equal(dLane.failsClosed.outbound?.code, 'MemberLaneNotLinked')
       assert.equal(dLane.failsClosed.inbound?.code, 'MemberLaneNotLinked')
+      // S9c review M2: the program itself refuses a transfer on D's unlinked lane (rule 1), a
+      // simulated receive through the S8f harness
+      {
+        const conn = fork.connection!
+        const program = new PublicKey(PROGRAM)
+        const dMint = new PublicKey(D)
+        const pool = await poolStateOf(conn, program, dMint)
+        await allowStandInOffRamp(conn, pool.router, SEPOLIA)
+        const [st] = await readPoolGroupLaneStates(chain, program, [
+          { mint: dMint, selector: SEPOLIA },
+        ])
+        assert.ok(st && !isUnread(st), "D's lane reads")
+        const remote = st.chainConfig.base.remote
+        const own = remote.poolAddresses[0]?.address
+        const outcome = await receiveOutcome(
+          conn,
+          program,
+          {
+            mint: dMint,
+            selector: SEPOLIA,
+            sourcePool: own
+              ? decodeRemoteAddress(Buffer.from(own), SEPOLIA)
+              : '0x00000000000000000000000000000000000000ab',
+            sourcePoolBytes: own?.length ?? 20,
+            format: 'long',
+          },
+          {
+            remoteToken: Buffer.from(remote.tokenAddress.address),
+            remoteDecimals: remote.decimals,
+          },
+          owner.publicKey,
+        )
+        assert.equal(outcome, 'MemberLaneNotLinked', 'the program refuses the receive (rule 1)')
+      }
       await cct.unlinkPoolGroupLanes({ ...c, tokenAddresses: [E], getChain, wallet: wallet() })
       let l = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane(E) })
       assert.equal(l.poolGroupAddress, null)

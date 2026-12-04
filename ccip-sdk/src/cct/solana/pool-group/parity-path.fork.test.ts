@@ -33,6 +33,7 @@ import {
 } from '../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../solana/index.ts'
 import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../errors.ts'
+import { decodeRemoteAddress } from '../../remote-address.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { cutoverMembershipStops } from './__tests__/cutover-stops.ts'
 import {
@@ -41,12 +42,29 @@ import {
   has2hBinary,
   upgradeForkTo2h,
 } from './__tests__/fork-2h.ts'
+import { allowStandInOffRamp, poolStateOf, receiveOutcome } from './__tests__/receive-outcome.ts'
 import { decodePoolGroupIdlAccount } from './accounts.ts'
+import { isUnread } from './lane.ts'
+import { readPoolGroupLaneStates } from './operations/lane.ts'
 import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 
 const PORT = 18_999
 const SEPOLIA = networkInfo('ethereum-testnet-sepolia').chainSelector
 const program = POOL_GROUPS_PROGRAM.toBase58()
+/**
+ * The fixture groups' live hand-linked Sepolia lanes of mints that never joined (2g scenario b):
+ * the cutover stops them (rule 6). Pinned from the Devnet fixtures (S9c review M2).
+ */
+const SCENARIO_B: Record<string, string[]> = {
+  AgaDKRcgS8HhC3ZxphuKGouFqHUgx6yyj2z3vaX31nmY: [
+    'BSNn8Gtm7CeC3iKhdiad6eqQ4daiuqDMmiyju1fyXDRk',
+    '2ypcx8DawKXjrMDDHHimdsEnkoPTrV1XDC99btFj2deW',
+  ],
+  BDiSFAren1qkqK5BjT3JpFNbbTbawoC6YxVghrAwDGbt: [
+    'DT18z3PtQjp3TkcKuk7rLCWfhtvUQHdxJnphZWHqs5Am',
+    '7fnodAydd3NckCgAeMRX7ck8dYvo85NHtrFs95CAgfYe',
+  ],
+}
 
 describe(
   'S8d: the 2h migration path to the cutover on the 2g fixture groups (Devnet fork)',
@@ -282,27 +300,34 @@ describe(
         fresh()
         // S9c: the live lanes of mints that are not bound members stop at the cutover (rule 6):
         // the acknowledgement is exact (the fixtures' hand-linked lanes of mints that never joined)
-        const stoppedLanes = await cutoverMembershipStops(
-          chain,
-          POOL_GROUPS_PROGRAM,
-          new PublicKey(g),
+        // S9c review M2: the fixtures' scenario-(b) lanes (mints that never joined), pinned: the
+        // rule port is checked against them, never against itself
+        const stoppedLanes = SCENARIO_B[g]!.map((tokenAddress) => ({
+          tokenAddress,
+          remoteChainSelector: SEPOLIA,
+        }))
+        assert.ok(stoppedLanes.length)
+        assert.deepEqual(
+          (await cutoverMembershipStops(chain, POOL_GROUPS_PROGRAM, new PublicKey(g)))
+            .map((l) => `${l.tokenAddress}:${l.remoteChainSelector}`)
+            .sort(),
+          stoppedLanes.map((l) => `${l.tokenAddress}:${l.remoteChainSelector}`).sort(),
         )
-        if (stoppedLanes.length)
-          await assert.rejects(
-            cct.generateUnsignedSetPoolGroupParityCutover({
-              ...ref(g),
-              cutover: true,
-              confirmIrreversible: true,
-              payer: key.publicKey.toBase58(),
-            }),
-            (e: unknown) =>
-              e instanceof CCTParamsInvalidError && e.context.param === 'acknowledge.stoppedLanes',
-          )
+        await assert.rejects(
+          cct.generateUnsignedSetPoolGroupParityCutover({
+            ...ref(g),
+            cutover: true,
+            confirmIrreversible: true,
+            payer: key.publicKey.toBase58(),
+          }),
+          (e: unknown) =>
+            e instanceof CCTParamsInvalidError && e.context.param === 'acknowledge.stoppedLanes',
+        )
         const cut = await cct.setPoolGroupParityCutover({
           ...ref(g),
           cutover: true,
           confirmIrreversible: true,
-          ...(stoppedLanes.length && { acknowledge: { stoppedLanes } }),
+          acknowledge: { stoppedLanes },
           wallet: new AnchorWallet(key),
         })
         const id = (l: { tokenAddress: string; remoteChainSelector: bigint }) =>
@@ -342,6 +367,39 @@ describe(
           const code = stopped.has(id(l)) ? 'LaneMintNotMember' : undefined
           assert.equal(l.failsClosed.outbound?.code, code, l.failsClosed.outbound?.reason ?? '')
           assert.equal(l.failsClosed.inbound?.code, code, l.failsClosed.inbound?.reason ?? '')
+        }
+        // S9c review M2: the program itself refuses a transfer on a rule-6 lane (a simulated
+        // receive through the S8f harness), not only the SDK's rule port
+        for (const l of stoppedLanes) {
+          const conn = fork.connection!
+          const mintKey = new PublicKey(l.tokenAddress)
+          const pool = await poolStateOf(conn, POOL_GROUPS_PROGRAM, mintKey)
+          await allowStandInOffRamp(conn, pool.router, l.remoteChainSelector)
+          const [st] = await readPoolGroupLaneStates(chain, POOL_GROUPS_PROGRAM, [
+            { mint: mintKey, selector: l.remoteChainSelector },
+          ])
+          assert.ok(st && !isUnread(st), `${id(l)} reads`)
+          const remote = st.chainConfig.base.remote
+          const outcome = await receiveOutcome(
+            conn,
+            POOL_GROUPS_PROGRAM,
+            {
+              mint: mintKey,
+              selector: l.remoteChainSelector,
+              sourcePool: decodeRemoteAddress(
+                Buffer.from(remote.poolAddresses[0]?.address ?? Buffer.alloc(20)),
+                l.remoteChainSelector,
+              ),
+              sourcePoolBytes: remote.poolAddresses[0]?.address.length ?? 20,
+              format: 'long',
+            },
+            {
+              remoteToken: Buffer.from(remote.tokenAddress.address),
+              remoteDecimals: remote.decimals,
+            },
+            key.publicKey,
+          )
+          assert.equal(outcome, 'LaneMintNotMember', `${id(l)}: the program refuses the receive`)
         }
       }
     })
