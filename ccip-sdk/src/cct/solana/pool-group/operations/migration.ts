@@ -28,7 +28,10 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import { decodeRemoteAddress } from '../../../remote-address.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
-import { deriveTokenPoolChainConfigPda } from '../../programs/token-pool.ts'
+import {
+  deriveTokenPoolChainConfigPda,
+  deriveTokenPoolConfigPda,
+} from '../../programs/token-pool.ts'
 import { validateInteger } from '../../validate.ts'
 import {
   type GroupAccount,
@@ -69,6 +72,7 @@ import type {
 import {
   type ParsedPoolGroupRef,
   decodeOwned,
+  listPoolGroupMembers,
   parseTokenAddresses,
   readPoolGroup,
   validateSelector,
@@ -76,6 +80,7 @@ import {
 import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
 import { type PoolGroupLaneRequest, readPoolGroupLaneStates } from './lane.ts'
 import { bindingSessionOf } from './parity-guards.ts'
+import { memberMembershipOf, registryView } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -1067,10 +1072,33 @@ export class SetPoolGroupParityCutover extends PoolGroupWriteOperation<
     const policyAddresses = Array.from({ length: group.nextPolicyId }, (_, id) =>
       poolGroupPdas.policy(ref.program, ref.group, id),
     )
+    // 2h group 3: the registry goes last (an uninitialized one = no member, passed as is)
+    const registryAddress = poolGroupPdas.groupRegistry(ref.program, ref.group)
     const infos = await getMultipleAccountsInfoPaged(chain.connection, [
       ...gcps,
       ...policyAddresses,
+      registryAddress,
     ])
+    const registry = registryView(infos.at(-1), registryAddress, ref.program)
+    // `MembersNotBound` (migrate_2h.rs `set_parity_cutover`, `>=`): after the cutover rule 6 stops
+    // every lane whose mint is not a bound member
+    if (registry && registry.boundMemberCount < registry.memberCount) {
+      const members = await listPoolGroupMembers(this.name, chain, ref.program, ref.group)
+      const states = await getMultipleAccountsInfoPaged(
+        chain.connection,
+        members.map(({ member }) =>
+          deriveTokenPoolConfigPda(ref.program, new PublicKey(member.mint)),
+        ),
+      )
+      const unbound = members
+        .filter((_, i) => !memberMembershipOf(states[i], ref.program, ref.group.toBase58())?.bound)
+        .map(({ member }) => member.mint)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'poolGroupAddress',
+        `${registry.memberCount - registry.boundMemberCount} of ${registry.memberCount} members are not bound to the group (MembersNotBound): ${unbound.join(', ') || 'none found by the listing'}; bind them (bindPoolGroupMembers), or remove them, before the cutover`,
+      )
+    }
     gcps.forEach((address, i) => {
       const info = infos[i]
       if (!info)
@@ -1130,7 +1158,7 @@ export class SetPoolGroupParityCutover extends PoolGroupWriteOperation<
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setParityCutover()
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
-      .remainingAccounts(gcps.map((k) => meta(k, true)))
+      .remainingAccounts([...gcps.map((k) => meta(k, true)), meta(registryAddress, false)])
       .instruction()
     const acknowledged = lanes.length > 0 || targets.length > 0
     return {

@@ -323,7 +323,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         mint: e.mint,
         entry: { mint: e.mint, remoteTokens: memberEntriesOf(e.chains) },
         metas: [
-          meta(pool.address, false),
+          meta(pool.address, true), // 2h group 3: the join writes the bound `State` tail
           meta(memberAddresses[i]!, true),
           meta(deriveTokenAdminRegistryPda(pool.state.router, e.mint), false),
           meta(feeVaultTokenAccount(ref.program, pool), false),
@@ -1030,7 +1030,7 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
       mint: mints[i]!,
       metas: [
         meta(addresses[i]!, true),
-        meta(pools[i]!.address, false),
+        meta(pools[i]!.address, true), // 2h group 3: the leave marks the `State` tail `left`
         meta(new PublicKey(m.rentReceiver), true),
         ...sweeps[i]!.metas,
       ],

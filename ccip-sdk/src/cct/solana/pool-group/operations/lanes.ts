@@ -472,7 +472,7 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
           decodeRemoteAddress(Buffer.from(p.address), selector),
         ),
         metas: [
-          meta(pool.address, false),
+          meta(pool.address, true), // 2h group 3: `State` writable (`count_linked_lane`)
           meta(deriveTokenPoolChainConfigPda(ref.program, selector, mint), true),
           meta(deriveTokenPoolChainConfigV2Pda(ref.program, selector, mint), true),
           meta(deriveTokenPoolChainConfigOverridePda(ref.program, selector, mint), true),
@@ -617,7 +617,7 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
         mint,
         refs: laneRecords(ref.program, s),
         metas: [
-          meta(pools[i]!.address, false),
+          meta(pools[i]!.address, true), // 2h group 3: `State` writable (releases the count)
           meta(deriveTokenPoolChainConfigPda(ref.program, selector, mint), true),
           meta(deriveTokenPoolChainConfigV2Pda(ref.program, selector, mint), true),
           meta(deriveTokenPoolChainConfigOverridePda(ref.program, selector, mint), true),
@@ -843,7 +843,7 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
           },
         },
         metas: [
-          meta(pool.address, false),
+          meta(pool.address, true), // 2h group 3: `State` writable (`count_linked_lane`)
           meta(deriveTokenPoolChainConfigPda(ref.program, selector, e.mint), true),
           meta(deriveTokenPoolChainConfigV2Pda(ref.program, selector, e.mint), true),
           meta(feeVaultTokenAccount(ref.program, pool), false),
