@@ -868,13 +868,13 @@ describe(
       assert.equal(stopLanes.length, 3)
       const waiting = await drive(cutParams)
       assert.ok(!waiting.names.includes('setPoolGroupParityCutover'), waiting.names.join(','))
-      for (const l of stopLanes)
-        assert.match(
-          waiting.blockedBy?.reason ?? '',
-          new RegExp(
-            `inbound messages of ${l.tokenAddress} from ${SEPOLIA} may still be in flight`,
-          ),
-        )
+      // the plan names the first wait that holds (one of the stopped lanes' drains)
+      assert.match(
+        waiting.blockedBy?.reason ?? '',
+        new RegExp(
+          `inbound messages of (${stopLanes.map((l) => l.tokenAddress).join('|')}) from ${SEPOLIA} may still be in flight`,
+        ),
+      )
       for (const g of [E, O]) assert.equal((await readGroup(g)()).parity.parityCutover, false)
       const cut = await drive({ ...cutParams, confirmInFlightDrained: stopLanes })
       assert.equal(cut.blockedBy, undefined, cut.blockedBy?.reason ?? '')

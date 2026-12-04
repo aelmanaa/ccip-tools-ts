@@ -371,7 +371,11 @@ describe(
         for (const l of stoppedLanes) {
           const before = await probe(l)
           console.log(`control before the cutover, ${l.tokenAddress}:`, before)
-          assert.notEqual(before.receive, 'LaneMintNotMember')
+          assert.equal(
+            before.receive,
+            'ok',
+            `${l.tokenAddress}: the receive is accepted before the cutover`,
+          )
           assert.equal(
             before.send,
             'ok',
