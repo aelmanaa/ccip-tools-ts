@@ -7514,7 +7514,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
   /**
    * Plans binding a RATE_LIMIT target's decimals (`set_rate_limit_decimals`: Begin, Prove waves, Finish). Builds nothing.
-   * @remarks Lanes drawing RATE_LIMIT from the target with other decimals move to inline RATE_LIMIT first (fix-first; they must be at revision 1); `force` strands them instead (they fail every transfer once Finish lands). The session freezes links, lane creations, joins, materializations and assignments touching the target until it finishes. A drifted lane total above the stored one is repaired by the owner at Finish (raise only); one below blocks.
+   * @remarks Lanes drawing RATE_LIMIT from the target with other decimals move to inline RATE_LIMIT first (fix-first; they must be at revision 1), with the record's limit they have now written into their inline buckets in the same transaction (`strandedLimits: 'scaled'` scales it to the mint's decimals; a loosening needs `confirmLooserStrandedLimits`); `force` strands them instead (they fail every transfer once Finish lands). The session freezes links, lane creations, joins, materializations and assignments touching the target until it finishes. A drifted lane total above the stored one is repaired by the owner at Finish (raise only); one below blocks.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC, with the dotted
    * path), `force` does not list exactly the stranded lanes, or a step's op refuses the state;
    * `reason` names the fix
@@ -7534,7 +7534,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
   /**
    * Builds every ready step of binding a RATE_LIMIT target's decimals (`set_rate_limit_decimals`), each by its own op on current state.
-   * @remarks Lanes drawing RATE_LIMIT from the target with other decimals move to inline RATE_LIMIT first (fix-first; they must be at revision 1); `force` strands them instead (they fail every transfer once Finish lands). The session freezes links, lane creations, joins, materializations and assignments touching the target until it finishes. A drifted lane total above the stored one is repaired by the owner at Finish (raise only); one below blocks. Pass back `landedStepIds`: the begin step's id seals the lane set the re-read after it compares with.
+   * @remarks Lanes drawing RATE_LIMIT from the target with other decimals move to inline RATE_LIMIT first (fix-first; they must be at revision 1), with the record's limit they have now written into their inline buckets in the same transaction (`strandedLimits: 'scaled'` scales it to the mint's decimals; a loosening needs `confirmLooserStrandedLimits`); `force` strands them instead (they fail every transfer once Finish lands). The session freezes links, lane creations, joins, materializations and assignments touching the target until it finishes. A drifted lane total above the stored one is repaired by the owner at Finish (raise only); one below blocks. Pass back `landedStepIds`: the begin step's id seals the lane set the re-read after it compares with.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC, with the dotted
    * path), `force` does not list exactly the stranded lanes, or a step's op refuses the state;
    * `reason` names the fix
@@ -7554,7 +7554,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
   /**
    * Runs the binding of a RATE_LIMIT target's decimals with `opts.wallet`: lands each ready step it is the actor of and re-plans.
-   * @remarks Lanes drawing RATE_LIMIT from the target with other decimals move to inline RATE_LIMIT first (fix-first; they must be at revision 1); `force` strands them instead (they fail every transfer once Finish lands). The session freezes links, lane creations, joins, materializations and assignments touching the target until it finishes. A drifted lane total above the stored one is repaired by the owner at Finish (raise only); one below blocks. Stops at a step for another actor or a block (`blockedBy`).
+   * @remarks Lanes drawing RATE_LIMIT from the target with other decimals move to inline RATE_LIMIT first (fix-first; they must be at revision 1), with the record's limit they have now written into their inline buckets in the same transaction (`strandedLimits: 'scaled'` scales it to the mint's decimals; a loosening needs `confirmLooserStrandedLimits`); `force` strands them instead (they fail every transfer once Finish lands). The session freezes links, lane creations, joins, materializations and assignments touching the target until it finishes. A drifted lane total above the stored one is repaired by the owner at Finish (raise only); one below blocks. Stops at a step for another actor or a block (`blockedBy`).
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC, with the dotted
    * path), `force` does not list exactly the stranded lanes, or a step's op refuses the state;
    * `reason` names the fix
@@ -7601,7 +7601,10 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @remarks On a 2g program it stops at `awaitProgramUpgrade`, with the fixes to make before the
    * upgrade. The ordering is advisory (the permissionless steps can be run by anyone): every step
    * re-reads the state. A lane that fails closed once converted (G5) stays at revision 0 unless
-   * `acknowledge.failClosedLanes` lists it, and blocks the cutover.
+   * `acknowledge.failClosedLanes` lists it, and blocks the cutover. A RATE_LIMIT target whose lanes
+   * have mixed decimals binds after the lanes, at `bindingDecimals` (the plan blocks without it).
+   * The legacy clear runs per record and skips, with a finding, a record a revision-0 lane still
+   * reads. An interrupted FTF repair is resumed from its step id: pass back `landedStepIds`.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a step's op
    * refuses the state; `reason` names the fix
    * @throws {@link CCTDataDecodeError} if an account cannot be decoded

@@ -402,7 +402,7 @@ export type SolanaMultiTokenPoolRemoteChainConfig = {
   remoteChainSelector: bigint
   /** Trusted remote pools (CONNECTION). */
   remotePools: MultiTokenPoolRemotePool[]
-  /** The format the record sends; omitted, the record keeps its own. */
+  /** The format the record sends; omitted, `'long'` (a record gains pools only in `'long'`). */
   poolDataFormat?: PoolDataFormat
   /** The four buckets (RATE_LIMIT), in local token units. */
   rateLimits: MultiTokenPoolRateLimits
