@@ -192,6 +192,27 @@ const id = (...parts: (string | bigint)[]) => [NET, GROUP.toBase58(), ...parts].
 const pauseId = (run = 'r1') => id('pausePoolGroupChainLanes', SEPOLIA, `run-${run}`)
 
 describe('onboarding goldens', () => {
+  it('S9d review minor 4: a join that stops an acknowledged lane waits for its remote stop and drain first', async () => {
+    const ms = mints(2)
+    const state = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const stop = { tokenAddress: ms[0]!, remoteChainSelector: SEPOLIA + 9n }
+    const plan = (solana: Record<string, unknown>) =>
+      expandOnboardingFrom(
+        ctxOf([pauseId()]),
+        onboardParams(ms, { solana: { acknowledgeStoppedLanes: [stop], ...solana } }),
+        inputs(state),
+      )
+    const x = plan({})
+    const join = x.specs.find((s) => s.step.name === 'joinPoolGroup')!
+    assert.deepEqual(join.step.inputs.acknowledgeStoppedLanes, [stop])
+    const drain = x.specs.find((s) => s.step.name === 'awaitDrain')!
+    assert.ok(join.step.dependsOn.includes(drain.step.id))
+    assert.ok(names(x.specs).includes('awaitRemoteOutboundStop'))
+    assert.match((await drain.evaluate!())!.reason, /solana\.confirmInFlightDrained/)
+    const attested = plan({ confirmInFlightDrained: [stop] })
+    assert.equal(await attested.specs.find((s) => s.step.name === 'awaitDrain')!.evaluate!(), null)
+  })
+
   it('S9d: on a 2h program a version-3 group listing no fee tokens lists them before the first join', () => {
     const ms = mints(2)
     const state = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
@@ -215,12 +236,20 @@ describe('onboarding goldens', () => {
       custom.specs.find((s) => s.step.name === 'setPoolGroupFeeTokens')!.step.inputs.feeTokens,
       [given],
     )
-    const listed = {
-      ...v3,
-      group: { ...v3.group, registry: { feeTokens: [given] } },
-    } as unknown as PlanState
+    // S9d review M3: a version-2 registry holds its list (an empty one is a value, warned)
+    const listedAs = (feeTokens: string[]) =>
+      ({
+        ...v3,
+        group: { ...v3.group, registry: { version: 2, feeTokens } },
+      }) as unknown as PlanState
+    const empty = expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), {
+      ...inputs(listedAs([])),
+      parity2h: true,
+    })
+    assert.ok(!names(empty.specs).includes('setPoolGroupFeeTokens'))
+    assert.ok(empty.findings.some((f) => f.check === 'FEE_TOKEN_UNLISTED'))
     for (const [st, p2h] of [
-      [listed, true],
+      [listedAs([given]), true],
       [v3 as PlanState, false],
     ] as const)
       assert.ok(

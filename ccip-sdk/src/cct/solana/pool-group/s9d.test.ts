@@ -569,11 +569,11 @@ describe('S9d: the removal modes (revision 2, M1 and M2)', () => {
   it("leave, unbound: the pause flow, its unlink lifting the group's lane pause in the same transaction", () => {
     const x = expandRemovalFrom(ctxOf(), removal(), inputs(false), stopped)
     assert.ok(names(x).includes('pauseLaneOutbound'))
+    // S9d review B1: one unlink op step that lifts the lane pause itself (judged together)
     const unlink = x.specs.find((s) => s.step.name === 'unlinkPoolGroupLanes')!
-    const parts = Object.values(unlink.step.inputs) as Record<string, unknown>[]
-    assert.equal(parts[0]!.pausedOutbound, false)
-    assert.equal(parts[0]!.pausedInbound, false)
-    assert.deepEqual(parts[1]!.tokenAddresses, [m])
+    assert.equal(unlink.step.inputs.liftLanePauseBy, PAYER)
+    assert.deepEqual(unlink.step.inputs.tokenAddresses, [m])
+    assert.ok(!names(x).includes('unpauseLaneForUnlink'))
   })
 
   it('leave: a member the group pauses blocks its close (groupPause)', () => {
@@ -583,21 +583,23 @@ describe('S9d: the removal modes (revision 2, M1 and M2)', () => {
     assert.match(x.blockedBy?.reason ?? '', /^groupPause: /)
   })
 
-  it('deregister: the remote tokens drop first; then per chain a detach and a role close; the admin closes', () => {
+  it('deregister: the driven lanes drop and close in one role transaction after their waits; a detach per chain; the admin closes', () => {
     const x = expandRemovalFrom(ctxOf(), removal({ mode: 'deregister' }), inputs(true), stopped)
     const n = names(x)
     assert.ok(!n.includes('pauseLaneOutbound'))
+    // S9d review M2: the drop closes the driven lane in its own transaction, after its drain
     const drop = x.specs.find((s) => s.step.name === 'dropMemberRemoteTokens')!
     assert.deepEqual(drop.step.inputs.confirmDroppedLanes, [lane(m)])
+    assert.equal(drop.step.inputs.closeDroppedLanes, true)
+    assert.ok(drop.step.dependsOn.some((d) => d.includes('/awaitDrain/')))
     const exits = x.specs.filter((s) => s.step.name === 'detachAndCloseLanes')
-    assert.deepEqual(exits.map((e) => e.step.operation).sort(), [
-      'closePoolGroupLanes',
-      'detachPoolGroupMemberLanes',
-    ])
-    for (const e of exits) assert.ok(e.step.dependsOn.includes(drop.step.id))
-    const role = exits.find((e) => e.step.operation === 'closePoolGroupLanes')!
-    assert.equal(role.step.inputs.asGroupRole, true)
+    assert.deepEqual(
+      exits.map((e) => e.step.operation),
+      ['detachPoolGroupMemberLanes'],
+    )
+    assert.ok(!exits[0]!.step.dependsOn.includes(drop.step.id))
     const close = x.specs.find((s) => s.step.name === 'closePoolGroupMembers')!
+    assert.ok(close.step.dependsOn.includes(drop.step.id))
     assert.equal(close.step.signer.kind, 'pool-group-role')
     // a group pause never blocks an admin's removal
     const paused = inputs(true)
@@ -667,16 +669,16 @@ describe('S9d: the binding move writes the FTF pair (Q6)', () => {
     const ftf = limits.filter((l) => l.fastFinality)
     assert.ok(limits.length, 'the fixture lane draws RATE_LIMIT from its record')
     assert.equal(ftf.length, 2)
-    // the stored enabled inbound FTF config differs from the record's: written, even disabled
-    // the stored enabled inbound FTF config is written to the record's (enabled or not): never kept
-    // as a limit nobody chose
+    // S9d review minor 6: the fixture record's FTF pair is disabled, so the stored enabled inbound
+    // FTF config is written to it (a disabled target is still written: never kept as a limit nobody
+    // chose), and the stored disabled outbound one already is the target
     const inbound = ftf.find((l) => l.direction === 'inbound')!
-    const same =
-      inbound.inline.enabled === inbound.target.enabled &&
-      (!inbound.target.enabled ||
-        (inbound.inline.capacity === inbound.target.capacity &&
-          inbound.inline.rate === inbound.target.rate))
-    assert.equal(inbound.action, same ? 'keep' : 'write')
+    const outbound = ftf.find((l) => l.direction === 'outbound')!
+    assert.equal(inbound.target.enabled, false)
+    assert.deepEqual(inbound.inline, { enabled: true, capacity: 5n, rate: 1n })
+    assert.equal(inbound.action, 'write')
+    assert.equal(outbound.inline.enabled, false)
+    assert.equal(outbound.action, 'keep')
   })
 })
 
