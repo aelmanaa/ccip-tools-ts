@@ -34,6 +34,7 @@ import {
   stopFork,
 } from '../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../solana/index.ts'
+import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'
 import { SolanaTokenManager } from '../index.ts'
@@ -705,6 +706,89 @@ describe(
       l = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane(E) })
       assert.equal(l.kind, 'linked')
       assert.equal(l.poolGroupAddress, G2)
+    })
+
+    it("S9e: relink after a detach: a group role detaches E's linked lane (accounts closed, count released), then the lane is created and linked again (under the chain pause) and goes live when it lifts", async () => {
+      const c = { ...g, remoteChainSelector: SEPOLIA }
+      const before = await cct.getPoolGroupTokenMembership({
+        poolProgramAddress: PROGRAM,
+        tokenAddress: E,
+      })
+      assert.equal(before.membership?.member, true)
+      const linked = before.membership.linkedLaneCount
+      assert.ok(linked > 0, 'E counts its linked lane')
+      const chainRecord = await cct.getPoolGroupChain(c)
+      assert.equal(chainRecord.pausedOutbound, false, 'the chain is unpaused')
+      const detached = await cct.detachPoolGroupMemberLanes({
+        ...c,
+        tokenAddresses: [E],
+        confirmDetach: true,
+        acknowledgeStoppedLanes: [lane(E)],
+        wallet: wallet(),
+      })
+      assert.equal(detached.detached.length, 1)
+      assert.equal(detached.detached[0]!.countReleased, true)
+      const v2 = await fork.connection!.getAccountInfo(
+        deriveTokenPoolChainConfigV2Pda(new PublicKey(PROGRAM), SEPOLIA, new PublicKey(E)),
+      )
+      assert.equal(v2, null, 'the lane accounts are closed')
+      const mid = await cct.getPoolGroupTokenMembership({
+        poolProgramAddress: PROGRAM,
+        tokenAddress: E,
+      })
+      assert.equal(mid.membership?.linkedLaneCount, linked - 1)
+      // linked again: created under the chain pause (a new lane's send budget is measured on its
+      // real accounts), then the pause lifted, the make-live check running on the relinked lane
+      const pools = chainRecord.policy.connection.remotePools.map((p) => p.address)
+      await cct.setPoolGroupChainPause({
+        ...c,
+        pausedOutbound: true,
+        pausedInbound: true,
+        getChain,
+        wallet: wallet(),
+      })
+      await cct.initPoolGroupLanes({
+        ...c,
+        lanes: [
+          {
+            tokenAddress: E,
+            remoteTokenAddress: TKE,
+            remoteTokenDecimals: 18,
+            remotePoolAddresses: pools,
+          },
+        ],
+        typeSource: {
+          connection: 'default',
+          remotePool: 'default',
+          fee: 'default',
+          destOverhead: 'default',
+          rateLimit: 'default',
+          security: 'default',
+        },
+        getChain,
+        wallet: wallet(),
+      })
+      const lifted = await cct.setPoolGroupChainPause({
+        ...c,
+        pausedOutbound: false,
+        pausedInbound: false,
+        getChain,
+        wallet: wallet(),
+      })
+      assert.ok(
+        lifted.goingLive.some((l) => l.tokenAddress === E),
+        'the relinked lane goes live through the make-live check',
+      )
+      const relinked = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane(E) })
+      assert.equal(relinked.kind, 'linked')
+      assert.equal(relinked.poolGroupAddress, G2)
+      assert.equal(relinked.memberCounted, true)
+      assert.equal(relinked.pausedOutbound, false)
+      const after = await cct.getPoolGroupTokenMembership({
+        poolProgramAddress: PROGRAM,
+        tokenAddress: E,
+      })
+      assert.equal(after.membership?.linkedLaneCount, linked)
     })
   },
 )
