@@ -168,7 +168,7 @@ Three paths skip the source simulation:
 
 - **Post-send messages** (tokenAmounts carrying `sourcePoolAddress`/`destTokenAddress`, e.g. from `manual-exec`): the **emitted fields are trusted verbatim** — the SDK never re-derives the source pool from current destination config (it may have migrated since the send) nor re-simulates `lockOrBurn`.
 - **Caller-supplied `extraData`** on a pre-send `{token, amount}` entry: used as `sourcePoolData` as-is.
-- **Non-EVM sources** (which don't implement `simulateLockOrBurn`): the check falls back to declaring the amount in the source token's decimals — the identity conversion — and still runs.
+- **Sources without `simulateLockOrBurn`**: EVM and Solana sources implement it; the other non-EVM families (Aptos, Sui, TON, Canton) do not yet. For those, the check falls back to declaring the amount in the source token's decimals — the identity conversion — and still runs.
 
 A genuine revert from the source `lockOrBurn` simulation (sender allowlist, outbound rate limit, finality gate) raises `CCIPSourcePoolRevertError` and blocks — the real `ccipSend` would revert the same way. Only reverts attributable to the simulation setup itself (the pool's token balance is best-effort state-overridden) fall back to the decimals default.
 
