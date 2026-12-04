@@ -1176,7 +1176,7 @@ async function recordTable(
     const older = await findRecordTable(ctx, authority, withoutRegistry)
     if (!older) continue
     findings.push({
-      check: 'ACCOUNT_LOCKS_EXCEEDED',
+      check: 'RECORD_TABLE_STALE',
       severity: 'warning',
       tokenAddress: '',
       remoteChainSelector: 0n,

@@ -616,7 +616,7 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
         names = []
       }
       findings.push({
-        check: 'LANE_UNREADABLE',
+        check: 'SLOT_TAKEN',
         severity: 'warning',
         tokenAddress: f.mint.toBase58(),
         remoteChainSelector: 0n,

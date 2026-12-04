@@ -142,7 +142,8 @@ export function token2022Extension(
   return null
 }
 
-const isTokenProgram = (owner: PublicKey | undefined) =>
+/** Whether `owner` is SPL Token or Token-2022. @internal */
+export const isTokenProgram = (owner: PublicKey | undefined) =>
   !!owner && (owner.equals(TOKEN_PROGRAM_ID) || owner.equals(TOKEN_2022_PROGRAM_ID))
 
 /**
@@ -397,6 +398,50 @@ export function joinListedMetas(
  * stands in when no recipient is set, which the program then never checks).
  * @internal
  */
+/**
+ * The token account a leave's sweep pays a fee token into (`leaveListedMetas` and the sweep
+ * prediction share it, review m6): the recipient wallet's ATA under the fee mint's token program;
+ * the vault itself without a recipient, or for a fee mint no token program owns (closed). Pure.
+ * @internal
+ */
+export function sweepRecipient(
+  feeMint: PublicKey,
+  owner: PublicKey | undefined,
+  recipientWallet: PublicKey,
+  vault: PublicKey,
+): PublicKey {
+  return recipientWallet.equals(PublicKey.default) || !isTokenProgram(owner)
+    ? vault
+    : getAssociatedTokenAddressSync(feeMint, recipientWallet, true, owner)
+}
+
+/**
+ * The fee vault balances a fee-list change moves (review m2): per member and changed token whose
+ * mint a token program owns, except the member's own mint (its in-mint vault is always swept). Pure.
+ * @internal
+ */
+export function vaultFindingPairs(
+  program: PublicKey,
+  members: readonly string[],
+  changed: readonly string[],
+  owners: ReadonlyMap<string, PublicKey | undefined>,
+): { mint: string; token: string; vault: PublicKey }[] {
+  return members.flatMap((mint) =>
+    changed.flatMap((t) => {
+      const owner = owners.get(t)
+      return isTokenProgram(owner) && t !== mint
+        ? [
+            {
+              mint,
+              token: t,
+              vault: listedFeeVault(program, new PublicKey(mint), new PublicKey(t), owner!),
+            },
+          ]
+        : []
+    }),
+  )
+}
+
 export function leaveListedMetas(
   program: PublicKey,
   mint: PublicKey,
@@ -406,10 +451,7 @@ export function leaveListedMetas(
   return listed.flatMap((t) => {
     const owner = feeMintOwner(t)
     const vault = listedFeeVault(program, mint, t.mint, owner)
-    const recipient =
-      recipientWallet.equals(PublicKey.default) || !isTokenProgram(owner)
-        ? vault
-        : getAssociatedTokenAddressSync(t.mint, recipientWallet, true, owner)
+    const recipient = sweepRecipient(t.mint, owner, recipientWallet, vault)
     return [meta(t.mint, false), meta(owner, false), meta(vault, true), meta(recipient, true)]
   })
 }
@@ -652,13 +694,14 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       : registry.version === 1
         ? 'resized'
         : 'replaced'
-    const rent = await registryRent(chain, registryInfo)
+    // the raw read: a lamport-only account at the PDA keeps its lamports (S9b review m6)
+    const rent = await registryRent(chain, registryRead)
     const findings = [
       ...(billing
         ? billing
             .filter((t) => !next.includes(t))
             .map((t): MultiTokenPoolLaneFinding => ({
-              check: 'LANE_UNREADABLE',
+              check: 'FEE_TOKEN_UNLISTED',
               severity: 'warning',
               tokenAddress: '',
               remoteChainSelector: 0n,
@@ -719,8 +762,17 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
     let members
     try {
       members = await listPoolGroupMembers(this.name, chain, ref.program, ref.group)
-    } catch {
-      return [] // a finding, not a gate: an RPC without getProgramAccounts skips it
+    } catch (err) {
+      // a finding, not a gate: an RPC without getProgramAccounts skips it, said once (review m2)
+      return [
+        {
+          check: 'FEE_LIST_MOVES_BALANCE',
+          severity: 'warning',
+          tokenAddress: '',
+          remoteChainSelector: 0n,
+          reason: `the members' fee vault balances the change moves were not checked (the members could not be listed: ${err instanceof Error ? err.message : String(err)}); check them before the change`,
+        },
+      ]
     }
     if (!members.length) return []
     const mintInfos = await getMultipleAccountsInfoPaged(
@@ -728,24 +780,11 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       changed.map((t) => new PublicKey(t)),
     )
     const owners = new Map(changed.map((t, i) => [t, mintInfos[i]?.owner]))
-    const pairs = members.flatMap(({ member }) =>
-      changed.flatMap((t) => {
-        const owner = owners.get(t)
-        return isTokenProgram(owner)
-          ? [
-              {
-                mint: member.mint,
-                token: t,
-                vault: listedFeeVault(
-                  ref.program,
-                  new PublicKey(member.mint),
-                  new PublicKey(t),
-                  owner!,
-                ),
-              },
-            ]
-          : []
-      }),
+    const pairs = vaultFindingPairs(
+      ref.program,
+      members.map(({ member }) => member.mint),
+      changed,
+      owners,
     )
     const infos = await getMultipleAccountsInfoPaged(
       chain.connection,
@@ -756,7 +795,7 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       if (!amount) return []
       return [
         {
-          check: 'LANE_UNREADABLE' as const,
+          check: 'FEE_LIST_MOVES_BALANCE' as const,
           severity: 'warning' as const,
           tokenAddress: p.mint,
           remoteChainSelector: 0n,
@@ -785,9 +824,13 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
   }
 }
 
-/** The rent `set_group_fee_tokens` pays: a new 211-byte registry, or the 82 → 211-byte top-up. */
-async function registryRent(
-  chain: SolanaChain,
+/**
+ * The rent `set_group_fee_tokens` pays: a new 211-byte registry, or the 82 → 211-byte top-up; the
+ * lamports already at the PDA (a lamport-only account, or the old registry) count (review m6).
+ * @internal
+ */
+export async function registryRent(
+  chain: Pick<SolanaChain, 'connection'>,
   info: AccountInfo<Buffer> | null | undefined,
 ): Promise<number> {
   if (info && info.data.length >= GROUP_REGISTRY_V2_LEN) return 0

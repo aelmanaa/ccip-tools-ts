@@ -340,7 +340,7 @@ describe(
           [F2.toBase58(), 'unswept', 200n],
         ],
       )
-      assert.ok(unsigned.findings.some((f) => /^FEES_UNSWEPT/.test(f.reason)))
+      assert.ok(unsigned.findings.some((f) => f.check === 'FEES_UNSWEPT'))
       assert.deepEqual([...(unsigned.expectedEvents ?? [])].sort(), [
         'GroupMemberLeft',
         'MemberFeesUnswept',

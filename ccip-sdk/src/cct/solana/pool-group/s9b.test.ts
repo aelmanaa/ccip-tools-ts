@@ -729,13 +729,14 @@ describe('S9b: S9a review fixes', () => {
     })
     assert.equal(tries, 2)
     assert.equal(out.findings.length, 1)
-    assert.match(out.findings[0]!.reason, /^EVENTS_UNREAD: .*never/)
+    assert.equal(out.findings[0]!.check, 'EVENTS_UNREAD')
+    assert.match(out.findings[0]!.reason, /never/)
   })
 
   it('minor: an omitted providesPoolData that turns a provider off warns (PROVIDER_DROPPED)', () => {
-    assert.match(
-      providerDroppedFinding(0x81, true, 0x01, 'the group default')!.reason,
-      /PROVIDER_DROPPED/,
+    assert.equal(
+      providerDroppedFinding(0x81, true, 0x01, 'the group default')!.check,
+      'PROVIDER_DROPPED',
     )
     assert.equal(providerDroppedFinding(0x81, false, 0x01, 'x'), null)
     assert.equal(providerDroppedFinding(0x01, true, 0x01, 'x'), null)

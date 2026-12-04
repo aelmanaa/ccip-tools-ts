@@ -52,13 +52,16 @@ import { readPoolGroupLaneStates } from './lane.ts'
 import { laneRecords, meta } from './lanes.ts'
 import {
   type StoppedLane,
+  cutOverGroups,
   leftGroupOf,
   leftSlotProofs,
   listMintLanes,
+  listMintV1OnlyLanes,
   membershipStops,
   requireNotMemberElsewhere,
   requireStateLayout,
   requireStopsAcknowledged,
+  v1LanesUncheckedFinding,
 } from './member-slots.ts'
 import { rentOwnerOf } from './members-common.ts'
 import { takenSlotFindings } from './membership.ts'
@@ -95,6 +98,10 @@ type BindPlan = {
   toCount: PoolGroupChainConfigV2[]
   bound: boolean
   memberIndex: number
+  /** Its 1.6-only standalone lanes (S9b review M1). */
+  v1Only: bigint[]
+  /** The other groups its lanes link to that cut over (review m1). */
+  cutOver: Set<string>
 }
 
 type ParsedBind = ParsedGroupWrite & {
@@ -208,6 +215,20 @@ export class BindPoolGroupMembers extends PoolGroupWriteOperation<
       requireStateLayout(mint, pool.address, pool.tail)
       requireNotMemberElsewhere(this.name, param, mint, pool.tail, ref.group)
       const lanes = await listMintLanes(this.name, chain, ref.program, mint)
+      // S9b review M1: the 1.6-only standalone lanes (rule 1), and the other groups' cutover (m1)
+      const v1Only = await listMintV1OnlyLanes(
+        chain,
+        ref.program,
+        mint,
+        new Set(lanes.map((l) => l.remoteChainSelector)),
+      )
+      const cutOver = await cutOverGroups(
+        chain,
+        ref.program,
+        lanes.flatMap((l) =>
+          l.ext?.poolGroupAddress && l.ext.poolGroupAddress !== g ? [l.ext.poolGroupAddress] : [],
+        ),
+      )
       const toCount = lanes.filter(
         (l) => l.ext?.poolGroupAddress === g && !l.ext.groupDriven && !l.ext.memberCounted,
       )
@@ -216,6 +237,8 @@ export class BindPoolGroupMembers extends PoolGroupWriteOperation<
         mint,
         pool,
         lanes,
+        v1Only,
+        cutOver,
         toCount,
         bound,
         memberIndex:
@@ -280,7 +303,16 @@ export class BindPoolGroupMembers extends PoolGroupWriteOperation<
       )
       // M3: a later page's lanes stay uncounted, so fail closed (rule 4), until it lands
       const first = new Set(pages[0]!.map((l) => l.remoteChainSelector))
-      stops.push(...membershipStops(p.mint, p.lanes, ref.group, p.memberIndex, first))
+      // a member already bound here stops nothing new (review m1): its uncounted lanes already fail
+      stops.push(
+        ...(p.bound
+          ? []
+          : membershipStops(p.mint, p.lanes, ref.group, p.memberIndex, first, {
+              tail: p.pool.tail,
+              cutOver: p.cutOver,
+              v1Only: p.v1Only,
+            })),
+      )
       for (const page of pages)
         items.push({
           tokenAddresses: [p.mint.toBase58()],
@@ -304,12 +336,19 @@ export class BindPoolGroupMembers extends PoolGroupWriteOperation<
     return {
       group: ref.group,
       items,
-      judge: { failsClosedSeverity: 'error' },
+      // the judge sees the group's lanes the bind stops: the op's stop list covers them
+      judge: {
+        failsClosedSeverity: 'error',
+        membership: { acknowledged: stops.map((st) => st.key) },
+      },
       judgeEach: items.length > 1,
-      findings: takenSlotFindings(
-        todo.map((p) => ({ mint: p.mint, tail: p.pool.tail })),
-        ref.group,
-      ),
+      findings: [
+        ...takenSlotFindings(
+          todo.map((p) => ({ mint: p.mint, tail: p.pool.tail })),
+          ref.group,
+        ),
+        ...todo.filter((p) => !p.bound).map((p) => v1LanesUncheckedFinding(p.mint, 'the bind')),
+      ],
       expected: {
         'members.slots': todo.map((p) => [
           p.mint.toBase58(),

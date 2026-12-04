@@ -173,17 +173,15 @@ export async function landedPoolGroupEvents(
 }
 
 /**
- * The warning for a landed transaction whose events cannot be read. Its check id is
- * `LANE_UNREADABLE` with the reason prefixed `EVENTS_UNREAD:` until the shared lane-check ids gain
- * `EVENTS_UNREAD` (routed with the Q12 diff).
+ * The warning for a landed transaction whose events cannot be read (`EVENTS_UNREAD`).
  * @internal
  */
 export function eventsUnreadFinding(hash: string, cause: unknown): MultiTokenPoolLaneFinding {
   return {
-    check: 'LANE_UNREADABLE',
+    check: 'EVENTS_UNREAD',
     severity: 'warning',
     tokenAddress: '',
     remoteChainSelector: 0n,
-    reason: `EVENTS_UNREAD: the events of the landed transaction ${hash} could not be read (${cause instanceof Error ? cause.message : String(cause)}): read them with getPoolGroupTransactionEvents`,
+    reason: `the events of the landed transaction ${hash} could not be read (${cause instanceof Error ? cause.message : String(cause)}): read them with getPoolGroupTransactionEvents`,
   }
 }

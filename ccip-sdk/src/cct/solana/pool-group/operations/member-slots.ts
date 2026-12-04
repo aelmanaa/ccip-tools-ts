@@ -10,9 +10,12 @@
 
 import { PublicKey } from '@solana/web3.js'
 
+import SELECTORS from '../../../../selectors.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTDataDecodeError, CCTParamsInvalidError } from '../../../errors.ts'
+import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
+import { deriveTokenPoolChainConfigPda } from '../../programs/token-pool.ts'
 import {
   type PoolGroupChainConfigV2,
   type PoolGroupStateTail,
@@ -141,20 +144,75 @@ export async function listMintLanes(
   })
 }
 
+/**
+ * The mint's standalone lanes that only the 1.6 entry points serve: a `ChainConfig` with no
+ * `ChainConfigV2` (S9b review M1). A `ChainConfig` holds no mint, so no `getProgramAccounts` finds
+ * them: their PDAs are derived for every chain selector the SDK knows on the chain's network type
+ * (as core's `getTokenPoolRemotes` does) and read in pages. Rule 1 stops them at a join or bind
+ * (`require_unlinked_lane_allowed`). A lane toward a chain the SDK does not know is not found:
+ * {@link v1LanesUncheckedFinding} says so on every join and bind.
+ * @param v2Selectors - The chains of the mint's lanes that have a `ChainConfigV2` (already listed).
+ * @returns The selectors of the 1.6-only lanes.
+ * @internal
+ */
+export async function listMintV1OnlyLanes(
+  chain: SolanaChain,
+  program: PublicKey,
+  mint: PublicKey,
+  v2Selectors: ReadonlySet<bigint>,
+): Promise<bigint[]> {
+  const selectors = Object.values(SELECTORS).flatMap(({ selector, network_type }) =>
+    network_type === chain.network.networkType && !v2Selectors.has(selector) ? [selector] : [],
+  )
+  if (!selectors.length) return []
+  const infos = await getMultipleAccountsInfoPaged(
+    chain.connection,
+    selectors.map((sel) => deriveTokenPoolChainConfigPda(program, sel, mint)),
+  )
+  return selectors.filter((_, i) => !!infos[i]?.owner.equals(program))
+}
+
+/**
+ * The warning a join or a bind carries (S9b review M1): 1.6-only lanes toward chains the SDK does
+ * not know are not found, so not on the stop list. @internal
+ */
+export function v1LanesUncheckedFinding(mint: PublicKey, what: string): MultiTokenPoolLaneFinding {
+  return {
+    check: 'MEMBER_LANE_UNLINKED',
+    severity: 'warning',
+    tokenAddress: mint.toBase58(),
+    remoteChainSelector: 0n,
+    reason: `${what} stops every standalone lane of ${mint.toBase58()} (rule 1, MemberLaneNotLinked). Lanes with a ChainConfigV2 are listed by mint, and 1.6-only lanes (a ChainConfig alone) toward every chain this SDK knows on this network: a 1.6-only lane toward a chain the SDK does not know is not checked`,
+  }
+}
+
 /** A lane a write stops, with the membership rule that stops it. @internal */
 export type StoppedLane = {
   key: PoolGroupLaneKey
-  /** The rule of `require_lane_membership` (1, 2, 4 or 5), or 0: the write closes the lane (detach). */
-  rule: 0 | 1 | 2 | 4 | 5
-  /** Paused both ways already: not live, so no acknowledgement needed. */
+  /** The rule of `require_lane_membership` (1-7), or 0: the write closes the lane (detach). */
+  rule: 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7
+  /** Paused both ways already, or already stopped by a rule: not live, so no acknowledgement needed. */
   paused: boolean
+}
+
+/** What a mint's slot and the other groups say about its lanes before the write (S9b review m1). */
+export type StopContext = {
+  /** The mint's slot before the write. */
+  tail?: PoolGroupStateTail
+  /** The groups (base58) that have passed their parity cutover, among those the lanes link to. */
+  cutOver?: ReadonlySet<string>
+  /** The mint's 1.6-only standalone lanes ({@link listMintV1OnlyLanes}). */
+  v1Only?: readonly bigint[]
 }
 
 /**
  * The lanes of `mint` a bind or join into `group` stops at once (invariant M, design §1.6.1): every
- * standalone lane (rule 1, `MemberLaneNotLinked`), every lane linked to another group (rule 2), and
- * in `group` the hand-linked lanes left uncounted (rule 4: `counted` names the ones the write
- * counts) and the driven lanes of another member index (rule 5). Pure.
+ * standalone lane (rule 1, `MemberLaneNotLinked`; with `ctx.v1Only`, the 1.6-only ones too), every
+ * lane linked to another group (rule 2), and in `group` the hand-linked lanes left uncounted (rule
+ * 4: `counted` names the ones the write counts) and the driven lanes of another member index (rule
+ * 5). A lane another rule already stops (3: the mint left that group; 6: that group cut over and the
+ * mint is no member of it) is marked `paused` (S9b review m1). A mint already bound to `group`
+ * stops nothing new: its standalone and other-group lanes and its uncounted lanes already fail. Pure.
  * @internal
  */
 export function membershipStops(
@@ -163,27 +221,127 @@ export function membershipStops(
   group: PublicKey,
   memberIndex: number,
   counted: ReadonlySet<bigint>,
+  ctx: StopContext = {},
 ): StoppedLane[] {
   const g = group.toBase58()
-  return lanes.flatMap((lane): StoppedLane[] => {
-    const ext = lane.ext
-    const key = { tokenAddress: mint.toBase58(), remoteChainSelector: lane.remoteChainSelector }
-    const paused = !!ext?.pausedOutbound && !!ext.pausedInbound
-    if (!ext?.poolGroupAddress) return [{ key, rule: 1, paused }]
-    if (ext.poolGroupAddress !== g) return [{ key, rule: 2, paused }]
-    if (ext.groupDriven) return ext.memberIndex === memberIndex ? [] : [{ key, rule: 5, paused }]
-    return ext.memberCounted || counted.has(lane.remoteChainSelector)
-      ? []
-      : [{ key, rule: 4, paused }]
-  })
+  const tail = ctx.tail?.layout === 'group64' ? ctx.tail : null
+  if (tail?.member && tail.group === g) return []
+  const stoppedBefore = (other: string) =>
+    (!!tail && !tail.member && tail.left && tail.group === other) ||
+    (!!ctx.cutOver?.has(other) && !(tail?.member && tail.group === other))
+  const v1 = (ctx.v1Only ?? []).map((sel): StoppedLane => ({
+    key: { tokenAddress: mint.toBase58(), remoteChainSelector: sel },
+    rule: 1,
+    paused: false,
+  }))
+  return [
+    ...lanes.flatMap((lane): StoppedLane[] => {
+      const ext = lane.ext
+      const key = { tokenAddress: mint.toBase58(), remoteChainSelector: lane.remoteChainSelector }
+      const paused = !!ext?.pausedOutbound && !!ext.pausedInbound
+      if (!ext?.poolGroupAddress) return [{ key, rule: 1, paused }]
+      const before = stoppedBefore(ext.poolGroupAddress)
+      if (ext.poolGroupAddress !== g) return [{ key, rule: 2, paused: paused || before }]
+      if (ext.groupDriven)
+        return ext.memberIndex === memberIndex ? [] : [{ key, rule: 5, paused: paused || before }]
+      return ext.memberCounted || counted.has(lane.remoteChainSelector)
+        ? []
+        : [{ key, rule: 4, paused: paused || before }]
+    }),
+    ...v1,
+  ]
 }
 
 const RULE_TEXT: Record<StoppedLane['rule'], string> = {
   0: 'closed',
   1: 'standalone, MemberLaneNotLinked',
   2: 'linked to another group, LaneMintNotMember',
+  3: 'left group, LaneMintNotMember',
   4: 'uncounted until bound, MemberLaneNotCounted',
   5: 'a driven lane of another member index, LaneMintNotMember',
+  6: 'after the cutover, LaneMintNotMember',
+  7: 'outside the subset after the cutover, SubsetTokenNotFound',
+}
+
+/**
+ * The groups among `groups` (base58) that have passed their parity cutover (rule 6 stops their
+ * lanes of non-members already). A group that cannot be read is not counted.
+ * @internal
+ */
+export async function cutOverGroups(
+  chain: SolanaChain,
+  program: PublicKey,
+  groups: readonly string[],
+): Promise<Set<string>> {
+  const unique = [...new Set(groups)]
+  if (!unique.length) return new Set()
+  const infos = await getMultipleAccountsInfoPaged(
+    chain.connection,
+    unique.map((g) => new PublicKey(g)),
+  )
+  return new Set(
+    unique.filter((g, i) => {
+      const info = infos[i]
+      if (!info?.owner.equals(program)) return false
+      try {
+        const decoded = decodeOwned('group', info, new PublicKey(g), program)
+        return isParityGroup(decoded) && decodeParity(decoded.parity).parityCutover
+      } catch {
+        return false
+      }
+    }),
+  )
+}
+
+/**
+ * The lanes a join or bind of `mint` stops (S9b review M1, m1): the mint's lanes by
+ * `ChainConfigV2`, its 1.6-only lanes, the cutover of every other group they link to, and the
+ * slot before the write. Returns the stops and the lanes listed.
+ * @internal
+ */
+export async function mintStops(
+  operation: string,
+  chain: SolanaChain,
+  program: PublicKey,
+  group: PublicKey,
+  mint: PublicKey,
+  tail: PoolGroupStateTail,
+  memberIndex: number,
+  counted: ReadonlySet<bigint>,
+  lanes?: readonly PoolGroupChainConfigV2[],
+): Promise<{ stops: StoppedLane[]; lanes: PoolGroupChainConfigV2[] }> {
+  const listed = lanes ? [...lanes] : await listMintLanes(operation, chain, program, mint)
+  const v1Only = await listMintV1OnlyLanes(
+    chain,
+    program,
+    mint,
+    new Set(listed.map((l) => l.remoteChainSelector)),
+  )
+  const cutOver = await cutOverGroups(
+    chain,
+    program,
+    listed.flatMap((l) =>
+      l.ext?.poolGroupAddress && l.ext.poolGroupAddress !== group.toBase58()
+        ? [l.ext.poolGroupAddress]
+        : [],
+    ),
+  )
+  return {
+    stops: membershipStops(mint, listed, group, memberIndex, counted, { tail, cutOver, v1Only }),
+    lanes: listed,
+  }
+}
+
+/** Runs `fn` over `items` at most `limit` at a time, results in order (S9b review m6). @internal */
+export async function mapLimit<T, R>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T, i: number) => Promise<R>,
+): Promise<R[]> {
+  const out: R[] = []
+  for (let i = 0; i < items.length; i += limit)
+    out.push(...(await Promise.all(items.slice(i, i + limit).map((x, j) => fn(x, i + j)))))
+  return out
 }
 
 /**
