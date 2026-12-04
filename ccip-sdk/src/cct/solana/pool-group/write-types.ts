@@ -1376,7 +1376,14 @@ export type SetPoolGroupPolicyEngineParams = PoolGroupWriteParams &
      * Simulate one send of 1 unit per lane the write turns to the provider (`providerLanes`),
      * against the new config: the engine write and the Router's `lockOrBurn` call in one simulated
      * transaction (nothing lands). Each result is in `providerSends`; a refused send does not refuse
-     * the write. The simulated sender is the payer.
+     * the write. The simulated sender is the payer, and `budget.lookupTableAddresses` compile the
+     * simulated transaction too.
+     *
+     * Ceiling: the write and a send share one transaction, and a lookup table shrinks its bytes but
+     * not its locks (each account counts once either way). On a target with many records (above
+     * about 35) the two can exceed Solana's 64 account locks even with the record table; that lane
+     * is then `'error'` (the simulation failed), not a verdict. Write the engine on a named policy
+     * with fewer records, or check the sends after the write lands.
      */
     simulateProviderSends?: boolean
   }

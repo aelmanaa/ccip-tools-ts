@@ -334,10 +334,29 @@ describe(
         setEngine(engine(true), { acknowledgeProviderLanes: [L1, L2] }),
         (e: unknown) => e instanceof CCTParamsInvalidError && /the list is exact/.test(e.message),
       )
-      const on = await setEngine(engine(true), {
+      // S9e review M2: the caller's record table compiles the simulated sends too
+      const table = await createForkLookupTable(
+        fork.connection!,
+        key,
+        poolGroupRecordTableAddresses(POOL_GROUPS_PROGRAM, new PublicKey(G2), [SEPOLIA], []),
+      )
+      fresh()
+      const preludeTables: number[] = []
+      const simulate = chain.simulateLockOrBurn.bind(chain)
+      chain.simulateLockOrBurn = (opts) => {
+        preludeTables.push(opts.prelude?.lookupTables?.length ?? 0)
+        return simulate(opts)
+      }
+      const on = await cct.setPoolGroupPolicyEngine({
+        ...ref,
+        engine: engine(true),
+        getChain,
+        wallet: wallet(),
         acknowledgeProviderLanes: [L1],
         simulateProviderSends: true,
+        budget: { lookupTableAddresses: [table.toBase58()] },
       })
+      assert.deepEqual(preludeTables, [1], 'the send simulated with the record table')
       assert.deepEqual(on.providerLanes.map(id), [id(L1)])
       assert.equal(on.detached, false, 'the same engine instance: no detach')
       assert.equal(on.providerSends?.length, 1)

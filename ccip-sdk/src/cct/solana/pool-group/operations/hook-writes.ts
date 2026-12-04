@@ -1282,7 +1282,7 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
       extra: { detached, providerLanes: [] },
       // M4: the live lanes the provider turns on, acknowledged exactly or confirmed; with
       // simulateProviderSends, one send each against the new config (S9e)
-      review: async (judgement) => {
+      review: async (judgement, { lookupTables }) => {
         const providerLanes = requireProviderLanesAcknowledged(
           this.name,
           judgement,
@@ -1296,7 +1296,9 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
             chain,
             ref.program,
             providerLanes,
-            { instructions: [ix] },
+            // the caller's tables the judge compiled with: a write on many records does not fit
+            // a transaction with a send without them (S9e review M2)
+            { instructions: [ix], lookupTables },
             parsed.payer,
           ),
         }
