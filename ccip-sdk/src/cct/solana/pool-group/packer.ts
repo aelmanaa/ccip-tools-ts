@@ -141,6 +141,8 @@ export type PackPoolGroupInput = {
   budget?: SolanaTxBudget
   /** One nonce per transaction (wallet executor, unsigned path only). */
   durableNonces?: SolanaDurableNonce[]
+  /** `budget.lookupTableAddresses` already read ({@link readLookupTables}); read here when absent. */
+  lookupTables?: AddressLookupTableAccount[]
   /** A measured upper bound of items per transaction, for the op's instruction. */
   maxItemsPerTransaction?: number
 }
@@ -236,11 +238,9 @@ async function resolveLimits(input: PackPoolGroupInput): Promise<Limits> {
     if (v !== undefined && (!Number.isInteger(v) || v <= 0))
       throw new CCTParamsInvalidError(operation, `budget.${name}`, 'must be a positive integer')
   }
-  const tables = await readLookupTables(
-    operation,
-    input.chain.connection,
-    budget.lookupTableAddresses ?? [],
-  )
+  const tables =
+    input.lookupTables ??
+    (await readLookupTables(operation, input.chain.connection, budget.lookupTableAddresses ?? []))
   return { ...budgetLimits(budget, tables.length), tables }
 }
 

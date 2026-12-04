@@ -7,7 +7,7 @@
  * @packageDocumentation
  */
 
-import type { PublicKey, TransactionInstruction } from '@solana/web3.js'
+import type { AddressLookupTableAccount, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import { CCIPWalletInvalidError } from '../../../errors/index.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
@@ -124,10 +124,12 @@ export type PoolGroupWritePlan<X extends object> = {
    * Runs on the judgement before packing (`null` when the plan skips the lane guard): it may refuse
    * the write (throw), and the fields it returns are merged into `extra` (a make-fail write lists the
    * lanes it leaves failing closed, checked against what the caller acknowledged). It may be async
-   * (the engine write's optional provider send simulations).
+   * (the engine write's optional provider send simulations). `lookupTables`: the caller's tables
+   * the judge compiled with (empty when it did not run).
    */
   review?: (
     judgement: PoolGroupJudgement | null,
+    context: { lookupTables: AddressLookupTableAccount[] },
   ) => Partial<X> | undefined | Promise<Partial<X> | undefined>
   /** A measured upper bound of items per transaction. */
   maxItemsPerTransaction?: number
@@ -416,12 +418,15 @@ export abstract class PoolGroupWriteOperation<
   }> {
     if (!this.writesTo2g) await requireParity2h(chain, parsed.program, this.name)
     // the caller's lookup tables compile the judged simulation too (S9e: a whole-set writer above
-    // 24 records does not fit a transaction without its record table)
-    const judgeTables = await readLookupTables(
-      this.name,
-      chain.connection,
-      parsed.budget?.lookupTableAddresses ?? [],
-    )
+    // 24 records does not fit a transaction without its record table); read once, when a plan is
+    // judged, and packed with (S9e review m4: a no-op write reads none)
+    let tables: AddressLookupTableAccount[] | undefined
+    const lookupTables = async () =>
+      (tables ??= await readLookupTables(
+        this.name,
+        chain.connection,
+        parsed.budget?.lookupTableAddresses ?? [],
+      ))
     let current = parsed
     const left: MultiTokenPoolLaneFinding[] = []
     let plan: PoolGroupWritePlan<X>
@@ -433,6 +438,7 @@ export abstract class PoolGroupWriteOperation<
         break
       }
       try {
+        const judgeTables = plan.judge ? await lookupTables() : []
         judgement = plan.judge
           ? await judgeGroups(
               {
@@ -479,7 +485,10 @@ export abstract class PoolGroupWriteOperation<
         }
       }
     }
-    const extra = { ...plan.extra, ...(await plan.review?.(judgement)) }
+    const extra = {
+      ...plan.extra,
+      ...(await plan.review?.(judgement, { lookupTables: tables ?? [] })),
+    }
     const leftOut = uniqueLanes(
       left.map((f) => ({
         tokenAddress: f.tokenAddress,
@@ -534,6 +543,7 @@ export abstract class PoolGroupWriteOperation<
       items: plan.items,
       ...(parsed.budget && { budget: parsed.budget }),
       ...(parsed.durableNonces && { durableNonces: parsed.durableNonces }),
+      ...(tables && { lookupTables: tables }),
       ...(plan.maxItemsPerTransaction && { maxItemsPerTransaction: plan.maxItemsPerTransaction }),
     })
     const snapshot = await sealPoolGroupSnapshot({

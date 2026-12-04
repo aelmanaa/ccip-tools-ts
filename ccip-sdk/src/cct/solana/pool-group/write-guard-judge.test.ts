@@ -618,6 +618,64 @@ describe('PoolGroupWriteOperation partition (S4 review M5)', () => {
   })
 })
 
+describe('PoolGroupWriteOperation lookup tables (S9e review m4)', () => {
+  it('reads budget.lookupTableAddresses only when a plan is judged, once: a no-op write reads none', async () => {
+    const { PoolGroupWriteOperation, parseWriteBase } = await import('./write-operation.ts')
+    type Parsed = ReturnType<typeof parseWriteBase>
+    const before = linked({ sources: [0, 0, 0, 0] }, groupChainData({ groupPaused: true }))
+    const after = new Map([[GCP, groupChainData()]])
+    class Write extends PoolGroupWriteOperation<
+      { payer: string; budget?: { lookupTableAddresses: string[] }; noop: boolean },
+      Parsed & { noop: boolean }
+    > {
+      readonly name = 'write'
+      protected override prepare(p: {
+        payer: string
+        budget?: { lookupTableAddresses: string[] }
+        noop: boolean
+      }): Parsed & { noop: boolean } {
+        return { ...parseWriteBase(this.name, PROGRAM, p), noop: p.noop }
+      }
+      protected plan(_chain: unknown, parsed: Parsed & { noop: boolean }) {
+        return Promise.resolve({
+          group: GROUP,
+          items: parsed.noop
+            ? []
+            : [{ tokenAddresses: [MINT.toBase58()], instructions: [writeOf()] }],
+          judge: {},
+          expected: {},
+          extra: {},
+        })
+      }
+      protected fromInstructions(): Parsed & { noop: boolean } {
+        throw new Error('not used')
+      }
+    }
+    const chain = chainFor(before, after)
+    let reads = 0
+    Object.assign(chain.connection, {
+      getSlot: () => Promise.resolve(101),
+      getAddressLookupTable: () => {
+        reads++
+        return Promise.resolve({ value: null })
+      },
+    })
+    const missing = Keypair.generate().publicKey.toBase58()
+    const params = { payer: PAYER.toBase58(), budget: { lookupTableAddresses: [missing] } }
+    const noop = await new Write().generate(chain, { ...params, noop: true })
+    assert.deepEqual(noop.transactions, [])
+    assert.equal(reads, 0)
+    await assert.rejects(
+      new Write().generate(chain, { ...params, noop: false }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        e.context.param === 'budget.lookupTableAddresses[0]' &&
+        e.message.includes(missing),
+    )
+    assert.equal(reads, 1)
+  })
+})
+
 describe('S4 review: hook rules (M1) and Squads pauses (M3)', () => {
   it("M1: a hook list that is not the program's is refused; an empty enabled allowlist warns", async () => {
     const { readPoolGroupLaneStates } = await import('./operations/lane.ts')
