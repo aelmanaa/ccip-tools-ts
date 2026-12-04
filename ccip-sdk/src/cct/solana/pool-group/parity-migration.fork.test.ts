@@ -266,6 +266,15 @@ describe(
      * Runs the plan with the key, then the stranger (the cranks), until neither lands a step.
      * @returns the last run's block, and every step landed by name
      */
+    /** Whether `mint` is a bound member of `group` (its 64-byte slot). */
+    async function boundIn(mint: string, group: PublicKey): Promise<boolean> {
+      const m = await cct.getPoolGroupTokenMembership({
+        poolProgramAddress: program,
+        tokenAddress: mint,
+      })
+      return !!m.membership?.member && m.membership.group === group.toBase58()
+    }
+
     /** Per group not cut over yet: the live lanes its cutover stops (rule 6 or 7), exactly. */
     async function cutoverAcks() {
       const out: Record<
@@ -824,14 +833,11 @@ describe(
       assert.ok(skip, 'the skipped record is reported')
       assert.match(skip.reason, new RegExp(L[0]!))
       // the cut-over revision-0 lanes now fail closed, as acknowledged
-      // (a lane of a mint that is not a bound member fails the membership rule first: rule 6)
+      // (S9c: a lane of a mint that is not a bound member fails the membership rule first, rule 6)
       const l2 = await cct.getPoolGroupLane({ poolProgramAddress: program, ...lane(2) })
-      const l2Stopped = Object.values(stops).some((a) =>
-        a.stoppedLanes.some((x) => x.tokenAddress === l2.tokenAddress),
-      )
       assert.equal(
         l2.failsClosed.outbound?.code,
-        l2Stopped ? 'LaneMintNotMember' : 'LaneNotMigrated',
+        (await boundIn(L[2]!, E)) ? 'LaneNotMigrated' : 'LaneMintNotMember',
       )
     })
 
@@ -869,11 +875,15 @@ describe(
       }
       await fixFee(1)
       const stops = await cutoverAcks()
+      // S9c: after the cutover, L0's mint (never a member) fails rule 6 whatever its fee: its
+      // conversion brings no new failure, so it is acknowledged only while L0 is a bound member
+      const l0Bound = await boundIn(L[0]!, E)
+      const failClosedLanes = l0Bound ? [lane(0)] : []
       const migrated = await drive({
         cutover: true,
         confirmIrreversible: true,
         clearLegacyPools: false,
-        acknowledge: { failClosedLanes: [lane(0)], cutover: stops },
+        acknowledge: { failClosedLanes, cutover: stops },
       })
       assert.equal(migrated.blockedBy, undefined, migrated.blockedBy?.reason ?? '')
       fresh()
@@ -881,14 +891,14 @@ describe(
       assert.equal(l0.extRevision, 1)
       assert.equal(
         l0.failsClosed.outbound?.code,
-        'DestOverheadNotFound',
+        l0Bound ? 'DestOverheadNotFound' : 'LaneMintNotMember',
         'acknowledged: it fails closed',
       )
       await fixFee(0)
       const done = await drive({
         cutover: true,
         confirmIrreversible: true,
-        acknowledge: { failClosedLanes: [lane(0)], cutover: stops },
+        acknowledge: { failClosedLanes, cutover: stops },
       })
       assert.equal(done.blockedBy, undefined, done.blockedBy?.reason ?? '')
       assert.ok(done.names.includes('clearPoolGroupRecordLegacyPools'))

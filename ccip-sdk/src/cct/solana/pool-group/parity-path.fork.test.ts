@@ -335,10 +335,13 @@ describe(
         })
         for (const c of clear.cleared) assert.ok(c.pools > 0)
         fresh()
+        const stopped = new Set(stoppedLanes.map(id))
         for (const l of await lanesOf(g)) {
           assert.equal(l.parityCutover, true)
-          assert.equal(l.failsClosed.outbound, null, l.failsClosed.outbound?.reason ?? '')
-          assert.equal(l.failsClosed.inbound, null, l.failsClosed.inbound?.reason ?? '')
+          // the acknowledged lanes fail closed by intent (rule 6), both ways
+          const code = stopped.has(id(l)) ? 'LaneMintNotMember' : undefined
+          assert.equal(l.failsClosed.outbound?.code, code, l.failsClosed.outbound?.reason ?? '')
+          assert.equal(l.failsClosed.inbound?.code, code, l.failsClosed.inbound?.reason ?? '')
         }
       }
     })
