@@ -192,6 +192,47 @@ const id = (...parts: (string | bigint)[]) => [NET, GROUP.toBase58(), ...parts].
 const pauseId = (run = 'r1') => id('pausePoolGroupChainLanes', SEPOLIA, `run-${run}`)
 
 describe('onboarding goldens', () => {
+  it('S9d: on a 2h program a version-3 group listing no fee tokens lists them before the first join', () => {
+    const ms = mints(2)
+    const state = stateOf(record({ drivenLanesPaused: true }), [], [], ms)
+    const v3 = { ...state, group: { ...state.group!, version: 3, registry: null } }
+    const x = expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), {
+      ...inputs(v3 as PlanState),
+      parity2h: true,
+    })
+    const fee = x.specs.find((s) => s.step.name === 'setPoolGroupFeeTokens')!
+    assert.equal(fee.step.inputs.feeTokens, 'billing')
+    for (const j of x.specs.filter((s) => s.step.name === 'joinPoolGroup'))
+      assert.ok(j.step.dependsOn.includes(fee.step.id))
+    // solana.feeTokens overrides; a group that lists some already, or a 2g program, gets none
+    const given = Keypair.generate().publicKey.toBase58()
+    const custom = expandOnboardingFrom(
+      ctxOf([pauseId()]),
+      onboardParams(ms, { solana: { feeTokens: [given] } }),
+      { ...inputs(v3 as PlanState), parity2h: true },
+    )
+    assert.deepEqual(
+      custom.specs.find((s) => s.step.name === 'setPoolGroupFeeTokens')!.step.inputs.feeTokens,
+      [given],
+    )
+    const listed = {
+      ...v3,
+      group: { ...v3.group, registry: { feeTokens: [given] } },
+    } as unknown as PlanState
+    for (const [st, p2h] of [
+      [listed, true],
+      [v3 as PlanState, false],
+    ] as const)
+      assert.ok(
+        !names(
+          expandOnboardingFrom(ctxOf([pauseId()]), onboardParams(ms), {
+            ...inputs(st),
+            parity2h: p2h,
+          }).specs,
+        ).includes('setPoolGroupFeeTokens'),
+      )
+  })
+
   it('behind this run’s chain pause: join, materialize, check, unpause (§5.1)', () => {
     const ms = mints(2)
     const x = expandOnboardingFrom(

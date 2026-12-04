@@ -9,17 +9,15 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import { BN } from '@coral-xyz/anchor'
-import { Keypair } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { CCIPLaneConfigIncompleteError } from '../../../errors/index.ts'
 import { networkInfo } from '../../../networks.ts'
-import { GROUP, PROGRAM, SEPOLIA } from './fixtures.test.helpers.ts'
+import { PROGRAM, SEPOLIA } from './fixtures.test.helpers.ts'
 import { parityMigrationFollowUps } from './operations/migration.ts'
+import { G, PAYER, expand, key, mint, statusOf } from './planners/__tests__/parity-mock.ts'
 import { flooredToZero } from './planners/bind-decimals.ts'
-import type { PlannerContext } from './planners/context.ts'
 import {
-  expandGroup,
   parseParity,
   postCheckProblems,
   sealRepair,
@@ -27,88 +25,6 @@ import {
   wholeSetWriterRemains,
 } from './planners/parity-migration.ts'
 import { ftfBucketsEmpty } from './planners/parity-status.ts'
-import type { PoolGroupParityStatus } from './planners/types.ts'
-
-const silent = { debug() {}, info() {}, warn() {}, error() {} }
-const G = GROUP.toBase58()
-const PAYER = Keypair.generate().publicKey.toBase58()
-const mint = () => Keypair.generate().publicKey.toBase58()
-const key = (tokenAddress: string) => ({ tokenAddress, remoteChainSelector: SEPOLIA })
-
-/** A 2h status of one migrated, bound, not cut-over group with no list items. */
-function statusOf(over: Partial<PoolGroupParityStatus> = {}): PoolGroupParityStatus {
-  return {
-    poolProgramAddress: PROGRAM.toBase58(),
-    parity2h: true,
-    observedAt: 1n,
-    groups: [
-      {
-        poolGroupAddress: G,
-        version: 3,
-        owner: PAYER,
-        parityCutover: false,
-        rateLimitDecimals: 9,
-        bindingSession: null,
-      },
-    ],
-    records: [{ poolGroupAddress: G, policyId: null, remoteChainSelector: SEPOLIA, version: 2 }],
-    policies: [],
-    flaggedRecords: [],
-    stateSlack: [],
-    ownPoolsOverflow: [],
-    decimalsPerTarget: [],
-    onboardingFrozen: [],
-    laneTotalDrift: [],
-    emptyRemotePoolRecords: [],
-    overheadDrift: [],
-    ftfRepair: [],
-    ftfRefill: [],
-    failClosedAfterMigration: [],
-    failClosedRecords: [],
-    legacyRecords: [],
-    revisionZeroLanes: [],
-    unreadableLanes: [],
-    extend: null,
-    blockers: [],
-    ...over,
-  }
-}
-
-/** A planner context with no RPC behind it (the paths tested here read none). */
-function contextOf(landed: string[] = []): PlannerContext {
-  // a test double: only the fields the expansion reads
-  const chain = {
-    connection: {
-      getProgramAccounts: () => Promise.reject(new Error('no RPC in units')),
-    },
-    logger: silent,
-    network: networkInfo('solana-devnet'),
-  } as unknown as PlannerContext['chain']
-  return {
-    operation: 'migratePoolGroupToParity',
-    chain,
-    ref: { program: PROGRAM, group: GROUP },
-    payer: PAYER,
-    actor: PAYER,
-    landed: new Set(landed),
-    runId: 'run',
-    squads: false,
-  }
-}
-
-async function expand(
-  status: PoolGroupParityStatus,
-  params: Record<string, unknown> = {},
-  landed: string[] = [],
-) {
-  const { parsed } = parseParity({
-    poolProgramAddress: PROGRAM.toBase58(),
-    payer: PAYER,
-    ...params,
-  })
-  const ctx = contextOf(landed)
-  return expandGroup(ctx, ctx, parsed, status, status.groups[0]!)
-}
 
 describe('S8f: the migration expansion over a mocked status', () => {
   it('review S8e M1: one clear per flagged record; a record a revision-0 lane reads is skipped with a finding, the other cleared', async () => {
