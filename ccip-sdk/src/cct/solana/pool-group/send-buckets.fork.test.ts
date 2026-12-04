@@ -21,7 +21,11 @@ import '../../../index.ts'
 // as a user's import of @chainlink/ccip-sdk/cct/solana does: core reads pool-group lanes
 import './register.ts'
 import { rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
-import { CCIPFinalityNotAllowedError, CCIPRateLimitExceededError } from '../../../errors/index.ts'
+import {
+  CCIPFinalityNotAllowedError,
+  CCIPLaneConfigIncompleteError,
+  CCIPRateLimitExceededError,
+} from '../../../errors/index.ts'
 import { networkInfo } from '../../../networks.ts'
 import {
   type SurfpoolInstance,
@@ -310,6 +314,42 @@ describe(
         await new Promise((r) => setTimeout(r, 500))
       assert.equal(await fastBps(), 40)
       assert.equal(await check(100_300n, 5), true)
+    })
+
+    it('review S8c M1: a record fee above the group cap fails the lane closed, and the send pre-flight refuses it', async () => {
+      // 2,000 bps on a group capped at 40: every send of the lane reverts (BpsFeeAboveGroupMax)
+      await setRecordFtf(5, 1_000n, 100_000n, 2_000)
+      const pool = (
+        await chain.getRegistryTokenConfig(
+          await chain.getTokenAdminRegistryFor(ROUTER),
+          MINT.toBase58(),
+        )
+      ).tokenPool!
+      const status = async () => {
+        chain = new SolanaChain(
+          new Connection(fork.connection!.rpcEndpoint),
+          networkInfo('solana-devnet'),
+          { apiClient: null },
+        )
+        return (await chain.getTokenPoolRemote(pool, SEPOLIA)).outboundStatus
+      }
+      for (let i = 0; i < 20 && (await status())?.status !== 'incomplete'; i++)
+        await new Promise((r) => setTimeout(r, 500))
+      const s = await status()
+      assert.equal(s?.status, 'incomplete')
+      // review S8c m1: the program code and the fix reach the caller
+      assert.ok(s?.status === 'incomplete' && s.code === 'BpsFeeAboveGroupMax', JSON.stringify(s))
+      await assert.rejects(check(10n, 5), (e: unknown) => {
+        assert.ok(e instanceof CCIPLaneConfigIncompleteError, String(e))
+        assert.equal(e.context.code, 'BpsFeeAboveGroupMax')
+        assert.match(String(e.context.reason), /BpsFeeAboveGroupMax|cap/)
+        return true
+      })
+      // back within the cap: the send passes again
+      await setRecordFtf(5, 1_000n, 100_000n, 40)
+      for (let i = 0; i < 20 && (await status())?.status === 'incomplete'; i++)
+        await new Promise((r) => setTimeout(r, 500))
+      assert.equal(await check(10n, 5), true)
     })
   },
 )

@@ -156,29 +156,74 @@ describe(
         }),
         isParam('authority'),
       )
-      // the lift makes the mint's lanes live: the make-live check runs on them
-      try {
-        const lifted = await cct.setPoolGroupTokenPause({
+    })
+
+    it('review S8c M2: the lift of a healthy lane lands, judged (the make-live check ran on it)', async () => {
+      const lane = bdisLanes[0]!
+      // precondition: the lane is healthy, and its lane check passes (else the lift is refused)
+      const pre = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane })
+      assert.equal(pre.failsClosed.outbound, null, pre.failsClosed.outbound?.reason ?? 'none')
+      assert.equal(pre.failsClosed.inbound, null, pre.failsClosed.inbound?.reason ?? 'none')
+      const check = await cct.checkMultiTokenPoolLane({ ...lane, poolAddress: PROGRAM, getChain })
+      // the paused direction is reported as such; nothing else may fail
+      const errors = check.findings.filter(
+        (f) => f.severity === 'error' && f.check !== 'LANE_PAUSED',
+      )
+      assert.deepEqual(errors, [], 'the lane check passes on the paused lane')
+      const lifted = await cct.setPoolGroupTokenPause({
+        ...ref(BDIS),
+        tokenAddresses: [lane.tokenAddress],
+        pausedOutbound: false,
+        getChain,
+        wallet: wallet(pauser),
+      })
+      assert.ok(lifted.transactions.length > 0)
+      assert.ok(
+        lifted.affectedLanes.some((l) => l.tokenAddress === lane.tokenAddress),
+        'the lift reports the lane',
+      )
+      assert.ok(
+        lifted.goingLive.some((l) => l.tokenAddress === lane.tokenAddress),
+        'the judgement saw the lane go live',
+      )
+      const back = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane })
+      assert.deepEqual(back.tokenPause, { group: BDIS, outbound: false, inbound: false })
+      assert.equal(back.pausedOutbound, false)
+      assert.equal(back.failsClosed.outbound, null)
+    })
+
+    it('review S8c M2: the lift of a lane that fails its going-live check is refused by the guard', async () => {
+      const lane = bdisLanes[1]!
+      await cct.setPoolGroupTokenPause({
+        ...ref(BDIS),
+        tokenAddresses: [lane.tokenAddress],
+        pausedOutbound: true,
+        wallet: wallet(pauser),
+      })
+      // without getChain the going-live check cannot read the lane's remote side (an EVM chain the
+      // SDK reads, so no attestation stands in): REMOTE_UNREADABLE, an error finding
+      await assert.rejects(
+        cct.setPoolGroupTokenPause({
           ...ref(BDIS),
           tokenAddresses: [lane.tokenAddress],
           pausedOutbound: false,
-          getChain,
           wallet: wallet(pauser),
-        })
-        assert.ok(
-          lifted.affectedLanes.some((l) => l.tokenAddress === lane.tokenAddress),
-          'the lift reports the lane',
-        )
-        const back = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane })
-        assert.deepEqual(back.tokenPause, { group: BDIS, outbound: false, inbound: false })
-        assert.equal(back.pausedOutbound, false)
-      } catch (err) {
-        // a lane the check refuses keeps its pause: the refusal is the guard's, never the program's
-        assert.ok(
-          err instanceof CCTParamsInvalidError && err.context.param === 'guards',
-          String(err),
-        )
-      }
+        }),
+        (e: unknown) =>
+          e instanceof CCTParamsInvalidError &&
+          e.context.param === 'guards' &&
+          /REMOTE_UNREADABLE/.test(e.message),
+      )
+      const still = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane })
+      assert.equal(still.tokenPause?.outbound, true, 'the refused lift kept the pause')
+      // with the remote readable, the same lift lands
+      await cct.setPoolGroupTokenPause({
+        ...ref(BDIS),
+        tokenAddresses: [lane.tokenAddress],
+        pausedOutbound: false,
+        getChain,
+        wallet: wallet(pauser),
+      })
     })
 
     it('a pause before any relationship needs the token owner; another group cannot take it', async () => {
@@ -223,8 +268,9 @@ describe(
     it('G2 on the read: a mint whose decimals differ from its bound record fails closed both ways', async () => {
       const lane = bdisLanes[1]!
       const before = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane })
-      if (before.typeSource?.rateLimit.kind === 'inline' || before.rateLimitDecimals === null)
-        return // the lane does not draw RATE_LIMIT from a bound record
+      // precondition (review S8c m7): the lane draws RATE_LIMIT from a bound record
+      assert.notEqual(before.typeSource?.rateLimit.kind, 'inline')
+      assert.notEqual(before.rateLimitDecimals, null)
       const decimals = before.tokenDecimals
       // State.config.decimals: discriminator, version, token program, mint
       await patchState(lane.tokenAddress, (data) => data.writeUInt8((decimals + 1) % 256, 73))
