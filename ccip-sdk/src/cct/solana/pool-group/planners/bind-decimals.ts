@@ -41,7 +41,6 @@ import {
 import { decodeOwned, parsePoolGroupRef, readPoolGroup } from '../operations/common.ts'
 import { listPoolGroupLaneRequests } from '../operations/get-pool-group-lane.ts'
 import { type PoolGroupLaneRequest, readPoolGroupLaneStates } from '../operations/lane.ts'
-import { POOL_GROUP_MEMBER_ADMIN_OPERATIONS } from '../operations/member-admin.ts'
 import { bindingSessionOf, targetRefs } from '../operations/parity-guards.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from '../operations/policies.ts'
 import { laneId, parseLaneKeys } from '../operations/write-common.ts'
@@ -76,6 +75,10 @@ export type ParsedBinding = {
   /** Lanes given in place of `getProgramAccounts`. */
   lanes?: PoolGroupLaneKey[]
   lanesPerTransaction: number
+  /** The inline limits of moved lanes: the record's raw amounts (default), or scaled. */
+  strandedLimits: 'raw' | 'scaled'
+  /** Scaled limits above the record's raw amounts (the 2g effective limit) are accepted. */
+  confirmLooserStrandedLimits: boolean
 }
 
 /**
@@ -106,6 +109,14 @@ export function parseBinding(params: GenerateBindPoolGroupRateLimitDecimalsParam
   const lanes = params.lanes === undefined ? undefined : parseLaneKeys(NAME, 'lanes', params.lanes)
   const per = params.lanesPerTransaction ?? PROVE_LANES_PER_TRANSACTION
   validateInteger(NAME, 'lanesPerTransaction', per, 1, 32)
+  // runtime checks of untyped callers
+  const limitsInput: unknown = Reflect.get(Object(params), 'strandedLimits') ?? 'raw'
+  if (limitsInput !== 'raw' && limitsInput !== 'scaled')
+    throw new CCTParamsInvalidError(NAME, 'strandedLimits', "must be 'raw' or 'scaled'")
+  const strandedLimits: 'raw' | 'scaled' = limitsInput
+  const confirmLooser: unknown = Reflect.get(Object(params), 'confirmLooserStrandedLimits')
+  if (confirmLooser !== undefined && confirmLooser !== true)
+    throw new CCTParamsInvalidError(NAME, 'confirmLooserStrandedLimits', 'must be true when given')
   return {
     ref,
     parsed: {
@@ -115,6 +126,8 @@ export function parseBinding(params: GenerateBindPoolGroupRateLimitDecimalsParam
       cancelOpenSession: params.cancelOpenSession === true,
       ...(lanes && { lanes }),
       lanesPerTransaction: per,
+      strandedLimits,
+      confirmLooserStrandedLimits: confirmLooser === true,
     },
   }
 }
@@ -434,114 +447,78 @@ export async function expandBinding(
       return blocked(
         `the lanes ${rev0.map(laneId).join(', ')} draw RATE_LIMIT from ${what} with other decimals than ${decimals} and are still at revision 0: run migratePoolGroupLanes first (a mixed target binds after the lanes are migrated), then they move to inline RATE_LIMIT`,
       )
-    const moves = await strandedMoves(ctx, stranded, decimals)
+    const moves = await strandedMoves(ctx, stranded, decimals, parsed.strandedLimits === 'scaled')
+    const limits = moves.flatMap((m) =>
+      m.limits.map((l) => ({ ...l, remoteChainSelector: m.remoteChainSelector })),
+    )
+    // review S8e M3: a scaled limit floored to 0 would stop the lane; one above the record's raw
+    // amounts (what the lane had on 2g) loosens it: refused, or confirmed
+    const floored = limits.filter(
+      (l) => l.target.enabled && (l.target.capacity === 0n || l.target.rate === 0n),
+    )
+    if (floored.length)
+      return blocked(
+        `scaling the record's limits from ${decimals} decimals to the mints' floors an enabled bucket to 0 (${floored.map((l) => `${laneId(l)} ${l.direction}: ${l.target.capacity} at ${l.target.rate}/s`).join(', ')}), which would stop the lane: keep the raw limits (strandedLimits 'raw')`,
+      )
+    const looser = limits.filter((l) => l.loosens)
+    if (looser.length && !parsed.confirmLooserStrandedLimits)
+      return blocked(
+        `the scaled inline limits loosen the moved lanes above the record's raw limits they have now (${looser.map((l) => `${laneId(l)} ${l.direction}: ${l.record.capacity} at ${l.record.rate}/s to ${l.target.capacity} at ${l.target.rate}/s`).join(', ')}): pass confirmLooserStrandedLimits, or keep the raw limits (strandedLimits 'raw')`,
+      )
     for (const m of moves) {
       const id = stepId(ctx, 'moveStrandedLanesInline', m.remoteChainSelector, m.tokenAddresses[0])
       moveIds.push(id)
-      const moveSpec = opStep(
-        ctx,
-        {
-          id,
-          name: 'moveStrandedLanesInline',
-          operation: 'assignPoolGroupLanePolicies',
-          ...(cancelId && { dependsOn: [cancelId] }),
-          summary: `move RATE_LIMIT of ${m.tokenAddresses.length} lane(s) toward ${m.remoteChainSelector} inline (their mint decimals differ from ${decimals})`,
-          writeSet: m.tokenAddresses.map((t) => keys.lane(t, m.remoteChainSelector)),
-          guardReads: [],
-          signer: groupSigner(ctx, {
-            kind: 'token',
-            needed: { all: roleBit('RATE_LIMIT_ROLE') },
-          }),
-          progress: m.tokenAddresses.length,
-        },
-        POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies,
-        {
-          ...opBase(ctx),
-          remoteChainSelector: m.remoteChainSelector,
-          tokenAddresses: m.tokenAddresses,
-          typeSource: m.typeSource,
-        },
-      )
-      // an unsigned caller gets the bucket writes as follow-ups too (the next call's expansion no
-      // longer sees the lanes stranded)
+      // the buckets the move would leave unlimited or different: written in the same transaction
       const writes = m.limits.filter((l) => l.action === 'write')
-      const run = moveSpec.run
-      if (run && writes.length)
-        moveSpec.run = {
-          ...run,
-          generate: async (payer) => {
-            const built = await run.generate(payer)
-            return {
-              ...built,
-              followUps: [
-                ...(built.followUps ?? []),
-                ...writes.map((w) => ({
-                  operation: 'setPoolGroupMemberLaneInline',
-                  reason: `after the move, write the ${w.direction} rate limit of the lane of ${w.tokenAddress}: the stored inline bucket is disabled (the record's limit in the mint's decimals)`,
-                  inputs: {
-                    tokenAddress: w.tokenAddress,
-                    remoteChainSelector: m.remoteChainSelector,
-                    update: {
-                      kind: 'rateLimitBucket',
-                      direction: w.direction,
-                      fastFinality: false,
-                      config: w.scaled,
-                    },
-                  },
-                })),
-              ],
-            }
+      specs.push(
+        opStep(
+          ctx,
+          {
+            id,
+            name: 'moveStrandedLanesInline',
+            operation: 'assignPoolGroupLanePolicies',
+            ...(cancelId && { dependsOn: [cancelId] }),
+            summary: `move RATE_LIMIT of ${m.tokenAddresses.length} lane(s) toward ${m.remoteChainSelector} inline (their mint decimals differ from ${decimals})${writes.length ? `, writing ${writes.length} inline bucket(s) in the same transaction` : ''}`,
+            writeSet: m.tokenAddresses.map((t) => keys.lane(t, m.remoteChainSelector)),
+            guardReads: [],
+            signer: groupSigner(ctx, {
+              kind: 'token',
+              needed: { all: roleBit('RATE_LIMIT_ROLE') },
+            }),
+            progress: m.tokenAddresses.length,
           },
-        }
-      specs.push(moveSpec)
-      // M-C: the move applies each lane's stored inline buckets; show them, and write the record's
-      // limits scaled to the mint's decimals where the stored one is disabled
+          POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies,
+          {
+            ...opBase(ctx),
+            remoteChainSelector: m.remoteChainSelector,
+            tokenAddresses: m.tokenAddresses,
+            typeSource: m.typeSource,
+            ...(writes.length && {
+              inlineRateLimitBuckets: writes.map((w) => ({
+                tokenAddress: w.tokenAddress,
+                direction: w.direction,
+                config: w.target,
+              })),
+            }),
+          },
+        ),
+      )
       for (const l of m.limits) {
-        const lane = { tokenAddress: l.tokenAddress, remoteChainSelector: m.remoteChainSelector }
         if (l.action === 'keep') continue
         findings.push({
           check: 'DECIMALS_UNBOUND',
           severity: 'warning',
-          ...lane,
+          tokenAddress: l.tokenAddress,
+          remoteChainSelector: m.remoteChainSelector,
           recordType: 'rateLimit',
           reason:
             l.action === 'write'
-              ? `moving RATE_LIMIT inline applies the lane's stored ${l.direction} bucket, which is disabled (the record limits it to ${l.record.capacity} at ${l.record.rate}/s): the plan writes ${l.scaled.capacity} at ${l.scaled.rate}/s, the record's limit in ${decimals} decimals scaled to the mint's ${l.mintDecimals}`
-              : `moving RATE_LIMIT inline applies the lane's stored ${l.direction} bucket (${l.inline.enabled ? `${l.inline.capacity} at ${l.inline.rate}/s` : 'disabled'}) in place of the record's (${l.record.capacity} at ${l.record.rate}/s, ${l.scaled.capacity} at ${l.scaled.rate}/s in the mint's ${l.mintDecimals} decimals): check it, and write another with setPoolGroupMemberLaneInline (rateLimitBucket) if it is not the limit you want`,
+              ? `moving RATE_LIMIT inline writes the lane's ${l.direction} bucket in the same transaction: ${l.target.capacity} at ${l.target.rate}/s (${parsed.strandedLimits === 'scaled' ? `the record's ${l.record.capacity} at ${l.record.rate}/s scaled from ${decimals} to the mint's ${l.mintDecimals} decimals` : "the record's limit the lane has now"}; the stored inline bucket was ${l.inline.enabled ? `${l.inline.capacity} at ${l.inline.rate}/s` : 'disabled'})`
+              : `the record does not limit the lane's ${l.direction} transfers, but its stored inline bucket (${l.inline.capacity} at ${l.inline.rate}/s) applies once RATE_LIMIT is inline: check it, and write another with setPoolGroupMemberLaneInline (rateLimitBucket) if it is not the limit you want`,
         })
-        if (l.action !== 'write') continue
-        const bucketId = stepId(
-          ctx,
-          'moveStrandedLanesInline',
-          m.remoteChainSelector,
-          l.tokenAddress,
-          `bucket-${l.direction}`,
-        )
-        const write: BucketWrite = {
-          moveId: id,
-          bucketId,
-          tokenAddress: l.tokenAddress,
-          remoteChainSelector: m.remoteChainSelector,
-          direction: l.direction,
-          config: l.scaled,
-          mintDecimals: l.mintDecimals,
-        }
-        // remembered for the run: once the move lands the lane is no longer stranded, so the
-        // expansion that follows would not plan the write from the stranded set
-        const remembered = bucketWrites.get(ctx.landed) ?? []
-        if (!remembered.some((w) => w.bucketId === bucketId)) remembered.push(write)
-        bucketWrites.set(ctx.landed, remembered)
-        moveIds.push(bucketId)
-        specs.push(bucketStep(ctx, write))
       }
     }
   }
-  // bucket writes of moves this run landed, not landed yet (the lanes are not stranded any more)
-  for (const w of bucketWrites.get(ctx.landed) ?? [])
-    if (ctx.landed.has(w.moveId) && !ctx.landed.has(w.bucketId) && !moveIds.includes(w.bucketId)) {
-      moveIds.push(w.bucketId)
-      specs.push(bucketStep(ctx, { ...w, landedMove: true }))
-    }
 
   // ── begin ──
   let beginId: string | undefined
@@ -734,6 +711,7 @@ async function strandedMoves(
   ctx: PlannerContext,
   stranded: readonly BindingLane[],
   decimals: number,
+  scale: boolean,
 ): Promise<
   {
     remoteChainSelector: bigint
@@ -795,58 +773,10 @@ async function strandedMoves(
       limits: [],
     }
     entry.tokenAddresses.push(s.mint.toBase58())
-    entry.limits.push(...strandedInlineLimits(s, decimals))
+    entry.limits.push(...strandedInlineLimits(s, decimals, scale))
     out.set(key, entry)
   }
   return [...out.values()]
-}
-
-/** An inline bucket write that follows a fix-first move (review S8d M-C). */
-type BucketWrite = {
-  moveId: string
-  bucketId: string
-  tokenAddress: string
-  remoteChainSelector: bigint
-  direction: 'outbound' | 'inbound'
-  config: RateLimitConfig
-  mintDecimals: number
-  /** The move landed already: the write depends on nothing left in the plan. */
-  landedMove?: boolean
-}
-
-/**
- * The bucket writes of a run's moves, by the run's landed-ids set (one per signed run). An unsigned
- * caller gets each as a follow-up of the move instead (`setPoolGroupMemberLaneInline`).
- */
-const bucketWrites = new WeakMap<Set<string>, BucketWrite[]>()
-
-/** The inline bucket write step of a moved lane. */
-function bucketStep(ctx: PlannerContext, w: BucketWrite): StepSpec<Name> {
-  return opStep(
-    ctx,
-    {
-      id: w.bucketId,
-      name: 'moveStrandedLanesInline',
-      operation: 'setPoolGroupMemberLaneInline',
-      dependsOn: w.landedMove ? [] : [w.moveId],
-      summary: `write the ${w.direction} rate limit of the lane of ${w.tokenAddress} toward ${w.remoteChainSelector} (inline now): ${w.config.capacity} at ${w.config.rate}/s, the record's limit in the mint's ${w.mintDecimals} decimals`,
-      writeSet: [keys.lane(w.tokenAddress, w.remoteChainSelector)],
-      guardReads: [],
-      signer: groupSigner(ctx, { kind: 'token', needed: { all: roleBit('RATE_LIMIT_ROLE') } }),
-    },
-    POOL_GROUP_MEMBER_ADMIN_OPERATIONS.setPoolGroupMemberLaneInline,
-    {
-      ...opBase(ctx),
-      tokenAddress: w.tokenAddress,
-      remoteChainSelector: w.remoteChainSelector,
-      update: {
-        kind: 'rateLimitBucket' as const,
-        direction: w.direction,
-        fastFinality: false,
-        config: w.config,
-      },
-    },
-  )
 }
 
 /** Scales a token amount counted in `from` decimals to `to` decimals (floor). @internal */
@@ -856,31 +786,35 @@ export function scaleAmount(amount: bigint, from: number, to: number): bigint {
     : amount / BigInt(10) ** BigInt(from - to)
 }
 
-/** What moving one stranded lane's RATE_LIMIT inline does to one default bucket (M-C). @internal */
+/** What moving one stranded lane's RATE_LIMIT inline does to one default bucket (M-C, M3). @internal */
 export type StrandedInlineLimit = {
   tokenAddress: string
   direction: 'outbound' | 'inbound'
   mintDecimals: number
-  /** The record's limit the lane follows now. */
+  /** The record's limit, raw: what the lane has now (on 2g its buckets follow it in its own units). */
   record: RateLimitConfig
-  /** That limit in the mint's decimals (the record counts in the binding's decimals). */
-  scaled: RateLimitConfig
+  /** The limit the move keeps: the record's raw one, or with `scale` its amounts scaled to the mint's decimals (floor). */
+  target: RateLimitConfig
   /** The lane's stored inline config, which the move applies. */
   inline: RateLimitConfig
-  /** `keep`: the same as the scaled record limit; `write`: disabled while the record limits it; `warn`: another limit. */
+  /** `target` is above the raw record limit (a scaled loosening, review S8e M3). */
+  loosens: boolean
+  /** `keep`: the stored config is the target; `write`: the move writes the target; `warn`: the record does not limit this direction, the stored config does. */
   action: 'keep' | 'write' | 'warn'
 }
 
 /**
  * The default buckets of a stranded lane before and after its RATE_LIMIT moves inline: the move
- * applies the lane's stored inline configs (often disabled on a lane that always drew from the
- * group), so a disabled one where the record limits the lane is rewritten with the record's limit
- * scaled from the binding's `decimals` to the mint's (review S8d M-C). Pure.
+ * applies the lane's stored inline configs, so where the record limits the lane and the stored
+ * config differs, the move writes the record's limit (review S8d M-C). By default the raw amounts
+ * the lane follows now (its effective limit is unchanged); with `scale`, scaled from the binding's
+ * `decimals` to the mint's (review S8e M3: opt-in, a loosening is flagged). Pure.
  * @internal
  */
 export function strandedInlineLimits(
   state: PoolGroupLaneState,
   decimals: number,
+  scale = false,
 ): StrandedInlineLimit[] {
   const record = laneSectionsFor(state, 'rateLimit')
   if (!record || isUnread(record) || !state.token) return []
@@ -891,25 +825,27 @@ export function strandedInlineLimits(
     const inline = decodeRateLimitConfig(
       (direction === 'outbound' ? base.outboundRateLimit : base.inboundRateLimit).cfg,
     )
-    const scaled: RateLimitConfig = rec.enabled
-      ? {
-          enabled: true,
-          capacity: scaleAmount(rec.capacity, decimals, mintDecimals),
-          rate: scaleAmount(rec.rate, decimals, mintDecimals),
-        }
-      : rec
+    const target: RateLimitConfig =
+      rec.enabled && scale
+        ? {
+            enabled: true,
+            capacity: scaleAmount(rec.capacity, decimals, mintDecimals),
+            rate: scaleAmount(rec.rate, decimals, mintDecimals),
+          }
+        : rec
     const same =
-      inline.enabled === scaled.enabled &&
-      (!inline.enabled || (inline.capacity === scaled.capacity && inline.rate === scaled.rate))
-    const action = same ? 'keep' : rec.enabled && !inline.enabled ? 'write' : 'warn'
+      inline.enabled === target.enabled &&
+      (!inline.enabled || (inline.capacity === target.capacity && inline.rate === target.rate))
     return {
       tokenAddress: state.mint.toBase58(),
       direction,
       mintDecimals,
       record: rec,
-      scaled,
+      target,
       inline,
-      action,
+      loosens:
+        rec.enabled && target.enabled && (target.capacity > rec.capacity || target.rate > rec.rate),
+      action: same ? 'keep' : rec.enabled ? 'write' : 'warn',
     }
   })
 }

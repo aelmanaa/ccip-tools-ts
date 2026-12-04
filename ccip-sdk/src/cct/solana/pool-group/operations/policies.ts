@@ -31,7 +31,7 @@ import {
   deriveTokenPoolConfigPda,
 } from '../../programs/token-pool.ts'
 import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate-limit.ts'
-import { validateInteger } from '../../validate.ts'
+import { parsePublicKey, validateInteger } from '../../validate.ts'
 import {
   type PolicyChainRecordAccount,
   type PoolGroupClassSourceByte,
@@ -955,7 +955,32 @@ type ParsedAssign = ParsedGroupWrite & {
   /** The lanes, by mint (or, from a proposal, by pool `State`). */
   lanes: { mints: PublicKey[] } | { states: PublicKey[] }
   sources: { input: PoolGroupTypeSource; trust?: PoolGroupTrustedPoolsSource } | { raw: RawSources }
+  /** Inline default buckets written after the assignment, in the same transaction. */
+  buckets: InlineBucket[]
 }
+
+/** An inline default bucket an assignment writes with it (`inlineRateLimitBuckets`). */
+type InlineBucket = { mint: PublicKey; direction: 'outbound' | 'inbound'; config: IdlRateLimit }
+
+/** A rate-limit config as the program's IDL takes it. */
+type IdlRateLimit = { enabled: boolean; capacity: BN; rate: BN }
+
+/** Whether a decoded value is an IDL rate-limit config. */
+const isIdlRateLimit = (v: unknown): v is IdlRateLimit =>
+  typeof Reflect.get(Object(v), 'enabled') === 'boolean' &&
+  BN.isBN(Reflect.get(Object(v), 'capacity')) &&
+  BN.isBN(Reflect.get(Object(v), 'rate'))
+
+/** A family-neutral rate-limit config as the program's IDL takes it. @internal */
+export const toIdlRateLimit = (c: {
+  enabled: boolean
+  capacity: bigint
+  rate: bigint
+}): IdlRateLimit => ({
+  enabled: c.enabled,
+  capacity: new BN(c.capacity.toString()),
+  rate: new BN(c.rate.toString()),
+})
 
 /** Parses one source entry: inline, the group default or a policy id. */
 function parseSourceEntry(
@@ -1148,11 +1173,47 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
         'trustedPoolsSource',
         'a trust record applies only while RemotePool is inline (InvalidClassSource): set typeSource.remotePool to inline, or omit trustedPoolsSource',
       )
+    const buckets: InlineBucket[] = (params.inlineRateLimitBuckets ?? []).map((b, i) => {
+      const at = `inlineRateLimitBuckets[${i}]`
+      if (input.rateLimit.kind !== 'inline')
+        throw new CCTParamsInvalidError(
+          this.name,
+          at,
+          'inline buckets go with an assignment that moves RATE_LIMIT inline (typeSource.rateLimit inline)',
+        )
+      const mint = parsePublicKey(this.name, `${at}.tokenAddress`, b.tokenAddress)
+      if (!mints.some((m) => m.equals(mint)))
+        throw new CCTParamsInvalidError(
+          this.name,
+          `${at}.tokenAddress`,
+          'must be one of tokenAddresses',
+        )
+      const direction: unknown = b.direction
+      if (direction !== 'outbound' && direction !== 'inbound')
+        throw new CCTParamsInvalidError(
+          this.name,
+          `${at}.direction`,
+          "must be 'outbound' or 'inbound'",
+        )
+      return {
+        mint,
+        direction,
+        config: toIdlRateLimit(parseRateLimitConfig(this.name, `${at}.config`, b.config)),
+      }
+    })
+    const seen = new Set(buckets.map((b) => `${b.mint.toBase58()}/${b.direction}`))
+    if (seen.size !== buckets.length)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'inlineRateLimitBuckets',
+        'names one bucket of a lane twice',
+      )
     return {
       ...base,
       selector: validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector),
       lanes: { mints },
       sources: { input, ...(trust && { trust }) },
+      buckets,
     }
   }
 
@@ -1511,10 +1572,49 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
         .remainingAccounts([...own, ...chunk.flatMap((l) => l.metas)])
         .instruction()
     }
+    // review S8e M3: the inline buckets of lanes whose RATE_LIMIT moves inline, written right after
+    // the assignment in the same transaction (the program refuses them before it: RateLimitFromGroup)
+    for (const b of parsed.buckets)
+      requireGate(
+        this.name,
+        group,
+        authority,
+        { kind: 'token', needed: { all: typeRolesMask(['rateLimit']) } },
+        `set_member_lane_inline (RateLimitBucket) for the lane of ${b.mint.toBase58()} toward ${selector}`,
+      )
+    const bucketIxs = (chunk: typeof lanes) =>
+      Promise.all(
+        parsed.buckets
+          .filter((b) => chunk.some((l) => l.mint.equals(b.mint)))
+          .map((b) =>
+            client.methods
+              .setMemberLaneInline({
+                mint: b.mint,
+                remoteChainSelector: new BN(selector.toString()),
+                update: {
+                  rateLimitBucket: {
+                    direction: b.direction === 'outbound' ? { outbound: {} } : { inbound: {} },
+                    fastFinality: false,
+                    config: b.config,
+                  },
+                },
+              })
+              .accountsStrict({
+                group: ref.group,
+                chainConfig: deriveTokenPoolChainConfigPda(ref.program, selector, b.mint),
+                chainConfigV2: deriveTokenPoolChainConfigV2Pda(ref.program, selector, b.mint),
+                authority,
+                systemProgram: SystemProgram.programId,
+                ...eventAccounts(ref.program),
+              })
+              .instruction(),
+          ),
+      )
     const items = await fittedItems(this.name, chain, parsed, lanes, build, {
       signerRoles: { [authority.toBase58()]: signerRole(group.owner, authority) },
       tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
       describe: (l) => `the lane of ${l.mint.toBase58()}`,
+      ...(parsed.buckets.length && { postludeOf: bucketIxs }),
     })
     // the pools these lanes trust after the assignment: the RemotePool record, or (inline) their
     // own pools and the trust record's (§5.4)
@@ -1561,8 +1661,41 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
   ): ParsedAssign {
-    const ixs = decodeOne(this.name, instructions, ['assignLanePolicies'], false)
+    const all = decodeOne(
+      this.name,
+      instructions,
+      ['assignLanePolicies', 'setMemberLaneInline'],
+      false,
+    )
+    const ixs = all.filter((x) => x.name === 'assignLanePolicies')
+    if (!ixs.length)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'transactions',
+        'must hold at least one assign_lane_policies',
+      )
     const first = ixs[0]!
+    // the inline buckets written with it (inlineRateLimitBuckets)
+    const buckets: InlineBucket[] = all
+      .filter((x) => x.name === 'setMemberLaneInline')
+      .map(({ data }) => {
+        const b: unknown = Reflect.get(Object(field(data, 'params', 'update')), 'rateLimitBucket')
+        const config: unknown = Reflect.get(Object(b), 'config')
+        if (!b || Reflect.get(Object(b), 'fastFinality') !== false || !isIdlRateLimit(config))
+          throw new CCTParamsInvalidError(
+            this.name,
+            'transactions',
+            'an assignment carries only default-bucket set_member_lane_inline writes',
+          )
+        return {
+          mint: keyField(this.name, data, 'params', 'mint'),
+          config,
+          direction:
+            'outbound' in Object(Reflect.get(Object(b), 'direction'))
+              ? ('outbound' as const)
+              : ('inbound' as const),
+        }
+      })
     const raw = field(first.data, 'params', 'typeSource')
     const slots = field(first.data, 'params', 'policySlots')
     const trust = field(first.data, 'params', 'trustedPoolsSource')
@@ -1589,6 +1722,7 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
           trust: typeof trust === 'number' ? trust : null,
         },
       },
+      buckets,
     }
   }
 }

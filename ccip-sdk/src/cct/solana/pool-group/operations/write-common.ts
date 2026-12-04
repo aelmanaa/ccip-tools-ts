@@ -231,6 +231,7 @@ export async function fittedItems<E>(
     simulate = true,
     checks: injected,
     preludeOf,
+    postludeOf,
   }: {
     /** The signers' roles of every item. */
     signerRoles?: PoolGroupPackItem['signerRoles']
@@ -247,12 +248,21 @@ export async function fittedItems<E>(
      * the chunk is fitted, so the item with them still fits one transaction.
      */
     preludeOf?: (chunk: E[]) => TransactionInstruction[]
+    /**
+     * Instructions a chunk's transaction carries after its own, in the same transaction (the
+     * inline bucket writes of an assignment that moves RATE_LIMIT inline): counted when fitted.
+     */
+    postludeOf?: (chunk: E[]) => Promise<TransactionInstruction[]>
   },
 ): Promise<PoolGroupPackItem[]> {
   if (!entries.length) return []
   const itemOf = async (chunk: E[]): Promise<PoolGroupPackItem> => ({
     tokenAddresses: tokenAddressesOf(chunk),
-    instructions: [...(preludeOf?.(chunk) ?? []), await build(chunk)],
+    instructions: [
+      ...(preludeOf?.(chunk) ?? []),
+      await build(chunk),
+      ...((await postludeOf?.(chunk)) ?? []),
+    ],
     ...(signerRoles && { signerRoles }),
   })
   const checks =

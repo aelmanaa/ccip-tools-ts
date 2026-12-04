@@ -549,6 +549,15 @@ export type SolanaBindPoolGroupRateLimitDecimalsParams = MultiTokenPoolPlanOptio
     }
     /** Cancel an open session first (another target's, an incompatible one, or after a lane-set change). */
     cancelOpenSession?: boolean
+    /**
+     * The inline limits written for lanes that move to inline RATE_LIMIT (fix-first): `'raw'`
+     * (default) keeps the record's amounts the lane follows now, so its effective limit is unchanged;
+     * `'scaled'` scales them from the binding's decimals to the mint's (floor; a bucket floored to 0
+     * is refused).
+     */
+    strandedLimits?: 'raw' | 'scaled'
+    /** With `'scaled'`: accepts scaled limits above the raw ones the lanes have now (a loosening). */
+    confirmLooserStrandedLimits?: true
     /** Every lane of the target, when the RPC refuses `getProgramAccounts`. */
     lanes?: MultiTokenPoolLaneKey[]
     /** Lanes per `Prove` wave; defaults to 10. */
@@ -724,6 +733,16 @@ export type PoolGroupParityStatus = {
     /** `'create'` a new override, or `'takeOver'` a standard one (governed and emptied). */
     action: 'create' | 'takeOver'
   })[]
+  /**
+   * Lanes with RATE_LIMIT from a record whose governed FTF override holds 0 tokens in both FTF
+   * buckets: the state an override is in right after the G1 repair (`initPoolGroupLaneFtfBuckets`)
+   * and before its refill. A resumed migration refills these, and only these, when its run did not
+   * repair them itself.
+   */
+  ftfRefill: (MultiTokenPoolLaneKey & {
+    /** The pool group. */
+    poolGroupAddress: string
+  })[]
   /** Lanes that fail closed once at revision 1 (G5: a fee missing, disabled, without gas, 10,000 bps, under 32 bytes). */
   failClosedAfterMigration: (PoolGroupParityLaneItem & {
     /** The program error once migrated. */
@@ -819,12 +838,22 @@ export type SolanaMigratePoolGroupToParityParams = MultiTokenPoolPlanOptions &
     confirmIrreversible?: true
     /** Clear the records' legacy flags after the cutover (step 14); defaults to `cutover`. */
     clearLegacyPools?: boolean
+    /**
+     * The inline limits written for lanes that move to inline RATE_LIMIT (fix-first): `'raw'`
+     * (default) keeps the record's amounts the lane follows now, so its effective limit is unchanged;
+     * `'scaled'` scales them from the binding's decimals to the mint's (floor; a bucket floored to 0
+     * is refused).
+     */
+    strandedLimits?: 'raw' | 'scaled'
+    /** With `'scaled'`: accepts scaled limits above the raw ones the lanes have now (a loosening). */
+    confirmLooserStrandedLimits?: true
     /** Skip the refill of the repaired FTF buckets (step 7): FTF transfers then wait for the refill rate. */
     skipBucketReset?: boolean
     /**
-     * The decimals of a mixed RATE_LIMIT target, by group address: `group` for the group's records,
-     * `policies` by policy id. Omitted, the value most of its lanes have (a tie blocks); the lanes
-     * with other decimals move to inline RATE_LIMIT first.
+     * The decimals of each mixed RATE_LIMIT target, by group address: `group` for the group's
+     * records, `policies` by policy id. Required for every mixed target (the plan blocks without
+     * it, naming the target and its values); the lanes with other decimals move to inline
+     * RATE_LIMIT first.
      */
     bindingDecimals?: Record<
       string,

@@ -27,7 +27,7 @@ import { takenPausedMints } from './operations/token-pause.ts'
 import { sealedLaneKeys } from './operations/write-common.ts'
 import { packPoolGroupTransactions, recordTableHint } from './packer.ts'
 import { bindingMembers, scaleAmount, strandedInlineLimits } from './planners/bind-decimals.ts'
-import { majorityDecimals, needsRecordTable, parseParity } from './planners/parity-migration.ts'
+import { needsRecordTable, parseParity } from './planners/parity-migration.ts'
 import { convertedLaneState } from './planners/parity-status.ts'
 import { POOL_GROUP_PARITY_MIGRATION_STEPS } from './planners/types.ts'
 
@@ -130,7 +130,7 @@ describe('S8e review M-C: fix-first shows and keeps the moved lanes limits', () 
     assert.equal(scaleAmount(1_999n, 9, 6), 1n)
     assert.equal(scaleAmount(5n, 9, 9), 5n)
   })
-  it('a disabled stored bucket under an enabled record limit is written (scaled); an equal one kept; another warned', () => {
+  it('review S8e M3: by default the raw record limit (what the lane has now) is written; scaled is opt-in', () => {
     const state = laneState({
       ext: ext({ typeSource: { ...ext().typeSource, rateLimit: dflt } }),
       decimals: 6,
@@ -138,24 +138,59 @@ describe('S8e review M-C: fix-first shows and keeps the moved lanes limits', () 
         outbound: cfg(true, 1_000_000_000_000n, 1_000_000_000n),
         inbound: cfg(true, 2_000_000_000_000n, 2_000_000_000n),
       },
-      inlineIn: cfg(true, 2_000_000_000n, 2_000_000n),
+      inlineIn: cfg(true, 2_000_000_000_000n, 2_000_000_000n),
     })
     const [out, inb] = strandedInlineLimits(state, 9)
     assert.equal(out!.action, 'write')
-    assert.deepEqual(out!.scaled, { enabled: true, capacity: 1_000_000_000n, rate: 1_000_000n })
-    assert.equal(inb!.action, 'keep')
+    assert.deepEqual(out!.target, {
+      enabled: true,
+      capacity: 1_000_000_000_000n,
+      rate: 1_000_000_000n,
+    })
+    assert.equal(out!.loosens, false)
+    assert.equal(inb!.action, 'keep', 'the stored inbound equals the raw record limit')
+    // scaled down (6 < 9): tighter, never a loosening; the stored inbound now differs
+    const [sOut, sIn] = strandedInlineLimits(state, 9, true)
+    assert.deepEqual(sOut!.target, { enabled: true, capacity: 1_000_000_000n, rate: 1_000_000n })
+    assert.equal(sOut!.loosens, false)
+    assert.equal(sIn!.action, 'write')
+  })
+  it('review S8e M3: scaling up (a mint with more decimals than the binding) is flagged as a loosening; a floor to 0 shows', () => {
+    const up = laneState({
+      ext: ext({ typeSource: { ...ext().typeSource, rateLimit: dflt } }),
+      decimals: 18,
+      record: { outbound: cfg(true, 1_000n, 1n), inbound: cfg(false, 0n, 0n) },
+    })
+    const [out] = strandedInlineLimits(up, 9, true)
+    assert.deepEqual(out!.target, {
+      enabled: true,
+      capacity: 1_000_000_000_000n,
+      rate: 1_000_000_000n,
+    })
+    assert.equal(out!.loosens, true)
+    assert.equal(strandedInlineLimits(up, 9)[0]!.loosens, false, 'raw never loosens')
+    const down = laneState({
+      ext: ext({ typeSource: { ...ext().typeSource, rateLimit: dflt } }),
+      decimals: 0,
+      record: { outbound: cfg(true, 5_000_000_000n, 100n), inbound: cfg(false, 0n, 0n) },
+    })
+    const [floored] = strandedInlineLimits(down, 9, true)
+    assert.deepEqual(floored!.target, { enabled: true, capacity: 5n, rate: 0n })
+  })
+  it('another stored limit under a record limit is overwritten with the record limit; a stored limit where the record does not limit is warned', () => {
     const other = strandedInlineLimits(
       laneState({
         ext: ext({ typeSource: { ...ext().typeSource, rateLimit: dflt } }),
         decimals: 6,
         record: { outbound: cfg(true, 10n, 1n), inbound: cfg(false, 0n, 0n) },
         inlineOut: cfg(true, 99n, 9n),
+        inlineIn: cfg(true, 7n, 1n),
       }),
       6,
     )
     assert.deepEqual(
       other.map((l) => l.action),
-      ['warn', 'keep'],
+      ['write', 'warn'],
     )
   })
   it('a lane with RATE_LIMIT inline already has nothing to move', () => {
@@ -407,11 +442,6 @@ describe('S8e migration planner: pure rules', () => {
     assert.ok(at('migratePoolGroupLanes') < at('bindMixedTargets'))
     assert.ok(at('postCheck') < at('setPoolGroupParityCutover'))
     assert.ok(at('setPoolGroupParityCutover') < at('clearPoolGroupRecordLegacyPools'))
-  })
-  it('majorityDecimals: the most common value; a tie is none', () => {
-    assert.equal(majorityDecimals([9, 9, 6]), 9)
-    assert.equal(majorityDecimals([9, 6]), null)
-    assert.equal(majorityDecimals([]), null)
   })
   it('needsRecordTable: above 20 keys in Squads, 28 from a wallet (§2.6 measurements)', () => {
     assert.equal(needsRecordTable(20, true), false)

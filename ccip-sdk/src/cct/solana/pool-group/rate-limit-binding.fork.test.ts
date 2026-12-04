@@ -39,6 +39,9 @@ import {
   upgradeForkTo2h,
 } from './__tests__/fork-2h.ts'
 import { decodePoolGroupIdlAccount, poolGroupPdas, poolGroupsCoder } from './accounts.ts'
+import { decodeRateLimitConfig } from './decode.ts'
+import { isUnread } from './lane.ts'
+import { readPoolGroupLaneStates } from './operations/lane.ts'
 import { laneSetHash } from './planners/bind-decimals.ts'
 import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 
@@ -355,9 +358,28 @@ describe(
       await cancel(EIGHT)
     })
 
-    it('mixed decimals: fix-first moves the odd lane to inline RATE_LIMIT, then binds without stranding', async () => {
-      const odd = lanes[5]!
-      await setDecimals(odd.tokenAddress, 6)
+    it('mixed decimals (review S8e M3): fix-first moves the minority lanes inline with the raw record limit in the same transaction as the assignment; scaled limits are opt-in, a loosening refused unless confirmed', async () => {
+      const fewer = lanes[5]!
+      const more = lanes[4]!
+      fresh()
+      // the group's Sepolia record limits both directions (written before the binding)
+      const getChain = async () => EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA'))
+      const record = { enabled: true, capacity: 5_000_000_000_000n, rate: 1_000_000_000n }
+      for (const direction of ['outbound', 'inbound'] as const) {
+        fresh()
+        await cct.setPoolGroupPolicyRateLimitBucket({
+          ...ref(EIGHT),
+          remoteChainSelector: SEPOLIA,
+          direction,
+          fastFinality: false,
+          config: record,
+          detachFromDefault: true,
+          getChain,
+          wallet: wallet(),
+        })
+      }
+      await setDecimals(fewer.tokenAddress, 6)
+      await setDecimals(more.tokenAddress, 18)
       fresh()
       const plan = await cct.getPoolGroupRateLimitDecimalsBindingPlan({
         ...ref(EIGHT),
@@ -368,6 +390,18 @@ describe(
         [...new Set(plan.steps.map((s) => s.name))],
         ['moveStrandedLanesInline', 'beginBinding', 'proveLanes', 'finishBinding'],
       )
+      // one move: the bucket writes ride in it, no separate step (no unlimited window)
+      assert.equal(plan.steps.filter((s) => s.name === 'moveStrandedLanesInline').length, 1)
+      // scaled: the 18-decimals lane would get 10^9 times the limit it has now: refused unless confirmed
+      fresh()
+      const scaled = await cct.getPoolGroupRateLimitDecimalsBindingPlan({
+        ...ref(EIGHT),
+        payer,
+        decimals: 9,
+        strandedLimits: 'scaled',
+      })
+      assert.match(scaled.blockedBy?.reason ?? '', /confirmLooserStrandedLimits/)
+      assert.match(scaled.blockedBy?.reason ?? '', new RegExp(more.tokenAddress))
       // force with a wrong list is refused: it must name exactly the stranded lanes
       await assert.rejects(
         cct.getPoolGroupRateLimitDecimalsBindingPlan({
@@ -379,6 +413,7 @@ describe(
         (e: unknown) =>
           e instanceof CCTParamsInvalidError && e.context.param === 'force.strandedLanes',
       )
+      fresh()
       const run = await cct.bindPoolGroupRateLimitDecimals({
         ...ref(EIGHT),
         decimals: 9,
@@ -386,26 +421,53 @@ describe(
       })
       assert.equal(run.blockedBy, undefined, run.blockedBy?.reason ?? '')
       assert.deepEqual(
-        [...new Set(run.steps.map((s) => s.name))],
+        run.steps.map((s) => s.name).filter((n, i, a) => a.indexOf(n) === i),
         ['moveStrandedLanesInline', 'beginBinding', 'proveLanes', 'finishBinding'],
       )
-      // review S8d M-C: the moved lane's inline buckets are reported, and a disabled one is written
-      // with the record's limit in the mint's decimals
-      const limits = run.findings.filter((f) => /moving RATE_LIMIT inline applies/.test(f.reason))
-      assert.ok(limits.length > 0, 'the moved lane limits are reported')
+      // the move's one transaction holds the assignment and the bucket writes
+      const move = run.steps.find((s) => s.name === 'moveStrandedLanesInline')!
+      assert.equal(move.hashes.length, 1)
+      const tx = await fork.connection!.getTransaction(move.hashes[0]!, {
+        commitment: 'confirmed',
+        maxSupportedTransactionVersion: 0,
+      })
+      const keys = tx!.transaction.message.getAccountKeys()
+      const names = tx!.transaction.message.compiledInstructions
+        .filter((ix) => keys.get(ix.programIdIndex)!.equals(POOL_GROUPS_PROGRAM))
+        .map((ix) => poolGroupsCoder.instruction.decode(Buffer.from(ix.data))?.name)
+      assert.deepEqual(
+        names.sort((a, b) => String(a).localeCompare(String(b))),
+        [
+          'assignLanePolicies',
+          'setMemberLaneInline',
+          'setMemberLaneInline',
+          'setMemberLaneInline',
+          'setMemberLaneInline',
+        ],
+      )
       const g = await pollFork(readGroup(EIGHT), (x) => x.parity.rateLimitDecimalsSet)
       assert.equal(g.parity.rateLimitDecimals, 9)
+      // the written capacity and rate: exactly the raw record limit each lane had on the record
       fresh()
-      const moved = await cct.getPoolGroupLane({ poolProgramAddress: program, ...odd })
-      assert.equal(moved.typeSource?.rateLimit.kind, 'inline')
-      if (limits.some((f) => /the plan writes/.test(f.reason)))
-        assert.ok(
-          run.steps.filter((s) => s.name === 'moveStrandedLanesInline').length > 1,
-          'the bucket write landed',
-        )
-      assert.equal(moved.failsClosed.outbound, null, moved.failsClosed.outbound?.reason ?? '')
-      assert.equal(moved.failsClosed.inbound, null)
-      for (const l of lanes.slice(0, 5)) {
+      const states = await readPoolGroupLaneStates(chain, POOL_GROUPS_PROGRAM, [
+        { mint: new PublicKey(fewer.tokenAddress), selector: SEPOLIA },
+        { mint: new PublicKey(more.tokenAddress), selector: SEPOLIA },
+      ])
+      for (const st of states) {
+        assert.ok(st && !isUnread(st) && st.ext)
+        assert.equal(st.ext.typeSource.rateLimit.kind, 'inline')
+        for (const b of [
+          st.chainConfig.base.outboundRateLimit,
+          st.chainConfig.base.inboundRateLimit,
+        ])
+          assert.deepEqual(decodeRateLimitConfig(b.cfg), record, 'the raw record limit, written')
+      }
+      for (const moved of [fewer, more]) {
+        const r = await cct.getPoolGroupLane({ poolProgramAddress: program, ...moved })
+        assert.equal(r.failsClosed.outbound, null, r.failsClosed.outbound?.reason ?? '')
+        assert.equal(r.failsClosed.inbound, null)
+      }
+      for (const l of lanes.slice(0, 4)) {
         const r = await cct.getPoolGroupLane({ poolProgramAddress: program, ...l })
         assert.equal(r.rateLimitDecimals, 9)
         assert.equal(r.failsClosed.inbound, null)

@@ -280,6 +280,7 @@ export async function readParityStatus(
     failClosedRecords: [],
     legacyRecords: [],
     revisionZeroLanes: [],
+    ftfRefill: [],
     unreadableLanes: [],
     extend: parity2h ? null : await extendOf(chain, program, opts.newProgramSize),
     blockers: [],
@@ -430,6 +431,13 @@ function applyGroup(
         poolGroupAddress: g,
         action: s.ftfOverride === 'standard' ? 'takeOver' : 'create',
       })
+    if (
+      ext.typeSource.rateLimit.kind !== 'inline' &&
+      s.ftfOverride === 'governed' &&
+      s.ftfOverrideTokens?.inbound === 0n &&
+      s.ftfOverrideTokens.outbound === 0n
+    )
+      status.ftfRefill.push({ ...key, poolGroupAddress: g })
     if (ext.extRevision >= 1) {
       const fails = laneFailsClosed(s)
       if (!isUnread(fails))

@@ -41,6 +41,8 @@ import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import { POOL_GROUPS_PROGRAM, has2hBinary, upgradeForkTo2h } from './__tests__/fork-2h.ts'
 import { type S7Manager, hasS7Build, loadS7 } from './__tests__/s7-frozen.ts'
 import { decodePoolGroupIdlAccount } from './accounts.ts'
+import { isUnread } from './lane.ts'
+import { readPoolGroupLaneStates } from './operations/lane.ts'
 import type { PoolGroupParityMigrationStepName } from './planners/types.ts'
 import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 
@@ -449,7 +451,71 @@ describe(
         (r) => r.conversions.length === 1,
       )
       assert.equal(early.conversions[0]!.tokenAddress, L[5])
-      const run = await drive({ acknowledge: { failClosedLanes: [lane(1)] } })
+      // review S8e M2: the FTF repair lands alone; a planner in a new context (a fresh process)
+      // resumes with the landed id and refills exactly the repaired lanes, never L0 (it draws
+      // RATE_LIMIT from the record, its override was governed on 2g, it was not repaired)
+      fresh()
+      const plan0 = await cct.getPoolGroupParityMigrationPlan({ ...params(), payer })
+      runId = plan0.runId
+      const repairs = plan0.steps.filter((s) => s.name === 'initPoolGroupLaneFtfBuckets')
+      assert.ok(repairs.length >= 2, 'a repair per group')
+      const repairedOf = new Map<string, string[]>()
+      for (const step of repairs) {
+        const [, group, , selector] = step.id.split('/')
+        const mints: unknown = Reflect.get(step.inputs, 'tokenAddresses')
+        assert.ok(Array.isArray(mints) && mints.every((m) => typeof m === 'string'))
+        repairedOf.set(`${group}/${selector}`, mints)
+        fresh()
+        await cct.initPoolGroupLaneFtfBuckets({
+          poolProgramAddress: program,
+          poolGroupAddress: group!,
+          remoteChainSelector: BigInt(selector!),
+          tokenAddresses: mints,
+          wallet: new AnchorWallet(stranger),
+        })
+        landed.push(step.id)
+      }
+      assert.ok(!repairedOf.get(`${E.toBase58()}/${SEPOLIA}`)!.includes(L[0]!))
+      const overrideTokens = async (mint: string) => {
+        const [st] = await readPoolGroupLaneStates(chain, POOL_GROUPS_PROGRAM, [
+          { mint: new PublicKey(mint), selector: SEPOLIA },
+        ])
+        assert.ok(st && !isUnread(st))
+        return st.ftfOverrideTokens
+      }
+      const l0Before = await overrideTokens(L[0]!)
+      fresh()
+      const resumed = await cct.getPoolGroupParityMigrationPlan({
+        ...params(),
+        payer,
+        runId,
+        landedStepIds: landed,
+      })
+      const resets = resumed.steps.filter((s) => s.name === 'resetPoolGroupLaneBuckets')
+      assert.equal(resets.length, repairs.length)
+      for (const step of resets) {
+        const [, group, , selector] = step.id.split('/')
+        const mints: unknown = Reflect.get(step.inputs, 'tokenAddresses')
+        assert.ok(Array.isArray(mints))
+        assert.deepEqual(
+          [...mints].map(String).sort((a, b) => a.localeCompare(b)),
+          [...repairedOf.get(`${group}/${selector}`)!].sort((a, b) => a.localeCompare(b)),
+          'the resumed reset refills exactly the repaired lanes',
+        )
+      }
+      // review S8e M3: the mixed group's decimals are never chosen silently: the lanes migrate,
+      // then the plan blocks naming the values until bindingDecimals is given
+      const undecided = await drive({ acknowledge: { failClosedLanes: [lane(1)] } })
+      assert.match(
+        undecided.blockedBy?.reason ?? '',
+        /bindingDecimals: the lanes drawing RATE_LIMIT from group of 8vAdk\w+ have mixed decimals, 6 \(1 lane\(s\)\), 9 \(/,
+      )
+      assert.equal((await cct.getPoolGroup(ref(E))).parity.rateLimitDecimals, null)
+      const second = await drive({
+        acknowledge: { failClosedLanes: [lane(1)] },
+        bindingDecimals: { [E.toBase58()]: { group: 9 } },
+      })
+      const run = { names: [...undecided.names, ...second.names], blockedBy: second.blockedBy }
       // the early lane is never in a migration step of the plan
       const steps = landed.filter((id) => id.includes('/migratePoolGroupLanes/'))
       assert.ok(steps.length > 0)
@@ -474,13 +540,59 @@ describe(
       assert.equal(l0.failsClosed.outbound, null, 'at revision 0 the fee without gas still sends')
       const g = await cct.getPoolGroup(ref(E))
       assert.equal(g.parity.rateLimitDecimals, 9, 'the mixed group bound after the lanes')
+      // M2 on the fork: the repaired lanes' FTF buckets were refilled, L0's override left as it was
+      assert.deepEqual(await overrideTokens(L[0]!), l0Before)
+      for (const mint of repairedOf.get(`${E.toBase58()}/${SEPOLIA}`)!) {
+        const t = await overrideTokens(mint)
+        assert.ok(t && t.outbound > 0n && t.inbound > 0n, `${mint}'s FTF buckets refilled`)
+      }
       assert.equal(lanes.find((l) => l.tokenAddress === L[1])!.typeSource?.rateLimit.kind, 'inline')
       const named = await cct.getPoolGroupPolicy({ ...ref(E), policyId: policies.rateLimit! })
       assert.equal(named.rateLimitDecimals, 9, 'the uniform named target bound before the lanes')
       assert.equal((await cct.getPoolGroup(ref(O))).parity.rateLimitDecimals, 9)
     })
 
-    it('the fixes unblock it; with cutover the owner cuts over and the legacy flags are cleared', async () => {
+    it('review S8e M1: a cutover with acknowledged revision-0 lanes; the clear skips the record a revision-0 lane still reads (a finding, not a block) and the other group goes on', async () => {
+      const acked = [lane(0), lane(2), lane(3)]
+      const cut = await drive({
+        cutover: true,
+        confirmIrreversible: true,
+        bindingDecimals: { [E.toBase58()]: { group: 9 } },
+        acknowledge: {
+          failClosedLanes: [lane(1)],
+          cutover: { [E.toBase58()]: { revisionZeroLanes: acked } },
+        },
+      })
+      assert.equal(cut.blockedBy, undefined, cut.blockedBy?.reason ?? '')
+      assert.equal(cut.names.filter((n) => n === 'setPoolGroupParityCutover').length, 2)
+      assert.ok(!cut.names.includes('clearPoolGroupRecordLegacyPools'), cut.names.join(','))
+      for (const g of [E, O]) await pollFork(readGroup(g), (y) => y.parity.parityCutover)
+      fresh()
+      const plan = await cct.getPoolGroupParityMigrationPlan({
+        ...params({
+          cutover: true,
+          confirmIrreversible: true,
+          bindingDecimals: { [E.toBase58()]: { group: 9 } },
+          acknowledge: {
+            failClosedLanes: [lane(1)],
+            cutover: { [E.toBase58()]: { revisionZeroLanes: acked } },
+          },
+        }),
+        payer,
+      })
+      assert.equal(plan.blockedBy, undefined, plan.blockedBy?.reason ?? '')
+      assert.ok(!plan.steps.some((s) => s.name === 'clearPoolGroupRecordLegacyPools'))
+      const skip = plan.findings.find((f) =>
+        /clearPoolGroupRecordLegacyPools skips the group's chain record/.test(f.reason),
+      )
+      assert.ok(skip, 'the skipped record is reported')
+      assert.match(skip.reason, new RegExp(L[0]!))
+      // the cut-over revision-0 lanes now fail closed, as acknowledged
+      const l2 = await cct.getPoolGroupLane({ poolProgramAddress: program, ...lane(2) })
+      assert.equal(l2.failsClosed.outbound?.code, 'LaneNotMigrated')
+    })
+
+    it('the fixes unblock it; after the cutover the lanes migrate and the legacy flags are cleared', async () => {
       fresh()
       // case (iii): the record gets its pools in long; overhead drift: the fee record covers 192 B
       await cct.editPoolGroupPolicyChainRecord({
@@ -513,7 +625,12 @@ describe(
         })
       }
       await fixFee(1)
-      const migrated = await drive({ acknowledge: { failClosedLanes: [lane(0)] } })
+      const migrated = await drive({
+        cutover: true,
+        confirmIrreversible: true,
+        clearLegacyPools: false,
+        acknowledge: { failClosedLanes: [lane(0)] },
+      })
       assert.equal(migrated.blockedBy, undefined, migrated.blockedBy?.reason ?? '')
       fresh()
       const l0 = await cct.getPoolGroupLane({ poolProgramAddress: program, ...lane(0) })
@@ -530,7 +647,6 @@ describe(
         acknowledge: { failClosedLanes: [lane(0)] },
       })
       assert.equal(done.blockedBy, undefined, done.blockedBy?.reason ?? '')
-      assert.ok(done.names.includes('setPoolGroupParityCutover'))
       assert.ok(done.names.includes('clearPoolGroupRecordLegacyPools'))
       for (const g of [E, O]) {
         const x = await pollFork(readGroup(g), (y) => y.parity.parityCutover)

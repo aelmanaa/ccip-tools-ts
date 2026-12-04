@@ -131,6 +131,11 @@ export type PoolGroupLaneState = {
    * a standard one, or one the group governs (`OVERRIDE_GROUP_RATE_LIMITED`). Absent when not read.
    */
   ftfOverride?: 'missing' | 'standard' | 'governed'
+  /**
+   * The tokens the override's FTF buckets hold (inbound, outbound), when it decodes. A governed
+   * override the repair just created holds 0 in both until `resetPoolGroupLaneBuckets` refills it.
+   */
+  ftfOverrideTokens?: { inbound: bigint; outbound: bigint }
 }
 
 /** A mint's token pause in one group (2h `StatePauseTail`). @internal */
@@ -426,6 +431,10 @@ export function attachPoolGroupLaneToken(
         keys.override.toBase58(),
       )
       state.ftfOverride = o.version === OVERRIDE_GROUP_RATE_LIMITED ? 'governed' : 'standard'
+      state.ftfOverrideTokens = {
+        inbound: BigInt(o.base.inboundRateLimit.tokens.toString()),
+        outbound: BigInt(o.base.outboundRateLimit.tokens.toString()),
+      }
     } catch {
       // an override that does not decode: left unset
     }

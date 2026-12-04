@@ -858,6 +858,23 @@ export type AssignPoolGroupLanePoliciesParams = PoolGroupWriteParams & {
    * own (cleared by the program when RemotePool leaves inline).
    */
   trustedPoolsSource?: PoolGroupTrustedPoolsSource
+  /**
+   * Inline default buckets to write in the same transaction as the assignment, for lanes whose
+   * RATE_LIMIT moves inline here (`typeSource.rateLimit` inline). The program refuses an inline
+   * bucket write while RATE_LIMIT comes from a record (`RateLimitFromGroup`), and the move applies
+   * the lane's stored inline buckets, so a later write would leave the lane on those (often
+   * disabled) buckets in between. Each entry adds a `set_member_lane_inline` (`RateLimitBucket`)
+   * after the assignment; the authority needs `RATE_LIMIT_ROLE` (or `CONFIG_ROLE` /
+   * `TOKEN_MANAGER_ROLE`) too. A config equal to the stored one is not refilled.
+   */
+  inlineRateLimitBuckets?: {
+    /** The lane's mint; one of `tokenAddresses`. */
+    tokenAddress: string
+    /** The default bucket's direction. */
+    direction: 'outbound' | 'inbound'
+    /** Its config, in the mint's own units. */
+    config: RateLimitConfig
+  }[]
 }
 /**
  * `set_policy_rate_limit_bucket`: one bucket of a RATE_LIMIT record, the others kept; a bucket

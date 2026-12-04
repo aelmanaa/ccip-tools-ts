@@ -35,7 +35,7 @@ import { POOL_GROUP_POLICY_OPERATIONS } from '../operations/policies.ts'
 import { laneId, parseLaneKeys } from '../operations/write-common.ts'
 import { roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
-import { type ParsedBinding, expandBinding } from './bind-decimals.ts'
+import { type ParsedBinding, expandBinding, laneSetHash } from './bind-decimals.ts'
 import {
   type Expansion,
   type PlannerContext,
@@ -63,6 +63,8 @@ export type ParsedParity = {
   cutover: boolean
   clearLegacyPools: boolean
   skipBucketReset: boolean
+  strandedLimits: 'raw' | 'scaled'
+  confirmLooserStrandedLimits: boolean
   bindingDecimals: Map<string, { group?: number; policies: Map<number, number> }>
   failClosedLanes: PoolGroupLaneKey[]
   cutoverAcks: Map<string, { revisionZeroLanes: PoolGroupLaneKey[]; unboundTargets: Target[] }>
@@ -133,6 +135,8 @@ export function parseParity(params: GenerateMigratePoolGroupToParityParams): {
       cutover,
       clearLegacyPools: params.clearLegacyPools ?? cutover,
       skipBucketReset: params.skipBucketReset === true,
+      strandedLimits: params.strandedLimits === 'scaled' ? 'scaled' : 'raw',
+      confirmLooserStrandedLimits: params.confirmLooserStrandedLimits === true,
       bindingDecimals,
       failClosedLanes: parseLaneKeys(
         NAME,
@@ -147,15 +151,6 @@ export function parseParity(params: GenerateMigratePoolGroupToParityParams): {
 
 const targetName = (t: Target) => (t === 'group' ? 'group' : `policy:${t.policyId}`)
 const policyIdOf = (t: Target) => (t === 'group' ? null : t.policyId)
-
-/** Most of the values (ties: `null`). @internal */
-export function majorityDecimals(values: readonly number[]): number | null {
-  const counts = new Map<number, number>()
-  for (const v of values) counts.set(v, (counts.get(v) ?? 0) + 1)
-  const sorted = [...counts].sort((a, b) => b[1] - a[1])
-  if (!sorted.length || (sorted[1] && sorted[1][1] === sorted[0]![1])) return null
-  return sorted[0]![0]
-}
 
 /**
  * Whether a group's whole-set writers need the record lookup table: estimated keys of a writer that
@@ -452,14 +447,14 @@ async function expandGroup(
     t: (typeof targets)[number],
     name: 'bindUniformTargets' | 'bindMixedTargets',
   ) => {
-    const decimals = t.uniform
-      ? t.values[0]
-      : (bindingDecimalsOf(parsed, G, t.target) ??
-        majorityDecimals(t.lanes.map((l) => l.decimals)) ??
-        undefined)
+    // review S8e M3: a mixed target's decimals are the caller's choice, never a silent majority
+    const decimals = t.uniform ? t.values[0] : bindingDecimalsOf(parsed, G, t.target)
     if (!t.uniform && decimals === undefined) {
+      const counts = t.values.map(
+        (v) => `${v} (${t.lanes.filter((l) => l.decimals === v).length} lane(s))`,
+      )
       block = {
-        reason: `the lanes drawing RATE_LIMIT from ${targetName(t.target)} of ${G} have mixed decimals (${t.values.join(', ')}) with no majority: pass bindingDecimals for it`,
+        reason: `bindingDecimals: the lanes drawing RATE_LIMIT from ${targetName(t.target)} of ${G} have mixed decimals, ${counts.join(', ')}: pass bindingDecimals for it (${t.target === 'group' ? `bindingDecimals['${G}'].group` : `bindingDecimals['${G}'].policies[${t.target.policyId}]`}); the lanes with other decimals then move to inline RATE_LIMIT`,
       }
       return
     }
@@ -468,6 +463,8 @@ async function expandGroup(
       ...(decimals !== undefined && { decimals }),
       cancelOpenSession: false,
       lanesPerTransaction: PROVE_LANES_PER_TRANSACTION,
+      strandedLimits: parsed.strandedLimits,
+      confirmLooserStrandedLimits: parsed.confirmLooserStrandedLimits,
     }
     const e = await expandBinding(ctx, sub)
     findings.push(...e.findings)
@@ -494,7 +491,15 @@ async function expandGroup(
   repairedByRun.set(runCtx, repaired)
   for (const selector of selectors) {
     const repair = onChain(status.ftfRepair, G, selector)
-    const ftfId = stepId(ctx, 'initPoolGroupLaneFtfBuckets', selector)
+    // review S8e M2: the repair's step id seals the lane set it repairs, so a resume in a new run
+    // context refills exactly those lanes, or, when the state moved, only lanes whose governed
+    // override is still empty; never every lane drawing RATE_LIMIT from a record
+    const ftfPrefix = stepId(ctx, 'initPoolGroupLaneFtfBuckets', selector)
+    const sealedFor = (mints: readonly string[]) =>
+      laneSetHash(mints.map((tokenAddress) => ({ tokenAddress, remoteChainSelector: selector })))
+    const ftfId = repair.length
+      ? `${ftfPrefix}/${laneSetHash(repair)}`
+      : ([...ctx.landed].find((id) => id.startsWith(`${ftfPrefix}/`)) ?? ftfPrefix)
     const resetId = stepId(ctx, 'resetPoolGroupLaneBuckets', selector)
     if (repair.length) {
       ftfIds.push(ftfId)
@@ -538,14 +543,27 @@ async function expandGroup(
         })
       continue
     }
-    const lanes = repair.length
-      ? repair.map((l) => l.tokenAddress)
-      : ctx.landed.has(ftfId) && !ctx.landed.has(resetId)
-        ? (repaired.get(`${G}:${selector}`) ??
-          targets.flatMap((t) =>
-            t.lanes.filter((l) => l.remoteChainSelector === selector).map((l) => l.tokenAddress),
-          ))
-        : []
+    const empty = onChain(status.ftfRefill, G, selector).map((l) => l.tokenAddress)
+    let lanes: string[] = []
+    if (repair.length) {
+      lanes = repair.map((l) => l.tokenAddress)
+      // a repair of the same set that landed in part earlier: its lanes are governed and empty now
+      const earlier = [...ctx.landed].find((id) => id.startsWith(`${ftfPrefix}/`) && id !== ftfId)
+      const all = [...new Set([...empty, ...lanes])]
+      if (earlier && !ctx.landed.has(resetId) && earlier.endsWith(`/${sealedFor(all)}`)) lanes = all
+    } else if (ctx.landed.has(ftfId) && !ctx.landed.has(resetId)) {
+      const known = repaired.get(`${G}:${selector}`)
+      lanes = known ?? empty
+      if (!known && !ftfId.endsWith(`/${sealedFor(empty)}`))
+        findings.push({
+          check: 'FTF_BUCKET_MISSING',
+          severity: 'warning',
+          tokenAddress: '',
+          remoteChainSelector: selector,
+          recordType: 'rateLimit',
+          reason: `resetPoolGroupLaneBuckets toward ${selector}: the lanes whose governed FTF buckets are still empty are not the set the landed FTF repair sealed (some were refilled or changed since): only the ${empty.length} empty one(s) are refilled`,
+        })
+    }
     if (!lanes.length) continue
     ftfIds.push(resetId)
     specs.push(
@@ -740,24 +758,49 @@ async function expandGroup(
     )
   }
   if (parsed.clearLegacyPools) {
-    const flagged = status.flaggedRecords.filter((r) => r.poolGroupAddress === G)
-    for (const policyId of [...new Set(flagged.map((r) => r.policyId))])
+    // review S8e M1: one clear per flagged record; a record a revision-0 lane still takes
+    // CONNECTION from (R8), or whose chain has a lane that cannot be read, is skipped with a
+    // finding, never a block: the other records and groups go on
+    const revisionZero = new Set(
+      status.revisionZeroLanes.filter((l) => l.poolGroupAddress === G).map(laneId),
+    )
+    for (const r of status.flaggedRecords.filter((x) => x.poolGroupAddress === G)) {
+      const what = `${r.policyId === null ? "the group's chain record" : `policy ${r.policyId}'s record`} for ${r.remoteChainSelector}`
+      const waiting = r.lanes.filter((l) => revisionZero.has(laneId(l)))
+      const unread = status.unreadableLanes.filter(
+        (l) => l.poolGroupAddress === G && l.remoteChainSelector === r.remoteChainSelector,
+      )
+      if (waiting.length || unread.length) {
+        findings.push({
+          check: 'LANE_NOT_MIGRATED',
+          severity: 'warning',
+          tokenAddress: (waiting[0] ?? unread[0])!.tokenAddress,
+          remoteChainSelector: r.remoteChainSelector,
+          reason: waiting.length
+            ? `clearPoolGroupRecordLegacyPools skips ${what} of ${G}: revision-0 lane(s) ${waiting.map(laneId).join(', ')} still take CONNECTION from it, and would lose the legacy data its flagged pools send (R8): run migratePoolGroupLanes for them, then plan again`
+            : `clearPoolGroupRecordLegacyPools skips ${what} of ${G}: lane(s) ${unread.map(laneId).join(', ')} on its chain cannot be read, so R8 cannot be checked`,
+        })
+        continue
+      }
       specs.push(
         opStep(
           ctx,
           {
-            id: stepId(ctx, 'clearPoolGroupRecordLegacyPools', policyId ?? 'group'),
+            id: stepId(
+              ctx,
+              'clearPoolGroupRecordLegacyPools',
+              r.policyId ?? 'group',
+              r.remoteChainSelector,
+            ),
             name: 'clearPoolGroupRecordLegacyPools',
             operation: 'clearPoolGroupRecordLegacyPools',
             dependsOn: cutId ? [cutId] : [],
-            summary: `clear the legacy flags of the remote pools of ${policyId === null ? "the group's chain records" : `policy ${policyId}'s records`} (after the cutover)`,
-            writeSet: flagged
-              .filter((r) => r.policyId === policyId)
-              .map((r) =>
-                policyId === null
-                  ? keys.chain(group, r.remoteChainSelector)
-                  : keys.policyChain(group, policyId, r.remoteChainSelector),
-              ),
+            summary: `clear the legacy flags of the remote pools of ${what} (after the cutover)`,
+            writeSet: [
+              r.policyId === null
+                ? keys.chain(group, r.remoteChainSelector)
+                : keys.policyChain(group, r.policyId, r.remoteChainSelector),
+            ],
             guardReads: [keys.group(group)],
             signer: groupSigner(ctx, {
               kind: 'policy',
@@ -765,9 +808,14 @@ async function expandGroup(
             }),
           },
           POOL_GROUP_MIGRATION_OPERATIONS.clearPoolGroupRecordLegacyPools,
-          { ...opBase(ctx), ...(policyId !== null && { policyId }) },
+          {
+            ...opBase(ctx),
+            remoteChainSelector: r.remoteChainSelector,
+            ...(r.policyId !== null && { policyId: r.policyId }),
+          },
         ),
       )
+    }
   }
   if (g.parityCutover || cutId)
     specs.push(

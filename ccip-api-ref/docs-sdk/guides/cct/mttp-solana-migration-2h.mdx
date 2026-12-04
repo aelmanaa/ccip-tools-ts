@@ -193,7 +193,7 @@ A binding is a proof session: `begin` names the decimals, `prove` counts each la
 The migration places the bindings for you:
 
 - **Uniform targets** (all lanes drawing from the target have one decimals value) are bound right after the records, before the lanes: no lane is stranded, the proofs count revision-0 lanes, and onboarding unfreezes early.
-- **Mixed targets** are bound after the lane migration. The lanes whose mint has other decimals first move to inline RATE_LIMIT (an assignment, which needs revision-1 lanes), with their current limits written inline; then the target binds with no lane left behind. The decimals are the value most of the lanes have; a tie blocks. Choose them with `bindingDecimals`, keyed by group address: `group` for the group's records, `policies` for named policies by id.
+- **Mixed targets** are bound after the lane migration. The lanes whose mint has other decimals first move to inline RATE_LIMIT (an assignment, which needs revision-1 lanes), with the limit they have now written into their inline buckets in the same transaction; then the target binds with no lane left behind. The decimals are yours to choose: pass `bindingDecimals`, keyed by group address (`group` for the group's records, `policies` for named policies by id). Without it the plan blocks, naming the values and how many lanes have each. `strandedLimits` and `confirmLooserStrandedLimits` work as in the binding planner.
 
 A binding and the lane migration never overlap in one group: the program refuses a converted lane that would trust the open session's target.
 

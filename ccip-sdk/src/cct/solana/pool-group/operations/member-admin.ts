@@ -82,7 +82,7 @@ import { readPoolGroupLaneStates } from './lane.ts'
 import { meta } from './lanes.ts'
 import { tokenAccountAmount } from './members-common.ts'
 import { CONFIRM_LEGACY_POOL_DATA, requireLegacyConfirmed } from './parity-guards.ts'
-import { parseTrustedPoolsSource, sourceByte } from './policies.ts'
+import { parseTrustedPoolsSource, sourceByte, toIdlRateLimit } from './policies.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -407,12 +407,6 @@ type ParsedLaneInline = ParsedGroupWrite & {
   /** The lanes the caller confirms widening to legacy data (`confirmLegacyPoolData`), as ids. */
   confirmedLegacy: string[]
 }
-
-const toIdlRateLimit = (c: { enabled: boolean; capacity: bigint; rate: bigint }): IdlRateLimit => ({
-  enabled: c.enabled,
-  capacity: new BN(c.capacity.toString()),
-  rate: new BN(c.rate.toString()),
-})
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
