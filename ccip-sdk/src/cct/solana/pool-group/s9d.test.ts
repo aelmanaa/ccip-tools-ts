@@ -114,12 +114,18 @@ describe('S9d: the S9c review fixes', () => {
     })
     assert.throws(
       () =>
-        requireEngineSwapFits('op', ix, PAYER as never, false, {
-          records: 49,
-          old: null,
-          next: null,
-          detached: false,
-        }),
+        requireEngineSwapFits(
+          'op',
+          ix,
+          PAYER as never,
+          {},
+          {
+            records: 49,
+            old: null,
+            next: null,
+            detached: false,
+          },
+        ),
       (e: unknown) =>
         e instanceof CCTParamsInvalidError &&
         e.context.param === 'engine' &&

@@ -264,6 +264,41 @@ export function budgetLimits(
   return { squads, maxBytes, maxLocks }
 }
 
+/**
+ * The account locks one transaction of `instructions` takes, as the packer counts them, and the most
+ * the budget leaves it ({@link budgetLimits}): a wallet transaction with its compute-budget prefix
+ * (and a worst-case durable nonce when `durableNonce`), a Squads vault message alone against 64 less
+ * the execute's {@link SQUADS_EXECUTE_LOCKS} and one per lookup table. A table lists accounts but
+ * locks each all the same, so only its count matters. Pure. An op checks a single instruction with
+ * it before building, so its refusal names its own fixes instead of the packer's.
+ * @internal
+ */
+export function transactionLockBudget(
+  payer: PublicKey,
+  instructions: TransactionInstruction[],
+  budget: SolanaTxBudget = {},
+  durableNonce = false,
+): { locks: number; maxLocks: number; squads: boolean; tables: number } {
+  const tables = budget.lookupTableAddresses?.length ?? 0
+  const { squads, maxLocks } = budgetLimits(budget, tables)
+  const head = prefix(
+    { squads, maxBytes: 0, maxLocks, tables: [] },
+    MAX_COMPUTE_UNIT_LIMIT,
+    0,
+    !squads && (durableNonce || budget.reserveDurableNonce) ? WORST_NONCE : undefined,
+  )
+  const keys = new Set(
+    [
+      payer,
+      ...[...head, ...instructions].flatMap((ix) => [
+        ix.programId,
+        ...ix.keys.map((k) => k.pubkey),
+      ]),
+    ].map(String),
+  )
+  return { locks: keys.size, maxLocks, squads, tables }
+}
+
 /** The compute-budget and nonce instructions a wallet transaction carries ahead of the items. */
 /** `AdvanceNonceAccount` for a durable nonce (instruction 0 of its transaction). */
 function nonceAdvance(nonce: SolanaDurableNonce) {

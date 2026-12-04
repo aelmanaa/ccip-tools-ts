@@ -17,7 +17,6 @@ import { Buffer } from 'buffer'
 import {
   type AccountMeta,
   type TransactionInstruction,
-  ComputeBudgetProgram,
   Keypair,
   PublicKey,
   SystemProgram,
@@ -32,6 +31,7 @@ import type { SolanaGenerateParams } from '../../operation.ts'
 import { parseOptionalPublicKey, parsePublicKey } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
 import { ENGINE_PROVIDES_POOL_DATA, decodeHookConfig } from '../decode.ts'
+import { SQUADS_EXECUTE_LOCKS, transactionLockBudget } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { isGroupOwner, policyRole, requireGate } from '../roles.ts'
 import type { PoolGroupLaneKey, PoolGroupPolicyEngine } from '../types.ts'
@@ -52,6 +52,7 @@ import type {
   SetPoolGroupHookConfigParams,
   SetPoolGroupPolicyEngineParams,
   SetPoolGroupPolicyEngineResult,
+  SolanaTxBudget,
   TransferPoolGroupListAdminParams,
 } from '../write-types.ts'
 import {
@@ -867,10 +868,16 @@ type ParsedEngine = ParsedGroupWrite & {
 
 type ParsedEngineConfig = NonNullable<ParsedEngine['engine']>
 
-/** Solana's account-lock limit per transaction (`MAX_TX_ACCOUNT_LOCKS`). */
-const MAX_TX_ACCOUNT_LOCKS = 64
-/** The accounts a Squads v4 `vaultTransactionExecute` adds to the inner instruction's (design S9 §2.8). */
-const SQUADS_EXECUTE_ACCOUNTS = 5
+/** The budget and nonce an engine write's lock guard counts with. @internal */
+export function engineTx(parsed: { budget?: SolanaTxBudget; durableNonces?: readonly unknown[] }): {
+  budget?: SolanaTxBudget
+  durableNonce: boolean
+} {
+  return {
+    ...(parsed.budget && { budget: parsed.budget }),
+    durableNonce: !!parsed.durableNonces?.length,
+  }
+}
 
 /**
  * Whether a swap detaches the old engine (`detached`, `groups/hooks.rs:605-620` at
@@ -911,18 +918,21 @@ export function engineSwapAccounts(
 }
 
 /**
- * The lock-budget guard of an engine write (design S9 §2.8, M5): the transaction's distinct accounts
- * (the instruction's, its program, the compute-budget program and the fee payer), plus the Squads
- * execute accounts in Squads mode, must stay within 64. Refused before any send, with the
- * program's count (`EngineSwapTooManyAccounts` backstops a swap with detach) and the fixes.
- * @throws {@link CCTParamsInvalidError} above 64
+ * The lock-budget guard of an engine write (design S9 §2.8, M5): the transaction's locks as the
+ * packer counts them, within the packer's limit for the budget ({@link transactionLockBudget}:
+ * wallet, 64 with the compute budget and any durable nonce; Squads, 64 less the 7 execute
+ * accounts and one per lookup table). Refused before any send, with the program's count
+ * (`EngineSwapTooManyAccounts` backstops a swap with detach) and the fixes, so the packer's generic
+ * refusal is never the one a caller sees (S9e review m1).
+ * @returns the locks counted
+ * @throws {@link CCTParamsInvalidError} above the limit
  * @internal
  */
 export function requireEngineSwapFits(
   operation: string,
   ix: TransactionInstruction,
   payer: PublicKey,
-  squads: boolean,
+  tx: { budget?: SolanaTxBudget; durableNonce?: boolean },
   swap: {
     records: number
     old: ParsedEngineConfig | null
@@ -930,22 +940,22 @@ export function requireEngineSwapFits(
     detached: boolean
   },
 ): number {
-  const keys = new Set(
-    [ix.programId, ComputeBudgetProgram.programId, payer, ...ix.keys.map((k) => k.pubkey)].map(
-      String,
-    ),
+  const { locks, maxLocks, squads, tables } = transactionLockBudget(
+    payer,
+    [ix],
+    tx.budget,
+    !!tx.durableNonce,
   )
-  const locks = keys.size + (squads ? SQUADS_EXECUTE_ACCOUNTS : 0)
-  if (locks <= MAX_TX_ACCOUNT_LOCKS) return locks
+  if (locks <= maxLocks) return locks
   const detaching = swap.detached && !!swap.old
   const program = detaching ? engineSwapAccounts(swap.records, swap.old!, swap.next) : null
-  const over = `the engine write needs ${locks} account locks${squads ? ' (with the 5 Squads execute accounts)' : ''}, above Solana's 64`
+  const over = `the engine write needs ${locks} account locks, above the ${maxLocks} ${squads ? `a Squads vault transaction leaves (Solana's 64, less the ${SQUADS_EXECUTE_LOCKS} execute accounts and ${tables} lookup table(s))` : "of Solana's 64 a transaction allows"}`
   // S9c review minor 3: the detach fixes help only when the old engine's detach is in the write
   if (!detaching)
     throw new CCTParamsInvalidError(
       operation,
       'engine',
-      `${over}, with no old engine detached (${swap.records} record(s) and the new engine's accounts alone): pass fewer of the engine's static accounts, write the engine on fewer records (a named policy instead of the group default), or send it outside Squads`,
+      `${over}, with no old engine detached (${swap.records} record(s) and the new engine's accounts alone): pass fewer of the engine's static accounts, write the engine on fewer records (a named policy instead of the group default)${squads ? ', or send it outside Squads' : ''}`,
       { context: { locks } },
     )
   throw new CCTParamsInvalidError(
@@ -1253,7 +1263,7 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
       .remainingAccounts([...t.metas, ...byKey.values()])
       .instruction()
     // the lock budget, counted before any send (M5)
-    requireEngineSwapFits(this.name, ix, parsed.payer, parsed.budget?.executor === 'squads-v4', {
+    requireEngineSwapFits(this.name, ix, parsed.payer, engineTx(parsed), {
       records: t.metas.length,
       old,
       next: engine,

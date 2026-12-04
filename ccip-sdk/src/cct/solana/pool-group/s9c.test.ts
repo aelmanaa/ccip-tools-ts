@@ -379,7 +379,7 @@ describe('S9c: engine writes (same instance, lock budget, M4)', () => {
     assert.equal(engineSwapAccounts(49, engine(E, S), other), 65) // + the policy account
     assert.equal(engineSwapAccounts(49, engine(E, S), engine(E, S)), 60) // shared keys count once
   })
-  it('the lock budget refuses above 64 before any send, naming the fixes; Squads adds 5', () => {
+  it("the lock budget is the packer's: 64 on a wallet, less the 7 Squads execute accounts and each table under Squads (S9e review m1)", () => {
     const ix = (n: number) =>
       new TransactionInstruction({
         programId: PROGRAM,
@@ -391,19 +391,39 @@ describe('S9c: engine writes (same instance, lock budget, M4)', () => {
         data: Buffer.alloc(0),
       })
     const swap = { records: 49, old: engine(E, S), next: null, detached: true }
-    assert.equal(requireEngineSwapFits('op', ix(61), PAYER, false, swap), 64)
+    // wallet: the instruction's 61, its program, the payer and the compute-budget program
+    assert.equal(requireEngineSwapFits('op', ix(61), PAYER, {}, swap), 64)
     assert.throws(
-      () => requireEngineSwapFits('op', ix(62), PAYER, false, swap),
+      () => requireEngineSwapFits('op', ix(62), PAYER, {}, swap),
       (e: unknown) =>
         e instanceof CCTParamsInvalidError &&
         e.context.param === 'skipDetach' &&
-        /65 account locks/.test(e.message) &&
+        /65 account locks, above the 64/.test(e.message) &&
         /EngineSwapTooManyAccounts/.test(e.message) &&
         /remove the engine/.test(e.message),
     )
+    // a durable nonce adds its account, authority, the System program and the blockhashes sysvar
     assert.throws(
-      () => requireEngineSwapFits('op', ix(57), PAYER, true, swap),
-      /with the 5 Squads execute accounts/,
+      () => requireEngineSwapFits('op', ix(61), PAYER, { durableNonce: true }, swap),
+      /68 account locks, above the 64/,
+    )
+    assert.throws(
+      () =>
+        requireEngineSwapFits('op', ix(61), PAYER, { budget: { reserveDurableNonce: true } }, swap),
+      /68 account locks/,
+    )
+    // Squads: the vault message alone (no compute budget), within 64 - 7 - tables
+    const squads = { executor: 'squads-v4' as const }
+    assert.equal(requireEngineSwapFits('op', ix(55), PAYER, { budget: squads }, swap), 57)
+    assert.throws(
+      () => requireEngineSwapFits('op', ix(56), PAYER, { budget: squads }, swap),
+      /58 account locks, above the 57 a Squads vault transaction leaves \(Solana's 64, less the 7 execute accounts and 0 lookup table\(s\)\)/,
+    )
+    const table = { ...squads, lookupTableAddresses: [PROGRAM.toBase58()] }
+    assert.equal(requireEngineSwapFits('op', ix(54), PAYER, { budget: table }, swap), 56)
+    assert.throws(
+      () => requireEngineSwapFits('op', ix(55), PAYER, { budget: table }, swap),
+      /57 account locks, above the 56 .*1 lookup table/,
     )
   })
   it('M4: the provider lanes are acknowledged exactly, or confirmed', () => {

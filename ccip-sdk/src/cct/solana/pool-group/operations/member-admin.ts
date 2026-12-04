@@ -81,6 +81,7 @@ import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
 import {
   engineDetached,
   engineMetas,
+  engineTx,
   optionalList,
   parseEngine,
   requireEngineSwapFits,
@@ -1204,7 +1205,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       .remainingAccounts(remaining)
       .instruction()
     if (inlineSwap)
-      requireEngineSwapFits(this.name, ix, parsed.payer, parsed.budget?.executor === 'squads-v4', {
+      requireEngineSwapFits(this.name, ix, parsed.payer, engineTx(parsed), {
         records: 0,
         ...inlineSwap,
       })

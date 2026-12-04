@@ -938,7 +938,7 @@ describe(
               budget: squadsBudget,
             }),
           )
-        // an engine swap with detach on the group default: refused under Squads before any RPC
+        // engine writes on the group default under Squads: the op's lock guard is the packer's
         await upgradeForkTestEngine(conn)
         const rulesId = Keypair.generate().publicKey
         await sendIxs(
@@ -957,7 +957,8 @@ describe(
           onReceive: true,
         })
         // a 4-static engine's attach at the 48-record default does not fit a Squads execute (58
-        // inner locks; the packer reserves 7 execute accounts and the table): refused before any send
+        // inner locks; 64 less the 7 execute accounts and the table leave 56): the op refuses it
+        // before any send with the engine fixes, not the packer (S9e review m1)
         let attachRefusal = ''
         await assert.rejects(
           cctOf().generateUnsignedSetPoolGroupPolicyEngine({
@@ -968,7 +969,13 @@ describe(
           }),
           (e: unknown) => {
             attachRefusal = e instanceof Error ? e.message : String(e)
-            return e instanceof CCTParamsInvalidError
+            return (
+              e instanceof CCTParamsInvalidError &&
+              e.context.param === 'engine' &&
+              /58 account locks, above the 56 a Squads vault transaction leaves/.test(e.message) &&
+              /1 lookup table/.test(e.message) &&
+              /fewer of the engine's static accounts/.test(e.message)
+            )
           },
         )
         console.log('S9e 48 chains: Squads attach of a 4-static engine:', attachRefusal)
@@ -999,7 +1006,12 @@ describe(
           }),
           (e: unknown) => {
             swapRefusal = e instanceof Error ? e.message : String(e)
-            return e instanceof CCTParamsInvalidError && e.context.param === 'skipDetach'
+            return (
+              e instanceof CCTParamsInvalidError &&
+              e.context.param === 'skipDetach' &&
+              /60 account locks, above the 56/.test(e.message) &&
+              /remove the engine \(engine: null\)/.test(e.message)
+            )
           },
         )
         console.log('S9e 48 chains: Squads engine swap with detach:', swapRefusal)
