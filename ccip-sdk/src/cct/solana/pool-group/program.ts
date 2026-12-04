@@ -14,8 +14,8 @@ import { type TransactionInstruction, Keypair, PublicKey, SystemProgram } from '
 import { memoize } from 'micro-memoize'
 
 import { newProgram } from '../../../solana/coder.ts'
-import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-c8169a8/BASE_TOKEN_POOL.ts'
-import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-c8169a8/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-7b2843b/BASE_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-7b2843b/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import {
   SIMULATION_PAYER,

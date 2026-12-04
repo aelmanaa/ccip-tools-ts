@@ -11,7 +11,7 @@
 import { type IdlEvents, BorshEventCoder } from '@coral-xyz/anchor'
 import { type PublicKey, PublicKey as Key } from '@solana/web3.js'
 
-import type { BaseTokenPoolGroups } from '../../../solana/idl/pool-groups-c8169a8/BASE_TOKEN_POOL.ts'
+import type { BaseTokenPoolGroups } from '../../../solana/idl/pool-groups-7b2843b/BASE_TOKEN_POOL.ts'
 import type { SolanaChain, SolanaTransaction } from '../../../solana/index.ts'
 import { withRetry } from '../../../utils.ts'
 import type { MultiTokenPoolLaneFinding } from '../../multi-token-pool.ts'

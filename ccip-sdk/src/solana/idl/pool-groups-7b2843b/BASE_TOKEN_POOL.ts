@@ -1,8 +1,8 @@
 /**
- * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2h groups 1-4: EVM-parity policy types and transfer path, membership and fee custody, pool-data providers and 48-chain caps): the shared
+ * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2h groups 1-4 with the group 4 review fixes: EVM-parity policy types and transfer path, membership and fee custody, pool-data providers and 48-chain caps): the shared
  * types, events and errors of the pool-groups burn-mint program. Has no instructions.
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@c8169a8 (branch solana-groups-2h),
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@7b2843b (branch solana-groups-2h),
  * contracts/target/idl/base_token_pool.json.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
@@ -2111,6 +2111,16 @@ export type BaseTokenPoolGroups = {
       code: 6156
       name: 'ProviderRequiresLongPoolData'
       msg: 'A policy engine that provides pool data needs the long pool data format'
+    },
+    {
+      code: 6157
+      name: 'EnginePoolDataMissing'
+      msg: 'The pool-data provider returned no data or no 0x01 marker (marker alone = empty data)'
+    },
+    {
+      code: 6158
+      name: 'EngineSwapTooManyAccounts'
+      msg: 'This engine swap with detach exceeds 64 account locks: use skip_detach, or remove the engine then set the new one'
     },
   ]
 }
@@ -4223,6 +4233,16 @@ export const IDL: BaseTokenPoolGroups = {
       code: 6156,
       name: 'ProviderRequiresLongPoolData',
       msg: 'A policy engine that provides pool data needs the long pool data format',
+    },
+    {
+      code: 6157,
+      name: 'EnginePoolDataMissing',
+      msg: 'The pool-data provider returned no data or no 0x01 marker (marker alone = empty data)',
+    },
+    {
+      code: 6158,
+      name: 'EngineSwapTooManyAccounts',
+      msg: 'This engine swap with detach exceeds 64 account locks: use skip_detach, or remove the engine then set the new one',
     },
   ],
 }

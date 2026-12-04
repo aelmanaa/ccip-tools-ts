@@ -418,7 +418,7 @@ describe('S9a: the engine provider bit (bit 7)', () => {
   })
 })
 
-describe('S9a: the IDL at c8169a8', () => {
+describe('S9a: the IDL (c8169a8, re-vendored at 7b2843b in S9e)', () => {
   const errors = POOL_GROUPS_PROGRAM_IDL.errors.map((e) => [e.code, e.name] as const)
   it('append-only: every (code, name) of pool-groups-5c9cfb9 reappears unchanged', () => {
     const now = new Set(errors.map(([c, n]) => `${c}:${n}`))

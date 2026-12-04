@@ -1,6 +1,6 @@
 /**
  * Decoders and PDA derivations for the accounts of the Solana pool-groups program (the
- * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-c8169a8`, stage 2h).
+ * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-7b2843b`, stage 2h).
  *
  * The IDL accounts decode with the vendored IDL coder. `GroupMember`, `GroupRegistry`, the
  * `ChainConfigV2` tail and the `State` pause tail are not IDL accounts and are decoded by hand, with
@@ -24,7 +24,7 @@ import { sizedCoder } from '../../../solana/coder.ts'
 import {
   type BurnmintTokenPoolGroups,
   IDL as POOL_GROUPS_BURN_MINT_IDL,
-} from '../../../solana/idl/pool-groups-c8169a8/BURN_MINT_TOKEN_POOL.ts'
+} from '../../../solana/idl/pool-groups-7b2843b/BURN_MINT_TOKEN_POOL.ts'
 import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-group-hook.ts'
 import { toLeArray } from '../../../utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'

@@ -1,7 +1,7 @@
 /**
- * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2h groups 1-4: EVM-parity policy types and transfer path, membership and fee custody, pool-data providers and 48-chain caps).
+ * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2h groups 1-4 with the group 4 review fixes: EVM-parity policy types and transfer path, membership and fee custody, pool-data providers and 48-chain caps).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@c8169a8 (branch solana-groups-2h),
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@7b2843b (branch solana-groups-2h),
  * contracts/target/idl/burnmint_token_pool.json (Devnet program
  * 22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7; pass it as the pool program address).
  *

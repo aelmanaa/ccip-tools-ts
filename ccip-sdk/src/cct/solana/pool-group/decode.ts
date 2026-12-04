@@ -10,7 +10,7 @@ import type { IdlTypes } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
 import type { LaneRecordType, TokenTransferFeeConfig } from '../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-c8169a8/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-7b2843b/BURN_MINT_TOKEN_POOL.ts'
 import { decodeTokenPoolFinality } from '../../../solana/token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'

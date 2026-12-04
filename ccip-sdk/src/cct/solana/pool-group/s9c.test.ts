@@ -426,7 +426,7 @@ describe('S9c: engine writes (same instance, lock budget, M4)', () => {
       /pass update.confirmProvider: true/,
     )
   })
-  it("the fix round's errors (6157, 6158) are named before S9e re-vendors the IDL", () => {
+  it("the fix round's errors (6157, 6158) are named from the IDL (re-vendored at 7b2843b, S9e)", () => {
     assert.equal(poolGroupProgramError(6157).name, 'EnginePoolDataMissing')
     assert.match(poolGroupProgramError(6157).text, /0x01 marker/)
     assert.equal(poolGroupProgramError(6158).name, 'EngineSwapTooManyAccounts')
