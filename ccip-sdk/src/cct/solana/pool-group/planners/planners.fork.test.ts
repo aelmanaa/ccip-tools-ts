@@ -32,6 +32,7 @@ import {
   PACKET_DATA_SIZE,
   PublicKey,
   SystemProgram,
+  TransactionInstruction,
   TransactionMessage,
   VersionedTransaction,
 } from '@solana/web3.js'
@@ -342,6 +343,122 @@ describe(
         expectOpen: ['outbound', 'inbound'],
       })
       assert.ok(check.ok, check.findings.map((f) => `${f.check}: ${f.reason}`).join('; '))
+    })
+
+    it('M2 deregister D (a live driven lane): no third party closes the lane before the drop; after the waits one CONNECTION transaction drops the chain and closes the lane; the membership closes', async () => {
+      const lane = { tokenAddress: D, remoteChainSelector: SEPOLIA }
+      const c = { ...g, remoteChainSelector: SEPOLIA }
+      const stranger = Keypair.generate()
+      await fx.chain.connection.confirmTransaction(
+        await fx.chain.connection.requestAirdrop(stranger.publicKey, LAMPORTS_PER_SOL),
+      )
+      assert.ok(
+        (await cct.getPoolGroupLanes(g)).some((l) => l.tokenAddress === D && l.kind === 'driven'),
+        'D has its driven Sepolia lane',
+      )
+      // before the drop, the lane is still enabled: a stranger's permissionless close and a
+      // stranger's role close are refused by the op ...
+      await assert.rejects(
+        cct.generateUnsignedClosePoolGroupLanes({
+          ...c,
+          tokenAddresses: [D],
+          payer: stranger.publicKey.toBase58(),
+        }),
+        (e: unknown) =>
+          e instanceof CCTParamsInvalidError && /GroupLaneStillEnabled/.test(String(e.message)),
+      )
+      await assert.rejects(
+        cct.generateUnsignedClosePoolGroupLanes({
+          ...c,
+          tokenAddresses: [D],
+          asGroupRole: true,
+          confirmInFlightDrained: [lane],
+          confirmRemoteOutboundStopped: [lane],
+          payer: stranger.publicKey.toBase58(),
+        }),
+        (e: unknown) => e instanceof CCTParamsInvalidError,
+      )
+      // ... and by the program: the role's own close, signed by the stranger instead
+      const roleClose = await cct.generateUnsignedClosePoolGroupLanes({
+        ...c,
+        tokenAddresses: [D],
+        asGroupRole: true,
+        confirmInFlightDrained: [lane],
+        confirmRemoteOutboundStopped: [lane],
+        payer: owner.publicKey.toBase58(),
+      })
+      // only the signing authority changes: the group owner's wallet stays the rent fallback
+      const swap = (m: { pubkey: PublicKey; isSigner: boolean }) =>
+        m.isSigner && m.pubkey.equals(owner.publicKey) ? stranger.publicKey : m.pubkey
+      const forged = roleClose.transactions[0]!.instructions.map(
+        (ix) =>
+          new TransactionInstruction({
+            programId: ix.programId,
+            data: ix.data,
+            keys: ix.keys.map((m) => ({ ...m, pubkey: swap(m) })),
+          }),
+      )
+      const { blockhash } = await fx.chain.connection.getLatestBlockhash()
+      const sim = await fx.chain.connection.simulateTransaction(
+        new VersionedTransaction(
+          new TransactionMessage({
+            payerKey: stranger.publicKey,
+            recentBlockhash: blockhash,
+            instructions: forged,
+          }).compileToV0Message(roleClose.transactions[0]!.lookupTables ?? []),
+        ),
+        { sigVerify: false, replaceRecentBlockhash: true },
+      )
+      assert.ok(sim.value.err, 'the program refuses a stranger closing the lane')
+      // without a role the program takes the permissionless path, which refuses a lane the
+      // group still runs (members.rs close_group_lanes: GroupLaneStillEnabled)
+      assert.ok(
+        (sim.value.logs ?? []).some((l) => /GroupLaneStillEnabled/.test(l)),
+        (sim.value.logs ?? []).join(' | '),
+      )
+      console.log(
+        'stranger close (program):',
+        (sim.value.logs ?? []).filter((l) => /Error/.test(l)).join(' | '),
+      )
+      // deregistration: unattested waits block before anything lands
+      const unreachable: ChainGetter = (selector) =>
+        Promise.reject(new CCTParamsInvalidError('test', 'getChain', `unreachable ${selector}`))
+      const waiting = await cct.removeMultiTokenPoolToken({
+        ...g,
+        tokenAddress: D,
+        getChain: unreachable,
+        solana: { mode: 'deregister' },
+        wallet: wallet(),
+      })
+      assert.deepEqual(
+        waiting.steps.map((s) => s.name),
+        [],
+      )
+      assert.match(waiting.blockedBy?.reason ?? '', /confirmRemoteOutboundStopped/)
+      assert.ok(
+        (await cct.getPoolGroupLanes(g)).some((l) => l.tokenAddress === D),
+        'nothing dropped while waiting',
+      )
+      const r = await cct.removeMultiTokenPoolToken({
+        ...g,
+        tokenAddress: D,
+        getChain: unreachable,
+        solana: {
+          mode: 'deregister',
+          confirmRemoteOutboundStopped: [lane],
+          confirmInFlightDrained: [lane],
+          confirmOutboundDrained: [lane],
+        },
+        wallet: wallet(),
+      })
+      assert.equal(r.blockedBy, undefined, r.blockedBy?.reason ?? '')
+      const names = r.steps.map((s) => s.name)
+      assert.deepEqual(names, ['dropMemberRemoteTokens', 'closePoolGroupMembers'])
+      assert.equal(r.steps[0]!.hashes.length, 1, 'the drop and the close in one transaction')
+      tally('deregister 1 token with a driven lane (wallet)', r.steps)
+      assert.ok(!(await cct.getPoolGroupLanes(g)).some((l) => l.tokenAddress === D), 'lane closed')
+      const { poolGroupMembers } = await cct.getPoolGroupMembers(g)
+      assert.ok(!poolGroupMembers.some((m) => m.tokenAddress === D))
     })
   },
 )
