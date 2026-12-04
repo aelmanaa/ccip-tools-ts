@@ -43,6 +43,7 @@ import {
   poolStateDecimals,
 } from '../accounts.ts'
 import { decodeSections } from '../decode.ts'
+import type { PoolGroupEvent } from '../events.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import { type PackPoolGroupInput, type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
@@ -626,7 +627,12 @@ export class SetPoolGroupChainLanes extends PoolGroupWriteOperation<
         ...(i === ixs.length - 1 &&
           createPaused.length && { createdPdas: pausedLanePdas(ref.program, createPaused) }),
       })),
-      judge: { failsClosedSeverity: 'error' },
+      // after the cutover a subset change stops the hand-linked lanes that take CONNECTION from the
+      // record and whose member it drops (rule 7): reported as warnings (S9 §4 Minor 7)
+      judge: {
+        failsClosedSeverity: 'error',
+        membership: { acknowledged: [], severity: 'warning' },
+      },
       judgeEach: ixs.length > 1,
       expected: { ...expected, ...sealLanes('createLanesPaused', createPaused) },
       goingLive: admitted,
@@ -1022,6 +1028,22 @@ type ParsedCloseLanes = ParsedGroupWrite & {
   asGroupRole: boolean
 }
 
+/**
+ * A landed close's `byGroupRole` (review m3): whether any `GroupLaneClosed` of the group says a
+ * role closed it; no event: the prediction stands.
+ * @internal
+ */
+export function closeLanesOutcome(
+  events: readonly PoolGroupEvent[],
+  group: PublicKey,
+): { extra?: { byGroupRole: boolean } } {
+  const closed = events.filter(
+    (e): e is Extract<PoolGroupEvent, { name: 'GroupLaneClosed' }> =>
+      e.name === 'GroupLaneClosed' && e.data.group.equals(group),
+  )
+  return closed.length ? { extra: { byGroupRole: closed.some((e) => e.data.byGroupRole) } } : {}
+}
+
 /** Closes driven lanes the group no longer admits or the member no longer lists (permissionless). */
 export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
   ClosePoolGroupLanesParams,
@@ -1065,7 +1087,11 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
    * driven lane of the chain (`getProgramAccounts`).
    * 2h group 3 (G11): with `asGroupRole`, a `CONFIG` / `TOKEN_MANAGER` / `CONNECTION` holder also
    * closes lanes the group still admits, under any pause; without it, the member's opt-out of a lane
-   * the chain still admits is refused while the group pauses it (`LanePausedByGroup`).
+   * the chain still admits is refused while the group pauses it (`LanePausedByGroup`). The refusal
+   * is conservative: the program lets a role holder close such a lane without the flag too (the
+   * role path is the signer's, not an argument), but the SDK asks a role holder to say so with
+   * `asGroupRole`, so an opt-out is never mistaken for a role's close (S9b review m3). A signed
+   * result's `byGroupRole` is what landed (`GroupLaneClosed.byGroupRole`), not the input flag.
    * @throws {@link CCTParamsInvalidError} if a lane is not a driven lane of the group, is still
    *   enabled (`GroupLaneStillEnabled`, without `asGroupRole`), is an opt-out under the group's
    *   pause (`LanePausedByGroup`), has no payer entry, is not paused outbound and confirmed
@@ -1205,6 +1231,8 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
       expected: { ...expected, ...(parsed.asGroupRole && { 'close.asGroupRole': true }) },
       expectedEvents: ['GroupLaneClosed'],
       extra,
+      // review m3: what landed, from the events (a role path on any lane)
+      outcomes: (events) => closeLanesOutcome(events, ref.group),
       partition: {
         operation: this.name,
         inputs: (left) => ({

@@ -86,13 +86,38 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
     ProviderNeedsBothDirections:
       'a pool-data provider engine must be called on send and on receive (onSend and onReceive)',
     EnginePoolDataInvalid:
-      "the provider's return data must come from the engine program itself: fix the engine",
-    EnginePoolDataTooLong: 'a provider returns at most 512 bytes of pool data: fix the engine',
+      "the SECURITY engine's return data is not a valid provider answer (from the engine itself, the 0x01 marker first, at most 512 bytes after it): fix the engine, or clear providesPoolData",
+    EnginePoolDataTooLong:
+      "the SECURITY engine's return data is not a valid provider answer (from the engine itself, the 0x01 marker first, at most 512 bytes after it): fix the engine, or clear providesPoolData",
     AdditionalPoolDataConflict:
       "the lane has a UID and its SECURITY engine provides pool data: clear the lane's UID, or turn the provider off",
     ProviderRequiresLongPoolData:
       "the lane sends legacy pool data and its SECURITY engine provides pool data: set the lane's format to 'long' (setPoolGroupLanePoolData)",
   }
+
+/**
+ * The group 4 fix round's errors (6157-6158, appended after `ProviderRequiresLongPoolData`), at
+ * chainlink-ccip-solana-2h 5c03c42 `base-token-pool/src/errors.rs:337-342`: not in the vendored
+ * `c8169a8` IDL until S9e re-vendors it at the final tip, so named here by code with their message
+ * and recovery.
+ * @internal
+ */
+export const POOL_GROUP_FIX_ROUND_ERRORS: Readonly<
+  Record<number, { name: string; msg: string; recovery: string }>
+> = {
+  6157: {
+    name: 'EnginePoolDataMissing',
+    msg: 'The pool-data provider returned no data or no 0x01 marker (marker alone = empty data)',
+    recovery:
+      "the SECURITY engine's return data is not a valid provider answer (from the engine itself, the 0x01 marker first, at most 512 bytes after it): fix the engine, or clear providesPoolData",
+  },
+  6158: {
+    name: 'EngineSwapTooManyAccounts',
+    msg: 'This engine swap with detach exceeds 64 account locks: use skip_detach, or remove the engine then set the new one',
+    recovery:
+      'pass skipDetach: true, or remove the engine (engine: null) and then set the new one, pausing the affected lanes for the window without an engine',
+  },
+}
 
 /** Anchor's `AccountDidNotDeserialize`. */
 const ACCOUNT_DID_NOT_DESERIALIZE = 3003
@@ -120,6 +145,13 @@ export function poolGroupProgramError(
   logs?: readonly string[] | null,
 ): PoolGroupProgramError {
   const known = POOL_GROUPS_PROGRAM_IDL.errors.find((x) => x.code === code)
+  const fixRound = known ? undefined : POOL_GROUP_FIX_ROUND_ERRORS[code]
+  if (fixRound)
+    return {
+      name: fixRound.name,
+      text: `${fixRound.name} (${fixRound.msg}): ${fixRound.recovery}`,
+      recovery: fixRound.recovery,
+    }
   if (known) {
     const recovery = POOL_GROUP_PROGRAM_ERROR_RECOVERY[known.name]
     const base = `${known.name} (${known.msg})`

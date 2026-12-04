@@ -1346,9 +1346,38 @@ export type SetPoolGroupPolicyEngineParams = PoolGroupWriteParams &
   PoolGroupSecurityTarget & {
     /** The engine; `null` removes it. */
     engine: PoolGroupPolicyEngine | null
-    /** Skip the old engine's `detach` CPI (an engine that refuses it). */
+    /**
+     * Skip the old engine's `detach` CPI (an engine that refuses it, or a swap whose transaction
+     * would exceed 64 account locks: the old engine keeps its attach record). A new config of the
+     * same engine instance (same program and static accounts) never detaches it.
+     */
     skipDetach?: boolean
+    /**
+     * Turning `providesPoolData` on makes every send of each lane drawing SECURITY from the target
+     * depend on the engine's answer (M4: no data, or data without the `0x01` marker, fails
+     * `EnginePoolDataMissing`): the write is refused unless this lists exactly the live lanes it
+     * turns on, or `confirmProvider` is `true`.
+     */
+    acknowledgeProviderLanes?: PoolGroupLaneKey[]
+    /** Accept turning the provider on for every lane drawing SECURITY from the target (M4). */
+    confirmProvider?: boolean
+    /**
+     * The most bytes the provider returns after the marker (SDK-only, Q8; default 512): a lane whose
+     * destination bytes overhead is below `192 + pad32(n)` warns.
+     */
+    expectedPoolDataBytes?: number
   }
+
+/** What `setPoolGroupPolicyEngine` leaves. */
+export type SetPoolGroupPolicyEngineResult = {
+  /**
+   * Whether the old engine is detached: `false` without one, with `skipDetach`, or for a new
+   * config of the same engine instance (same program and static accounts, program fix round).
+   */
+  detached: boolean
+  /** The live lanes whose sends the write makes draw pool data from the engine (M4). */
+  providerLanes: PoolGroupLaneKey[]
+}
 
 /** Unsigned params of `setPoolGroupPause` (`set_group_pause`). */
 export type GenerateSetPoolGroupPauseParams = SolanaGenerateParams<
@@ -1547,12 +1576,14 @@ export type GenerateSetPoolGroupPolicyEngineParams = SolanaGenerateParams<
   SetPoolGroupPolicyEngineParams & PoolGroupGenerateBatchOptions
 >
 /** Unsigned result of `setPoolGroupPolicyEngine`. */
-export type GenerateSetPoolGroupPolicyEngineResult = PoolGroupUnsignedResult
+export type GenerateSetPoolGroupPolicyEngineResult = PoolGroupUnsignedResult &
+  SetPoolGroupPolicyEngineResult
 /** Signed params of `setPoolGroupPolicyEngine`; durable nonces are refused here. */
 export type ExecuteSetPoolGroupPolicyEngineParams =
   SolanaExecuteParams<SetPoolGroupPolicyEngineParams>
 /** Signed result of `setPoolGroupPolicyEngine`. */
-export type ExecuteSetPoolGroupPolicyEngineResult = PoolGroupExecuteResult
+export type ExecuteSetPoolGroupPolicyEngineResult = PoolGroupExecuteResult &
+  SetPoolGroupPolicyEngineResult
 
 // ─── S5: linked lanes, membership, driven lanes ─────────────────────────────────────────────
 
@@ -1668,6 +1699,12 @@ export type SetPoolGroupLanePoolDataParams = PoolGroupProgramRef &
     poolDataFormat: PoolDataFormat
     /** The factory UID (32-byte hex), or `null` for none. */
     uid: string | null
+    /**
+     * A token has one UID (group 4 Q3): a UID other than the one the mint's other lanes carry is
+     * refused unless this is `true`. A lane whose SECURITY engine provides pool data takes no UID
+     * and sends long (`AdditionalPoolDataConflict`, `ProviderRequiresLongPoolData`).
+     */
+    allowDistinctUid?: boolean
     /**
      * Unlinked lane: the pool owner. Linked lane: a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE`
      * holder, or `REMOTE_POOL_ROLE` for a format change. Defaults to `payer`.
@@ -2313,8 +2350,17 @@ export type PoolGroupMemberLaneInlineUpdate =
       kind: 'securityPolicyEngine'
       /** The engine; `null` removes it. */
       engine: PoolGroupPolicyEngine | null
-      /** Skip the old engine's `detach` CPI (an engine that refuses it). */
+      /**
+       * Skip the old engine's `detach` CPI (an engine that refuses it). A new config of the same
+       * engine instance (same program and static accounts) never detaches it.
+       */
       skipDetach?: boolean
+      /**
+       * Accept that the lane's sends draw pool data from the engine (M4): required when
+       * `providesPoolData` turns on for a live lane (no data, or data without the `0x01` marker,
+       * fails `EnginePoolDataMissing`).
+       */
+      confirmProvider?: boolean
     }
 
 /** One own pool of a linked lane (EVM inline remote pool). */
@@ -2517,6 +2563,14 @@ export type SetPoolGroupParityCutoverParams = PoolGroupWriteParams & {
     revisionZeroLanes?: PoolGroupLaneKey[]
     /** Unbound RATE_LIMIT targets with lanes drawing from them (they fail `RateLimitDecimalsUnbound`). */
     unboundTargets?: PoolGroupRateLimitTarget[]
+    /**
+     * Live lanes the cutover stops through the membership rules (S9c, make-fail A22/A23): rule 6
+     * (`LaneMintNotMember`, a lane of a mint that is not a bound member) and rule 7
+     * (`SubsetTokenNotFound`, a hand-linked lane outside its chain record's subset). Exact: list
+     * every such lane open before the cutover, once its remote side stopped sending; a lane paused
+     * both ways needs no entry.
+     */
+    stoppedLanes?: PoolGroupLaneKey[]
   }
 }
 /** What `setPoolGroupParityCutover` leaves. */

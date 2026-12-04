@@ -17,6 +17,7 @@ import { Buffer } from 'buffer'
 import {
   type AccountMeta,
   type TransactionInstruction,
+  ComputeBudgetProgram,
   Keypair,
   PublicKey,
   SystemProgram,
@@ -33,7 +34,8 @@ import { poolGroupPdas } from '../accounts.ts'
 import { ENGINE_PROVIDES_POOL_DATA, decodeHookConfig } from '../decode.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { isGroupOwner, policyRole, requireGate } from '../roles.ts'
-import type { PoolGroupPolicyEngine } from '../types.ts'
+import type { PoolGroupLaneKey, PoolGroupPolicyEngine } from '../types.ts'
+import type { PoolGroupJudgement } from '../write-guard.ts'
 import {
   type ParsedPoolGroupWrite,
   type PoolGroupWritePlan,
@@ -49,6 +51,7 @@ import type {
   PoolGroupGuardOptions,
   SetPoolGroupHookConfigParams,
   SetPoolGroupPolicyEngineParams,
+  SetPoolGroupPolicyEngineResult,
   TransferPoolGroupListAdminParams,
 } from '../write-types.ts'
 import {
@@ -75,7 +78,9 @@ import {
   field,
   fittedItems,
   keyField,
+  laneId,
   parseGroupWrite,
+  parseLaneKeys,
   proposalBase,
   signerRole,
 } from './write-common.ts'
@@ -849,6 +854,160 @@ type ParsedEngine = ParsedGroupWrite & {
   skipDetach: boolean
   /** `engine.providesPoolData` was omitted (a read-then-write that drops it is warned, S9a review). */
   providerOmitted?: boolean
+  /** M4: the live lanes the caller lists as turning to the provider, exact. */
+  providerAcknowledged?: PoolGroupLaneKey[]
+  /** M4: every lane accepted. */
+  confirmProvider?: boolean
+  /** Q8: the provider's largest answer, after the marker. */
+  expectedPoolDataBytes?: number
+}
+
+type ParsedEngineConfig = NonNullable<ParsedEngine['engine']>
+
+/** Solana's account-lock limit per transaction (`MAX_TX_ACCOUNT_LOCKS`). */
+const MAX_TX_ACCOUNT_LOCKS = 64
+/** The accounts a Squads v4 `vaultTransactionExecute` adds to the inner instruction's (design S9 §2.8). */
+const SQUADS_EXECUTE_ACCOUNTS = 5
+
+/**
+ * Whether a swap detaches the old engine (`detached`, `groups/hooks.rs:605-620` at
+ * chainlink-ccip-solana-2h 5c03c42): there is one, `skipDetach` is off, and the new config is not
+ * the same engine instance (same program and static accounts: an engine keys its state by them, so
+ * a new config of it, such as the provider bit flipped, keeps it attached). Pure.
+ * @internal
+ */
+export function engineDetached(
+  old: ParsedEngineConfig | null,
+  next: ParsedEngineConfig | null,
+  skipDetach: boolean,
+): boolean {
+  if (!old || skipDetach) return false
+  return !(
+    next &&
+    next.program.equals(old.program) &&
+    next.staticAccounts.length === old.staticAccounts.length &&
+    next.staticAccounts.every((k, i) => k.equals(old.staticAccounts[i]!))
+  )
+}
+
+/**
+ * The program's count for a swap that detaches (`engine_swap_accounts`, `base-token-pool/src/
+ * groups.rs:495-509` at 5c03c42): the group writer's 4, the records, the hook authority, the
+ * distinct programs and statics of both engines, and the compute-budget program. Pure.
+ * @internal
+ */
+export function engineSwapAccounts(
+  records: number,
+  old: ParsedEngineConfig,
+  next: ParsedEngineConfig | null,
+): number {
+  const keys = new Set(
+    [old, ...(next ? [next] : [])].flatMap((e) => [e.program, ...e.staticAccounts].map(String)),
+  )
+  return 4 + records + 1 + keys.size + 1
+}
+
+/**
+ * The lock-budget guard of an engine write (design S9 §2.8, M5): the transaction's distinct accounts
+ * (the instruction's, its program, the compute-budget program and the fee payer), plus the Squads
+ * execute accounts in Squads mode, must stay within 64. Refused before any send, with the
+ * program's count (`EngineSwapTooManyAccounts` backstops a swap with detach) and the fixes.
+ * @throws {@link CCTParamsInvalidError} above 64
+ * @internal
+ */
+export function requireEngineSwapFits(
+  operation: string,
+  ix: TransactionInstruction,
+  payer: PublicKey,
+  squads: boolean,
+  swap: {
+    records: number
+    old: ParsedEngineConfig | null
+    next: ParsedEngineConfig | null
+    detached: boolean
+  },
+): number {
+  const keys = new Set(
+    [ix.programId, ComputeBudgetProgram.programId, payer, ...ix.keys.map((k) => k.pubkey)].map(
+      String,
+    ),
+  )
+  const locks = keys.size + (squads ? SQUADS_EXECUTE_ACCOUNTS : 0)
+  if (locks <= MAX_TX_ACCOUNT_LOCKS) return locks
+  const program =
+    swap.detached && swap.old ? engineSwapAccounts(swap.records, swap.old, swap.next) : null
+  throw new CCTParamsInvalidError(
+    operation,
+    'skipDetach',
+    `the engine write needs ${locks} account locks${squads ? ' (with the 5 Squads execute accounts)' : ''}, above Solana's 64${program !== null ? ` (the program counts ${program}: 4 + ${swap.records} records + the hook authority + the engines' distinct keys + the compute budget; EngineSwapTooManyAccounts)` : ''}: pass skipDetach: true (the old engine keeps its attach record), set a new config of the same engine instance (no detach), or remove the engine (engine: null) and then set the new one, pausing the affected lanes for the window without an engine`,
+    { context: { locks } },
+  )
+}
+
+/**
+ * M4: turning a provider on is make-fail for every live lane drawing SECURITY from the target (each
+ * send then depends on the engine's answer): refused unless `confirmProvider`, or the list names
+ * exactly the lanes (paused lanes are not listed). Pure.
+ * @throws {@link CCTParamsInvalidError} (param `acknowledgeProviderLanes`) otherwise
+ * @internal
+ */
+export function requireProviderLanesAcknowledged(
+  operation: string,
+  judgement: Pick<PoolGroupJudgement, 'providerOn'> | null,
+  acknowledged: readonly PoolGroupLaneKey[],
+  confirm: boolean,
+  param = 'acknowledgeProviderLanes',
+): PoolGroupLaneKey[] {
+  const lanes = judgement?.providerOn ?? []
+  if (confirm) return lanes
+  const listed = new Set(acknowledged.map(laneId))
+  const missing = lanes.filter((l) => !listed.has(laneId(l)))
+  if (missing.length)
+    throw new CCTParamsInvalidError(
+      operation,
+      param,
+      `the write makes ${missing.length} live lane(s) draw pool data from the engine on every send: ${missing.map(laneId).join(', ')}. A send whose engine returns no data, or data without the 0x01 marker, fails EnginePoolDataMissing: ${param === 'acknowledgeProviderLanes' ? 'list exactly these lanes in acknowledgeProviderLanes, or pass confirmProvider: true' : `pass ${param}: true`}`,
+      { context: { lanes: missing } },
+    )
+  const on = new Set(lanes.map(laneId))
+  const extra = acknowledged.filter((l) => !on.has(laneId(l)))
+  if (extra.length)
+    throw new CCTParamsInvalidError(
+      operation,
+      param,
+      `lists ${extra.map(laneId).join(', ')}, which the write does not turn to the provider: the list is exact`,
+      { context: { lanes: extra } },
+    )
+  return lanes
+}
+
+/** Parses the M4 inputs of an engine write. @internal */
+export function parseProviderInputs(
+  operation: string,
+  params: {
+    acknowledgeProviderLanes?: unknown
+    confirmProvider?: unknown
+    expectedPoolDataBytes?: unknown
+  },
+): Pick<ParsedEngine, 'providerAcknowledged' | 'confirmProvider' | 'expectedPoolDataBytes'> {
+  if (params.confirmProvider !== undefined && typeof params.confirmProvider !== 'boolean')
+    throw new CCTParamsInvalidError(operation, 'confirmProvider', 'must be a boolean')
+  const n = params.expectedPoolDataBytes
+  if (n !== undefined && (typeof n !== 'number' || !Number.isInteger(n) || n < 0 || n > 512))
+    throw new CCTParamsInvalidError(
+      operation,
+      'expectedPoolDataBytes',
+      'must be an integer from 0 to 512 (MAX_ENGINE_POOL_DATA_LEN)',
+    )
+  return {
+    providerAcknowledged: parseLaneKeys(
+      operation,
+      'acknowledgeProviderLanes',
+      params.acknowledgeProviderLanes,
+    ),
+    confirmProvider: params.confirmProvider === true,
+    ...(n !== undefined && { expectedPoolDataBytes: n as number }),
+  }
 }
 
 /**
@@ -866,11 +1025,11 @@ export function providerDroppedFinding(
   if ((oldWritableStatics & ENGINE_PROVIDES_POOL_DATA) === 0) return null
   if ((newWritableStatics & ENGINE_PROVIDES_POOL_DATA) !== 0) return null
   return {
-    check: 'LANE_UNREADABLE',
+    check: 'PROVIDER_DROPPED',
     severity: 'warning',
     tokenAddress: '',
     remoteChainSelector: 0n,
-    reason: `PROVIDER_DROPPED: the policy engine of ${where} provides pool data today, and the write omits engine.providesPoolData, so the provider is turned off: the lanes' sends stop carrying the engine's pool data. Pass providesPoolData: true to keep it`,
+    reason: `the policy engine of ${where} provides pool data today, and the write omits engine.providesPoolData, so the provider is turned off: the lanes' sends stop carrying the engine's pool data. Pass providesPoolData: true to keep it`,
   }
 }
 
@@ -966,7 +1125,8 @@ export function engineMetas(
 /** Attaches, replaces or removes a SECURITY target's policy engine (the owner, or `CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE`). */
 export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
   SetPoolGroupPolicyEngineParams,
-  ParsedEngine
+  ParsedEngine,
+  SetPoolGroupPolicyEngineResult
 > {
   readonly name = 'setPoolGroupPolicyEngine'
 
@@ -986,6 +1146,7 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
         typeof params.engine === 'object' &&
         params.engine !== null &&
         params.engine.providesPoolData === undefined,
+      ...parseProviderInputs(this.name, params),
     }
   }
 
@@ -999,7 +1160,7 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
   protected async plan(
     chain: SolanaChain,
     parsed: ParsedEngine,
-  ): Promise<PoolGroupWritePlan<object>> {
+  ): Promise<PoolGroupWritePlan<SetPoolGroupPolicyEngineResult>> {
     const { ref, authority, target, engine } = parsed
     const t = await readTarget(this.name, chain, ref, target)
     // `policy_gate(SECURITY)` or the owner (EVM hooks owner `setPolicyEngine`, D8)
@@ -1044,11 +1205,21 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
         b && { ...b, program: b.program.toBase58(), staticAccounts: b.staticAccounts.map(String) },
       )
     const expected = securityExpected(target, t)
-    if (same(old, engine)) return { group: ref.group, items: [], judge: null, expected, extra: {} }
+    if (same(old, engine))
+      return {
+        group: ref.group,
+        items: [],
+        judge: null,
+        expected,
+        extra: { detached: false, providerLanes: [] },
+      }
+    // the program fix round: a new config of the same engine instance keeps it attached, so its
+    // accounts are passed only when it is detached
+    const detached = engineDetached(old, engine, parsed.skipDetach)
     const byKey = new Map<string, AccountMeta>()
     for (const m of [
       ...(engine ? engineMetas(ref.program, ref.group, engine) : []),
-      ...(old && !parsed.skipDetach ? engineMetas(ref.program, ref.group, old) : []),
+      ...(old && detached ? engineMetas(ref.program, ref.group, old) : []),
     ]) {
       const k = m.pubkey.toBase58()
       byKey.set(k, { ...m, isWritable: m.isWritable || !!byKey.get(k)?.isWritable })
@@ -1063,6 +1234,13 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
       .remainingAccounts([...t.metas, ...byKey.values()])
       .instruction()
+    // the lock budget, counted before any send (M5)
+    requireEngineSwapFits(this.name, ix, parsed.payer, parsed.budget?.executor === 'squads-v4', {
+      records: t.metas.length,
+      old,
+      next: engine,
+      detached,
+    })
     const dropped = providerDroppedFinding(
       old?.writableStatics ?? null,
       !!parsed.providerOmitted,
@@ -1072,10 +1250,27 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
     return {
       group: ref.group,
       items: [single(ix, 'pool-group-owner', authority)],
-      judge: { failsClosedSeverity: 'error' },
-      expected,
+      judge: {
+        failsClosedSeverity: 'error',
+        ...(parsed.expectedPoolDataBytes !== undefined && {
+          expectedPoolDataBytes: parsed.expectedPoolDataBytes,
+        }),
+      },
+      expected: {
+        ...expected,
+        ...sealProviderInputs(parsed),
+      },
       ...(dropped && { findings: [dropped] }),
-      extra: {},
+      extra: { detached, providerLanes: [] },
+      // M4: the live lanes the provider turns on, acknowledged exactly or confirmed
+      review: (judgement) => ({
+        providerLanes: requireProviderLanesAcknowledged(
+          this.name,
+          judgement,
+          parsed.providerAcknowledged ?? [],
+          !!parsed.confirmProvider,
+        ),
+      }),
     }
   }
 
@@ -1084,6 +1279,7 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
   ): ParsedEngine {
     const [one] = decodeOne(this.name, instructions, ['setPolicyEngine'])
     const e = field(one!.data, 'params', 'engine')
@@ -1104,7 +1300,42 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
       target: targetOf(one!.data),
       engine,
       skipDetach: field(one!.data, 'params', 'skipDetach') === true,
+      ...unsealProviderInputs(sealed),
     }
+  }
+}
+
+/** The M4 inputs, sealed so a proposal's re-check judges with them. @internal */
+export function sealProviderInputs(
+  parsed: Pick<ParsedEngine, 'providerAcknowledged' | 'confirmProvider' | 'expectedPoolDataBytes'>,
+): Record<string, unknown> {
+  return {
+    'provider.acknowledged': [...new Set((parsed.providerAcknowledged ?? []).map(laneId))].sort(),
+    'provider.confirm': !!parsed.confirmProvider,
+    ...(parsed.expectedPoolDataBytes !== undefined && {
+      'provider.expectedPoolDataBytes': parsed.expectedPoolDataBytes,
+    }),
+  }
+}
+
+/** The M4 inputs back from a sealed snapshot. @internal */
+export function unsealProviderInputs(
+  sealed: Readonly<Record<string, unknown>>,
+): Pick<ParsedEngine, 'providerAcknowledged' | 'confirmProvider' | 'expectedPoolDataBytes'> {
+  const ids = sealed['provider.acknowledged']
+  const n = sealed['provider.expectedPoolDataBytes']
+  return {
+    providerAcknowledged: Array.isArray(ids)
+      ? ids.flatMap((id: unknown) => {
+          if (typeof id !== 'string') return []
+          const at = id.lastIndexOf(':')
+          return at > 0
+            ? [{ tokenAddress: id.slice(0, at), remoteChainSelector: BigInt(id.slice(at + 1)) }]
+            : []
+        })
+      : [],
+    confirmProvider: sealed['provider.confirm'] === true,
+    ...(typeof n === 'number' && { expectedPoolDataBytes: n }),
   }
 }
 

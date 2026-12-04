@@ -56,7 +56,7 @@ import {
   poolGroupRecordView,
 } from '../accounts.ts'
 import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, decodeSections } from '../decode.ts'
-import { type PoolGroupLaneState, isUnread, laneFormat } from '../lane.ts'
+import { type PoolGroupLaneState, isUnread, laneFormat, laneHasProvider } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
@@ -84,7 +84,7 @@ import {
   validateSelector,
 } from './common.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
-import { requireStateLayout } from './member-slots.ts'
+import { listMintLanes, requireStateLayout } from './member-slots.ts'
 import {
   CONFIRM_LEGACY_POOL_DATA,
   requireLegacyConfirmed,
@@ -688,7 +688,14 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
     return {
       group: ref.group,
       items,
-      judge: { failsClosedSeverity: 'error' },
+      // a bound member's lane the unlink leaves failing closed (rule 1) is the owner's act: the
+      // judge reports it as the warning below, never a refusal
+      judge: {
+        failsClosedSeverity: 'error',
+        membership: {
+          acknowledged: boundLanes.map((m) => ({ tokenAddress: m, remoteChainSelector: selector })),
+        },
+      },
       judgeEach: true,
       expected: {
         [`lanes.${selector}.linked`]: mints.map((m) => [m.toBase58(), true]),
@@ -696,11 +703,11 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
       },
       // a bound member's unlinked lane fails closed (rule 1): the owner's own act, a warning
       findings: boundLanes.map((mint) => ({
-        check: 'LANE_UNREADABLE' as const,
+        check: 'MEMBER_LANE_UNLINKED' as const,
         severity: 'warning' as const,
         tokenAddress: mint,
         remoteChainSelector: selector,
-        reason: `MEMBER_LANE_UNLINKED: after the unlink, the lane of ${mint} toward ${selector} fails closed (MemberLaneNotLinked) while the mint is a bound member of this group: a member has no standalone lane; close it, or leave the group to use it standalone`,
+        reason: `after the unlink, the lane of ${mint} toward ${selector} fails closed (MemberLaneNotLinked) while the mint is a bound member of this group: a member has no standalone lane; close it, or leave the group to use it standalone`,
       })),
       expectedEvents: ['LaneUnlinked'],
       extra: {},
@@ -993,6 +1000,48 @@ type ParsedPoolData = ParsedPoolGroupWrite & {
   selector: bigint
   format: PoolDataFormat
   uid: Buffer | null
+  /** One UID per mint (group 4 Q3): a UID other than the mint's other lanes' is accepted. */
+  allowDistinctUid?: boolean
+}
+
+/**
+ * The UID rules of a lane's pool data (S9 §2.4, group 4): a lane whose SECURITY engine provides
+ * pool data sends neither a UID (`AdditionalPoolDataConflict`) nor the legacy format
+ * (`ProviderRequiresLongPoolData`) at send; and one UID per mint (group 4 Q3, the planner check):
+ * a UID that differs from another lane's of the same mint is refused unless `allowDistinctUid`.
+ * Pure.
+ * @param others - The UIDs (`0x` hex) of the mint's other lanes that carry one.
+ * @throws {@link CCTParamsInvalidError} otherwise
+ * @internal
+ */
+export function requireLaneUidRules(
+  operation: string,
+  where: string,
+  provider: boolean,
+  next: { format: PoolDataFormat; uid: string | null },
+  others: readonly { selector: bigint; uid: string }[],
+  allowDistinctUid: boolean,
+): void {
+  if (provider && next.uid)
+    throw new CCTParamsInvalidError(
+      operation,
+      'uid',
+      `${where} takes SECURITY from an engine that provides pool data, and a lane with a UID fails every send with it (AdditionalPoolDataConflict): clear the UID, or the engine's providesPoolData`,
+    )
+  if (provider && next.format !== 'long')
+    throw new CCTParamsInvalidError(
+      operation,
+      'poolDataFormat',
+      `${where} takes SECURITY from an engine that provides pool data, which needs the long format (ProviderRequiresLongPoolData): keep poolDataFormat 'long'`,
+    )
+  if (!next.uid || allowDistinctUid) return
+  const distinct = others.filter((o) => o.uid.toLowerCase() !== next.uid!.toLowerCase())
+  if (distinct.length)
+    throw new CCTParamsInvalidError(
+      operation,
+      'uid',
+      `${where} would carry a UID other than the mint's lanes toward ${distinct.map((o) => `${o.selector} (${o.uid})`).join(', ')}: a token has one UID (group 4 Q3); use the same UID, or pass allowDistinctUid: true`,
+    )
 }
 
 /** Parses a factory UID: 32-byte hex, or `null`. */
@@ -1035,6 +1084,7 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
       selector: validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector),
       format,
       uid,
+      ...(params.allowDistinctUid === true && { allowDistinctUid: true }),
     }
   }
 
@@ -1130,6 +1180,26 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
     const bound = group ?? s.v2.address
     if (current.format === parsed.format && current.uid === uidHex)
       return { group: bound, items: [], judge: null, expected, extra: {} }
+    // the UID rules (S9c): a provider's lane, and one UID per mint
+    const provider = laneHasProvider(s)
+    if (isUnread(provider))
+      throw new CCTParamsInvalidError(this.name, 'tokenAddress', `${where}: ${provider.reason}`)
+    const others =
+      uidHex && uidHex !== current.uid && !parsed.allowDistinctUid
+        ? (await listMintLanes(this.name, chain, program, mint)).flatMap((l) =>
+            l.remoteChainSelector !== selector && l.ext?.uid
+              ? [{ selector: l.remoteChainSelector, uid: l.ext.uid }]
+              : [],
+          )
+        : []
+    requireLaneUidRules(
+      this.name,
+      where,
+      provider,
+      { format: parsed.format, uid: uidHex },
+      others,
+      !!parsed.allowDistinctUid,
+    )
     const ix = await createPoolGroupProgram(chain, program, parsed.payer)
       .methods.setLanePoolData({
         mint,

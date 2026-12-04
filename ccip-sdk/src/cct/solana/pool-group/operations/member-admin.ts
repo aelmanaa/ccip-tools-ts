@@ -78,7 +78,14 @@ import type {
 } from '../write-types.ts'
 import { type ParsedPoolGroupRef, readPoolGroup, validateSelector } from './common.ts'
 import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
-import { engineMetas, optionalList, parseEngine } from './hook-writes.ts'
+import {
+  engineDetached,
+  engineMetas,
+  optionalList,
+  parseEngine,
+  requireEngineSwapFits,
+  requireProviderLanesAcknowledged,
+} from './hook-writes.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { meta } from './lanes.ts'
 import { tokenAccountAmount } from './members-common.ts'
@@ -398,7 +405,13 @@ type InlineRequest =
       config: IdlRateLimit
     }
   | { kind: 'securityHooks'; allowlist?: PublicKey | null; blocklist?: PublicKey | null }
-  | { kind: 'securityPolicyEngine'; engine: IdlEngine | null; skipDetach: boolean }
+  | {
+      kind: 'securityPolicyEngine'
+      engine: IdlEngine | null
+      skipDetach: boolean
+      /** M4: accept the lane's sends drawing pool data from the engine. */
+      confirmProvider?: boolean
+    }
   | { kind: 'exact'; idl: IdlUpdate }
 
 type ParsedLaneInline = ParsedGroupWrite & {
@@ -407,6 +420,8 @@ type ParsedLaneInline = ParsedGroupWrite & {
   request: InlineRequest
   /** The lanes the caller confirms widening to legacy data (`confirmLegacyPoolData`), as ids. */
   confirmedLegacy: string[]
+  /** M4: the caller accepts the inline engine's provider turning on for the lane. */
+  confirmProvider?: boolean
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
@@ -556,10 +571,13 @@ function parseInlineUpdate(
     case 'securityPolicyEngine': {
       if (value.skipDetach !== undefined && typeof value.skipDetach !== 'boolean')
         throw new CCTParamsInvalidError(operation, 'update.skipDetach', 'must be a boolean')
+      if (value.confirmProvider !== undefined && typeof value.confirmProvider !== 'boolean')
+        throw new CCTParamsInvalidError(operation, 'update.confirmProvider', 'must be a boolean')
       return {
         kind: 'securityPolicyEngine',
         engine: parseEngine(operation, program, value.engine),
         skipDetach: value.skipDetach === true,
+        ...(value.confirmProvider === true && { confirmProvider: true }),
       }
     }
     default:
@@ -771,6 +789,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
         CONFIRM_LEGACY_POOL_DATA,
         params.confirmLegacyPoolData,
       ).map(laneId),
+      ...(Reflect.get(params.update, 'confirmProvider') === true && { confirmProvider: true }),
     }
   }
 
@@ -822,6 +841,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
     // a rate-limit write that sets the configs already there: the program would still refill the
     // bucket to capacity (set_token_bucket_config starts full; live P5-S1), so it is skipped
     let unchanged = false
+    let inlineSwap: { old: IdlEngine | null; next: IdlEngine | null; detached: boolean } | undefined
     let refillOnly = ''
     const at = `lane.${mint.toBase58()}.${selector}`
     if (kind === 'remote') {
@@ -1081,10 +1101,12 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
               ].join('|')
             : ''
         unchanged = engineKey(old) === engineKey(r.engine)
+        // the fix round: a new config of the same engine instance is not detached
+        inlineSwap = { old, next: r.engine, detached: engineDetached(old, r.engine, r.skipDetach) }
         const byKey = new Map<string, AccountMeta>()
         for (const m of [
           ...(r.engine ? engineMetas(ref.program, ref.group, r.engine) : []),
-          ...(old && !r.skipDetach ? engineMetas(ref.program, ref.group, old) : []),
+          ...(old && inlineSwap.detached ? engineMetas(ref.program, ref.group, old) : []),
         ]) {
           const k = m.pubkey.toBase58()
           byKey.set(k, { ...m, isWritable: m.isWritable || !!byKey.get(k)?.isWritable })
@@ -1181,6 +1203,13 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       })
       .remainingAccounts(remaining)
       .instruction()
+    if (inlineSwap)
+      requireEngineSwapFits(this.name, ix, parsed.payer, parsed.budget?.executor === 'squads-v4', {
+        records: 0,
+        ...inlineSwap,
+      })
+    const confirmProvider = !!parsed.confirmProvider
+    if (inlineSwap) expected['provider.confirm'] = confirmProvider
     const lanes =
       kind === 'remote'
         ? await listPoolGroupLaneRequests(
@@ -1213,6 +1242,19 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       },
       expected,
       extra: {},
+      // M4: an inline engine whose provider turns on for this live lane needs confirmProvider
+      ...(inlineSwap && {
+        review: (judgement) => {
+          requireProviderLanesAcknowledged(
+            this.name,
+            judgement,
+            [],
+            confirmProvider,
+            'update.confirmProvider',
+          )
+          return undefined
+        },
+      }),
     }
   }
 
@@ -1237,6 +1279,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       selector: bigField(field(one!.data, 'params', 'remoteChainSelector')) ?? 0n,
       request: { kind: 'exact', idl: update },
       confirmedLegacy: unsealLanes(sealed, CONFIRM_LEGACY_POOL_DATA).map(laneId),
+      ...(sealed['provider.confirm'] === true && { confirmProvider: true }),
     }
   }
 }

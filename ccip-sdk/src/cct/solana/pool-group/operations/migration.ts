@@ -41,6 +41,7 @@ import { POOL_GROUP_POLICY_TYPES, decodeParity, toBigInt } from '../decode.ts'
 import {
   type IdlPolicySections,
   type PoolGroupLaneState,
+  isMembershipCode,
   isUnread,
   laneFailsClosedFtf,
   laneSectionsFor,
@@ -89,8 +90,10 @@ import {
   parseGroupWrite,
   parseLaneKeys,
   proposalBase,
+  sealLanes,
   sealedLaneKeys,
   signerRole,
+  unsealLanes,
 } from './write-common.ts'
 
 /**
@@ -906,7 +909,12 @@ export class InitPoolGroupLaneFtfBuckets extends PoolGroupWriteOperation<
 const targetId = (t: PoolGroupRateLimitTarget) => (t === 'group' ? 'group' : `policy:${t.policyId}`)
 
 type ParsedCutover = ParsedGroupWrite & {
-  acknowledged: { lanes: PoolGroupLaneKey[]; targets: PoolGroupRateLimitTarget[] }
+  acknowledged: {
+    lanes: PoolGroupLaneKey[]
+    targets: PoolGroupRateLimitTarget[]
+    /** Live lanes the membership rules 6 and 7 stop (S9c). */
+    stopped: PoolGroupLaneKey[]
+  }
 }
 
 /** What the cutover pre-flight finds (S8 §3.4). @internal */
@@ -950,7 +958,7 @@ export function cutoverFindings(
       const reason = !isUnread(ftf) ? (ftf.outbound ?? ftf.inbound) : null
       if (reason)
         warnings.push({
-          check: 'LANE_UNREADABLE',
+          check: 'FTF_BUCKET_MISSING',
           severity: 'warning',
           ...key,
           recordType: 'rateLimit',
@@ -968,7 +976,7 @@ export function cutoverFindings(
     if (drawing.has(targetId(target))) unboundTargets.push(target)
     else
       warnings.push({
-        check: 'LANE_UNREADABLE',
+        check: 'DECIMALS_UNBOUND',
         severity: 'warning',
         tokenAddress: '',
         remoteChainSelector: 0n,
@@ -1040,6 +1048,11 @@ export class SetPoolGroupParityCutover extends PoolGroupWriteOperation<
           params.acknowledge?.revisionZeroLanes,
         ),
         targets: parseTargets(this.name, params.acknowledge?.unboundTargets),
+        stopped: parseLaneKeys(
+          this.name,
+          'acknowledge.stoppedLanes',
+          params.acknowledge?.stoppedLanes,
+        ),
       },
     }
   }
@@ -1172,12 +1185,18 @@ export class SetPoolGroupParityCutover extends PoolGroupWriteOperation<
         failsClosedSeverity: acknowledged ? 'warning' : 'error',
         lanes: requests,
         laneCheck: 'failsClosed',
+        // S9c: rules 6 and 7 stop live lanes at the cutover: the list must name exactly them
+        membership: {
+          acknowledged: parsed.acknowledged.stopped,
+          exact: { param: 'acknowledge.stoppedLanes', what: 'the cutover' },
+        },
       },
       findings: found.warnings,
       expected: {
         ...expected,
         'cutover.revisionZeroLanes': found.revisionZeroLanes.map(laneId).sort(),
         'cutover.unboundTargets': found.unboundTargets.map(targetId).sort(),
+        ...sealLanes('acknowledge.stoppedLanes', parsed.acknowledged.stopped),
       },
       extra: { failsClosed: [] },
       review: (judgement) => {
@@ -1199,8 +1218,10 @@ export class SetPoolGroupParityCutover extends PoolGroupWriteOperation<
             })
             .map((s) => laneId(keyOf(s))),
         )
+        // the membership rules' stops are judged exactly by the judge (S9c)
         const unexpected = judgement.failingClosed.filter(
-          (f) => !allowed.has(laneId(f)) && !drawingUnbound.has(laneId(f)),
+          (f) =>
+            !isMembershipCode(f.code) && !allowed.has(laneId(f)) && !drawingUnbound.has(laneId(f)),
         )
         if (unexpected.length)
           throw new CCTParamsInvalidError(
@@ -1244,6 +1265,7 @@ export class SetPoolGroupParityCutover extends PoolGroupWriteOperation<
         targets: ids('cutover.unboundTargets').map((id) =>
           id === 'group' ? 'group' : { policyId: Number(id.split(':')[1]) },
         ),
+        stopped: unsealLanes(sealed, 'acknowledge.stoppedLanes'),
       },
     }
   }
