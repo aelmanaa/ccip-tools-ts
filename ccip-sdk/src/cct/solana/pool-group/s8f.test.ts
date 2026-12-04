@@ -1,0 +1,319 @@
+/**
+ * S8f units: the 2h migration planner's expansion over a mocked pre-flight status (review S8e M1,
+ * M2, M3, minors 3-5), and the S8d review minors left without a test (m10, m11).
+ */
+
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+
+import { Keypair } from '@solana/web3.js'
+
+import '../../../index.ts'
+import { CCIPLaneConfigIncompleteError } from '../../../errors/index.ts'
+import { networkInfo } from '../../../networks.ts'
+import { GROUP, PROGRAM, SEPOLIA } from './fixtures.test.helpers.ts'
+import { parityMigrationFollowUps } from './operations/migration.ts'
+import { laneSetHash } from './planners/bind-decimals.ts'
+import type { PlannerContext } from './planners/context.ts'
+import { expandGroup, parseParity } from './planners/parity-migration.ts'
+import type { PoolGroupParityStatus } from './planners/types.ts'
+
+const silent = { debug() {}, info() {}, warn() {}, error() {} }
+const G = GROUP.toBase58()
+const PAYER = Keypair.generate().publicKey.toBase58()
+const mint = () => Keypair.generate().publicKey.toBase58()
+const key = (tokenAddress: string) => ({ tokenAddress, remoteChainSelector: SEPOLIA })
+
+/** A 2h status of one migrated, bound, not cut-over group with no list items. */
+function statusOf(over: Partial<PoolGroupParityStatus> = {}): PoolGroupParityStatus {
+  return {
+    poolProgramAddress: PROGRAM.toBase58(),
+    parity2h: true,
+    observedAt: 1n,
+    groups: [
+      {
+        poolGroupAddress: G,
+        version: 3,
+        owner: PAYER,
+        parityCutover: false,
+        rateLimitDecimals: 9,
+        bindingSession: null,
+      },
+    ],
+    records: [{ poolGroupAddress: G, policyId: null, remoteChainSelector: SEPOLIA, version: 2 }],
+    policies: [],
+    flaggedRecords: [],
+    stateSlack: [],
+    ownPoolsOverflow: [],
+    decimalsPerTarget: [],
+    onboardingFrozen: [],
+    laneTotalDrift: [],
+    emptyRemotePoolRecords: [],
+    overheadDrift: [],
+    ftfRepair: [],
+    ftfRefill: [],
+    failClosedAfterMigration: [],
+    failClosedRecords: [],
+    legacyRecords: [],
+    revisionZeroLanes: [],
+    unreadableLanes: [],
+    extend: null,
+    blockers: [],
+    ...over,
+  }
+}
+
+/** A planner context with no RPC behind it (the paths tested here read none). */
+function contextOf(landed: string[] = []): PlannerContext {
+  // a test double: only the fields the expansion reads
+  const chain = {
+    connection: {
+      getProgramAccounts: () => Promise.reject(new Error('no RPC in units')),
+    },
+    logger: silent,
+    network: networkInfo('solana-devnet'),
+  } as unknown as PlannerContext['chain']
+  return {
+    operation: 'migratePoolGroupToParity',
+    chain,
+    ref: { program: PROGRAM, group: GROUP },
+    payer: PAYER,
+    actor: PAYER,
+    landed: new Set(landed),
+    runId: 'run',
+    squads: false,
+  }
+}
+
+async function expand(
+  status: PoolGroupParityStatus,
+  params: Record<string, unknown> = {},
+  landed: string[] = [],
+) {
+  const { parsed } = parseParity({
+    poolProgramAddress: PROGRAM.toBase58(),
+    payer: PAYER,
+    ...params,
+  })
+  const ctx = contextOf(landed)
+  return expandGroup(ctx, ctx, parsed, status, status.groups[0]!)
+}
+
+describe('S8f: the migration expansion over a mocked status', () => {
+  it('review S8e M1: one clear per flagged record; a record a revision-0 lane reads is skipped with a finding, the other cleared', async () => {
+    const [l0, l1] = [mint(), mint()]
+    const status = statusOf({
+      groups: [{ ...statusOf().groups[0]!, parityCutover: true }],
+      records: [
+        { poolGroupAddress: G, policyId: null, remoteChainSelector: SEPOLIA, version: 2 },
+        { poolGroupAddress: G, policyId: 3, remoteChainSelector: SEPOLIA, version: 2 },
+      ],
+      policies: [
+        {
+          poolGroupAddress: G,
+          policyId: 3,
+          version: 2,
+          recordTypes: ['connection'],
+          rateLimitDecimals: null,
+        },
+      ],
+      flaggedRecords: [
+        {
+          poolGroupAddress: G,
+          policyId: null,
+          remoteChainSelector: SEPOLIA,
+          pools: ['0x01'],
+          lanes: [key(l0)],
+        },
+        {
+          poolGroupAddress: G,
+          policyId: 3,
+          remoteChainSelector: SEPOLIA,
+          pools: ['0x02'],
+          lanes: [key(l1)],
+        },
+      ],
+      revisionZeroLanes: [{ ...key(l0), poolGroupAddress: G, groupDriven: false }],
+      // l0 stays at revision 0: it would fail closed once migrated and is not acknowledged
+      failClosedAfterMigration: [
+        {
+          ...key(l0),
+          poolGroupAddress: G,
+          reason: 'DestOverheadNotFound',
+          fix: 'set gas',
+          code: 'DestOverheadNotFound',
+        },
+      ],
+    })
+    const out = await expand(status, {
+      cutover: true,
+      confirmIrreversible: true,
+      acknowledge: { cutover: { [G]: { revisionZeroLanes: [key(l0)] } } },
+    })
+    assert.equal(out.block, undefined)
+    const clears = out.specs.filter((s) => s.step.name === 'clearPoolGroupRecordLegacyPools')
+    assert.equal(clears.length, 1)
+    assert.match(clears[0]!.step.id, /clearPoolGroupRecordLegacyPools\/3\//)
+    assert.equal(clears[0]!.step.inputs.policyId, 3)
+    assert.equal(clears[0]!.step.inputs.remoteChainSelector, SEPOLIA)
+    const skip = out.findings.find((f) => /skips the group's chain record/.test(f.reason))
+    assert.ok(skip)
+    assert.match(skip.reason, new RegExp(l0))
+  })
+
+  it('review S8e M2: the repair seals its lane set in its id; a new-context resume refills exactly it, never the other drawing lanes', async () => {
+    const [a, b, other] = [mint(), mint(), mint()]
+    const drawing = {
+      poolGroupAddress: G,
+      target: 'group' as const,
+      bound: 9,
+      lanes: [a, b, other].map((m) => ({ ...key(m), decimals: 9 })),
+      values: [9],
+      uniform: true,
+    }
+    const first = await expand(
+      statusOf({
+        decimalsPerTarget: [drawing],
+        ftfRepair: [a, b].map((m) => ({
+          ...key(m),
+          poolGroupAddress: G,
+          action: 'create' as const,
+        })),
+      }),
+    )
+    const repair = first.specs.find((s) => s.step.name === 'initPoolGroupLaneFtfBuckets')!
+    assert.ok(repair.step.id.endsWith(`/${laneSetHash([key(a), key(b)])}`))
+    const reset = first.specs.find((s) => s.step.name === 'resetPoolGroupLaneBuckets')!
+    assert.deepEqual(reset.step.inputs.tokenAddresses, [a, b])
+    assert.deepEqual(reset.step.dependsOn, [repair.step.id])
+
+    // a fresh process: the repair landed (its id passed back), the state shows its lanes governed
+    // and empty; `other` draws RATE_LIMIT from the record too and is never refilled
+    const resumed = await expand(
+      statusOf({
+        decimalsPerTarget: [drawing],
+        ftfRefill: [a, b].map((m) => ({ ...key(m), poolGroupAddress: G })),
+      }),
+      {},
+      [repair.step.id],
+    )
+    const again = resumed.specs.find((s) => s.step.name === 'resetPoolGroupLaneBuckets')!
+    assert.deepEqual(
+      [...(again.step.inputs.tokenAddresses as string[])].sort((x, y) => x.localeCompare(y)),
+      [a, b].sort((x, y) => x.localeCompare(y)),
+    )
+    assert.ok(!resumed.findings.some((f) => /resetPoolGroupLaneBuckets toward/.test(f.reason)))
+
+    // the state moved (b was refilled meanwhile): only the still-empty lane, with a warning
+    const moved = await expand(
+      statusOf({
+        decimalsPerTarget: [drawing],
+        ftfRefill: [{ ...key(a), poolGroupAddress: G }],
+      }),
+      {},
+      [repair.step.id],
+    )
+    const only = moved.specs.find((s) => s.step.name === 'resetPoolGroupLaneBuckets')!
+    assert.deepEqual(only.step.inputs.tokenAddresses, [a])
+    assert.ok(moved.findings.some((f) => /not the set the landed FTF repair sealed/.test(f.reason)))
+
+    // nothing repaired, nothing empty: no reset at all
+    const none = await expand(statusOf({ decimalsPerTarget: [drawing] }), {}, [repair.step.id])
+    assert.ok(!none.specs.some((s) => s.step.name === 'resetPoolGroupLaneBuckets'))
+  })
+
+  it('review S8e M3: a mixed target never binds at a silent majority; the block names the values', async () => {
+    const lanes = [9, 9, 6].map((decimals) => ({ ...key(mint()), decimals }))
+    const out = await expand(
+      statusOf({
+        groups: [{ ...statusOf().groups[0]!, rateLimitDecimals: null }],
+        decimalsPerTarget: [
+          {
+            poolGroupAddress: G,
+            target: 'group',
+            bound: null,
+            lanes,
+            values: [6, 9],
+            uniform: false,
+          },
+        ],
+      }),
+    )
+    assert.match(
+      out.block?.reason ?? '',
+      /bindingDecimals: .* mixed decimals, 6 \(1 lane\(s\)\), 9 \(2 lane\(s\)\): pass bindingDecimals/,
+    )
+    assert.ok(!out.specs.some((s) => s.step.name === 'bindMixedTargets'))
+  })
+
+  it('review S8e minor 4: the post-check counts unacknowledged migrated G5 lanes, a lane total below the lanes found on an unbound target, and unreadable lanes', async () => {
+    const [g5, unread] = [mint(), mint()]
+    const out = await expand(
+      statusOf({
+        failClosedAfterMigration: [
+          {
+            ...key(g5),
+            poolGroupAddress: G,
+            reason: 'LaneFeeNotFound',
+            fix: 'enable it',
+            code: 'LaneFeeNotFound',
+          },
+        ],
+        unreadableLanes: [{ ...key(unread), poolGroupAddress: G, reason: 'unread' }],
+      }),
+      { cutover: true, confirmIrreversible: true },
+    )
+    const check = out.specs.find((s) => s.step.name === 'postCheck')!
+    const block = await check.evaluate!()
+    assert.match(
+      block?.reason ?? '',
+      new RegExp(`migrated lanes that fail closed \\(G5\\), not acknowledged: ${g5}`),
+    )
+    assert.match(block?.reason ?? '', new RegExp(`lanes that cannot be read: ${unread}`))
+    const acked = await expand(
+      statusOf({
+        failClosedAfterMigration: [
+          {
+            ...key(g5),
+            poolGroupAddress: G,
+            reason: 'LaneFeeNotFound',
+            fix: 'enable it',
+            code: 'LaneFeeNotFound',
+          },
+        ],
+      }),
+      { cutover: true, confirmIrreversible: true, acknowledge: { failClosedLanes: [key(g5)] } },
+    )
+    const passes = await acked.specs.find((s) => s.step.name === 'postCheck')!.evaluate!()
+    assert.equal(passes, null)
+  })
+})
+
+describe('S8d review minors without a test until S8f', () => {
+  it('m10: the follow-ups of a migrated group run per chain the FTF repair, the reset by source, then the lanes', () => {
+    const other = 16015286601757825753n
+    const ops = parityMigrationFollowUps({ chainSelectors: [SEPOLIA, other] }).map((f) => [
+      f.operation,
+      Reflect.get(Object(f.inputs), 'remoteChainSelector'),
+    ])
+    const at = (op: string, chain: bigint) => ops.findIndex(([o, c]) => o === op && c === chain)
+    for (const chain of [SEPOLIA, other]) {
+      assert.ok(at('initPoolGroupLaneFtfBuckets', chain) >= 0)
+      assert.ok(at('initPoolGroupLaneFtfBuckets', chain) < at('resetPoolGroupLaneBuckets', chain))
+      assert.ok(at('resetPoolGroupLaneBuckets', chain) < at('migratePoolGroupLanes', chain))
+    }
+    assert.equal(ops[0]![0], 'migratePoolGroupRecords')
+  })
+  it('m11: CCIPLaneConfigIncompleteError carries the reason in its message', () => {
+    const e = new CCIPLaneConfigIncompleteError(
+      [],
+      {
+        token: 'mint',
+        sourceChainSelector: networkInfo('solana-devnet').chainSelector,
+        destChainSelector: SEPOLIA,
+      },
+      { context: { reason: 'LaneFeeNotFound: the merged fee is disabled' } },
+    )
+    assert.match(e.message, /LaneFeeNotFound: the merged fee is disabled/)
+  })
+})

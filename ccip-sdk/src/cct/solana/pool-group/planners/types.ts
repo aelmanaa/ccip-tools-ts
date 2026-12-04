@@ -706,7 +706,10 @@ export type PoolGroupParityStatus = {
     /** One value (or no lane): the binding runs right after the records (step 5b). */
     uniform: boolean
   }[]
-  /** Groups whose onboarding is frozen until bound (unbound groups on a 2h program, M2). */
+  /**
+   * Groups whose onboarding is frozen until bound (M2): unbound groups on a 2h program; on a 2g
+   * program, every group, as the prediction for the upgrade (the reason says "from the upgrade on").
+   */
   onboardingFrozen: {
     /** The pool group. */
     poolGroupAddress: string

@@ -39,6 +39,7 @@ import {
   type Unread,
   isUnread,
   laneFailsClosed,
+  laneFeeFailure,
 } from '../lane.ts'
 import { decodeOwned, listProgramAccounts, memcmp } from '../operations/common.ts'
 import { type PoolGroupLaneRequest, readPoolGroupLaneStates } from '../operations/lane.ts'
@@ -47,14 +48,6 @@ import { laneId } from '../operations/write-common.ts'
 import { getPoolGroupProgramFeatures } from '../program.ts'
 import { bindingMembers, recount } from './bind-decimals.ts'
 import type { PoolGroupParityLaneItem, PoolGroupParityStatus } from './types.ts'
-
-/** G5 codes: what a revision-1 lane's send checks that a revision-0 lane does not. */
-const G5_CODES = new Set([
-  'LaneFeeNotFound',
-  'DestOverheadNotFound',
-  'InvalidTokenTransferFeeBps',
-  'InvalidTokenTransferFeeDestBytesOverhead',
-])
 
 /** The fix text of a 2g write, made before the upgrade with the S7 SDK. */
 const BEFORE = 'before the upgrade, with SDK ≤ mttp/s7 (a 2g write): '
@@ -318,11 +311,11 @@ function applyGroup(
     rateLimitDecimals: parity.rateLimitDecimals,
     bindingSession: parity.bindingSession,
   })
-  if (status.parity2h && parity.rateLimitDecimals === null && !parity.parityCutover)
+  // review S8e minor 5: on 2g, the prediction for the upgrade (every pre-2h group is unbound)
+  if (parity.rateLimitDecimals === null && !parity.parityCutover)
     status.onboardingFrozen.push({
       poolGroupAddress: g,
-      reason:
-        "the group's RATE_LIMIT decimals are unbound: links and lane creations drawing RATE_LIMIT from it, joins and materializations refuse it (RateLimitDecimalsUnbound) until it is bound (step 5b, or 11 when its lanes' decimals are mixed)",
+      reason: `${status.parity2h ? '' : 'from the upgrade on: '}the group's RATE_LIMIT decimals are unbound: links and lane creations drawing RATE_LIMIT from it, joins and materializations refuse it (RateLimitDecimalsUnbound) until it is bound (step 5b, or 11 when its lanes' decimals are mixed)`,
     })
   const recordList: {
     ref: { policyId: number | null; remoteChainSelector: bigint }
@@ -450,16 +443,18 @@ function applyGroup(
                 false,
               ),
             )
-          if (G5_CODES.has(f.code))
-            status.failClosedAfterMigration.push({
-              ...item(
-                f.reason,
-                "enable the fee and set a gas overhead on the lane's FEE / DestOverhead source",
-                false,
-              ),
-              code: f.code,
-            })
         }
+      // review S8e minor 3: G5 judged alone, not behind an earlier failure of the lane
+      const fee = laneFeeFailure(s)
+      if (fee && !isUnread(fee))
+        status.failClosedAfterMigration.push({
+          ...item(
+            fee.reason,
+            "enable the fee and set a gas overhead on the lane's FEE / DestOverhead source",
+            false,
+          ),
+          code: fee.code,
+        })
       continue
     }
     status.revisionZeroLanes.push({ ...key, poolGroupAddress: g, groupDriven: ext.groupDriven })
@@ -510,20 +505,25 @@ function applyGroup(
           true,
         ),
       )
-    const converted = laneFailsClosed(
+    // review S8e minor 3: G5 on the converted lane, judged alone
+    const converted = laneFeeFailure(
       convertedLaneState(s, predicted, record?.poolDataFormat ?? null),
     )
-    if (!isUnread(converted))
-      for (const f of converted)
-        if (G5_CODES.has(f.code) && f.directions.includes('outbound'))
-          status.failClosedAfterMigration.push({
-            ...item(
-              `once migrated: ${f.reason}`,
-              "enable the fee and set a gas overhead (below 10,000 bps, at least 32 bytes) on the lane's FEE / DestOverhead source; unfixed, migratePoolGroupToParity leaves it at revision 0 unless acknowledge.failClosedLanes lists it",
-              true,
-            ),
-            code: f.code,
-          })
+    if (converted && isUnread(converted))
+      status.unreadableLanes.push({
+        ...key,
+        poolGroupAddress: g,
+        reason: `its fee once migrated cannot be judged: ${converted.reason}`,
+      })
+    else if (converted)
+      status.failClosedAfterMigration.push({
+        ...item(
+          `once migrated: ${converted.reason}`,
+          "enable the fee and set a gas overhead (below 10,000 bps, at least 32 bytes) on the lane's FEE / DestOverhead source; unfixed, migratePoolGroupToParity leaves it at revision 0 unless acknowledge.failClosedLanes lists it",
+          true,
+        ),
+        code: converted.code,
+      })
   }
   // RATE_LIMIT targets: the group and every named policy carrying it
   const targets: {
@@ -663,34 +663,58 @@ async function pendingInbound(
       messages: [],
     }
   const messages: NonNullable<PoolGroupParityStatus['pendingInboundFtf']>['messages'] = []
+  // review S8e minor 7: every page (up to a bound), and what was left out is said
+  const truncated: string[] = []
+  const failed: string[] = []
   for (const lane of status.ftfRepair) {
     try {
-      const page = await api.searchMessages(
+      let page = await api.searchMessages(
         {
           sourceChainSelector: lane.remoteChainSelector,
           destChainSelector: chain.network.chainSelector,
           q: lane.tokenAddress,
         },
-        { limit: 50 },
+        { limit: PENDING_PAGE },
       )
-      for (const m of page.data)
-        if (m.status !== 'SUCCESS')
-          messages.push({
-            messageId: m.messageId,
-            status: m.status,
-            remoteChainSelector: lane.remoteChainSelector,
-            tokenAddress: lane.tokenAddress,
-          })
+      for (let pages = 1; ; pages++) {
+        for (const m of page.data)
+          if (m.status !== 'SUCCESS')
+            messages.push({
+              messageId: m.messageId,
+              status: m.status,
+              remoteChainSelector: lane.remoteChainSelector,
+              tokenAddress: lane.tokenAddress,
+            })
+        if (!page.hasNextPage || !page.cursor) break
+        if (pages >= PENDING_MAX_PAGES) {
+          truncated.push(laneId(lane))
+          break
+        }
+        page = await api.searchMessages(undefined, { cursor: page.cursor, limit: PENDING_PAGE })
+      }
     } catch {
-      // best effort: an API failure lists nothing for that lane
+      // best effort: an API failure lists nothing more for that lane, and says so
+      failed.push(laneId(lane))
     }
   }
   return {
     available: true,
-    note: 'filtered by token and chain, not by finality: each listed message may or may not have asked for faster-than-finality; one that fails after the migration is re-executed manually (ccip-cli manual-exec)',
+    note: [
+      'filtered by token and chain, not by finality: each listed message may or may not have asked for faster-than-finality; one that fails after the migration is re-executed manually (ccip-cli manual-exec)',
+      ...(truncated.length
+        ? [
+            `truncated after ${PENDING_MAX_PAGES * PENDING_PAGE} messages for: ${truncated.join(', ')}`,
+          ]
+        : []),
+      ...(failed.length ? [`the CCIP API failed for: ${failed.join(', ')}`] : []),
+    ].join('; '),
     messages,
   }
 }
+
+/** Messages per CCIP API page, and the pages read per lane, of the pending-inbound list. */
+const PENDING_PAGE = 50
+const PENDING_MAX_PAGES = 20
 
 /** One line per blocker. */
 function blockersOf(status: PoolGroupParityStatus): string[] {

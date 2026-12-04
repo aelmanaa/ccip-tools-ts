@@ -16,7 +16,12 @@
  * @packageDocumentation
  */
 
-import { PublicKey } from '@solana/web3.js'
+import {
+  AddressLookupTableAccount,
+  AddressLookupTableProgram,
+  PublicKey,
+  TransactionInstruction,
+} from '@solana/web3.js'
 
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type {
@@ -33,6 +38,7 @@ import { POOL_GROUP_LIFECYCLE_OPERATIONS } from '../operations/lifecycle.ts'
 import { POOL_GROUP_MIGRATION_OPERATIONS } from '../operations/migration.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from '../operations/policies.ts'
 import { laneId, parseLaneKeys } from '../operations/write-common.ts'
+import { oneTransactionChecks } from '../packer.ts'
 import { roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import { type ParsedBinding, expandBinding, laneSetHash } from './bind-decimals.ts'
@@ -151,17 +157,6 @@ export function parseParity(params: GenerateMigratePoolGroupToParityParams): {
 
 const targetName = (t: Target) => (t === 'group' ? 'group' : `policy:${t.policyId}`)
 const policyIdOf = (t: Target) => (t === 'group' ? null : t.policyId)
-
-/**
- * Whether a group's whole-set writers need the record lookup table: estimated keys of a writer that
- * passes every record (the group, its chain records, the policies and their records, the
- * authority, the event authority and the program) above what a transaction holds (Squads inner
- * budget 932 B; wallet 1,232 B with a budget and a price), from the §2.6 measurements (24 records:
- * 29-30 keys, 1,077-1,183 B). @internal
- */
-export function needsRecordTable(keyCount: number, squads: boolean): boolean {
-  return keyCount > (squads ? 20 : 28)
-}
 
 /** Lanes the FTF repair covered per chain, by run context (the reset refills exactly them). */
 const repairedByRun = new WeakMap<PlannerContext, Map<string, string[]>>()
@@ -307,8 +302,8 @@ const onChain = <T extends { poolGroupAddress: string; remoteChainSelector: bigi
       x.poolGroupAddress === g && (selector === undefined || x.remoteChainSelector === selector),
   )
 
-/** One group's steps. */
-async function expandGroup(
+/** One group's steps, from its status. @internal */
+export async function expandGroup(
   ctx: PlannerContext,
   runCtx: PlannerContext,
   parsed: ParsedParity,
@@ -330,21 +325,8 @@ async function expandGroup(
     ...new Set(records.filter((r) => r.policyId === null).map((r) => r.remoteChainSelector)),
   ]
 
-  // ── the record lookup table (§2.6 item 4) ──
-  const tableKeys = poolGroupRecordTableAddresses(
-    ctx.ref.program,
-    group,
-    selectors,
-    policies.map((p) => ({
-      policyId: p.policyId,
-      selectors: records.filter((r) => r.policyId === p.policyId).map((r) => r.remoteChainSelector),
-    })),
-  )
-  let tableId: string | undefined
-  if (needsRecordTable(tableKeys.length + 1, ctx.squads) && !(await hasTable(ctx, tableKeys))) {
-    tableId = stepId(ctx, 'createPoolGroupRecordTable')
-    specs.push(recordTableStep(ctx, runCtx, tableId, tableKeys))
-  }
+  // ── the record lookup table (§2.6 item 4; review S8e minors 1-2) ──
+  const tableId = await recordTable(ctx, runCtx, status, g, findings, specs)
   const after = tableId ? [tableId] : []
 
   // ── 4, 5: the group and its records (permissionless) ──
@@ -398,7 +380,7 @@ async function expandGroup(
     )
   }
   // the 2h writers below need a version-3 group and version-2 records: planned once those landed
-  if (early.length || tableId) return { specs, findings }
+  if (early.length) return { specs, findings }
 
   // ── 5b: the uniform targets (or the one with the open session), one session at a time ──
   const targets = status.decimalsPerTarget.filter((t) => t.poolGroupAddress === G)
@@ -467,6 +449,8 @@ async function expandGroup(
       confirmLooserStrandedLimits: parsed.confirmLooserStrandedLimits,
     }
     const e = await expandBinding(ctx, sub)
+    // the binding's Finish passes every chain record: after the record table (minor 2)
+    for (const x of e.specs) x.step.dependsOn = [...new Set([...x.step.dependsOn, ...after])]
     findings.push(...e.findings)
     if (e.blockedBy)
       block = { ...e.blockedBy, reason: `${name} (${targetName(t.target)}): ${e.blockedBy.reason}` }
@@ -682,12 +666,34 @@ async function expandGroup(
         .filter((r) => r.version < 2)
         .map((r) => `record ${r.policyId ?? 'group'}/${r.remoteChainSelector} is version 1`),
     ]
+    // review S8e minor 4: the status blockers of this group count too
+    const ackedG5 = new Set(parsed.failClosedLanes.map(laneId))
+    const g5Migrated = onChain(status.failClosedAfterMigration, G)
+      .filter((l) => !rev0.some((r) => laneId(r) === laneId(l)) && !ackedG5.has(laneId(l)))
+      .map(laneId)
+    const unboundIds = new Set(
+      unbound.map((t) => (t.target === 'group' ? null : t.target.policyId)),
+    )
+    const drift = onChain(status.laneTotalDrift, G)
+      .filter((d) => d.found < d.stored && unboundIds.has(d.policyId))
+      .map(
+        (d) =>
+          `${d.policyId ?? 'group'}/${d.remoteChainSelector} (${d.stored} stored, ${d.found} found)`,
+      )
+    const unreadable = onChain(status.unreadableLanes, G).map(laneId)
     const problems = [
       ...notMigrated,
       ...(left.length ? [`revision-0 lanes: ${left.join(', ')}`] : []),
       ...(drawingUnbound.length
         ? [`unbound RATE_LIMIT targets with lanes drawing from them: ${drawingUnbound.join(', ')}`]
         : []),
+      ...(g5Migrated.length
+        ? [`migrated lanes that fail closed (G5), not acknowledged: ${g5Migrated.join(', ')}`]
+        : []),
+      ...(drift.length
+        ? [`lane totals above the lanes found, so the binding cannot finish: ${drift.join(', ')}`]
+        : []),
+      ...(unreadable.length ? [`lanes that cannot be read: ${unreadable.join(', ')}`] : []),
     ]
     for (const l of onChain(status.ftfRepair, G))
       findings.push({
@@ -736,7 +742,7 @@ async function expandGroup(
           id: cutId,
           name: 'setPoolGroupParityCutover',
           operation: 'setPoolGroupParityCutover',
-          dependsOn: [checkId],
+          dependsOn: [checkId, ...after],
           summary: `the one-way parity cutover of ${G} (owner)`,
           writeSet: [keys.group(group), ...selectors.map((s) => keys.chain(group, s))],
           guardReads: [],
@@ -794,7 +800,7 @@ async function expandGroup(
             ),
             name: 'clearPoolGroupRecordLegacyPools',
             operation: 'clearPoolGroupRecordLegacyPools',
-            dependsOn: cutId ? [cutId] : [],
+            dependsOn: [...(cutId ? [cutId] : []), ...after],
             summary: `clear the legacy flags of the remote pools of ${what} (after the cutover)`,
             writeSet: [
               r.policyId === null
@@ -879,14 +885,141 @@ async function dryRun(
 }
 
 /** Whether `budget.lookupTableAddresses` holds a table with every one of `addresses`. */
-async function hasTable(ctx: PlannerContext, addresses: readonly PublicKey[]): Promise<boolean> {
-  for (const t of ctx.budget?.lookupTableAddresses ?? []) {
-    const { value } = await ctx.chain.connection.getAddressLookupTable(new PublicKey(t))
-    if (!value) continue
-    const held = new Set(value.state.addresses.map((a) => a.toBase58()))
-    if (addresses.every((a) => held.has(a.toBase58()))) return true
+/**
+ * Whether one of the group's whole-set writers still has to run: the cutover, a binding Finish (an
+ * open session, or an unbound RATE_LIMIT target lanes draw from), the legacy clear, or
+ * `migrate_records` (review S8e minor 2: the record table is planned only while one remains).
+ */
+function wholeSetWriterRemains(
+  status: PoolGroupParityStatus,
+  g: PoolGroupParityStatus['groups'][number],
+): boolean {
+  const G = g.poolGroupAddress
+  return (
+    !g.parityCutover ||
+    g.bindingSession !== null ||
+    status.decimalsPerTarget.some(
+      (t) => t.poolGroupAddress === G && t.bound === null && t.lanes.length > 0,
+    ) ||
+    status.flaggedRecords.some((r) => r.poolGroupAddress === G) ||
+    status.records.some((r) => r.poolGroupAddress === G && r.version < 2)
+  )
+}
+
+/**
+ * Whether a writer that passes every record fits one transaction under the run's budget (minor 1):
+ * a stand-in instruction with the writer's accounts (the record set, the authority as signer) and
+ * a cutover-sized payload, measured by the packer's own fit check (Squads inner limits, a reserved
+ * nonce, the compute budget, the wallet reserve, the lookup tables already in the budget).
+ * @internal
+ */
+export async function wholeSetWriterFits(
+  ctx: PlannerContext,
+  keys: readonly PublicKey[],
+  budget = ctx.budget,
+): Promise<boolean> {
+  const writer = new TransactionInstruction({
+    programId: ctx.ref.program,
+    keys: [
+      { pubkey: new PublicKey(ctx.actor), isSigner: true, isWritable: true },
+      ...keys.map((pubkey) => ({ pubkey, isSigner: false, isWritable: true })),
+    ],
+    data: Buffer.alloc(8 + 48),
+  })
+  const checks = await oneTransactionChecks({
+    operation: ctx.operation,
+    chain: ctx.chain,
+    payer: new PublicKey(ctx.payer),
+    items: [],
+    ...(budget && { budget }),
+  })
+  return checks.fits([{ tokenAddresses: [], instructions: [writer] }])
+}
+
+/**
+ * An existing lookup table of the table payer that holds every address (minor 2: no duplicate
+ * table when a later call does not pass the one created), found with `getProgramAccounts` on the
+ * lookup table program by authority; `undefined` when none, or when the RPC refuses the scan.
+ */
+async function findRecordTable(
+  ctx: PlannerContext,
+  authority: string,
+  addresses: readonly PublicKey[],
+): Promise<string | undefined> {
+  let found
+  try {
+    found = await ctx.chain.connection.getProgramAccounts(AddressLookupTableProgram.programId, {
+      filters: [{ memcmp: { offset: 22, bytes: authority } }],
+    })
+  } catch {
+    return undefined
   }
-  return false
+  for (const { pubkey, account } of found) {
+    try {
+      const table = new AddressLookupTableAccount({
+        key: pubkey,
+        state: AddressLookupTableAccount.deserialize(account.data),
+      })
+      if (!table.isActive()) continue
+      const held = new Set(table.state.addresses.map((a) => a.toBase58()))
+      if (addresses.every((a) => held.has(a.toBase58()))) return pubkey.toBase58()
+    } catch {
+      // not a lookup table this check can read
+    }
+  }
+  return undefined
+}
+
+/**
+ * The record table of one group (§2.6 item 4): nothing when no whole-set writer remains or one
+ * fits without it; an existing table of the table payer added to the run's budget (with a finding
+ * for unsigned callers); else the `createPoolGroupRecordTable` step. Returns that step's id.
+ */
+async function recordTable(
+  ctx: PlannerContext,
+  runCtx: PlannerContext,
+  status: PoolGroupParityStatus,
+  g: PoolGroupParityStatus['groups'][number],
+  findings: MultiTokenPoolLaneFinding[],
+  specs: StepSpec<Name>[],
+): Promise<string | undefined> {
+  if (!wholeSetWriterRemains(status, g)) return undefined
+  const G = g.poolGroupAddress
+  const records = status.records.filter((r) => r.poolGroupAddress === G)
+  const keys = poolGroupRecordTableAddresses(
+    ctx.ref.program,
+    ctx.ref.group,
+    [...new Set(records.filter((r) => r.policyId === null).map((r) => r.remoteChainSelector))],
+    status.policies
+      .filter((p) => p.poolGroupAddress === G)
+      .map((p) => ({
+        policyId: p.policyId,
+        selectors: records
+          .filter((r) => r.policyId === p.policyId)
+          .map((r) => r.remoteChainSelector),
+      })),
+  )
+  if (await wholeSetWriterFits(ctx, keys)) return undefined
+  const existing = await findRecordTable(ctx, ctx.lookupTablePayer ?? ctx.payer, keys)
+  if (existing) {
+    const budget = {
+      ...ctx.budget,
+      lookupTableAddresses: [...(ctx.budget?.lookupTableAddresses ?? []), existing],
+    }
+    ctx.budget = budget
+    runCtx.budget = { ...runCtx.budget, lookupTableAddresses: budget.lookupTableAddresses }
+    findings.push({
+      check: 'ACCOUNT_LOCKS_EXCEEDED',
+      severity: 'warning',
+      tokenAddress: '',
+      remoteChainSelector: 0n,
+      reason: `the record lookup table ${existing} of ${G} exists already and this plan uses it: pass it in solana.budget.lookupTableAddresses on every call`,
+    })
+    return undefined
+  }
+  const id = stepId(ctx, 'createPoolGroupRecordTable')
+  specs.push(recordTableStep(ctx, runCtx, id, keys))
+  return id
 }
 
 /**

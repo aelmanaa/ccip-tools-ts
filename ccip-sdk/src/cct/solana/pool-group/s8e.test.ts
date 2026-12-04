@@ -27,7 +27,8 @@ import { takenPausedMints } from './operations/token-pause.ts'
 import { sealedLaneKeys } from './operations/write-common.ts'
 import { packPoolGroupTransactions, recordTableHint } from './packer.ts'
 import { bindingMembers, scaleAmount, strandedInlineLimits } from './planners/bind-decimals.ts'
-import { needsRecordTable, parseParity } from './planners/parity-migration.ts'
+import type { PlannerContext } from './planners/context.ts'
+import { parseParity, wholeSetWriterFits } from './planners/parity-migration.ts'
 import { convertedLaneState } from './planners/parity-status.ts'
 import { POOL_GROUP_PARITY_MIGRATION_STEPS } from './planners/types.ts'
 
@@ -443,11 +444,34 @@ describe('S8e migration planner: pure rules', () => {
     assert.ok(at('postCheck') < at('setPoolGroupParityCutover'))
     assert.ok(at('setPoolGroupParityCutover') < at('clearPoolGroupRecordLegacyPools'))
   })
-  it('needsRecordTable: above 20 keys in Squads, 28 from a wallet (§2.6 measurements)', () => {
-    assert.equal(needsRecordTable(20, true), false)
-    assert.equal(needsRecordTable(21, true), true)
-    assert.equal(needsRecordTable(28, false), false)
-    assert.equal(needsRecordTable(29, false), true)
+  it('review S8e minor 1: the record table follows the packer fit of a whole-set writer, not a key count', async () => {
+    const ctx = (budget?: PlannerContext['budget']) =>
+      ({
+        operation: 'test',
+        chain: { connection: {}, logger: silent },
+        ref: { program: PROGRAM, group: GROUP },
+        payer: PAYER.toBase58(),
+        actor: PAYER.toBase58(),
+        landed: new Set<string>(),
+        runId: 'r',
+        squads: budget?.executor === 'squads-v4',
+        ...(budget && { budget }),
+      }) as unknown as PlannerContext
+    const keys = (n: number) => Array.from({ length: n }, () => Keypair.generate().publicKey)
+    // the group, 2 records, the event authority and the program: fits anywhere
+    assert.equal(await wholeSetWriterFits(ctx(), keys(5)), true)
+    assert.equal(await wholeSetWriterFits(ctx({ executor: 'squads-v4' }), keys(5)), true)
+    // 24 chain records (28 keys): fits a wallet transaction, not a Squads vault message
+    assert.equal(await wholeSetWriterFits(ctx(), keys(28)), true)
+    assert.equal(await wholeSetWriterFits(ctx({ executor: 'squads-v4' }), keys(28)), false)
+    // a reserved nonce and the wallet's own compute budget take room too
+    let edge = 28
+    while (await wholeSetWriterFits(ctx(), keys(edge + 1))) edge++
+    assert.equal(await wholeSetWriterFits(ctx({ reserveDurableNonce: true }), keys(edge)), false)
+    assert.equal(
+      await wholeSetWriterFits(ctx({ walletMayAddComputeBudget: true }), keys(edge)),
+      false,
+    )
   })
   it('parseParity: cutover needs confirmIrreversible; lists and decimals checked before any RPC', () => {
     const base = { poolProgramAddress: PROGRAM.toBase58(), payer: PAYER.toBase58() }

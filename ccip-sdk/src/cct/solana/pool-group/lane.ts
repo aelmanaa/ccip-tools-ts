@@ -995,8 +995,10 @@ const MIN_DEST_BYTES_OVERHEAD = 32
 /**
  * G5 (`require_lane_fee`): on a revision-1 linked lane, the merged fee must exist and be enabled,
  * have a gas overhead, both BPS fees below 10,000, and at least 32 bytes. Sends and quotes only.
+ * The migration pre-flight runs it alone, so an earlier failure of the lane never hides it.
+ * @internal
  */
-function laneFeeFailure(
+export function laneFeeFailure(
   state: PoolGroupLaneState,
 ): { code: LaneFailsClosedCode; reason: string } | undefined | Unread {
   if (!parityRulesApply(state)) return undefined
