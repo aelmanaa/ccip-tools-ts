@@ -716,7 +716,18 @@ describe('Squads export', () => {
     // the payer, is that key's step, not a refused vault transaction
     const paid = await squadsTx()
     const crankPayer = Keypair.generate().publicKey.toBase58()
-    const viaCrank = { ...paid, requiredSigners: [{ address: crankPayer, role: 'payer' as const }] }
+    // a permissionless crank: no inner instruction the vault signs
+    const crankIx = paid.instructions[0]!
+    const unsignedIx = new TransactionInstruction({
+      programId: crankIx.programId,
+      keys: crankIx.keys.map((k) => ({ ...k, isSigner: false })),
+      data: crankIx.data,
+    })
+    const viaCrank = {
+      ...paid,
+      instructions: [unsignedIx],
+      requiredSigners: [{ address: crankPayer, role: 'payer' as const }],
+    }
     const split = toPoolGroupSquadsBatch({
       ready: [steps[0]!, { id: 'paid', transactions: [viaCrank] }],
       vault,
@@ -725,6 +736,20 @@ describe('Squads export', () => {
     assert.deepEqual(
       split.batches.map((b) => b.stepIds),
       [['s0']],
+    )
+    // review S8f m4: a step the vault signs but another key pays is a build mistake: refused with
+    // the payer reason, never handed to that key
+    const misbuilt = {
+      ...paid,
+      requiredSigners: [{ address: crankPayer, role: 'payer' as const }],
+    }
+    assert.throws(
+      () =>
+        toPoolGroupSquadsBatch({
+          ready: [{ id: 'misbuilt', transactions: [misbuilt] }],
+          vault,
+        }),
+      /built with payer .* not the vault/,
     )
     assert.throws(
       () => toPoolGroupSquadsBatch({ ready: steps, vault, maxTransactionsPerBatch: 1 }),

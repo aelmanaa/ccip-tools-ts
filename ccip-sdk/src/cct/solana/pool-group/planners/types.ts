@@ -739,8 +739,9 @@ export type PoolGroupParityStatus = {
   /**
    * Lanes with RATE_LIMIT from a record whose governed FTF override holds 0 tokens in both FTF
    * buckets: an override right after the G1 repair (`initPoolGroupLaneFtfBuckets`) and before its
-   * refill, or one the 2g program governed and emptied. Information: the migration refills the
-   * lanes its repair step sealed, not this list.
+   * refill, or one the 2g program governed and emptied. The migration refills the lanes of the
+   * repair step ids it planned or was given back, not this list, and warns (`FTF_BUCKET_MISSING`)
+   * about every lane of this list no planned reset covers.
    */
   ftfRefill: (MultiTokenPoolLaneKey & {
     /** The pool group. */
@@ -852,6 +853,12 @@ export type SolanaMigratePoolGroupToParityParams = MultiTokenPoolPlanOptions &
     confirmLooserStrandedLimits?: true
     /** Skip the refill of the repaired FTF buckets (step 7): FTF transfers then wait for the refill rate. */
     skipBucketReset?: boolean
+    /**
+     * Lanes per FTF repair step (step 6); defaults to 10. Each step is one transaction and its id
+     * names its lanes: pass every landed one back in `landedStepIds` so the refill (step 7) covers
+     * them.
+     */
+    ftfRepairLanesPerTransaction?: number
     /**
      * The decimals of each mixed RATE_LIMIT target, by group address: `group` for the group's
      * records, `policies` by policy id. Required for every mixed target (the plan blocks without

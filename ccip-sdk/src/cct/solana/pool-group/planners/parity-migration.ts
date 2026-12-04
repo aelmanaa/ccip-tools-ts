@@ -65,6 +65,13 @@ import type {
 } from './types.ts'
 
 const NAME = 'migratePoolGroupToParity'
+
+/**
+ * Lanes per FTF repair step (`init_lane_ftf_buckets`, two accounts per lane), one transaction each:
+ * a step's id seals exactly the lanes its transaction gives an override (review S8f MA1).
+ * @internal
+ */
+export const FTF_REPAIR_LANES_PER_TRANSACTION = 10
 type Name = PoolGroupParityMigrationStepName
 type Target = 'group' | { policyId: number }
 
@@ -74,6 +81,7 @@ export type ParsedParity = {
   cutover: boolean
   clearLegacyPools: boolean
   skipBucketReset: boolean
+  ftfRepairLanesPerTransaction: number
   strandedLimits: 'raw' | 'scaled'
   confirmLooserStrandedLimits: boolean
   bindingDecimals: Map<string, { group?: number; policies: Map<number, number> }>
@@ -137,6 +145,8 @@ export function parseParity(params: GenerateMigratePoolGroupToParityParams): {
       }),
     })
   }
+  const ftfPer = params.ftfRepairLanesPerTransaction ?? FTF_REPAIR_LANES_PER_TRANSACTION
+  validateInteger(NAME, 'ftfRepairLanesPerTransaction', ftfPer, 1, 32)
   if (params.newProgramSize !== undefined)
     validateInteger(NAME, 'newProgramSize', params.newProgramSize, 1, 100_000_000)
   return {
@@ -146,6 +156,7 @@ export function parseParity(params: GenerateMigratePoolGroupToParityParams): {
       cutover,
       clearLegacyPools: params.clearLegacyPools ?? cutover,
       skipBucketReset: params.skipBucketReset === true,
+      ftfRepairLanesPerTransaction: ftfPer,
       strandedLimits: params.strandedLimits === 'scaled' ? 'scaled' : 'raw',
       confirmLooserStrandedLimits: params.confirmLooserStrandedLimits === true,
       bindingDecimals,
@@ -163,7 +174,7 @@ export function parseParity(params: GenerateMigratePoolGroupToParityParams): {
 const targetName = (t: Target) => (t === 'group' ? 'group' : `policy:${t.policyId}`)
 const policyIdOf = (t: Target) => (t === 'group' ? null : t.policyId)
 
-/** Lanes the FTF repair covered per chain, by run context (the reset refills exactly them). */
+/** The lanes of each FTF repair step id this run planned, by run context (the reset refills them). */
 const repairedByRun = new WeakMap<PlannerContext, Map<string, string[]>>()
 
 /** A pass-through virtual step (info). */
@@ -514,16 +525,21 @@ export async function expandGroup(
     })
 
   // ── 6, 7: the G1 repair and the refill, per chain ──
+  // review S8e M2, S8f MA1: every repair step covers one transaction's lanes and seals them in its
+  // id (a hash, and the set as a bitmap over the chain's lanes drawing RATE_LIMIT from a record);
+  // the reset's id names the hashes of every seal it refills, so a landed reset never hides a later
+  // repair. A resume refills the union of the landed seals no landed reset names; lanes with a
+  // governed, empty FTF override that no planned reset covers are reported, never refilled silently
   const ftfIds: string[] = []
   const repaired = repairedByRun.get(runCtx) ?? new Map<string, string[]>()
   repairedByRun.set(runCtx, repaired)
-  for (const selector of selectors) {
-    const repair = onChain(status.ftfRepair, G, selector)
-    // review S8e M2: the repair's step id seals the lane set it repairs (a hash, and the set as a
-    // bitmap over the chain's lanes drawing RATE_LIMIT from a record), so a resume in a new run
-    // context refills exactly those lanes; never every drawing lane, never a lane only because its
-    // governed buckets are empty (a 2g-governed override can be empty too)
+  const refillChains = [
+    ...new Set([...selectors, ...onChain(status.ftfRefill, G).map((l) => l.remoteChainSelector)]),
+  ]
+  for (const selector of refillChains) {
+    const repair = selectors.includes(selector) ? onChain(status.ftfRepair, G, selector) : []
     const ftfPrefix = stepId(ctx, 'initPoolGroupLaneFtfBuckets', selector)
+    const resetPrefix = stepId(ctx, 'resetPoolGroupLaneBuckets', selector)
     const drawing = [
       ...new Set(
         status.decimalsPerTarget
@@ -533,80 +549,93 @@ export async function expandGroup(
           ),
       ),
     ].sort((x, y) => x.localeCompare(y))
-    const ftfId = repair.length
-      ? `${ftfPrefix}/${sealRepair(
-          repair.map((l) => l.tokenAddress),
-          drawing,
-          selector,
-        )}`
-      : ([...ctx.landed].find((id) => id.startsWith(`${ftfPrefix}/`)) ?? ftfPrefix)
-    const resetId = stepId(ctx, 'resetPoolGroupLaneBuckets', selector)
-    if (repair.length) {
-      ftfIds.push(ftfId)
-      repaired.set(
-        `${G}:${selector}`,
-        repair.map((l) => l.tokenAddress),
-      )
-      const takeovers = repair.filter((l) => l.action === 'takeOver')
+    // the repair, one step per transaction
+    const planned: { id: string; hash: string; lanes: string[] }[] = []
+    for (let i = 0; i < repair.length; i += parsed.ftfRepairLanesPerTransaction) {
+      const chunk = repair.slice(i, i + parsed.ftfRepairLanesPerTransaction)
+      const lanes = chunk.map((l) => l.tokenAddress)
+      const seal = sealRepair(lanes, drawing, selector)
+      const id = `${ftfPrefix}/${seal}`
+      planned.push({ id, hash: seal.split('/')[0]!, lanes })
+      repaired.set(id, lanes)
+      ftfIds.push(id)
+      const takeovers = chunk.filter((l) => l.action === 'takeOver')
       specs.push(
         opStep(
           ctx,
           {
-            id: ftfId,
+            id,
             name: 'initPoolGroupLaneFtfBuckets',
             operation: 'initPoolGroupLaneFtfBuckets',
-            summary: `give ${repair.length} lane(s) toward ${selector} their group-governed FTF override (G1)${takeovers.length ? `; ${takeovers.length} standard override(s) are taken over and emptied (${takeovers.map((l) => l.tokenAddress).join(', ')})` : ''}`,
-            writeSet: repair.map((l) => keys.lane(l.tokenAddress, selector)),
+            summary: `give ${chunk.length} lane(s) toward ${selector} their group-governed FTF override (G1)${takeovers.length ? `; ${takeovers.length} standard override(s) are taken over and emptied (${takeovers.map((l) => l.tokenAddress).join(', ')})` : ''}`,
+            writeSet: chunk.map((l) => keys.lane(l.tokenAddress, selector)),
             guardReads: [],
             signer: anyone,
-            progress: repair.length,
+            progress: chunk.length,
           },
           POOL_GROUP_MIGRATION_OPERATIONS.initPoolGroupLaneFtfBuckets,
           {
             ...opBase(ctx),
             remoteChainSelector: selector,
-            tokenAddresses: repair.map((l) => l.tokenAddress),
+            tokenAddresses: lanes,
           },
           { crank: true },
         ),
       )
     }
-    if (parsed.skipBucketReset) {
-      if (repair.length)
-        findings.push({
-          check: 'FTF_BUCKET_MISSING',
-          severity: 'warning',
-          tokenAddress: '',
-          remoteChainSelector: selector,
-          recordType: 'rateLimit',
-          reason: `skipBucketReset: the new FTF buckets toward ${selector} start empty, so faster-than-finality transfers wait for the refill rate`,
-        })
-      continue
+    // the seals a landed reset named, and the landed seals it did not
+    const resetHashes = new Set(
+      [...ctx.landed]
+        .filter((id) => id.startsWith(`${resetPrefix}/`))
+        .flatMap((id) => id.slice(resetPrefix.length + 1).split('.')),
+    )
+    const pending: { hash: string; lanes: string[] }[] = []
+    const lost: string[] = []
+    for (const id of ctx.landed) {
+      if (!id.startsWith(`${ftfPrefix}/`) || planned.some((p) => p.id === id)) continue
+      const seal = id.slice(ftfPrefix.length + 1)
+      const hash = seal.split('/')[0]!
+      if (resetHashes.has(hash)) continue
+      const lanes = repaired.get(id) ?? unsealRepair(seal, drawing, selector)
+      if (lanes) pending.push({ hash, lanes })
+      else lost.push(id)
     }
-    const empty = onChain(status.ftfRefill, G, selector).map((l) => l.tokenAddress)
-    let lanes: string[] = []
-    if (repair.length) {
-      lanes = repair.map((l) => l.tokenAddress)
-      // a repair that landed in part earlier: its other lanes are refilled with these
-      const earlier = [...ctx.landed].find((id) => id.startsWith(`${ftfPrefix}/`) && id !== ftfId)
-      const sealed = earlier && unsealRepair(earlier.slice(ftfPrefix.length + 1), drawing, selector)
-      if (sealed && !ctx.landed.has(resetId)) lanes = [...new Set([...sealed, ...lanes])]
-    } else if (ctx.landed.has(ftfId) && !ctx.landed.has(resetId)) {
-      const sealed =
-        repaired.get(`${G}:${selector}`) ??
-        unsealRepair(ftfId.slice(ftfPrefix.length + 1), drawing, selector)
-      if (sealed) lanes = sealed
-      else
-        findings.push({
-          check: 'FTF_BUCKET_MISSING',
-          severity: 'warning',
-          tokenAddress: '',
-          remoteChainSelector: selector,
-          recordType: 'rateLimit',
-          reason: `resetPoolGroupLaneBuckets toward ${selector}: the lanes the landed FTF repair covered cannot be recovered from its step id (the chain's lanes changed since), so nothing is refilled automatically: refill the repaired lanes with resetPoolGroupLaneBuckets (policyId 'bySource'); lanes whose governed FTF buckets are empty now: ${empty.join(', ') || 'none'}`,
-        })
-    }
+    if (lost.length)
+      findings.push({
+        check: 'FTF_BUCKET_MISSING',
+        severity: 'warning',
+        tokenAddress: '',
+        remoteChainSelector: selector,
+        recordType: 'rateLimit',
+        reason: `resetPoolGroupLaneBuckets toward ${selector}: the lanes of ${lost.length} landed FTF repair step(s) cannot be recovered from their ids (the chain's lanes drawing RATE_LIMIT from a record changed since), so they are not refilled automatically: refill them with resetPoolGroupLaneBuckets (policyId 'bySource')`,
+      })
+    const covered = parsed.skipBucketReset ? [] : [...pending, ...planned]
+    const lanes = [...new Set(covered.flatMap((c) => c.lanes))]
+    if (parsed.skipBucketReset && repair.length)
+      findings.push({
+        check: 'FTF_BUCKET_MISSING',
+        severity: 'warning',
+        tokenAddress: '',
+        remoteChainSelector: selector,
+        recordType: 'rateLimit',
+        reason: `skipBucketReset: the new FTF buckets toward ${selector} start empty, so faster-than-finality transfers wait for the refill rate`,
+      })
+    // MA1: governed overrides with empty FTF buckets that no planned reset refills (a repair whose
+    // id was not passed back, a repair that landed in part, a 2g-governed override): never silent
+    const missed = onChain(status.ftfRefill, G, selector)
+      .map((l) => l.tokenAddress)
+      .filter((m) => !lanes.includes(m))
+    if (missed.length)
+      findings.push({
+        check: 'FTF_BUCKET_MISSING',
+        severity: 'warning',
+        tokenAddress: '',
+        remoteChainSelector: selector,
+        recordType: 'rateLimit',
+        reason: `ftfRefill toward ${selector}: ${missed.length} lane(s) have a group-governed FTF override with empty buckets that this plan does not refill: ${missed.join(', ')}. Their faster-than-finality transfers wait for the refill rate. If this migration's FTF repair gave them the override, pass every landed repair step id back in landedStepIds (once all of its transactions landed); otherwise refill them explicitly with resetPoolGroupLaneBuckets (tokenAddresses these lanes, policyId 'bySource')`,
+      })
     if (!lanes.length) continue
+    const resetId = `${resetPrefix}/${[...new Set(covered.map((c) => c.hash))].sort().join('.')}`
     ftfIds.push(resetId)
     specs.push(
       opStep(
@@ -615,7 +644,7 @@ export async function expandGroup(
           id: resetId,
           name: 'resetPoolGroupLaneBuckets',
           operation: 'resetPoolGroupLaneBuckets',
-          dependsOn: repair.length ? [ftfId] : [],
+          dependsOn: planned.map((p) => p.id),
           summary: `refill the default and FTF buckets of ${lanes.length} lane(s) toward ${selector} to the capacities of each lane's RATE_LIMIT source (a loosening the migration chooses: refills of both buckets)`,
           writeSet: lanes.map((t) => keys.lane(t, selector)),
           guardReads: [],
@@ -626,7 +655,7 @@ export async function expandGroup(
         {
           ...opBase(ctx),
           remoteChainSelector: selector,
-          tokenAddresses: [...new Set(lanes)],
+          tokenAddresses: lanes,
           policyId: 'bySource' as const,
         },
       ),
@@ -711,48 +740,7 @@ export async function expandGroup(
   const ack = parsed.cutoverAcks.get(G) ?? { revisionZeroLanes: [], unboundTargets: [] }
   let cutId: string | undefined
   if (!g.parityCutover) {
-    const left = rev0
-      .map(laneId)
-      .filter((id) => !ack.revisionZeroLanes.some((l) => laneId(l) === id))
-    const drawingUnbound = unbound
-      .filter((t) => t.lanes.length > 0)
-      .map((t) => targetName(t.target))
-      .filter((n) => !ack.unboundTargets.some((t) => targetName(t) === n))
-    const notMigrated = [
-      ...(g.version < 3 ? ['the group is not version 3'] : []),
-      ...records
-        .filter((r) => r.version < 2)
-        .map((r) => `record ${r.policyId ?? 'group'}/${r.remoteChainSelector} is version 1`),
-    ]
-    // review S8e minor 4: the status blockers of this group count too
-    const ackedG5 = new Set(parsed.failClosedLanes.map(laneId))
-    const g5Migrated = onChain(status.failClosedAfterMigration, G)
-      .filter((l) => !rev0.some((r) => laneId(r) === laneId(l)) && !ackedG5.has(laneId(l)))
-      .map(laneId)
-    const unboundIds = new Set(
-      unbound.map((t) => (t.target === 'group' ? null : t.target.policyId)),
-    )
-    const drift = onChain(status.laneTotalDrift, G)
-      .filter((d) => d.found < d.stored && unboundIds.has(d.policyId))
-      .map(
-        (d) =>
-          `${d.policyId ?? 'group'}/${d.remoteChainSelector} (${d.stored} stored, ${d.found} found)`,
-      )
-    const unreadable = onChain(status.unreadableLanes, G).map(laneId)
-    const problems = [
-      ...notMigrated,
-      ...(left.length ? [`revision-0 lanes: ${left.join(', ')}`] : []),
-      ...(drawingUnbound.length
-        ? [`unbound RATE_LIMIT targets with lanes drawing from them: ${drawingUnbound.join(', ')}`]
-        : []),
-      ...(g5Migrated.length
-        ? [`migrated lanes that fail closed (G5), not acknowledged: ${g5Migrated.join(', ')}`]
-        : []),
-      ...(drift.length
-        ? [`lane totals above the lanes found, so the binding cannot finish: ${drift.join(', ')}`]
-        : []),
-      ...(unreadable.length ? [`lanes that cannot be read: ${unreadable.join(', ')}`] : []),
-    ]
+    const problems = postCheckProblems(status, g, parsed)
     for (const l of onChain(status.ftfRepair, G))
       findings.push({
         check: 'FTF_BUCKET_MISSING',
@@ -762,6 +750,17 @@ export async function expandGroup(
         recordType: 'rateLimit',
         reason:
           'postCheck: the lane has no group-governed FTF override: after the migration its faster-than-finality transfers fail closed where the record FTF limit is enabled (full finality is unaffected)',
+      })
+    // review S8f MA1: the post-check lists the empty governed FTF buckets no reset refilled
+    for (const l of onChain(status.ftfRefill, G))
+      findings.push({
+        check: 'FTF_BUCKET_MISSING',
+        severity: 'warning',
+        tokenAddress: l.tokenAddress,
+        remoteChainSelector: l.remoteChainSelector,
+        recordType: 'rateLimit',
+        reason:
+          "postCheck: the lane's group-governed FTF override has empty buckets: its faster-than-finality transfers wait for the refill rate; refill it with resetPoolGroupLaneBuckets (policyId 'bySource')",
       })
     const checkId = stepId(ctx, 'postCheck')
     specs.push(
@@ -773,7 +772,7 @@ export async function expandGroup(
           Promise.resolve(
             problems.length
               ? {
-                  reason: `postCheck of ${G}: ${problems.join('; ')} (fix them, or acknowledge them in acknowledge.cutover; the cutover makes them fail closed)`,
+                  reason: `postCheck of ${G}: ${problems.join('; ')}. Pass the same acknowledge on every call of the plan`,
                 }
               : null,
           ),
@@ -942,13 +941,94 @@ async function dryRun(
   }
 }
 
-/** Whether `budget.lookupTableAddresses` holds a table with every one of `addresses`. */
+/**
+ * The post-check's blockers of one group, each with its own remedy (review S8e minor 4, S8f m2):
+ * not migrated, revision-0 lanes and unbound drawn targets not acknowledged, unacknowledged
+ * migrated G5 lanes, lane-total drift on the drawn unacknowledged unbound targets, unreadable lanes.
+ * @internal
+ */
+export function postCheckProblems(
+  status: PoolGroupParityStatus,
+  g: PoolGroupParityStatus['groups'][number],
+  parsed: ParsedParity,
+): string[] {
+  const G = g.poolGroupAddress
+  const ack = parsed.cutoverAcks.get(G) ?? {
+    revisionZeroLanes: [],
+    unboundTargets: [],
+  }
+  const records = status.records.filter((r) => r.poolGroupAddress === G)
+  const rev0 = onChain(status.revisionZeroLanes, G)
+  const unbound = status.decimalsPerTarget.filter(
+    (t) => t.poolGroupAddress === G && t.bound === null,
+  )
+  const left = rev0.map(laneId).filter((id) => !ack.revisionZeroLanes.some((l) => laneId(l) === id))
+  const drawnUnbound = unbound
+    .filter((t) => t.lanes.length > 0)
+    .filter((t) => !ack.unboundTargets.some((x) => targetName(x) === targetName(t.target)))
+  const drawingUnbound = drawnUnbound.map((t) => targetName(t.target))
+  const notMigrated = [
+    ...(g.version < 3 ? ['the group is not version 3'] : []),
+    ...records
+      .filter((r) => r.version < 2)
+      .map((r) => `record ${r.policyId ?? 'group'}/${r.remoteChainSelector} is version 1`),
+  ]
+  // review S8e minor 4: the status blockers of this group count too, each with its own remedy
+  // (S8f m2); drift only on targets lanes draw from and the caller did not acknowledge
+  const ackedG5 = new Set(parsed.failClosedLanes.map(laneId))
+  const g5Migrated = onChain(status.failClosedAfterMigration, G)
+    .filter((l) => !rev0.some((r) => laneId(r) === laneId(l)) && !ackedG5.has(laneId(l)))
+    .map(laneId)
+  const drawnIds = new Set(drawnUnbound.map((t) => policyIdOf(t.target)))
+  const drifted = onChain(status.laneTotalDrift, G).filter(
+    (d) => d.found < d.stored && drawnIds.has(d.policyId),
+  )
+  const drift = drifted.map(
+    (d) =>
+      `${d.policyId ?? 'group'}/${d.remoteChainSelector} (${d.stored} stored, ${d.found} found)`,
+  )
+  const unreadable = onChain(status.unreadableLanes, G).map(laneId)
+  const problems = [
+    ...notMigrated.map(
+      (x) => `${x} (run the plan again: migratePoolGroup, migratePoolGroupRecords)`,
+    ),
+    ...(left.length
+      ? [
+          `revision-0 lanes: ${left.join(', ')} (fix what keeps them at revision 0 and run the plan again, or list them in acknowledge.cutover.${G}.revisionZeroLanes, which makes them fail LaneNotMigrated)`,
+        ]
+      : []),
+    ...(drawingUnbound.length
+      ? [
+          `unbound RATE_LIMIT targets with lanes drawing from them: ${drawingUnbound.join(', ')} (bind them, with bindingDecimals for a mixed one, or list them in acknowledge.cutover.${G}.unboundTargets, which makes their lanes fail RateLimitDecimalsUnbound)`,
+        ]
+      : []),
+    ...(g5Migrated.length
+      ? [
+          `migrated lanes that fail closed (G5), not acknowledged: ${g5Migrated.join(', ')} (fix their fee, or list them in acknowledge.failClosedLanes)`,
+        ]
+      : []),
+    ...(drift.length
+      ? [
+          `lane totals above the lanes found, so the binding cannot finish: ${drift.join(', ')} (recount with an RPC that serves getProgramAccounts in full, report a total the owner's raise-only repair cannot lower to the program team, or acknowledge the target in acknowledge.cutover.${G}.unboundTargets)`,
+        ]
+      : []),
+    ...(unreadable.length
+      ? [
+          `lanes that cannot be read: ${unreadable.join(', ')} (fix the lane, or the RPC that serves it, and run the plan again)`,
+        ]
+      : []),
+  ]
+  return problems
+}
+
 /**
  * Whether one of the group's whole-set writers still has to run: the cutover, a binding Finish (an
- * open session, or an unbound RATE_LIMIT target lanes draw from), the legacy clear, or
- * `migrate_records` (review S8e minor 2: the record table is planned only while one remains).
+ * open session, or an unbound RATE_LIMIT target lanes draw from), or `migrate_records` (review S8e
+ * minor 2: the record table is planned only while one remains). The legacy clear passes one record
+ * (review S8f m3), so it needs no table.
+ * @internal
  */
-function wholeSetWriterRemains(
+export function wholeSetWriterRemains(
   status: PoolGroupParityStatus,
   g: PoolGroupParityStatus['groups'][number],
 ): boolean {
@@ -959,7 +1039,6 @@ function wholeSetWriterRemains(
     status.decimalsPerTarget.some(
       (t) => t.poolGroupAddress === G && t.bound === null && t.lanes.length > 0,
     ) ||
-    status.flaggedRecords.some((r) => r.poolGroupAddress === G) ||
     status.records.some((r) => r.poolGroupAddress === G && r.version < 2)
   )
 }
@@ -995,7 +1074,7 @@ export async function wholeSetWriterFits(
 }
 
 /**
- * An existing lookup table of the table payer that holds every address (minor 2: no duplicate
+ * An existing lookup table of `authority` that holds every address (minor 2: no duplicate
  * table when a later call does not pass the one created), found with `getProgramAccounts` on the
  * lookup table program by authority; `undefined` when none, or when the RPC refuses the scan.
  */
@@ -1058,7 +1137,17 @@ async function recordTable(
       })),
   )
   if (await wholeSetWriterFits(ctx, keys)) return undefined
-  const existing = await findRecordTable(ctx, ctx.lookupTablePayer ?? ctx.payer, keys)
+  // review S8f m3: a table any known signer of the run created (the table payer, the payer, the
+  // actor, the crank payer) is found, not only the current table payer's
+  let existing: string | undefined
+  for (const authority of new Set(
+    [ctx.lookupTablePayer, ctx.payer, ctx.actor, ctx.crankPayer].filter(
+      (a): a is string => a !== undefined,
+    ),
+  )) {
+    existing = await findRecordTable(ctx, authority, keys)
+    if (existing) break
+  }
   if (existing) {
     const budget = {
       ...ctx.budget,

@@ -516,34 +516,104 @@ describe(
       )
       assert.equal(early.conversions[0]!.tokenAddress, L[5])
       // review S8e M2: the FTF repair lands alone; a planner in a new context (a fresh process)
-      // resumes with the landed id and refills exactly the repaired lanes, never L0 (it draws
+      // resumes with the landed ids and refills exactly the repaired lanes, never L0 (it draws
       // RATE_LIMIT from the record, its override was governed on 2g, it was not repaired)
+      const small = { ftfRepairLanesPerTransaction: 3 }
       fresh()
-      const plan0 = await cct.getPoolGroupParityMigrationPlan({ ...params(), payer })
+      const plan0 = await cct.getPoolGroupParityMigrationPlan({
+        ...params(small),
+        payer,
+      })
       runId = plan0.runId
       const repairs = plan0.steps.filter((s) => s.name === 'initPoolGroupLaneFtfBuckets')
       // 8vAdkK is at version 3 already (the stranger migrated it); 2vT87r follows in the drive
-      assert.ok(
-        repairs.some((r) => r.id.includes(`/${E.toBase58()}/`)),
-        'the repair of 8vAdkK',
-      )
-      const repairedOf = new Map<string, string[]>()
-      for (const step of repairs) {
-        const [, group, , selector] = step.id.split('/')
+      const ofE = repairs.filter((r) => r.id.includes(`/${E.toBase58()}/`))
+      assert.equal(ofE.length, 2, 'the repair of 8vAdkK takes two transactions, one step each')
+      const mintsOf = (step: (typeof repairs)[number]) => {
         const mints: unknown = Reflect.get(step.inputs, 'tokenAddresses')
         assert.ok(Array.isArray(mints) && mints.every((m) => typeof m === 'string'))
-        repairedOf.set(`${group}/${selector}`, mints)
+        return mints
+      }
+      const land = async (step: (typeof repairs)[number]) => {
+        const [, group, , selector] = step.id.split('/')
         fresh()
         await cct.initPoolGroupLaneFtfBuckets({
           poolProgramAddress: program,
           poolGroupAddress: group!,
           remoteChainSelector: BigInt(selector!),
-          tokenAddresses: mints,
+          tokenAddresses: mintsOf(step),
           wallet: new AnchorWallet(stranger),
         })
+      }
+      const overrideBuckets = async (mint: string) => {
+        const address = deriveTokenPoolChainConfigOverridePda(
+          POOL_GROUPS_PROGRAM,
+          SEPOLIA,
+          new PublicKey(mint),
+        )
+        const o = decodePoolGroupIdlAccount(
+          'chainConfigOverride',
+          (await fork.connection!.getAccountInfo(address))!.data,
+          address.toBase58(),
+        )
+        return [o.base.inboundRateLimit, o.base.outboundRateLimit]
+      }
+      // review S8f MA1: the first transaction lands and its id is lost; a resume with no ids
+      // warns with the lanes it repaired and never refills them; the explicit reset fixes them
+      const lost = ofE[0]!
+      const lostMints = mintsOf(lost)
+      await land(lost)
+      fresh()
+      const bare = await cct.getPoolGroupParityMigrationPlan({
+        ...params(small),
+        payer,
+      })
+      const missed = bare.findings.find(
+        (f) => f.check === 'FTF_BUCKET_MISSING' && /^ftfRefill toward/.test(f.reason),
+      )
+      assert.ok(missed, 'the missed refill is reported')
+      for (const m of lostMints) assert.match(missed.reason, new RegExp(m))
+      for (const reset of bare.steps.filter((s) => s.name === 'resetPoolGroupLaneBuckets')) {
+        const mints: unknown = Reflect.get(reset.inputs, 'tokenAddresses')
+        assert.ok(Array.isArray(mints))
+        for (const m of lostMints) assert.ok(!mints.includes(m), `${m} is not refilled silently`)
+      }
+      for (const m of lostMints)
+        for (const b of await overrideBuckets(m)) assert.equal(b.tokens.toString(), '0')
+      fresh()
+      await cct.resetPoolGroupLaneBuckets({
+        ...ref(E),
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: lostMints,
+        policyId: 'bySource',
+        wallet: new AnchorWallet(key),
+      })
+      for (const m of lostMints)
+        for (const b of await overrideBuckets(m))
+          assert.equal(b.tokens.toString(), b.cfg.capacity.toString(), `${m} refilled explicitly`)
+      fresh()
+      const fixed = await cct.getPoolGroupParityMigrationPlan({
+        ...params(small),
+        payer,
+      })
+      assert.ok(
+        !fixed.findings.some(
+          (f) => /^ftfRefill toward/.test(f.reason) && lostMints.some((m) => f.reason.includes(m)),
+        ),
+        'no warning once refilled',
+      )
+      // the other repairs land with their ids passed back
+      const repairedOf = new Map<string, string[]>()
+      for (const step of repairs.filter((r) => r !== lost)) {
+        const [, group, , selector] = step.id.split('/')
+        repairedOf.set(`${group}/${selector}`, [
+          ...(repairedOf.get(`${group}/${selector}`) ?? []),
+          ...mintsOf(step),
+        ])
+        await land(step)
         landed.push(step.id)
       }
-      assert.ok(!repairedOf.get(`${E.toBase58()}/${SEPOLIA}`)!.includes(L[0]!))
+      assert.ok(![...lostMints, ...repairedOf.get(`${E.toBase58()}/${SEPOLIA}`)!].includes(L[0]!))
       const overrideTokens = async (mint: string) => {
         const [st] = await readPoolGroupLaneStates(chain, POOL_GROUPS_PROGRAM, [
           { mint: new PublicKey(mint), selector: SEPOLIA },
@@ -554,13 +624,13 @@ describe(
       const l0Before = await overrideTokens(L[0]!)
       fresh()
       const resumed = await cct.getPoolGroupParityMigrationPlan({
-        ...params(),
+        ...params(small),
         payer,
         runId,
         landedStepIds: landed,
       })
       const resets = resumed.steps.filter((s) => s.name === 'resetPoolGroupLaneBuckets')
-      assert.equal(resets.length, repairs.length, 'a reset per landed repair, none for other lanes')
+      assert.equal(resets.length, repairedOf.size, 'a reset per chain with landed repairs')
       for (const step of resets) {
         const [, group, , selector] = step.id.split('/')
         const mints: unknown = Reflect.get(step.inputs, 'tokenAddresses')
@@ -610,18 +680,8 @@ describe(
       assert.equal(g.parity.rateLimitDecimals, 9, 'the mixed group bound after the lanes')
       // M2 on the fork: the repaired lanes' FTF buckets were refilled, L0's override left as it was
       assert.deepEqual(await overrideTokens(L[0]!), l0Before)
-      for (const mint of repairedOf.get(`${E.toBase58()}/${SEPOLIA}`)!) {
-        const address = deriveTokenPoolChainConfigOverridePda(
-          POOL_GROUPS_PROGRAM,
-          SEPOLIA,
-          new PublicKey(mint),
-        )
-        const o = decodePoolGroupIdlAccount(
-          'chainConfigOverride',
-          (await fork.connection!.getAccountInfo(address))!.data,
-          address.toBase58(),
-        )
-        for (const b of [o.base.inboundRateLimit, o.base.outboundRateLimit])
+      for (const mint of [...lostMints, ...repairedOf.get(`${E.toBase58()}/${SEPOLIA}`)!]) {
+        for (const b of await overrideBuckets(mint))
           assert.equal(
             b.tokens.toString(),
             b.cfg.capacity.toString(),

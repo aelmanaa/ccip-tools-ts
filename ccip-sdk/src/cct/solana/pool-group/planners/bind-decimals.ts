@@ -453,9 +453,7 @@ export async function expandBinding(
     )
     // review S8e M3: a scaled limit floored to 0 would stop the lane; one above the record's raw
     // amounts (what the lane had on 2g) loosens it: refused, or confirmed
-    const floored = limits.filter(
-      (l) => l.target.enabled && (l.target.capacity === 0n || l.target.rate === 0n),
-    )
+    const floored = flooredToZero(limits, parsed.strandedLimits === 'scaled')
     if (floored.length)
       return blocked(
         `scaling the record's limits from ${decimals} decimals to the mints' floors an enabled bucket to 0 (${floored.map((l) => `${laneId(l)} ${l.direction}: ${l.target.capacity} at ${l.target.rate}/s`).join(', ')}), which would stop the lane: keep the raw limits (strandedLimits 'raw')`,
@@ -777,6 +775,24 @@ async function strandedMoves(
     out.set(key, entry)
   }
   return [...out.values()]
+}
+
+/**
+ * The scaled limits floored to 0 (review S8f m1): only with `strandedLimits: 'scaled'`, and only an
+ * amount whose raw record value is non-zero (a raw 0 is the record's own choice, kept as it is).
+ * @internal
+ */
+export function flooredToZero<L extends Pick<StrandedInlineLimit, 'record' | 'target'>>(
+  limits: readonly L[],
+  scaled: boolean,
+): L[] {
+  if (!scaled) return []
+  return limits.filter(
+    (l) =>
+      l.target.enabled &&
+      ((l.target.capacity === 0n && l.record.capacity !== 0n) ||
+        (l.target.rate === 0n && l.record.rate !== 0n)),
+  )
 }
 
 /** Scales a token amount counted in `from` decimals to `to` decimals (floor). @internal */

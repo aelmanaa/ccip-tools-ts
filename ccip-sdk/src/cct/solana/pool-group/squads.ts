@@ -31,10 +31,19 @@ function otherSigner(unsigned: PoolGroupUnsignedTx, vault: string): string | und
   return undefined
 }
 
-/** The payer of a transaction built for another key than the vault (a crank payer), if any. */
+/**
+ * The payer of a transaction another key runs (a crank paid by `crankPayer`, the lookup-table
+ * step), if any: a payer other than the vault, and no inner instruction the vault signs. A
+ * transaction the vault signs with another payer is a build mistake, refused by
+ * {@link squadsRefusal} (review S8f m4).
+ */
 function otherPayer(unsigned: PoolGroupUnsignedTx, vault: string): string | undefined {
   const payer = unsigned.requiredSigners.find((s) => s.role === 'payer')?.address
-  return payer !== undefined && payer !== vault ? payer : undefined
+  if (payer === undefined || payer === vault) return undefined
+  const vaultSigns = unsigned.instructions.some((ix) =>
+    ix.keys.some((k) => k.isSigner && k.pubkey.toBase58() === vault),
+  )
+  return vaultSigns ? undefined : payer
 }
 
 /** Why a transaction cannot go into a Squads vault message, or `undefined`. */
