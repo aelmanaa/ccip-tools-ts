@@ -56,11 +56,14 @@ import {
   type PoolGroupLaneState,
   type Unread,
   decodeLaneChainConfig,
+  isMembershipCode,
   isUnread,
   laneCcvSync,
   laneFailsClosed,
   laneFailsClosedFinding,
   laneFormat,
+  laneHasProvider,
+  laneMergedFee,
   lanePauses,
   laneSectionsFor,
   laneTrustSections,
@@ -327,6 +330,25 @@ export type JudgePoolGroupWriteInput = PoolGroupGuardOptions & {
    */
   unreadableSeverity?: 'error' | 'warning'
   /**
+   * The membership stop list the op judged (S9c, the make-fail guard A22/A23 for rules 1-7): a lane
+   * open before the write that a membership rule stops after it is refused unless listed in
+   * `acknowledged` (then a warning); a lane already closed in those directions only warns. With
+   * `exact`, the list must name exactly the lanes the judge sees stopped (the cutover); without it
+   * the op already checked its own list, which also holds lanes outside this group.
+   */
+  membership?: {
+    acknowledged: readonly PoolGroupLaneKey[]
+    exact?: { param: string; what: string }
+    /** Report every membership stop as a warning (a subset write after the cutover, rule 7). */
+    severity?: 'warning'
+  }
+  /**
+   * The pool-data size the lanes' provider returns at most (SDK-only, Q8): a lane whose provider
+   * the write turns on warns when its destination bytes overhead is below `192 + pad32(n)`
+   * (default 512).
+   */
+  expectedPoolDataBytes?: number
+  /**
    * An emergency write that only closes lanes (activate-now): a lane listing or read that fails is
    * reported in `unlisted` instead of refusing the write, which an operator must always be able to
    * make (S4 review M4).
@@ -352,7 +374,17 @@ export type PoolGroupJudgement = {
   slot: bigint
   /** `bestEffort`: why the lanes could not be listed or read, so none was judged. */
   unlisted?: string
+  /** Lanes open before the write that a membership rule stops after it (S9c), with the rule. */
+  stoppedLanes?: (PoolGroupLaneKey & { code: string; rule: number })[]
+  /**
+   * Lanes live outbound before the write whose SECURITY engine provides pool data after it and did
+   * not before (M4: every send then depends on the engine's answer).
+   */
+  providerOn?: PoolGroupLaneKey[]
 }
+
+/** The long pool data's size for `n` provided bytes (`btp/pool_data.rs`): 192 + n padded to 32. @internal */
+export const longPoolDataBytes = (n: number): number => 192 + Math.ceil(n / 32) * 32
 
 const laneKey = (l: PoolGroupLaneKey) => `${l.tokenAddress}:${l.remoteChainSelector}`
 
@@ -837,6 +869,9 @@ export async function judgePoolGroupWrite(
   const inputs: unknown[] = []
   const nothing: LaneView = { pools: [], outbound: false, inbound: false }
   const drainConfirmed = new Set((input.drainConfirmed ?? []).map(laneKey))
+  const stopsAcknowledged = new Set((input.membership?.acknowledged ?? []).map(laneKey))
+  const stoppedLanes: NonNullable<PoolGroupJudgement['stoppedLanes']> = []
+  const providerOn: PoolGroupLaneKey[] = []
   // lanes open after the write, for the shared remote-token rule below
   const openAfter: { key: PoolGroupLaneKey; state: PoolGroupLaneState; live: boolean }[] = []
   requests.forEach(({ mint, selector }, i) => {
@@ -940,13 +975,47 @@ export async function judgePoolGroupWrite(
           : fails.directions[0] === 'outbound'
             ? 'every send'
             : 'every receive'
+      // a membership rule (S9c): the stop list the op judged; a lane already closed only warns
+      let level = severity
+      let note = ''
+      if (isMembershipCode(fails.code)) {
+        const wasOpen = fails.directions.some((d) => before0[d])
+        if (!wasOpen) {
+          level = 'warning'
+          note = ' (the lane was not open before the write)'
+        } else {
+          stoppedLanes.push({ ...key, code: fails.code, rule: fails.rule ?? 0 })
+          if (stopsAcknowledged.has(laneKey(key))) {
+            level = 'warning'
+            note = ' (acknowledged)'
+          } else if (input.membership?.severity === 'warning') level = 'warning'
+        }
+      }
       findings.push({
         check,
-        severity,
+        severity: level,
         ...key,
         recordType,
-        reason: `after the write ${what} on the lane reverts: ${fails.reason}; ${fix}`,
+        reason: `after the write ${what} on the lane reverts: ${fails.reason}; ${fix}${note}`,
       })
+    }
+    // M4: a provider turned on for a lane live outbound before (its sends depend on the engine)
+    if (s0 && !isUnread(s0) && s1 && !isUnread(s1) && before0.outbound) {
+      const [p0, p1] = [laneHasProvider(s0), laneHasProvider(s1)]
+      if (p1 === true && p0 === false) {
+        providerOn.push(key)
+        // Q8: the long pool data grows to 192 + pad32(n): the DestOverhead must carry it
+        const fee = laneMergedFee(s1)
+        const need = longPoolDataBytes(input.expectedPoolDataBytes ?? 512)
+        if (!isUnread(fee) && fee && fee.destBytesOverhead < need)
+          findings.push({
+            check: 'DEST_BYTES_OVERHEAD_TOO_LOW',
+            severity: 'warning',
+            ...key,
+            recordType: 'destOverhead',
+            reason: `the lane's provider makes its sends carry up to ${need} pool-data bytes (192 + ${input.expectedPoolDataBytes ?? 512} padded to 32), above its destination bytes overhead of ${fee.destBytesOverhead}: a send with that much data fails closed at the size check; raise the DestOverhead, or pass expectedPoolDataBytes`,
+          })
+      }
     }
     if (
       !failsNow.length &&
@@ -973,6 +1042,33 @@ export async function judgePoolGroupWrite(
     ),
   )
   assertDropsConfirmed(operation, dropped, input.confirmDropped ?? [])
+  const exact = input.membership?.exact
+  if (exact) {
+    const stopped = new Set(stoppedLanes.map(laneKey))
+    const missing = stoppedLanes.filter((l) => !stopsAcknowledged.has(laneKey(l)))
+    if (missing.length)
+      throw new CCTParamsInvalidError(
+        operation,
+        exact.param,
+        `${exact.what} stops ${missing.length} live lane(s) at once: ${missing.map((l) => `${laneKey(l)} (rule ${l.rule}, ${l.code})`).join(', ')}. Pause each both ways, or list it in ${exact.param} once its remote side stopped sending and no message is in flight`,
+        {
+          context: {
+            lanes: missing.map(({ tokenAddress, remoteChainSelector }) => ({
+              tokenAddress,
+              remoteChainSelector,
+            })),
+          },
+        },
+      )
+    const extra = (input.membership?.acknowledged ?? []).filter((l) => !stopped.has(laneKey(l)))
+    if (extra.length)
+      throw new CCTParamsInvalidError(
+        operation,
+        exact.param,
+        `lists ${extra.map(laneKey).join(', ')}, which the write does not stop: the list is exact`,
+        { context: { lanes: extra } },
+      )
+  }
   const confirmedCcvs = new Set((input.confirmCCVChanges ?? []).map(laneKey))
   const unconfirmedCcvs = ccvChanges.filter((c) => !confirmedCcvs.has(laneKey(c.lane)))
   if (unconfirmedCcvs.length)
@@ -1054,6 +1150,8 @@ export async function judgePoolGroupWrite(
     unreadable,
     guardInputsHash: canonicalHash({ lanes: inputs, changed: changedInputs }),
     slot,
+    ...(stoppedLanes.length > 0 && { stoppedLanes }),
+    ...(providerOn.length > 0 && { providerOn }),
   }
 }
 

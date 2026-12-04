@@ -165,6 +165,8 @@ export type Tail = {
   format?: 0 | 1
   driven?: boolean
   memberIndex?: number
+  /** Group 3's `member_counted` (a hand-linked lane counted in its mint's membership). */
+  counted?: boolean
   uid?: Buffer
   /** A pending CCV set the lane copied. */
   ccvPending?: { outbound: PublicKey[]; inbound: PublicKey[]; epoch: bigint; activatesAt: bigint }
@@ -200,6 +202,7 @@ export function chainConfigV2Data(tail?: Tail, mint = MINT): Buffer {
   ext[166] = tail.format ?? 0
   ext[175] = tail.driven ? 1 : 0
   ext.writeUInt32LE(tail.memberIndex ?? 0, 176)
+  ext[197] = tail.counted ? 1 : 0
   if (tail.rev1) {
     ext[180] = 1
     ext[181] = tail.rev1.remotePool

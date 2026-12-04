@@ -2393,7 +2393,7 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
       { chainConfig: AccountInfo<Buffer>; chainConfigV2?: AccountInfo<Buffer> | null }
     >
   }> {
-    const { tokenPoolProgram, config } = await this._getTokenPoolState(tokenPool)
+    const { tokenPoolProgram, config, data: stateData } = await this._getTokenPoolState(tokenPool)
 
     let poolType: string | undefined, poolVersion: string | undefined
     try {
@@ -2517,19 +2517,26 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
     // a pool-group lane whose RATE_LIMIT comes from a policy record consumes its buckets under the
     // record's configs, not its own (live P5-S2): the buckets the send pre-flight checks
     // (registered by @chainlink/ccip-sdk/cct/solana; without it every lane reads as standard)
+    // every lane read goes to the resolver, 1.6-only ones included (override `null`): a lane
+    // outside a pool group of a mint bound to one fails closed (2h rule 1, MemberLaneNotLinked),
+    // which the resolver reads from the State already read here
     const resolver = solanaPoolGroupResolver()
-    if (resolver && overrides.size) {
+    const resolverLanes = Object.keys(laneAccounts).map(
+      (name) => [name, overrides.get(name) ?? null] as const,
+    )
+    if (resolver && resolverLanes.length) {
       const resolved = await resolver.remoteBuckets(
         this.connection,
         tokenPoolProgram,
         config.mint,
-        [...overrides].map(([name, override]) => ({
+        resolverLanes.map(([name, override]) => ({
           selector: networkInfo(name).chainSelector,
           chainConfig: laneAccounts[name]!.chainConfig.data,
           override,
         })),
+        stateData,
       )
-      for (const [name] of overrides) {
+      for (const [name] of resolverLanes) {
         const r = resolved.get(networkInfo(name).chainSelector)
         if (!r) continue
         // a direction that fails closed reports `'incomplete'` (core's pre-flight error); the
@@ -2587,7 +2594,7 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
         ...(err instanceof Error && { cause: err }),
       })
     }
-    return { tokenPoolProgram: tokenPoolState.owner, config }
+    return { tokenPoolProgram: tokenPoolState.owner, config, data: tokenPoolState.data }
   }
 
   /** {@inheritDoc Chain.getSupportedTokens} */

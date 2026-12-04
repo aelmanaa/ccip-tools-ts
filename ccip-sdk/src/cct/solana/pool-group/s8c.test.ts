@@ -113,6 +113,15 @@ function pausedState(group: PublicKey, outbound: boolean, inbound: boolean): Buf
   return Buffer.concat([stateData(), tail])
 }
 
+/** A `State` whose 64-byte slot binds the mint as a member of `group` (S9c: after the cutover only bound members transfer, rule 6). */
+function memberState(group: PublicKey, memberIndex = 0): Buffer {
+  const data = pausedState(group, false, false)
+  const tail = data.subarray(data.length - 64)
+  tail[42] = 1
+  tail.writeUInt32LE(memberIndex, 44)
+  return data
+}
+
 /** A group-governed (version 2) or standard (version 1) FTF override. */
 const overrideData = async (version: 1 | 2) =>
   await poolGroupsCoder.accounts.encode('chainConfigOverride', {
@@ -235,9 +244,13 @@ describe('S8c lane rules: fail-closed codes per direction (resolve_lane_policy_w
     )
     assert.deepEqual(
       codes(
-        laneState(DEFAULTS, {
-          gcp: { ...GOOD_FEE, rateLimitDecimals: null, parityCutover: true },
-        }),
+        laneState(
+          { ...DEFAULTS, counted: true },
+          {
+            gcp: { ...GOOD_FEE, rateLimitDecimals: null, parityCutover: true },
+            state: memberState(GROUP),
+          },
+        ),
       ),
       { RateLimitDecimalsUnbound: ['inbound', 'outbound'] },
     )
@@ -252,8 +265,8 @@ describe('S8c lane rules: fail-closed codes per direction (resolve_lane_policy_w
     assert.deepEqual(
       codes(
         laneState(
-          { sources: [1, 1, 1, 1] },
-          { gcp: { rateLimitDecimals: 6, parityCutover: true } },
+          { sources: [1, 1, 1, 1], counted: true },
+          { gcp: { rateLimitDecimals: 6, parityCutover: true }, state: memberState(GROUP) },
         ),
       ),
       { LaneNotMigrated: ['inbound', 'outbound'] },

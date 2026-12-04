@@ -333,6 +333,34 @@ export type MultiTokenPoolLane = {
  *   bucket (`FtfRateLimitBucketMissing`); full finality is unaffected.
  * - `REMOTE_POOL_RECORD_EMPTY`: the lane takes its remote pools from a record that holds none
  *   (`RemotePoolRecordNotFound`): every transfer reverts.
+ *
+ * Solana pool-group membership, fee custody and providers (2h groups 3 and 4):
+ * - `MEMBER_LANE_UNLINKED`: a bound member's lane outside its group (`MemberLaneNotLinked`, rule
+ *   1): every transfer reverts; link it to the group, close it, or leave the group.
+ * - `MINT_NOT_MEMBER`: a linked lane whose mint is not a bound member of the lane's group (another
+ *   group's member, a left member, another member index, or after the group's cutover:
+ *   `LaneMintNotMember`, rules 2, 3, 5, 6): every transfer reverts.
+ * - `MEMBER_LANE_UNCOUNTED`: a member's hand-linked lane not counted in its membership
+ *   (`MemberLaneNotCounted`, rule 4): bind the member with the lane.
+ * - `SUBSET_EXCLUDED`: after the cutover, a hand-linked lane whose CONNECTION is the chain record
+ *   and whose member the record's subset does not admit (`SubsetTokenNotFound`, rule 7).
+ * - `POOL_DATA_PROVIDER_CONFLICT`: the lane's SECURITY engine provides pool data and the lane sends
+ *   a UID (`AdditionalPoolDataConflict`) or the legacy format (`ProviderRequiresLongPoolData`).
+ * - `PROVIDER_DROPPED`: a write turns a pool-data provider off because the engine it sets omits the
+ *   provider flag (a warning).
+ * - `EVENTS_UNREAD`: the events of a landed transaction could not be read; the result keeps its
+ *   predicted fields (a warning).
+ * - `FEES_UNSWEPT`: a leave leaves a fee balance in a member's vault (a gate skips the sweep).
+ * - `SWEEP_DIFFERS`: a landed leave swept otherwise than predicted (the vault or a gate changed).
+ * - `LEFT_SLOT`: a leave leaves the mint's slot held by the group until that group cuts over.
+ * - `SLOT_TAKEN`: a write takes a mint's slot from another group, dropping that group's token
+ *   pause of it.
+ * - `FEE_TOKEN_UNLISTED`: a billing token the group's fee list leaves out: members' fees in it are
+ *   not swept at a leave.
+ * - `FEE_LIST_MOVES_BALANCE`: a fee-list change moves where a member's existing vault balance goes
+ *   at its leave.
+ * - `RECORD_TABLE_STALE`: a lookup table made for the group's records lacks an account the program
+ *   now needs (the group registry).
  */
 export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TOKEN_NOT_REGISTERED',
@@ -377,6 +405,20 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'FEE_NOT_ENABLED',
   'FTF_BUCKET_MISSING',
   'REMOTE_POOL_RECORD_EMPTY',
+  'MEMBER_LANE_UNLINKED',
+  'MINT_NOT_MEMBER',
+  'MEMBER_LANE_UNCOUNTED',
+  'SUBSET_EXCLUDED',
+  'POOL_DATA_PROVIDER_CONFLICT',
+  'PROVIDER_DROPPED',
+  'EVENTS_UNREAD',
+  'FEES_UNSWEPT',
+  'SWEEP_DIFFERS',
+  'LEFT_SLOT',
+  'SLOT_TAKEN',
+  'FEE_TOKEN_UNLISTED',
+  'FEE_LIST_MOVES_BALANCE',
+  'RECORD_TABLE_STALE',
 ] as const
 
 /** One lane check code. */

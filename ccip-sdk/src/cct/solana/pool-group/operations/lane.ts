@@ -495,9 +495,15 @@ export async function readPoolGroupLaneStates(
   const recordKeys = states.map((s) => (s && !isUnread(s) ? poolGroupLaneRecordKeys(s) : null))
   const addresses = new Map<string, PublicKey>()
   recordKeys.forEach((k, i) => {
-    if (!k || isUnread(k)) return
+    const state = states[i]
+    if (!state || isUnread(state) || isUnread(k)) return
+    const token = poolGroupLaneTokenKeys(state)
+    // an unlinked lane: its mint State only (S9c: rule 1 of the membership rules reads its slot)
+    if (!k) {
+      addresses.set(token.state.toBase58(), token.state)
+      return
+    }
     // a linked lane's mint State (decimals, token pause) and FTF override, read with its records
-    const token = poolGroupLaneTokenKeys(states[i] as PoolGroupLaneState)
     for (const a of [k.gcpAddress, ...k.entries.map((e) => e.address), token.state, token.override])
       addresses.set(a.toBase58(), a)
   })
@@ -510,7 +516,7 @@ export async function readPoolGroupLaneStates(
     const k = recordKeys[i] ?? null
     if (state === null || isUnread(state)) return state
     if (isUnread(k)) return k
-    if (k === null) return state
+    if (k === null) return attachPoolGroupLaneToken(state, byAddress)
     if (isUnread(now)) return now
     const attached = attachPoolGroupLaneRecords(state, k, byAddress, now)
     return isUnread(attached) ? attached : attachPoolGroupLaneToken(attached, byAddress)

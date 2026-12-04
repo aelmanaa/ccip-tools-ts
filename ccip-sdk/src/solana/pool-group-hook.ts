@@ -39,12 +39,17 @@ export type SolanaPoolGroupRemoteView = {
 
 /** The pool-group lane resolver `cct/solana` registers. @internal */
 export type SolanaPoolGroupResolver = {
-  /** Per pool-group lane: its status, and the buckets transfers consume. */
+  /**
+   * Per pool-group lane: its status, and the buckets transfers consume. Per unlinked lane of a mint
+   * bound to a pool group (2h, rule 1): its `'incomplete'` status (`MemberLaneNotLinked`), read
+   * from `state`, the mint's pool `State` data core already read.
+   */
   remoteBuckets: (
     connection: Connection,
     program: PublicKey,
     mint: PublicKey,
     lanes: readonly { selector: bigint; chainConfig: Buffer; override: Buffer | null }[],
+    state?: Buffer,
   ) => Promise<Map<bigint, SolanaPoolGroupRemoteView>>
   /**
    * A pool-group lane's allowed finality and fee from its records, or `null` for a standard lane.

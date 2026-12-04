@@ -57,7 +57,7 @@ import {
   readStateGroupTail,
   stateTailPause,
 } from './accounts.ts'
-import { decodeFeeConfig } from './decode.ts'
+import { decodeFeeConfig, decodeSections } from './decode.ts'
 
 /** A fact that could not be read: absent, or not as the program writes it. @internal */
 export type Unread = { status: 'missing' | 'unknown'; reason: string }
@@ -130,6 +130,12 @@ export type PoolGroupLaneState = {
    * cannot be read.
    */
   token?: { decimals: number; pause: PoolGroupTokenPause | null; slot: PoolGroupStateSlot | null }
+  /**
+   * The mint's `State` was read for the lane (S9c: on every lane, linked or not, since the
+   * membership rules read its slot): `token` unset after a read means it cannot be read, and the
+   * rules that need it report the lane unreadable. Unset when the reader did not read it.
+   */
+  tokenRead?: boolean
   /**
    * The lane's FTF override (`ChainConfigOverride`), read with the records of a linked lane: none,
    * a standard one, or one the group governs (`OVERRIDE_GROUP_RATE_LIMITED`). Absent when not read.
@@ -220,7 +226,7 @@ export function decodePoolGroupLaneBase(
   // the program requires the two records to agree (`require_link_marker_matches`)
   if ((kind !== 'standard') !== (ext !== null))
     return unknown(
-      `the lane's ChainConfig marker (${kind}) and its ChainConfigV2 ${ext ? 'tail' : 'lack of a tail'} disagree`,
+      `LaneLinkMismatch: the lane's ChainConfig marker (${kind}) and its ChainConfigV2 ${ext ? 'tail' : 'lack of a tail'} disagree`,
     )
   if (lane && (lane.mint !== mint.toBase58() || lane.remoteChainSelector !== selector))
     return unknown(`the ChainConfigV2 ${v2Address.toBase58()} names another mint or chain`)
@@ -299,7 +305,9 @@ export function attachPoolGroupLaneRecords(
   const gcpInfo = accounts.get(gcpAddress.toBase58())
   const namedInfos = entries.map((e) => accounts.get(e.address.toBase58()))
   const gcpAccount = owned(gcpInfo, gcpAddress, program, 'group chain record')
-  if (isUnread(gcpAccount)) return gcpAccount
+  // the program's lane integrity check (`GroupChainPolicyMissing`), before the membership rules
+  if (isUnread(gcpAccount))
+    return { ...gcpAccount, reason: `GroupChainPolicyMissing: ${gcpAccount.reason}` }
   const record = tryDecode(`the group chain record ${gcpAddress.toBase58()}`, () =>
     decodePoolGroupIdlAccount('groupChainPolicy', gcpAccount.data, gcpAddress.toBase58()),
   )
@@ -350,8 +358,13 @@ export async function readPoolGroupLaneState(
   const state = decodePoolGroupLaneBase(program, mint, selector, cc, v2)
   if (state === null || isUnread(state)) return state
   const keys = poolGroupLaneRecordKeys(state)
-  if (keys === null || isUnread(keys)) return keys ?? state
+  if (isUnread(keys)) return keys
   const token = poolGroupLaneTokenKeys(state)
+  if (keys === null) {
+    // an unlinked lane: only the mint's State (rule 1 of the membership rules reads its slot)
+    const [info] = await connection.getMultipleAccountsInfo([token.state])
+    return attachPoolGroupLaneToken(state, new Map([[token.state.toBase58(), info ?? null]]))
+  }
   const addresses = [
     keys.gcpAddress,
     ...keys.entries.map((e) => e.address),
@@ -398,6 +411,7 @@ export function attachPoolGroupLaneToken(
 ): PoolGroupLaneState | Unread {
   const keys = poolGroupLaneTokenKeys(state)
   const info = accounts.get(keys.state.toBase58())
+  if (info !== undefined) state.tokenRead = true
   if (info?.owner.equals(state.program)) {
     let tail
     try {
@@ -407,6 +421,10 @@ export function attachPoolGroupLaneToken(
     }
     // bytes no known tail explains (a 48-byte group 1-2 tail, slack): the token pause and the
     // membership cannot be read, so the lane is unreadable, never "not paused" (review S8c m4)
+    // an unlinked lane reads no token pause, and transfers read such bytes as no slot (no
+    // membership rule): its State is read as carrying none
+    if (tail?.layout === 'invalid' && !state.ext?.poolGroupAddress)
+      tail = { layout: 'none' } as const
     if (tail?.layout === 'invalid')
       return unknown(
         `the pool State of ${state.mint.toBase58()} carries ${tail.extraBytes} bytes past its standard length that no known tail explains, so its token pause cannot be read`,
@@ -680,9 +698,11 @@ export type PoolGroupRemoteView = SolanaPoolGroupRemoteView & {
 }
 
 /**
- * The status a pool-group lane reports in one direction: its pause, else `'incomplete'` naming the
- * record whose state makes the direction fail closed ({@link laneFailsClosed}; core's
- * `CCIPLaneConfigIncompleteError`), else `'ok'`.
+ * The status a pool-group lane reports in one direction, in the program's order: a membership rule
+ * (`'incomplete'`, {@link laneMembershipFailure}; lane integrity failures, `LaneLinkMismatch` and
+ * `GroupChainPolicyMissing`, make the lane unreadable before this), then its pause, then
+ * `'incomplete'` naming the record whose state makes the direction fail closed
+ * ({@link laneFailsClosed}; core's `CCIPLaneConfigIncompleteError`), else `'ok'`.
  * @internal
  */
 export function poolGroupLaneStatus(
@@ -690,9 +710,12 @@ export function poolGroupLaneStatus(
   direction: LaneDirection,
   failsClosed: readonly LaneFailsClosed[],
 ): LaneStatus {
-  const paused = lanePauseStatus(state, direction)
-  if (paused) return paused
   const fails = failsClosed.find((f) => f.directions.includes(direction))
+  // the membership rules come before the pause (S9 m4): a paused lane of a mint that left the
+  // group reports LaneMintNotMember, as its transfers do
+  const paused =
+    fails && isMembershipCode(fails.code) ? undefined : lanePauseStatus(state, direction)
+  if (paused) return paused
   if (!fails) return { status: 'ok' }
   // the program error and the fix reach the caller (review S8c m1)
   return {
@@ -710,7 +733,9 @@ export function poolGroupLaneStatus(
  * and for faster-than-finality transfers, and, with RATE_LIMIT from a policy record, the buckets
  * transfers consume ({@link laneRateLimiters}). A status makes core check the requested finality
  * and the FTF bucket, as the pool does. Standard and unlinked lanes are left out (core reads their
- * own state), as is a lane that cannot be read (the simulation judges it).
+ * own state), as is a lane that cannot be read (the simulation judges it), except that an unlinked
+ * lane of a bound member mint reports rule 1 (`MemberLaneNotLinked`, both ways: S9c), read from the
+ * mint's `State` (`state`, as core read it; else one read, only when an unlinked lane is asked).
  * @internal
  */
 export async function poolGroupRemoteBuckets(
@@ -724,8 +749,35 @@ export async function poolGroupRemoteBuckets(
     /** The lane's raw `ChainConfigOverride` data, as core read it, or `null` when it has none. */
     override: Buffer | null
   }[],
+  state?: Buffer,
 ): Promise<Map<bigint, PoolGroupRemoteView>> {
   const out = new Map<bigint, PoolGroupRemoteView>()
+  const unlinked = lanes.filter(
+    ({ selector, chainConfig }) => !isPoolGroupLane(program, mint, selector, chainConfig),
+  )
+  if (unlinked.length) {
+    const member = await memberSlotOf(connection, program, mint, state)
+    if (member)
+      for (const { selector } of unlinked) {
+        const fails = {
+          code: 'MemberLaneNotLinked',
+          reason: `MemberLaneNotLinked: ${mint.toBase58()} is a bound member of the pool group ${member.group}, and a member has no lane outside its group (rule 1), so this unlinked lane's transfers revert; ${FAILS_CLOSED_FINDINGS.MemberLaneNotLinked.fix}`,
+        }
+        const status: LaneStatus = {
+          status: 'incomplete',
+          missing: ['connection'],
+          code: fails.code,
+          reason: fails.reason,
+        }
+        out.set(selector, {
+          buckets: null,
+          outboundStatus: status,
+          inboundStatus: status,
+          outboundFailsClosed: fails,
+          inboundFailsClosed: fails,
+        })
+      }
+  }
   // the group lanes, read in parallel (standard lanes cost no read)
   const group = lanes.filter(({ selector, chainConfig }) =>
     isPoolGroupLane(program, mint, selector, chainConfig),
@@ -788,6 +840,30 @@ export async function poolGroupRemoteBuckets(
     })
   }
   return out
+}
+
+/**
+ * The mint's 64-byte slot when it binds the mint as a member (rule 1), from `State` data already
+ * read, else one read; `null` otherwise, or when the `State` is not this program's.
+ */
+async function memberSlotOf(
+  connection: Connection,
+  program: PublicKey,
+  mint: PublicKey,
+  data: Buffer | undefined,
+): Promise<PoolGroupStateSlot | null> {
+  let bytes = data
+  if (!bytes) {
+    const info = await connection.getAccountInfo(deriveTokenPoolConfigPda(program, mint))
+    if (!info?.owner.equals(program)) return null
+    bytes = info.data
+  }
+  try {
+    const tail = readStateGroupTail(bytes, poolStateAllowListLen(bytes))
+    return tail.layout === 'group64' && tail.member ? tail : null
+  } catch {
+    return null // a State too short to hold its allow list: the simulation judges it
+  }
 }
 
 /** Whether core's `ChainConfig` data marks a pool-group lane (no RPC). */
@@ -933,6 +1009,32 @@ export type LaneFailsClosedCode =
   | 'DestOverheadNotFound'
   | 'InvalidTokenTransferFeeBps'
   | 'InvalidTokenTransferFeeDestBytesOverhead'
+  | MembershipFailureCode
+  | ProviderFailureCode
+
+/**
+ * The membership rules' program errors (2h group 3, `require_lane_membership` and rule 7): a lane
+ * reports them before its pause, as the program checks them first. @internal
+ */
+export type MembershipFailureCode =
+  | 'MemberLaneNotLinked'
+  | 'LaneMintNotMember'
+  | 'MemberLaneNotCounted'
+  | 'SubsetTokenNotFound'
+
+/** The pool-data provider's send errors (2h group 4, `require_provider_lane`). @internal */
+export type ProviderFailureCode = 'AdditionalPoolDataConflict' | 'ProviderRequiresLongPoolData'
+
+const MEMBERSHIP_CODES: ReadonlySet<LaneFailsClosedCode> = new Set<MembershipFailureCode>([
+  'MemberLaneNotLinked',
+  'LaneMintNotMember',
+  'MemberLaneNotCounted',
+  'SubsetTokenNotFound',
+])
+
+/** Whether a fail-closed code is one of the membership rules' (checked before the pause). @internal */
+export const isMembershipCode = (code: string): code is MembershipFailureCode =>
+  MEMBERSHIP_CODES.has(code as LaneFailsClosedCode)
 
 /** Why a lane that is not paused reverts transfers, and in which directions. @internal */
 export type LaneFailsClosed = {
@@ -942,7 +1044,12 @@ export type LaneFailsClosed = {
   reason: string
   /** The directions that revert with it. */
   directions: readonly LaneDirection[]
+  /** A membership code's rule (1-7, design S9 §1.6.1). */
+  rule?: MembershipRule
 }
+
+/** The seven membership transfer rules (design S9 §1.6.1). @internal */
+export type MembershipRule = 1 | 2 | 3 | 4 | 5 | 6 | 7
 
 /**
  * Whether the 2h transfer-path rules of group 2 apply to the lane (`parity_rules_apply`): a linked
@@ -1128,6 +1235,161 @@ function ccvSyncFailure(state: PoolGroupLaneState): Failure {
 }
 
 /**
+ * The membership rules of a lane's transfers (2h group 3), in the program's order: after the lane
+ * integrity checks (the link marker, `LaneLinkMismatch`; the chain record, `GroupChainPolicyMissing`:
+ * both report the lane unreadable before this runs) and before every pause and group 1-2 rule.
+ * `require_lane_membership` (`base-token-pool/src/groups.rs:2460-2503` at chainlink-ccip-solana-2h
+ * 5c03c42) on the mint's 64-byte slot `T` (none: no rule), then rule 7 in `load_lane_group_chain`
+ * (`burnmint-token-pool/src/state.rs:1807-1851`). Both directions alike (send, receive and
+ * `get_fee`; the 1.6 entry points apply rule 1 only, `require_unlinked_lane_allowed`):
+ * 1. unlinked lane, `T.member`: `MemberLaneNotLinked`;
+ * 2. linked, `T.member`, another group: `LaneMintNotMember`;
+ * 3. linked, not a member, `T.left` of this group: `LaneMintNotMember`;
+ * 4. hand-linked, `T.member` of this group, not `memberCounted`: `MemberLaneNotCounted`;
+ * 5. group-driven, `T.member` of this group, another member index: `LaneMintNotMember`;
+ * 6. linked, the chain record cut over, the mint not a bound member of this group: `LaneMintNotMember`;
+ * 7. hand-linked, cut over, CONNECTION from the chain record, record mode `Subset` not admitting the
+ *    slot's member index (0 without a slot): `SubsetTokenNotFound`.
+ * @returns The failure, `undefined` when the rules pass, or why the slot cannot be read.
+ * @internal
+ */
+export function laneMembershipFailure(
+  state: PoolGroupLaneState,
+): (Failure & { rule: MembershipRule }) | undefined | Unread {
+  if (!state.token) {
+    // the reader read the State and could not decode it: the rules cannot be judged
+    if (state.tokenRead) return unknown("the mint's pool State cannot be read for its membership")
+    return undefined // a lane state built without its State (no claim)
+  }
+  const tail = state.token.slot
+  const member = tail?.member ? tail : null
+  const ext = state.ext
+  const group = ext?.poolGroupAddress
+  const mint = state.mint.toBase58()
+  const fail = (
+    rule: MembershipRule,
+    code: MembershipFailureCode,
+    why: string,
+  ): Failure & { rule: MembershipRule } => ({ code, reason: `${code}: ${why}`, rule })
+  if (!ext || !group)
+    return member
+      ? fail(
+          1,
+          'MemberLaneNotLinked',
+          `${mint} is a bound member of the pool group ${member.group}, and a member has no lane outside its group (rule 1), so this unlinked lane's transfers revert`,
+        )
+      : undefined
+  if (member) {
+    if (member.group !== group)
+      return fail(
+        2,
+        'LaneMintNotMember',
+        `the lane is linked to the pool group ${group}, and ${mint} is a bound member of ${member.group} (rule 2)`,
+      )
+    if (ext.groupDriven) {
+      if (ext.memberIndex !== member.memberIndex)
+        return fail(
+          5,
+          'LaneMintNotMember',
+          `the group-driven lane carries member index ${ext.memberIndex}, and ${mint} is member ${member.memberIndex} (rule 5)`,
+        )
+    } else if (!ext.memberCounted)
+      return fail(
+        4,
+        'MemberLaneNotCounted',
+        `the hand-linked lane is not counted in ${mint}'s membership of ${group} (rule 4)`,
+      )
+  } else if (tail?.left && tail.group === group)
+    return fail(
+      3,
+      'LaneMintNotMember',
+      `${mint} left the pool group ${group}, and the lane still links to it (rule 3)`,
+    )
+  const record = state.groupChain?.record
+  if (!record) return undefined // the chain record is read with the lane (else: unreadable)
+  if (record.parityCutover && !(member && member.group === group))
+    return fail(
+      6,
+      'LaneMintNotMember',
+      `the pool group ${group} has passed its parity cutover, after which only its bound members' lanes transfer, and ${mint} is not one (rule 6)`,
+    )
+  if (
+    !ext.groupDriven &&
+    record.parityCutover &&
+    'subset' in record.laneMode &&
+    ext.typeSource.connection.kind === 'default' &&
+    !poolGroupChainAdmits(record, state.groupChain!.data, tail?.memberIndex ?? 0)
+  )
+    return fail(
+      7,
+      'SubsetTokenNotFound',
+      `the hand-linked lane takes CONNECTION from the chain record, whose subset does not admit member ${tail?.memberIndex ?? 0} (rule 7)`,
+    )
+  return undefined
+}
+
+/**
+ * The policy engine a linked lane's sends call (`effective_hook`, `burnmint-token-pool/src/state.rs`
+ * at 5c03c42): the lane's inline hook while SECURITY is inline, else its SECURITY record's hook.
+ * `null` for none, or on an unlinked lane.
+ * @internal
+ */
+export function laneSendEngine(
+  state: PoolGroupLaneState,
+): { providesPoolData: boolean; onSend: boolean } | null | Unread {
+  if (!state.ext?.poolGroupAddress) return null
+  const engine =
+    state.ext.typeSource.security.kind === 'inline'
+      ? state.ext.inlineHook?.policyEngine
+      : (() => {
+          const sections = laneSectionsFor(state, 'security')
+          if (isUnread(sections)) return sections
+          return sections
+            ? decodeSections(sections, 0n, state.selector).security.hook?.policyEngine
+            : null
+        })()
+  if (isUnread(engine)) return engine
+  return engine ? { providesPoolData: !!engine.providesPoolData, onSend: engine.onSend } : null
+}
+
+/**
+ * Whether the lane's sends draw pool data from a provider: its send engine (see
+ * {@link laneSendEngine}) has `providesPoolData` and runs on send.
+ * @internal
+ */
+export function laneHasProvider(state: PoolGroupLaneState): boolean | Unread {
+  const engine = laneSendEngine(state)
+  if (isUnread(engine)) return engine
+  return !!engine?.providesPoolData && engine.onSend
+}
+
+/**
+ * G12 on send (`require_provider_lane`, `hook_checks.rs:126-139` at 5c03c42, after the CCV sync and
+ * before G5): a lane whose SECURITY engine provides pool data fails `AdditionalPoolDataConflict`
+ * with a UID, then `ProviderRequiresLongPoolData` when it sends the legacy format.
+ */
+function providerFailure(state: PoolGroupLaneState): Failure {
+  const provides = laneHasProvider(state)
+  if (isUnread(provides)) return provides
+  if (!provides) return undefined
+  if ((state.ext?.uid ?? null) !== null)
+    return {
+      code: 'AdditionalPoolDataConflict',
+      reason:
+        'AdditionalPoolDataConflict: the lane sends a UID and its SECURITY engine provides pool data, so every send reverts',
+    }
+  const format = laneFormat(state)
+  if (isUnread(format)) return format
+  return format === 'long'
+    ? undefined
+    : {
+        code: 'ProviderRequiresLongPoolData',
+        reason:
+          'ProviderRequiresLongPoolData: the lane sends the legacy pool-data format and its SECURITY engine provides pool data, so every send reverts',
+      }
+}
+
+/**
  * The checks each direction's transfer runs, in the program's order. Send (`burn_v2`):
  * `require_named_security_current`, then `resolve_lane_policy_with` over `SEND_TYPES` (cutover,
  * Connection, Fee cap, RateLimit decimals, Security, RemotePool), `require_lane_ccvs_synced`, then
@@ -1142,6 +1404,7 @@ const CHECKS: Record<LaneDirection, readonly ((state: PoolGroupLaneState) => Fai
     decimalsFailure,
     remotePoolFailure,
     ccvSyncFailure,
+    providerFailure,
     laneFeeFailure,
   ],
   inbound: [
@@ -1156,7 +1419,8 @@ const CHECKS: Record<LaneDirection, readonly ((state: PoolGroupLaneState) => Fai
 /**
  * Why transfers on the lane revert although it is not paused, per direction: the first program
  * error each direction's path hits, in the program's order ({@link CHECKS}). A code that is the
- * first failure of both directions is one entry with both. On an unlinked lane, none.
+ * first failure of both directions is one entry with both. The membership rules come first
+ * ({@link laneMembershipFailure}, both directions; on an unlinked lane rule 1 is the only rule).
  *
  * - SECURITY: a named record of an older security generation (`PolicySecurityStale`), or a CCV
  *   copy out of step with its record (`GroupCcvsNotSynced`): both directions.
@@ -1169,14 +1433,21 @@ const CHECKS: Record<LaneDirection, readonly ((state: PoolGroupLaneState) => Fai
  *   (`RemotePoolRecordNotFound`, both); G5 on a revision-1 lane (`LaneFeeNotFound`,
  *   `DestOverheadNotFound`, `InvalidTokenTransferFeeBps`,
  *   `InvalidTokenTransferFeeDestBytesOverhead`), sends and quotes only.
+ * - 2h group 4: a SECURITY engine that provides pool data on a lane with a UID
+ *   (`AdditionalPoolDataConflict`) or sending legacy data (`ProviderRequiresLongPoolData`), sends
+ *   only, after the CCV sync.
  *
  * Faster-than-finality transfers have their own rule ({@link laneFailsClosedFtf}).
  * @returns The failures (empty when transfers pass), or why the lane cannot be judged.
  * @internal
  */
 export function laneFailsClosed(state: PoolGroupLaneState): LaneFailsClosed[] | Unread {
-  if (!state.ext?.poolGroupAddress) return []
   const out: LaneFailsClosed[] = []
+  // the membership rules come first, both ways alike (S9c); an unlinked lane has no other rule
+  const membership = laneMembershipFailure(state)
+  if (isUnread(membership)) return membership
+  if (membership) return [{ ...membership, directions: ['outbound', 'inbound'] }]
+  if (!state.ext?.poolGroupAddress) return []
   for (const direction of ['outbound', 'inbound'] as const) {
     for (const check of CHECKS[direction]) {
       const failure = check(state)
@@ -1268,6 +1539,36 @@ const FAILS_CLOSED_FINDINGS: Record<
     check: 'DEST_BYTES_OVERHEAD_TOO_LOW',
     recordType: 'destOverhead',
     fix: "set at least 32 destination bytes on the lane's DestOverhead source",
+  },
+  MemberLaneNotLinked: {
+    check: 'MEMBER_LANE_UNLINKED',
+    recordType: 'connection',
+    fix: "link it to the member's group (after its bind), close it, or leave the group",
+  },
+  LaneMintNotMember: {
+    check: 'MINT_NOT_MEMBER',
+    recordType: 'connection',
+    fix: 'unlink it (token owner) or detach it (detachPoolGroupMemberLanes, a group role); join and bind the mint to use this group, or close and rematerialize a driven lane of another member index',
+  },
+  MemberLaneNotCounted: {
+    check: 'MEMBER_LANE_UNCOUNTED',
+    recordType: 'connection',
+    fix: 'bindPoolGroupMembers with this lane',
+  },
+  SubsetTokenNotFound: {
+    check: 'SUBSET_EXCLUDED',
+    recordType: 'connection',
+    fix: "admit the member in the chain's subset (setPoolGroupChainLanes), or move CONNECTION inline",
+  },
+  AdditionalPoolDataConflict: {
+    check: 'POOL_DATA_PROVIDER_CONFLICT',
+    recordType: 'security',
+    fix: "clear the lane's UID (setPoolGroupLanePoolData), or the engine's providesPoolData",
+  },
+  ProviderRequiresLongPoolData: {
+    check: 'POOL_DATA_PROVIDER_CONFLICT',
+    recordType: 'security',
+    fix: "set the lane's pool-data format to 'long' (setPoolGroupLanePoolData), or clear the engine's providesPoolData",
   },
 }
 

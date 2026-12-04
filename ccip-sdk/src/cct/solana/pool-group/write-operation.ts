@@ -100,6 +100,8 @@ export type PoolGroupWritePlan<X extends object> = {
     | 'lanes'
     | 'drainConfirmed'
     | 'laneCheck'
+    | 'membership'
+    | 'expectedPoolDataBytes'
   > | null
   /**
    * Judge each item as its own simulated transaction (batched lane ops whose items touch disjoint
@@ -232,6 +234,12 @@ async function judgeGroups(
     slot: parts.reduce((m, p) => (p.slot < m ? p.slot : m), parts[0]!.slot),
     ...(parts.some((p) => p.unlisted) && {
       unlisted: parts.flatMap((p) => (p.unlisted ? [p.unlisted] : [])).join('; '),
+    }),
+    ...(parts.some((p) => p.stoppedLanes) && {
+      stoppedLanes: parts.flatMap((p) => p.stoppedLanes ?? []),
+    }),
+    ...(parts.some((p) => p.providerOn) && {
+      providerOn: unique(parts.flatMap((p) => p.providerOn ?? [])),
     }),
   }
 }
