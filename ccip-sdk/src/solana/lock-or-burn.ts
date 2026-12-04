@@ -104,6 +104,16 @@ export type SolanaSimulateLockOrBurnOpts = {
   finality?: FinalityRequested
   /** Message-level `GenericExtraArgsV3.tokenArgs` (2.0 pools only). */
   tokenArgs?: Uint8Array
+  /**
+   * Instructions simulated before the pool's account resolution and before `lockOrBurn`, in the
+   * same transaction (signature verification is off): a configuration change the send should see
+   * without landing it, such as a pool group's new policy engine. A failure in one of them is
+   * rethrown raw.
+   */
+  prelude?: {
+    instructions: TransactionInstruction[]
+    lookupTables?: AddressLookupTableAccount[]
+  }
 }
 
 /** Result of {@link simulateLockOrBurn}: the pool's `LockOrBurnOut`, plus where it came from. */
@@ -188,8 +198,16 @@ export async function simulateLockOrBurn(
     .slice(LUT_REQUIRED_ENTRIES)
     .map((_, i) => entry(LUT_REQUIRED_ENTRIES + i))
   const resolves = registry.accountResolution !== 'NoResolution'
-  const resolverCtx = { ...ctx, poolProgram, poolConfig, routerPoolSigner }
-  const lookupTables = [lookupTable]
+  const prelude = opts.prelude?.instructions ?? []
+  const preludeTables = opts.prelude?.lookupTables ?? []
+  const resolverCtx = {
+    ...ctx,
+    poolProgram,
+    poolConfig,
+    routerPoolSigner,
+    prelude: { instructions: prelude, lookupTables: preludeTables },
+  }
+  const lookupTables = [lookupTable, ...preludeTables]
 
   const poolInterface: SolanaPoolInterface =
     opts.laneV2 && registry.interfaceVersion > 1 ? 'v2' : 'v1'
@@ -282,20 +300,21 @@ export async function simulateLockOrBurn(
     })
 
   let result: SimulatedTransactionResponse
+  const first = prelude.length
   try {
-    result = await simulate(funding ? [funding, lockOrBurnIx] : [lockOrBurnIx])
+    result = await simulate([...prelude, ...(funding ? [funding] : []), lockOrBurnIx])
   } catch (err) {
-    if (funding && getInstructionError(err)?.index === 0) {
+    if (funding && getInstructionError(err)?.index === first) {
       // the balance setup itself failed (e.g. a paused or hooked mint): try without it, as the
       // pool may not need the balance (CCTP v2) or may already hold it (lock-release)
       ctx.logger?.debug('lockOrBurn balance setup failed; simulating without it:', err)
       try {
-        result = await simulate([lockOrBurnIx])
+        result = await simulate([...prelude, lockOrBurnIx])
       } catch (retryErr) {
-        throw asPoolRevert(retryErr, 0, { ...opts, poolProgram, poolConfig })
+        throw asPoolRevert(retryErr, first, { ...opts, poolProgram, poolConfig })
       }
     } else {
-      throw asPoolRevert(err, funding ? 1 : 0, { ...opts, poolProgram, poolConfig })
+      throw asPoolRevert(err, first + (funding ? 1 : 0), { ...opts, poolProgram, poolConfig })
     }
   }
 
@@ -332,6 +351,8 @@ type ResolverContext = { connection: Connection } & WithLogger & {
     poolProgram: PublicKey
     poolConfig: PublicKey
     routerPoolSigner: PublicKey
+    /** Simulated before each view, as before `lockOrBurn` ({@link SolanaSimulateLockOrBurnOpts.prelude}). */
+    prelude?: { instructions: TransactionInstruction[]; lookupTables: AddressLookupTableAccount[] }
   }
 
 type ResolvedPoolAccounts = { accounts: AccountMeta[]; lookupTables: AddressLookupTableAccount[] }
@@ -439,7 +460,10 @@ async function simulatePoolView<T>(
   })
   const { returnData } = await simulateTransaction(ctx, {
     payerKey: SIMULATION_PAYER,
-    instructions: [ix],
+    instructions: [...(ctx.prelude?.instructions ?? []), ix],
+    ...(ctx.prelude?.lookupTables.length && {
+      addressLookupTableAccounts: ctx.prelude.lookupTables,
+    }),
   })
   if (!returnData?.data[0] || returnData.programId !== ctx.poolProgram.toBase58()) {
     throw new CCIPError(

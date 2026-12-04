@@ -1372,7 +1372,24 @@ export type SetPoolGroupPolicyEngineParams = PoolGroupWriteParams &
      * destination bytes overhead is below `192 + pad32(n)` warns.
      */
     expectedPoolDataBytes?: number
+    /**
+     * Simulate one send of 1 unit per lane the write turns to the provider (`providerLanes`),
+     * against the new config: the engine write and the Router's `lockOrBurn` call in one simulated
+     * transaction (nothing lands). Each result is in `providerSends`; a refused send does not refuse
+     * the write. The simulated sender is the payer.
+     */
+    simulateProviderSends?: boolean
   }
+
+/** One simulated send of `simulateProviderSends`. */
+export type PoolGroupProviderSend = PoolGroupLaneKey & {
+  /** `'ok'`: the pool returned its output; `'refused'`: the pool refused it; `'error'`: the simulation itself failed. */
+  outcome: 'ok' | 'refused' | 'error'
+  /** On `'ok'`: the destination pool data the message would carry (hex). */
+  destPoolData?: string
+  /** On `'refused'`: the pool's error name (`EnginePoolDataMissing`, ...); on `'error'`: the message. */
+  error?: string
+}
 
 /** What `setPoolGroupPolicyEngine` leaves. */
 export type SetPoolGroupPolicyEngineResult = {
@@ -1383,6 +1400,8 @@ export type SetPoolGroupPolicyEngineResult = {
   detached: boolean
   /** The live lanes whose sends the write makes draw pool data from the engine (M4). */
   providerLanes: PoolGroupLaneKey[]
+  /** With `simulateProviderSends`: one simulated send per provider lane, in their order. */
+  providerSends?: PoolGroupProviderSend[]
 }
 
 /** Unsigned params of `setPoolGroupPause` (`set_group_pause`). */

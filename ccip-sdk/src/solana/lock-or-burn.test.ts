@@ -18,6 +18,7 @@ import {
   AddressLookupTableAccount,
   Keypair,
   PublicKey,
+  TransactionInstruction,
 } from '@solana/web3.js'
 import BN from 'bn.js'
 
@@ -567,6 +568,67 @@ describe('Solana simulateLockOrBurn', () => {
         return true
       })
     }
+  })
+})
+
+describe('Solana simulateLockOrBurn with a prelude (S9e simulateProviderSends)', () => {
+  const PRELUDE = new TransactionInstruction({
+    programId: randomKey(),
+    keys: [],
+    data: Buffer.from([9]),
+  })
+
+  it('the prelude runs first, before the balance setup and lockOrBurn, and in every resolution view', async () => {
+    const nestedFirst: string[] = []
+    const { ctx, calls } = mockConnection({
+      registry: registryData('Standard', 2),
+      nested: () => nestedResponse({}),
+      lockOrBurn: () => ({ returnData: lockOrBurnOutV2(Buffer.from('aa', 'hex'), 1n) }),
+    })
+    const simulate = ctx.connection.simulateTransaction.bind(ctx.connection)
+    ;(ctx.connection as { simulateTransaction: unknown }).simulateTransaction = (
+      tx: VersionedTransaction,
+    ) => {
+      const keys = tx.message.staticAccountKeys
+      nestedFirst.push(keys[tx.message.compiledInstructions[1]!.programIdIndex]!.toBase58())
+      return simulate(tx)
+    }
+    const result = await simulateLockOrBurn(ctx, {
+      ...baseOpts,
+      prelude: { instructions: [PRELUDE] },
+    })
+    assert.equal(result.destPoolData.toString('hex'), 'aa')
+    // every simulated transaction (the view, then the send) starts with the prelude
+    assert.ok(nestedFirst.length >= 2)
+    for (const first of nestedFirst) assert.equal(first, PRELUDE.programId.toBase58())
+    const [own] = calls.lockOrBurn
+    assert.ok(own![0]!.programId.equals(PRELUDE.programId))
+    assert.equal(own![1]!.data[0], MINT_TO)
+    assert.ok(own![2]!.data.subarray(0, 8).equals(LOCK_OR_BURN_V2))
+  })
+
+  it("a pool revert after the prelude is still the pool's verdict; a prelude failure is not", async () => {
+    const at = (index: number, name: string, code: number) => ({
+      ...poolError(name, code),
+      err: { InstructionError: [index, { Custom: code }] },
+    })
+    const verdict = mockConnection({
+      registry: registryData('NoResolution', 2),
+      lockOrBurn: () => at(3, 'EnginePoolDataMissing', 6157),
+    })
+    await assert.rejects(
+      simulateLockOrBurn(verdict.ctx, { ...baseOpts, prelude: { instructions: [PRELUDE] } }),
+      (err: unknown) =>
+        err instanceof CCIPSourcePoolRevertError && err.context.error === 'EnginePoolDataMissing',
+    )
+    const prelude = mockConnection({
+      registry: registryData('NoResolution', 2),
+      lockOrBurn: () => at(1, 'EnginePoolDataMissing', 6157),
+    })
+    await assert.rejects(
+      simulateLockOrBurn(prelude.ctx, { ...baseOpts, prelude: { instructions: [PRELUDE] } }),
+      (err: unknown) => !(err instanceof CCIPSourcePoolRevertError),
+    )
   })
 })
 

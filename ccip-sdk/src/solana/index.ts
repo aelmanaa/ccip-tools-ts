@@ -141,7 +141,10 @@ import { IDL as CCIP_ROUTER_IDL } from './idl/1.6.0/CCIP_ROUTER.ts'
 import { IDL as FEE_QUOTER_IDL } from './idl/1.6.0/FEE_QUOTER.ts'
 import { IDL as CCIP_OFFRAMP_V2_IDL } from './idl/2.0.0/CCIP_OFFRAMP.ts'
 import { IDL as CCIP_ROUTER_V2_IDL } from './idl/2.0.0/CCIP_ROUTER.ts'
-import { simulateLockOrBurn as simulateLockOrBurnSolana } from './lock-or-burn.ts'
+import {
+  type SolanaSimulateLockOrBurnOpts,
+  simulateLockOrBurn as simulateLockOrBurnSolana,
+} from './lock-or-burn.ts'
 import { getTransactionsForAddress } from './logs.ts'
 import { solanaPoolGroupResolver, warnUnresolvedPoolGroupLane } from './pool-group-hook.ts'
 import {
@@ -1852,6 +1855,11 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
     tokenReceiver?: string
     tokenArgs?: string
     finality?: FinalityRequested
+    /**
+     * Solana only: instructions simulated first in the same transaction (a configuration change the
+     * send should see without landing it). See {@link SolanaSimulateLockOrBurnOpts.prelude}.
+     */
+    prelude?: SolanaSimulateLockOrBurnOpts['prelude']
   }): Promise<{
     sourcePoolAddress: string
     destTokenAddress: string
@@ -1878,6 +1886,7 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
       receiver,
       finality: opts.finality,
       tokenArgs: getDataBytes(opts.tokenArgs ?? '0x'),
+      ...(opts.prelude && { prelude: opts.prelude }),
     })
     return {
       sourcePoolAddress: result.sourcePoolAddress.toBase58(),

@@ -61,6 +61,7 @@ import {
   readPoolGroup,
 } from './common.ts'
 import { blocklistKey, readHookList } from './hooks.ts'
+import { simulateProviderSends } from './provider-sends.ts'
 import {
   type ReadTarget,
   type Target,
@@ -860,6 +861,8 @@ type ParsedEngine = ParsedGroupWrite & {
   confirmProvider?: boolean
   /** Q8: the provider's largest answer, after the marker. */
   expectedPoolDataBytes?: number
+  /** Simulate one send per provider lane against the new config (S9e). */
+  simulateProviderSends?: boolean
 }
 
 type ParsedEngineConfig = NonNullable<ParsedEngine['engine']>
@@ -1146,7 +1149,13 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
     const base = parseGroupWrite(this.name, params)
     if (params.skipDetach !== undefined && typeof params.skipDetach !== 'boolean')
       throw new CCTParamsInvalidError(this.name, 'skipDetach', 'must be a boolean')
+    if (
+      params.simulateProviderSends !== undefined &&
+      typeof params.simulateProviderSends !== 'boolean'
+    )
+      throw new CCTParamsInvalidError(this.name, 'simulateProviderSends', 'must be a boolean')
     return {
+      ...(params.simulateProviderSends && { simulateProviderSends: true }),
       ...base,
       target: parseTarget(this.name, params),
       engine: parseEngine(this.name, base.program, params.engine),
@@ -1271,15 +1280,27 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
       },
       ...(dropped && { findings: [dropped] }),
       extra: { detached, providerLanes: [] },
-      // M4: the live lanes the provider turns on, acknowledged exactly or confirmed
-      review: (judgement) => ({
-        providerLanes: requireProviderLanesAcknowledged(
+      // M4: the live lanes the provider turns on, acknowledged exactly or confirmed; with
+      // simulateProviderSends, one send each against the new config (S9e)
+      review: async (judgement) => {
+        const providerLanes = requireProviderLanesAcknowledged(
           this.name,
           judgement,
           parsed.providerAcknowledged ?? [],
           !!parsed.confirmProvider,
-        ),
-      }),
+        )
+        if (!parsed.simulateProviderSends || !providerLanes.length) return { providerLanes }
+        return {
+          providerLanes,
+          providerSends: await simulateProviderSends(
+            chain,
+            ref.program,
+            providerLanes,
+            { instructions: [ix] },
+            parsed.payer,
+          ),
+        }
+      },
     }
   }
 
