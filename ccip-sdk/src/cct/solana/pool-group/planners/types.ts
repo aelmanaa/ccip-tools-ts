@@ -55,6 +55,8 @@ export const POOL_GROUP_ONBOARDING_STEPS = [
   'tokenCreateMintMultisig',
   'tokenSetMintAuthority',
   'pausePoolGroupChainLanes',
+  'awaitRemoteOutboundStop',
+  'awaitDrain',
   'joinPoolGroup',
   'initPoolGroupLanes',
   'materializePoolGroupLanes',
@@ -109,6 +111,8 @@ export const POOL_GROUP_LEAVE_STEPS = [
   'pauseLaneOutbound',
   'awaitRemoteOutboundStop',
   'awaitDrain',
+  'unpauseLaneForUnlink',
+  'createExitLookupTable',
   'unlinkPoolGroupLanes',
   'dropAndUnlink',
   'detachAndCloseLanes',
@@ -398,9 +402,14 @@ export type SolanaOnboardMultiTokenPoolTokensParams = MultiTokenPoolPlanOptions 
        * 2h group 3: lanes the joins stop at once (each token's standalone lanes in this pool
        * program, rule 1, and its lanes linked to other groups, rule 2), once their remote side
        * stopped and nothing is in flight. Unlisted, a join that stops a live lane is refused with
-       * the list (close the lanes, or list them here).
+       * the list (close the lanes, or list them here). Each listed lane's join waits for its remote
+       * stop and inbound drain first (S9d minor 4).
        */
       acknowledgeStoppedLanes?: MultiTokenPoolLaneKey[]
+      /** Lanes a join stops whose remote side the caller attests stopped (unreadable remotes only). */
+      confirmRemoteOutboundStopped?: MultiTokenPoolLaneKey[]
+      /** Lanes a join stops whose inbound messages in flight the caller attests drained. */
+      confirmInFlightDrained?: MultiTokenPoolLaneKey[]
     }
     /** Not on Solana. */
     evm?: never
@@ -1049,8 +1058,8 @@ export type SolanaMigratePoolGroupToParityParams = MultiTokenPoolPlanOptions &
            * Lanes the cutover may stop through the membership rules (rule 6: a mint that is not a
            * bound member; rule 7: outside the chain record's subset). The plan computes the
            * cutover's exact list itself (S9d); a lane listed here is resolved (as
-           * `resolve.acknowledgeStop`) and stops without the in-flight waits (as
-           * `acknowledgeStoppedLanes`).
+           * `resolve.acknowledgeStop`). Its in-flight waits still run before the cutover: only
+           * `acknowledgeStoppedLanes` skips them (S9d M4).
            */
           stoppedLanes?: MultiTokenPoolLaneKey[]
         }
@@ -1059,9 +1068,10 @@ export type SolanaMigratePoolGroupToParityParams = MultiTokenPoolPlanOptions &
     /** The 2h binary's size in bytes, for the pre-flight's extend size (2g only). */
     newProgramSize?: number
     /**
-     * The fee tokens step 4b lists when a group lists none (2h group 3, G6): at most 4 mints, or
-     * `'billing'` (the default: the pool program router's enabled billing tokens). Passed as a list,
-     * a group whose list differs is rewritten too.
+     * The fee tokens step 4b lists while a group's registry holds no list (2h group 3, G6; a
+     * version-1 registry): at most 4 mints, or `'billing'` (the default: the pool program router's
+     * enabled billing tokens). Passed as a list, a stored list that differs is rewritten; an empty
+     * list is a value (a warning names what a leave then leaves in the vaults).
      */
     feeTokens?: string[] | 'billing'
     /**
@@ -1144,6 +1154,8 @@ export type SolanaMultiTokenPoolPlannerBindings = {
       acknowledgeLiveAdmission?: boolean
       feeTokens?: string[] | 'billing'
       acknowledgeStoppedLanes?: MultiTokenPoolLaneKey[]
+      confirmRemoteOutboundStopped?: MultiTokenPoolLaneKey[]
+      confirmInFlightDrained?: MultiTokenPoolLaneKey[]
     }
     tokenExtension: NonNullable<SolanaMultiTokenPoolOnboardingToken['solana']>
     plan: PoolGroupPlan<PoolGroupOnboardingStepName>

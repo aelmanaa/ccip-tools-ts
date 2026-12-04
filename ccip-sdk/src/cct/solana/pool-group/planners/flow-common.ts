@@ -421,6 +421,38 @@ export function membershipStepSigner(
   return { signer: ownerSigner, authority }
 }
 
+/**
+ * Whether a planner writes the group's fee-token list (S9d M3): a version-2 registry holds a list,
+ * and an empty one is a value (`set_group_fee_tokens([])` makes the registry version 2), so it is
+ * written only while the registry is not version 2, or when `requested` is a given list that
+ * differs from the stored one (`'billing'` never rewrites a stored list). Pure.
+ * @internal
+ */
+export function feeTokensToWrite(
+  registry: { version: number | null; feeTokens: readonly string[] } | null | undefined,
+  requested: readonly string[] | 'billing',
+  given: boolean,
+): boolean {
+  if (registry?.version !== 2) return true
+  if (!given || !Array.isArray(requested)) return false
+  const sorted = (xs: readonly string[]) => [...xs].sort((a, b) => a.localeCompare(b)).join()
+  return sorted(requested) !== sorted(registry.feeTokens)
+}
+
+/**
+ * The warning of a group that lists no fee tokens (S9d M3): a leave then sweeps only the member's
+ * own mint, its other fees stay in its vault (the token owner's after the leave). @internal
+ */
+export function noFeeTokensFinding(group: string): MultiTokenPoolLaneFinding {
+  return {
+    check: 'FEE_TOKEN_UNLISTED',
+    severity: 'warning',
+    tokenAddress: '',
+    remoteChainSelector: 0n,
+    reason: `${group} lists no fee tokens: a member's leave sweeps only its own mint, and its fees in other tokens stay in its vault, the token owner's after the leave (a FEE_COLLECTOR_ROLE holder lists them with setPoolGroupFeeTokens, or withdraws them first with withdrawPoolGroupMemberFeeTokens)`,
+  }
+}
+
 /** The signer of a lane owner's write. @internal */
 export function poolOwnerSigner(
   ctx: PlannerContext,
@@ -905,7 +937,13 @@ export function oneTransactionStep<Name extends string>(
     const built = []
     for (const p of parts)
       built.push(
-        await p.op.generate(ctx.chain, { ...p.params, authority: authorityOf(p), payer } as never),
+        // the run's budget as it is now: a lookup table the run created since planning counts
+        await p.op.generate(ctx.chain, {
+          ...p.params,
+          ...(ctx.budget && { budget: ctx.budget }),
+          authority: authorityOf(p),
+          payer,
+        } as never),
       )
     const instructions = built.flatMap((r) =>
       r.transactions.flatMap((t) =>
@@ -984,20 +1022,39 @@ export async function findLookupTable(
   } catch {
     return undefined
   }
-  for (const { pubkey, account } of found) {
-    try {
-      const table = new AddressLookupTableAccount({
-        key: pubkey,
-        state: AddressLookupTableAccount.deserialize(account.data),
-      })
-      if (!table.isActive()) continue
-      const held = new Set(table.state.addresses.map((a) => a.toBase58()))
-      if (addresses.every((a) => held.has(a.toBase58()))) return pubkey.toBase58()
-    } catch {
-      // not a lookup table this check can read
-    }
-  }
+  for (const { pubkey, account } of found)
+    if (holdsAll(pubkey, account.data, addresses)) return pubkey.toBase58()
   return undefined
+}
+
+/** Whether lookup table data is an active table holding every address (`false`: not readable). */
+function holdsAll(key: PublicKey, data: Buffer, addresses: readonly PublicKey[]): boolean {
+  try {
+    const table = new AddressLookupTableAccount({
+      key,
+      state: AddressLookupTableAccount.deserialize(data),
+    })
+    if (!table.isActive()) return false
+    const held = new Set(table.state.addresses.map((a) => a.toBase58()))
+    return addresses.every((a) => held.has(a.toBase58()))
+  } catch {
+    // not a lookup table this check can read
+    return false
+  }
+}
+
+/**
+ * Whether the lookup table at `table` (one the caller passed in `budget.lookupTableAddresses`)
+ * holds every address (S9d minor 3: a table that exists is not enough). @internal
+ */
+export async function tableHolds(
+  ctx: PlannerContext,
+  table: string,
+  addresses: readonly PublicKey[],
+): Promise<boolean> {
+  const key = new PublicKey(table)
+  const info = await ctx.chain.connection.getAccountInfo(key).catch(() => null)
+  return !!info && holdsAll(key, info.data, addresses)
 }
 
 /**

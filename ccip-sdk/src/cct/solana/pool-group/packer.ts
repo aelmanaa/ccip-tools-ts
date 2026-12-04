@@ -239,13 +239,27 @@ async function resolveLimits(input: PackPoolGroupInput): Promise<Limits> {
     input.chain.connection,
     budget.lookupTableAddresses ?? [],
   )
-  const packet =
+  return { ...budgetLimits(budget, tables.length), tables }
+}
+
+/**
+ * The bytes and locks a budget leaves one transaction (no reads; `budget` already validated by the
+ * packer): the packet less the wallet reserve, or the Squads proposer's; 64 locks, less the Squads
+ * execute's and one per table under Squads. A planner sizes a write with it before building (S9d M1).
+ * @internal
+ */
+export function budgetLimits(
+  budget: SolanaTxBudget = {},
+  tableCount = 0,
+): { squads: boolean; maxBytes: number; maxLocks: number } {
+  const squads = budget.executor === 'squads-v4'
+  const maxBytes =
     (budget.maxBytes ?? PACKET_DATA_SIZE) -
     (!squads && budget.walletMayAddComputeBudget ? WALLET_COMPUTE_BUDGET_RESERVE_BYTES : 0)
-  const locks =
+  const maxLocks =
     (budget.maxAccountLocks ?? SOLANA_MAX_ACCOUNT_LOCKS) -
-    (squads ? SQUADS_EXECUTE_LOCKS + tables.length : 0)
-  return { squads, maxBytes: packet, maxLocks: locks, tables }
+    (squads ? SQUADS_EXECUTE_LOCKS + tableCount : 0)
+  return { squads, maxBytes, maxLocks }
 }
 
 /** The compute-budget and nonce instructions a wallet transaction carries ahead of the items. */

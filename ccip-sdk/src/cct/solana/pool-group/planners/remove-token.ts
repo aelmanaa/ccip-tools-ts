@@ -12,34 +12,41 @@
  */
 
 import { ASSOCIATED_TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from '@solana/spl-token'
-import { PublicKey } from '@solana/web3.js'
+import {
+  type AccountMeta,
+  AddressLookupTableAccount,
+  ComputeBudgetProgram,
+  PublicKey,
+  SystemProgram,
+  TransactionInstruction,
+} from '@solana/web3.js'
 
-import type { RateLimiterState } from '../../../../chain.ts'
-import { ChainFamily } from '../../../../networks.ts'
+import {
+  deriveTokenPoolChainConfigOverridePda,
+  deriveTokenPoolChainConfigV2Pda,
+} from '../../../../solana/token-pool.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { mergeBlocks, stableChunks } from '../../../multi-token-pool-plan-engine.ts'
 import {
-  type MultiTokenPoolLane,
   type MultiTokenPoolLaneFinding,
   type MultiTokenPoolLaneKey,
   type MultiTokenPoolPlanBlock,
-  type MultiTokenPoolRateLimits,
   type MultiTokenPoolStepSigner,
   LONG_POOL_DATA_BYTES,
-  isLaneStopped,
   longPoolDataBytes,
 } from '../../../multi-token-pool.ts'
-import type { RateLimitConfig } from '../../../rate-limit.ts'
-import { decodeRemoteAddress, laneFamilyOf } from '../../../remote-address.ts'
-import { deriveTokenPoolFeeVaultPda } from '../../programs/token-pool.ts'
+import { decodeRemoteAddress } from '../../../remote-address.ts'
+import {
+  deriveTokenPoolChainConfigPda,
+  deriveTokenPoolConfigPda,
+  deriveTokenPoolFeeVaultPda,
+} from '../../programs/token-pool.ts'
 import { readTokenPoolChainConfigV2 } from '../../token-pool/operations/chain-config-v2.ts'
 import { EditChainConfigV2 } from '../../token-pool/operations/edit-chain-config-v2.ts'
 import { U64_MAX, parsePublicKey, validateBigInt } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
 import { isUnread } from '../lane.ts'
-import type { SolanaLaneRemoteSide } from '../multi-token-pool-check.ts'
-import { readSolanaMultiTokenPoolLane } from '../multi-token-pool-lane.ts'
 import { POOL_GROUP_BIND_OPERATIONS } from '../operations/bind-members.ts'
 import { parsePoolGroupRef } from '../operations/common.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from '../operations/driven-lanes.ts'
@@ -47,17 +54,24 @@ import { listedFeeVault } from '../operations/fee-tokens.ts'
 import { GetPoolGroupChain } from '../operations/get-pool-group-chain.ts'
 import { GetPoolGroup } from '../operations/get-pool-group.ts'
 import { readPoolGroupLaneStates } from '../operations/lane.ts'
-import { POOL_GROUP_LANE_OPERATIONS } from '../operations/lanes.ts'
+import {
+  POOL_GROUP_LANE_OPERATIONS,
+  laneRecords,
+  unlinkBlockingPause,
+} from '../operations/lanes.ts'
 import {
   POOL_GROUP_MEMBER_ADMIN_OPERATIONS,
   listPoolGroupMemberFeeBalances,
 } from '../operations/member-admin.ts'
+import { listMintLanes } from '../operations/member-slots.ts'
+import { rentOwnerOf } from '../operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from '../operations/pauses.ts'
 import { readPoolStates } from '../operations/write-common.ts'
+import { budgetLimits, measureTransaction } from '../packer.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { roleBit } from '../roles.ts'
-import type { PoolGroupLaneKey } from '../types.ts'
+import type { GetPoolGroupChainResult, PoolGroupLaneKey } from '../types.ts'
 import {
   type Expansion,
   type PlannerContext,
@@ -79,12 +93,18 @@ import {
   opBase,
   opStep,
   poolOwnerSigner,
+  recordAdmits,
+  resolvedAddress,
+  tableHolds,
 } from './flow-common.ts'
+import { type RemoteStop, inFlightWaits, readRemoteStop, remoteStopOf } from './in-flight.ts'
 import { MEMBERS_PER_STEP } from './onboard.ts'
 import type { GenerateRemoveMultiTokenPoolTokenParams, PoolGroupLeaveStepName } from './types.ts'
 
 const NAME = 'removeMultiTokenPoolToken'
 type Name = PoolGroupLeaveStepName
+
+export { type RemoteStop, inFlightWaits, readRemoteStop, remoteStopOf }
 
 /**
  * Tokens per drop-and-close step: the op keeps each token's drop and its lanes' close in one
@@ -208,6 +228,13 @@ export type LeavingLane = {
   ownInboundPaused: boolean
   ownFormat: 'legacy' | 'long'
   uid: string | null
+  /** The named policy records the lane references (its ops pass them). */
+  records?: string[]
+  /**
+   * A linked lane: the group pause that refuses its owner's unlink (`unlinkBlockingPause`), with
+   * the lane's own pause (`all`) and without it (`besidesLane`: the pause flow lifts that one).
+   */
+  unlinkPause?: { all: string | null; besidesLane: string | null }
   /** A linked long lane's own fee, when it must be raised before it leaves (absent: enough). */
   raiseFee?: {
     destGasOverhead: number
@@ -226,7 +253,21 @@ export type LeavingToken = {
   /** Its pool owner. */
   owner: string
   /** Present when it is a member of the pool group: the chains it lists (in scope). */
-  member?: { chains: bigint[] }
+  member?: {
+    chains: bigint[]
+    /** Receives the rent of its closed lanes and membership. */
+    rentReceiver?: string
+    /** Who paid each driven lane (refunded on close). */
+    lanePayers?: { remoteChainSelector: bigint; payer: string }[]
+  }
+  /**
+   * A bound member with no lane of the group left (S9d minor 1): the chains it may have sent on
+   * before an exit landed in another context (its mint's unlinked lanes, and the group's chains
+   * that admit it), so the outbound drain is still awaited without `landedStepIds`.
+   */
+  exitHistory?: bigint[]
+  /** A bound member's `dropAndUnlink`: how it fits one transaction (S9d M1). */
+  exit?: ExitFit
   /** Bound in its mint's `State` slot to this group (2h group 3): its leave pauses nothing. */
   bound?: boolean
   /** The group pauses it (the group pause, or this group's token pause): the owner's leave waits. */
@@ -259,132 +300,16 @@ export type RemovalInputs = {
 }
 
 /**
- * The remote stop of one lane: `stopped` from the remote registry's pool, or `unread` (with whether
- * the caller may attest it instead).
+ * How a bound member's `dropAndUnlink` fits one transaction, estimated while planning from the
+ * accounts its ops name (S9d M1): as it is; with a lookup table holding its accounts (`found`: one
+ * exists and is used, else the plan creates it); or not at all (`locks`: more account locks than a
+ * transaction takes, with or without a table).
  * @internal
  */
-export type RemoteStop =
-  | { stopped: true }
-  | { stopped: false; reason: string }
-  | { unread: string; attestable: boolean }
-
-/**
- * Whether the remote side of a lane stopped sending toward this chain (S6 review M3): the pool the
- * remote registry names (the one the remote Router sends through, read with `readEvmRemote`, the
- * lane check's reader) has its lane paused or stopped outbound. A delisted token (no registry pool)
- * is stopped; a multi-token pool with no lane toward this chain (`exists: false`) is not (fail
- * closed); a standard pool is stopped when it has no chain config toward this chain or a 0/0
- * outbound limiter (core's token-pool reads); a custom pool, or a remote the SDK cannot read, is
- * unread.
- * Unread is attestable only where the SDK cannot read it: a remote family it does not read, or a
- * `getChain` that was given and failed (M4); an EVM remote without `getChain` is not.
- * @internal
- */
-export async function readRemoteStop(
-  ctx: PlannerContext,
-  key: PoolGroupLaneKey,
-): Promise<RemoteStop> {
-  const { remoteChainOf } = await import('../../../evm/pool-config-manager/guard-facts.ts')
-  const selector = key.remoteChainSelector
-  const remote = await remoteChainOf({ ...(ctx.getChain && { getChain: ctx.getChain }) }, selector)
-  if ('status' in remote)
-    return {
-      unread: remote.reason,
-      attestable: !!ctx.getChain || laneFamilyOf(selector) !== ChainFamily.EVM,
-    }
-  const read = await readSolanaMultiTokenPoolLane(
-    NAME,
-    ctx.chain,
-    ctx.ref.program,
-    new PublicKey(key.tokenAddress),
-    selector,
-  )
-  if (!read.lane.remotePools.length || !read.lane.remoteToken)
-    return {
-      unread: 'the lane trusts no remote pool, so the remote registry cannot be found',
-      attestable: true,
-    }
-  const { loadEvmRemoteReads, readEvmRemote } = await import('../multi-token-pool-check.ts')
-  const base = await loadEvmRemoteReads()
-  let view: MultiTokenPoolLane | undefined
-  const side = await readEvmRemote(remote, read, ctx.chain.network.chainSelector, {
-    ...base,
-    getMultiTokenPoolLane: async (r, p) => (view = await base.getMultiTokenPoolLane(r, p)),
-  })
-  // a standard pool with no FTF bucket in core's read: none only below 2.0 (no FTF there)
-  let ftfVersion: 'pre-2.0' | 'unread' | undefined
-  if (
-    side.status === 'known' &&
-    side.registryPool !== null &&
-    !side.readsLongData &&
-    side.back &&
-    !side.back.fastOutbound
-  ) {
-    const version = await remote
-      .typeAndVersion(side.registryPool)
-      .then(([, v]) => v)
-      .catch(() => undefined)
-    ftfVersion = version !== undefined && Number(version.split('.')[0]) < 2 ? 'pre-2.0' : 'unread'
-  }
-  return remoteStopOf(side, view, ftfVersion)
-}
-
-/** A core rate limiter state as a bucket config (`null`: disabled). */
-const bucketOf = (state: RateLimiterState): RateLimitConfig =>
-  state ? { enabled: true, capacity: state.capacity, rate: state.rate } : { enabled: false }
-
-/**
- * The remote stop a read of the remote side shows (pure): see {@link readRemoteStop}.
- * @param view - The registry's multi-token pool lane, when `readEvmRemote` read one.
- * @param ftfVersion - For a standard pool whose read shows no FTF bucket: `'pre-2.0'` (none
- *   exists), else unread.
- * @internal
- */
-export function remoteStopOf(
-  side: SolanaLaneRemoteSide,
-  view?: MultiTokenPoolLane,
-  ftfVersion?: 'pre-2.0' | 'unread',
-): RemoteStop {
-  if (side.status !== 'known') return { unread: side.reason, attestable: true }
-  if (side.registryPool === null) return { stopped: true }
-  // a standard pool, read through core's token-pool reads (S6 re-check R-minor 4): no chain config
-  // toward this chain, or an enabled 0/0 outbound limiter (A17 stop), sends nothing here
-  if (!side.readsLongData) {
-    if (!side.back) return { stopped: true }
-    // a 2.0 pool sends fast-finality transfers through its FTF bucket when enabled, even with the
-    // default bucket at 0/0 (TokenPool.sol:427-434, :805-815): the shared rule judges both
-    const fast = side.back.fastOutbound
-    if (!fast && ftfVersion !== 'pre-2.0')
-      return {
-        unread: `the remote registry's standard pool ${side.registryPool} shows no fast-finality outbound bucket, so its stop is not read`,
-        attestable: true,
-      }
-    const off: RateLimitConfig = { enabled: false }
-    const limits: MultiTokenPoolRateLimits = {
-      outbound: bucketOf(side.back.outbound),
-      inbound: off,
-      fastFinalityOutbound: fast ? bucketOf(fast.state) : off,
-      fastFinalityInbound: off,
-    }
-    if (isLaneStopped(limits, 'outbound')) return { stopped: true }
-    return {
-      stopped: false,
-      reason: `the remote registry's standard pool ${side.registryPool} has a chain config toward this chain whose outbound buckets (default and fast finality) are not both stopped`,
-    }
-  }
-  if (!view)
-    return {
-      unread: `the remote registry's pool ${side.registryPool} answered no lane read`,
-      attestable: true,
-    }
-  if (!view.exists)
-    return {
-      stopped: false,
-      reason: `the remote registry's pool ${side.registryPool} shows no lane toward this chain, which is not read as stopped`,
-    }
-  if (view.outboundStatus.status !== 'ok' || view.stopped.outbound) return { stopped: true }
-  return { stopped: false, reason: `the remote registry's pool ${side.registryPool} still sends` }
-}
+export type ExitFit =
+  | { fit: 'fits' }
+  | { fit: 'table'; addresses: string[]; found?: string }
+  | { fit: 'locks'; locks: number; maxLocks: number }
 
 /**
  * Reads what {@link expandRemovalFrom} needs: per token its member, lanes of this group, the chain
@@ -410,20 +335,20 @@ export async function readRemovalInputs(
     ctx.ref.program,
     parsed.mints.map((m) => new PublicKey(m)),
   )
-  const records = new Map<bigint, string[]>()
-  const groupPoolsOf = async (selector: bigint) => {
-    if (!records.has(selector)) {
-      const record = await new GetPoolGroupChain().query(ctx.chain, {
-        ...refParams,
-        remoteChainSelector: selector,
-      })
+  const records = new Map<bigint, GetPoolGroupChainResult>()
+  const groupRecordOf = async (selector: bigint) => {
+    if (!records.has(selector))
       records.set(
         selector,
-        record.policy.connection.remotePools.map((p) => p.address),
+        await new GetPoolGroupChain().query(ctx.chain, {
+          ...refParams,
+          remoteChainSelector: selector,
+        }),
       )
-    }
     return records.get(selector)!
   }
+  const groupPoolsOf = async (selector: bigint) =>
+    (await groupRecordOf(selector)).policy.connection.remotePools.map((p) => p.address)
   const tokens: LeavingToken[] = []
   for (const [i, m] of parsed.mints.entries()) {
     const member = members.get(m)
@@ -456,6 +381,13 @@ export async function readRemovalInputs(
         ownInboundPaused: s.ext.pausedInbound,
         ownFormat: s.ext.poolDataFormat,
         uid: s.ext.uid,
+        records: laneRecords(ctx.ref.program, s),
+        ...(!s.ext.groupDriven && {
+          unlinkPause: {
+            all: unlinkBlockingPause(s, pools[i]!.tail, g),
+            besidesLane: unlinkBlockingPause(s, pools[i]!.tail, g, { laneLifted: true }),
+          },
+        }),
       }
       if (!lane.driven && lane.ownFormat === 'long') {
         const own = await readTokenPoolChainConfigV2(ctx.chain, ctx.ref.program, mint, selector)
@@ -480,10 +412,23 @@ export async function readRemovalInputs(
     const fees = member && !parsed.selectors ? await feeVaultOf(ctx, mint, pools[i]!) : undefined
     const tail = pools[i]!.tail
     const slot = tail.layout === 'group64' && tail.group === g.toBase58() ? tail : null
+    // S9d minor 1: a bound member with no lane left may have exited in another context; the chains
+    // it may have sent on are read from chain state (its unlinked lanes, the chains admitting it)
+    const exitHistory =
+      slot?.member && member && !lanes.length && parsed.mode === 'leave'
+        ? await exitHistoryOf(ctx, mint, group.remoteChainSelectors, groupRecordOf, inScope)
+        : []
     tokens.push({
       mint: m,
       owner: pools[i]!.state.owner.toBase58(),
-      ...(member && { member: { chains: memberChains.filter(inScope) } }),
+      ...(member && {
+        member: {
+          chains: memberChains.filter(inScope),
+          rentReceiver: member.rentReceiver,
+          lanePayers: member.lanePayers,
+        },
+      }),
+      ...(exitHistory.length && { exitHistory }),
       ...(slot?.member && { bound: true }),
       ...((group.paused || !!(slot && (slot.pausedOutbound || slot.pausedInbound))) && {
         pausedByGroup: true,
@@ -496,6 +441,22 @@ export async function readRemovalInputs(
   }
   const listedFeeTokens = group.registry?.feeTokens ?? []
   const table = await leaveTableOf(ctx, tokens, listedFeeTokens, group.admin.feeRecipient)
+  // S9d M1: a bound member's dropAndUnlink fits one transaction, with its table, or not at all
+  if (parsed.mode === 'leave')
+    for (const t of tokens.filter((x) => x.bound && x.lanes.length)) {
+      const exit = exitFitOf(ctx, t, group.owner)
+      t.exit =
+        exit.fit === 'table'
+          ? {
+              ...exit,
+              ...(await existingTable(
+                ctx,
+                exit.addresses.map((a) => new PublicKey(a)),
+                [t.owner],
+              ).then((found) => (found ? { found } : {}))),
+            }
+          : exit
+    }
   return {
     slot,
     poolGroupId: group.poolGroupId,
@@ -504,6 +465,57 @@ export async function readRemovalInputs(
     listedFeeTokens,
     ...table,
   }
+}
+
+/**
+ * The chains a bound member with no lane of the group left may have sent on (S9d minor 1): its
+ * mint's lanes no group links (an unlink leaves them standalone), and the group's chains whose
+ * record admits it (a closed driven lane leaves nothing). A member that never had lanes there waits
+ * for an attestation it can give at once.
+ */
+async function exitHistoryOf(
+  ctx: PlannerContext,
+  mint: PublicKey,
+  groupChains: readonly bigint[],
+  recordOf: (selector: bigint) => Promise<GetPoolGroupChainResult>,
+  inScope: (selector: bigint) => boolean,
+): Promise<bigint[]> {
+  const unlinked = (await listMintLanes(NAME, ctx.chain, ctx.ref.program, mint))
+    .filter((l) => !l.ext)
+    .map((l) => l.remoteChainSelector)
+  const admitting: bigint[] = []
+  for (const c of groupChains)
+    if (recordAdmits(await recordOf(c), mint.toBase58())) admitting.push(c)
+  return [...new Set([...unlinked, ...admitting])].filter(inScope)
+}
+
+/**
+ * An existing lookup table holding every address: one the run's budget names already (checked to
+ * hold them, S9d minor 3), else one of a known signer (`lookupTablePayer`, the payer, the actor,
+ * `authorities`), added to the run's budget. `undefined` when none.
+ * @internal
+ */
+export async function existingTable(
+  ctx: PlannerContext,
+  addresses: readonly PublicKey[],
+  authorities: readonly string[] = [],
+): Promise<string | undefined> {
+  for (const table of ctx.budget?.lookupTableAddresses ?? [])
+    if (await tableHolds(ctx, table, addresses)) return table
+  for (const authority of new Set(
+    [ctx.lookupTablePayer, ctx.payer, ctx.actor, ...authorities].filter(
+      (a): a is string => a !== undefined,
+    ),
+  )) {
+    const found = await findLookupTable(ctx, authority, addresses)
+    if (!found) continue
+    ctx.budget = {
+      ...ctx.budget,
+      lookupTableAddresses: [...(ctx.budget?.lookupTableAddresses ?? []), found],
+    }
+    return found
+  }
+  return undefined
 }
 
 /**
@@ -519,7 +531,6 @@ async function leaveTableOf(
 ): Promise<Pick<RemovalInputs, 'leaveTable' | 'leaveTableFound'>> {
   const leaving = tokens.filter((t) => t.member)
   if (!ctx.squads || !listed.length || !recipient || !leaving.length) return {}
-  if (ctx.budget?.lookupTableAddresses?.length) return {}
   const feeMints = [...new Set([...leaving.map((t) => t.mint), ...listed])].map(
     (m) => new PublicKey(m),
   )
@@ -537,17 +548,8 @@ async function leaveTableOf(
       }),
     })),
   )
-  for (const authority of new Set(
-    [ctx.lookupTablePayer, ctx.payer, ctx.actor].filter((a): a is string => a !== undefined),
-  )) {
-    const found = await findLookupTable(ctx, authority, addresses)
-    if (!found) continue
-    ctx.budget = {
-      ...ctx.budget,
-      lookupTableAddresses: [...(ctx.budget?.lookupTableAddresses ?? []), found],
-    }
-    return { leaveTableFound: found }
-  }
+  const found = await existingTable(ctx, addresses)
+  if (found) return { leaveTableFound: found }
   return { leaveTable: { addresses: addresses.map((a) => a.toBase58()) } }
 }
 
@@ -585,106 +587,6 @@ export async function feeVaultOf(ctx: PlannerContext, mint: PublicKey, pool: Poo
     else sweep.push({ feeTokenAddress: b.feeTokenAddress, amount: b.amount })
   }
   return { sweep, unswept, inToken }
-}
-
-/**
- * The in-flight runbook of one lane that a write stops (S9 §3.1 Minor 6; the removal's waits): the
- * virtual `awaitRemoteOutboundStop` (the remote side stopped sending toward this chain: read from the
- * remote registry's pool, or attested where the SDK cannot read it) and then `awaitDrain` (every
- * inbound message of the lane executed, attested by the caller). The stopping step depends on
- * `drainId`.
- * @internal
- */
-export function inFlightWaits<N extends string>(
-  ctx: PlannerContext,
-  key: PoolGroupLaneKey,
-  opts: {
-    dependsOn?: string[]
-    /** The caller attests the remote stop (unreadable remotes only). */
-    attested: boolean
-    /** The caller attests the inbound drain. */
-    drained: boolean
-    remoteStop?: (key: PoolGroupLaneKey) => Promise<RemoteStop>
-    /** The params the block reasons name. */
-    confirmRemoteParam: string
-    confirmDrainParam: string
-    /** What stops the lane (for the summaries). */
-    what?: string
-  },
-): { specs: StepSpec<N>[]; drainId: string } {
-  const m = key.tokenAddress
-  const c = key.remoteChainSelector
-  const remoteId = stepId(ctx, 'awaitRemoteOutboundStop', c, m)
-  const drainId = stepId(ctx, 'awaitDrain', c, m)
-  const read = opts.remoteStop ?? ((k: PoolGroupLaneKey) => readRemoteStop(ctx, k))
-  const before = opts.what ? ` before ${opts.what}` : ''
-  return {
-    drainId,
-    specs: [
-      specOf(
-        ctx,
-        {
-          id: remoteId,
-          name: 'awaitRemoteOutboundStop' as N,
-          operation: 'getMultiTokenPoolLane',
-          dependsOn: opts.dependsOn ?? [],
-          summary: `wait until ${c} stops sending ${m}'s counterpart here${before}`,
-          inputs: { lane: [m, c] },
-          writeSet: [],
-          guardReads: [`remote:${c}:${m}`],
-          signer: { kind: 'anyone' },
-        },
-        {
-          evaluate: async (): Promise<MultiTokenPoolPlanBlock | null> => {
-            const r = await read(key)
-            if ('stopped' in r)
-              return r.stopped
-                ? null
-                : {
-                    reason: `the remote side of ${m} → ${c} still sends toward this chain (${r.reason}): stop it there first (pause or stop its outbound lane), so no new message strands here`,
-                    remoteChainSelector: c,
-                  }
-            if (!r.attestable)
-              return {
-                reason: `the remote side of ${m} → ${c} is not read (${r.unread}): pass getChain, so the SDK reads its outbound stop (a readable remote is never attested)`,
-                remoteChainSelector: c,
-              }
-            return opts.attested
-              ? null
-              : {
-                  reason: `the remote side of ${m} → ${c} cannot be read (${r.unread}): stop it there, then list the lane in ${opts.confirmRemoteParam}`,
-                  remoteChainSelector: c,
-                }
-          },
-        },
-      ),
-      specOf(
-        ctx,
-        {
-          id: drainId,
-          name: 'awaitDrain' as N,
-          operation: 'confirmInFlightDrained',
-          dependsOn: [remoteId],
-          summary: `wait until the inbound messages of ${m} from ${c} drained${before}`,
-          inputs: { lane: [m, c] },
-          writeSet: [],
-          guardReads: [keys.lane(m, c)],
-          signer: { kind: 'anyone' },
-        },
-        {
-          evaluate: () =>
-            Promise.resolve(
-              opts.drained
-                ? null
-                : {
-                    reason: `inbound messages of ${m} from ${c} may still be in flight: once none is (CCIP Explorer or API), list the lane in ${opts.confirmDrainParam}`,
-                    remoteChainSelector: c,
-                  },
-            ),
-        },
-      ),
-    ],
-  }
 }
 
 /**
@@ -792,14 +694,15 @@ export function expandRemovalFrom(
   const sweeps = feeSweeps(ctx, parsed, inputs)
   const flow = (tokens: LeavingToken[]) => ({ ...inputs, tokens })
   const leave = parsed.mode === 'leave'
+  // the pause flow: unbound (pre-2h) members leaving
+  const paused = pauseFlowSpecs(
+    ctx,
+    parsed,
+    flow(leave ? inputs.tokens.filter((t) => !t.bound) : []),
+    remoteStop,
+  )
   const specs: StepSpec<Name>[] = [
-    // the pause flow: unbound (pre-2h) members leaving
-    ...pauseFlowSpecs(
-      ctx,
-      parsed,
-      flow(leave ? inputs.tokens.filter((t) => !t.bound) : []),
-      remoteStop,
-    ),
+    ...paused.specs,
     // S9 revision 2, M1: bound members leave without any group pause
     ...boundLeaveSpecs(
       ctx,
@@ -824,16 +727,59 @@ export function expandRemovalFrom(
           )
           .map((sp) => sp.step.id),
       })
+  if (leave) blocks.push(...exitBlocks(inputs, specs))
   const table = leaveTable(ctx, inputs, specs)
   const blockedBy = mergeBlocks(blocks)
   return {
     specs: [...sweeps.specs, ...table.specs, ...specs],
     ...(blockedBy && { blockedBy }),
-    findings: [...sweeps.findings, ...table.findings],
+    findings: [...sweeps.findings, ...table.findings, ...paused.findings],
     observedAt: inputs.slot,
     poolGroupId: inputs.poolGroupId,
     poolGroupAddress: g.toBase58(),
   }
+}
+
+/**
+ * The blocks of a leave's exits (S9d): a group pause that refuses the owner's unlink (minor 2:
+ * every one for a bound member, all but the lane pause the pause flow lifts for an unbound one), and
+ * a bound member's `dropAndUnlink` that fits no transaction (M1: the lock count and the remedies).
+ * @internal
+ */
+export function exitBlocks(
+  inputs: RemovalInputs,
+  specs: readonly StepSpec<Name>[],
+): MultiTokenPoolPlanBlock[] {
+  const blocks: MultiTokenPoolPlanBlock[] = []
+  const idsOf = (name: Name, key: string) =>
+    specs
+      .filter((sp) => sp.step.name === name && sp.step.writeSet.includes(key))
+      .map((sp) => sp.step.id)
+  for (const t of inputs.tokens) {
+    for (const l of t.lanes.filter((x) => !x.driven)) {
+      const c = l.key.remoteChainSelector
+      const pause = t.bound ? l.unlinkPause?.all : l.unlinkPause?.besidesLane
+      if (!pause) continue
+      const steps = t.bound
+        ? idsOf('dropAndUnlink', keys.member(t.mint))
+        : idsOf('unlinkPoolGroupLanes', keys.lane(t.mint, c))
+      if (steps.length)
+        blocks.push({
+          reason: `groupPause: ${pause} refuses the unlink of ${t.mint} → ${c} by its owner (LanePausedByGroup): the group lifts it (its owner or UNPAUSER_ROLE), or a CONFIG_ROLE, TOKEN_MANAGER_ROLE or CONNECTION_ROLE holder removes the token (solana.mode 'deregister')`,
+          steps,
+          remoteChainSelector: c,
+        })
+    }
+    if (t.bound && t.exit?.fit === 'locks') {
+      const steps = idsOf('dropAndUnlink', keys.member(t.mint))
+      if (steps.length)
+        blocks.push({
+          reason: `exitTooLarge: ${t.mint} leaves ${t.lanes.length} lane(s) in one owner transaction (dropAndUnlink), which takes ${t.exit.locks} account locks, above ${t.exit.maxLocks} even with a lookup table: a group admin removes it chain by chain (solana.mode 'deregister'), or the owner leaves in chain batches (solana.remoteChainSelectors: each batch is one owner transaction, and its lanes stop as it lands)`,
+          steps,
+        })
+    }
+  }
+  return blocks
 }
 
 /**
@@ -848,16 +794,21 @@ export function pauseFlowSpecs(
   parsed: ParsedRemoval,
   inputs: RemovalInputs,
   remoteStop: (key: PoolGroupLaneKey) => Promise<RemoteStop>,
-): StepSpec<Name>[] {
+): { specs: StepSpec<Name>[]; findings: MultiTokenPoolLaneFinding[] } {
   const g = ctx.ref.group
   const specs: StepSpec<Name>[] = []
+  const findings: MultiTokenPoolLaneFinding[] = []
   const drainIdOf = new Map<string, string>()
   const ownerOf = new Map(inputs.tokens.map((t) => [t.mint, t.owner]))
+  // the group's pauser lifts the lane pause before the unlink (the owner or UNPAUSER_ROLE)
+  const pauser = groupSigner(ctx, { kind: 'pause', current: [true], requested: [false] })
+  const pauserAddress = resolvedAddress(ctx, pauser)
+  const windows: PoolGroupLaneKey[] = []
+  const pauseIdOf = new Map<string, string>()
 
   for (const t of inputs.tokens) {
     // ── pause outbound, per mint (a Squads proposal writes both flags: inbound keeps its own) ──
     const toPause = t.lanes.filter((l) => !l.ownOutboundPaused)
-    const pauseIdOf = new Map<string, string>()
     const groups = ctx.squads
       ? ([true, false] as const).map((inbound) => ({
           part: inbound ? 'inbound-paused' : 'inbound-open',
@@ -940,52 +891,100 @@ export function pauseFlowSpecs(
           const pools = l.groupPools.filter((a) => !l.ownPools.includes(a))
           return pools.length ? [{ lane: l.key, remotePools: pools }] : []
         })
-        // S9 revision 2: the group's lane pause is lifted in the unlink's own transaction (the owner
-        // cannot unlink a lane its group pauses: LanePausedByGroup), so no window reopens the lane
-        specs.push(
-          oneTransactionStep<Name>(
-            ctx,
-            {
-              id,
-              name: 'unlinkPoolGroupLanes',
-              operation: 'unlinkPoolGroupLanes',
-              dependsOn: lanes.map((l) => drainIdOf.get(laneKeyOf(l.key))!),
-              summary: `lift the group's lane pause and unlink ${chunk.length} lane(s) toward ${c} in one transaction (the group's pauser and the token owner sign; the lanes keep their own fields)`,
-              writeSet: [...chunk.map((m) => keys.lane(m, c)), keys.chain(g, c)],
-              guardReads: [],
-              signer: poolOwnerSigner(ctx, owner),
-              progress: chunk.length,
-            },
-            [
-              ...chunk.map((m) => ({
-                op: POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupLanePause as PoolGroupOpLike<{
-                  authority?: string
-                }>,
-                params: {
+        // S9 revision 2 (S9d B1): the group's lane pause is lifted in the unlink's own transaction
+        // (the owner cannot unlink a lane its group pauses: LanePausedByGroup), so no window reopens
+        // the lane; the op skips only the lane pause it lifts and judges both instructions together
+        // (the post-state is the unlinked lane). Under Squads the vault lifts it in its own
+        // proposal right before (a finding names the window).
+        const pausedHere = lanes.filter((l) => l.ownOutboundPaused || l.ownInboundPaused)
+        const willPause = lanes.filter((l) => pauseIdOf.has(laneKeyOf(l.key)))
+        const lifted = [...new Set([...pausedHere, ...willPause])]
+        let liftId: 'lifted' | undefined
+        if (ctx.squads && lifted.length) {
+          liftId = 'lifted'
+          for (const l of lifted)
+            specs.push(
+              opStep(
+                ctx,
+                {
+                  id: stepId(ctx, 'unpauseLaneForUnlink', c, l.key.tokenAddress),
+                  name: 'unpauseLaneForUnlink',
+                  operation: 'setPoolGroupLanePause',
+                  dependsOn: [drainIdOf.get(laneKeyOf(l.key))!],
+                  summary: `lift the group's lane pause on ${l.key.tokenAddress} → ${c} right before its unlink (a Squads vault signs alone: the lane is open until the unlink lands)`,
+                  writeSet: [keys.lane(l.key.tokenAddress, c)],
+                  guardReads: [keys.chain(g, c)],
+                  signer: pauser,
+                  progress: 1,
+                },
+                POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupLanePause,
+                {
                   ...opBase(ctx),
-                  tokenAddress: m,
+                  tokenAddress: l.key.tokenAddress,
                   remoteChainSelectors: [c],
                   pausedOutbound: false,
                   pausedInbound: false,
                 },
-                signer: groupSigner(ctx, { kind: 'pause', current: [true], requested: [false] }),
-              })),
-              {
-                op: POOL_GROUP_LANE_OPERATIONS.unlinkPoolGroupLanes as PoolGroupOpLike<{
-                  authority?: string
-                }>,
-                params: {
-                  ...opBase(ctx),
-                  remoteChainSelector: c,
-                  tokenAddresses: chunk,
-                  ...(dropped.length && { confirmDropped: dropped }),
-                },
-              },
-            ],
-          ),
+              ),
+            )
+          windows.push(...lifted.map((l) => l.key))
+        }
+        const liftIds = liftId
+          ? lifted.map((l) => stepId(ctx, 'unpauseLaneForUnlink', c, l.key.tokenAddress))
+          : []
+        const together = !ctx.squads && lifted.length > 0
+        const step = opStep(
+          ctx,
+          {
+            id,
+            name: 'unlinkPoolGroupLanes',
+            operation: 'unlinkPoolGroupLanes',
+            dependsOn: [...lanes.map((l) => drainIdOf.get(laneKeyOf(l.key))!), ...liftIds],
+            summary: together
+              ? `lift the group's lane pause and unlink ${chunk.length} lane(s) toward ${c} in one transaction, signed by the group's pauser ${pauserAddress} and the token owner ${owner} (the lanes keep their own fields)`
+              : `unlink ${chunk.length} lane(s) toward ${c} (the lanes keep their own fields)`,
+            writeSet: [...chunk.map((m) => keys.lane(m, c)), keys.chain(g, c)],
+            guardReads: [],
+            signer: poolOwnerSigner(ctx, owner),
+            progress: chunk.length,
+          },
+          POOL_GROUP_LANE_OPERATIONS.unlinkPoolGroupLanes,
+          {
+            ...opBase(ctx),
+            remoteChainSelector: c,
+            tokenAddresses: chunk,
+            ...(dropped.length && { confirmDropped: dropped }),
+            ...(together && { liftLanePauseBy: pauserAddress }),
+          },
         )
+        if (together) {
+          // the signed path signs with one wallet: the pauser must be it (else both sign unsigned)
+          const run = step.run!
+          step.run = {
+            generate: (payer) => run.generate(payer),
+            execute: async (wallet, computeUnits) => {
+              const signer = wallet.publicKey.toBase58()
+              if (signer !== pauserAddress)
+                throw new CCTParamsInvalidError(
+                  NAME,
+                  'wallet',
+                  `the unlink of ${chunk.join(', ')} toward ${c} lifts the group's lane pause in the same transaction, which the group's pauser ${pauserAddress} (its owner or UNPAUSER_ROLE) and the token owner ${owner} both sign; the signed run signs with one wallet (${signer}): build it with generateUnsignedRemoveMultiTokenPoolToken and have both sign the transaction, or run with a wallet that is both`,
+                )
+              return await run.execute(wallet, computeUnits)
+            },
+          }
+        }
+        specs.push(step)
       }
   }
+  if (windows.length)
+    findings.push({
+      check: 'LANE_PAUSED',
+      severity: 'warning',
+      tokenAddress: '',
+      remoteChainSelector: 0n,
+      reason: `a Squads vault signs alone, so the group's lane pause on ${windows.map((l) => `${l.tokenAddress} → ${l.remoteChainSelector}`).join(', ')} is lifted in its own proposal right before the token owner's unlink: execute the two back to back, the lane is open between them (a wallet run lifts it in the unlink's own transaction)`,
+    })
 
   // ── unlinked lanes that send long data: their own fee, by the token owner (2g D2) ──
   for (const l of linked) {
@@ -1132,7 +1131,7 @@ export function pauseFlowSpecs(
             { ...opBase(ctx), tokenAddresses: chunk.map((t) => t.mint) },
           ),
         )
-  return specs
+  return { specs, findings }
 }
 
 /** The in-flight waits of every lane of `t`; returns their drain ids by lane key. */
@@ -1183,6 +1182,160 @@ function closeMemberStep(
     POOL_GROUP_MEMBERSHIP_OPERATIONS.closePoolGroupMembers,
     { ...opBase(ctx), tokenAddresses: [t.mint] },
   )
+}
+
+/** Upper bounds of the instruction data the exit's ops encode (discriminator and params). */
+const UNLINK_DATA_BYTES = 8 + 8 + 1
+const CLOSE_LANES_DATA_BYTES = 8 + 8 + 1
+const DROP_ALL_DATA_BYTES = 8 + 1 + 4 + 32 + 4
+
+/**
+ * The instructions of a bound member's `dropAndUnlink` as its ops name the accounts (S9d M1):
+ * `unlink_lanes` per chain of its hand-linked lanes, `set_member_remote_tokens` dropping every
+ * chain, `close_group_lanes` per chain of its driven lanes. Account shapes only (the data are upper
+ * bounds), to size the transaction while planning; the step still builds with the ops.
+ * @internal
+ */
+export function exitInstructions(
+  program: PublicKey,
+  group: PublicKey,
+  t: LeavingToken,
+  groupOwner: string,
+): TransactionInstruction[] {
+  const mint = new PublicKey(t.mint)
+  const owner = new PublicKey(t.owner)
+  const m = (pubkey: PublicKey, isWritable = false, isSigner = false): AccountMeta => ({
+    pubkey,
+    isSigner,
+    isWritable,
+  })
+  const events = [
+    m(PublicKey.findProgramAddressSync([Buffer.from('__event_authority')], program)[0]),
+    m(program),
+  ]
+  const ix = (keys: AccountMeta[], bytes: number) =>
+    new TransactionInstruction({ programId: program, keys, data: Buffer.alloc(bytes) })
+  const laneMetas = (c: bigint) => [
+    m(deriveTokenPoolChainConfigPda(program, c, mint), true),
+    m(deriveTokenPoolChainConfigV2Pda(program, c, mint), true),
+    m(deriveTokenPoolChainConfigOverridePda(program, c, mint), true),
+  ]
+  const records = (lanes: LeavingLane[]) =>
+    [...new Set(lanes.flatMap((l) => l.records ?? []))].map((r) => m(new PublicKey(r), true))
+  const state = deriveTokenPoolConfigPda(program, mint)
+  const member = poolGroupPdas.groupMember(program, mint)
+  const registry = poolGroupPdas.groupRegistry(program, group)
+  const rentReceiver = new PublicKey(t.member?.rentReceiver ?? t.owner)
+  const out: TransactionInstruction[] = []
+  const linked = t.lanes.filter((l) => !l.driven)
+  for (const c of [...new Set(linked.map((l) => l.key.remoteChainSelector))]) {
+    const lanes = linked.filter((l) => l.key.remoteChainSelector === c)
+    out.push(
+      ix(
+        [
+          m(group),
+          m(poolGroupPdas.groupChain(program, group, c), true),
+          m(owner, true, true),
+          m(SystemProgram.programId),
+          ...events,
+          ...records(lanes),
+          m(state, true),
+          ...laneMetas(c),
+        ],
+        UNLINK_DATA_BYTES,
+      ),
+    )
+  }
+  const driven = t.lanes.filter((l) => l.driven)
+  if (t.member)
+    out.push(
+      ix(
+        [
+          m(group),
+          m(registry, true),
+          m(program),
+          m(owner, true, true),
+          m(SystemProgram.programId),
+          ...events,
+          m(state),
+          m(member, true),
+          m(rentReceiver, true),
+        ],
+        DROP_ALL_DATA_BYTES,
+      ),
+    )
+  for (const c of [...new Set(driven.map((l) => l.key.remoteChainSelector))]) {
+    const lanes = driven.filter((l) => l.key.remoteChainSelector === c)
+    const payer = t.member?.lanePayers?.find((p) => p.remoteChainSelector === c)?.payer ?? t.owner
+    out.push(
+      ix(
+        [
+          m(group),
+          m(poolGroupPdas.groupChain(program, group, c), true),
+          m(registry, true),
+          m(owner, true, true),
+          m(SystemProgram.programId),
+          ...events,
+          ...records(lanes),
+          m(rentOwnerOf(new PublicKey(groupOwner), owner), true),
+          m(member, true),
+          ...laneMetas(c),
+          m(new PublicKey(payer), true),
+          m(rentReceiver, true),
+        ],
+        CLOSE_LANES_DATA_BYTES,
+      ),
+    )
+  }
+  return out
+}
+
+/**
+ * Whether a bound member's `dropAndUnlink` fits one transaction under the run's budget (S9d M1):
+ * measured from {@link exitInstructions} as is; else with a lookup table holding every account but
+ * the signers and the programs it invokes (a table saves bytes, never locks); else not at all.
+ * @internal
+ */
+export function exitFitOf(ctx: PlannerContext, t: LeavingToken, groupOwner: string): ExitFit {
+  const ixs = exitInstructions(ctx.ref.program, ctx.ref.group, t, groupOwner)
+  const payer = new PublicKey(ctx.payer)
+  const plain = budgetLimits(ctx.budget)
+  const head = plain.squads
+    ? []
+    : [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+        ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 1 }),
+      ]
+  const measure = (tables: AddressLookupTableAccount[]) => {
+    try {
+      return measureTransaction(payer, [...head, ...ixs], tables, plain.squads)
+    } catch {
+      return { bytes: Infinity, locks: Infinity }
+    }
+  }
+  const bare = measure([])
+  if (bare.bytes <= plain.maxBytes && bare.locks <= plain.maxLocks) return { fit: 'fits' }
+  const invoked = new Set(ixs.map((i) => i.programId.toBase58()))
+  const signers = new Set([
+    ctx.payer,
+    ...ixs.flatMap((i) => i.keys.filter((k) => k.isSigner).map((k) => k.pubkey.toBase58())),
+  ])
+  const addresses = [...new Set(ixs.flatMap((i) => i.keys.map((k) => k.pubkey.toBase58())))].filter(
+    (a) => !invoked.has(a) && !signers.has(a),
+  )
+  const table = new AddressLookupTableAccount({
+    key: PublicKey.default,
+    state: {
+      deactivationSlot: BigInt('18446744073709551615'),
+      lastExtendedSlot: 0,
+      lastExtendedSlotStartIndex: 0,
+      addresses: addresses.map((a) => new PublicKey(a)),
+    },
+  })
+  const withTable = measure([table])
+  const { maxLocks } = budgetLimits(ctx.budget, 1)
+  if (withTable.locks > maxLocks) return { fit: 'locks', locks: withTable.locks, maxLocks }
+  return { fit: 'table', addresses }
 }
 
 /**
@@ -1250,6 +1403,8 @@ export function boundLeaveSpecs(
     const leftChains = [
       ...new Set([
         ...t.lanes.map((l) => l.key.remoteChainSelector),
+        // S9d minor 1: no lane left and no exit landed here: the chains read from chain state
+        ...(t.exitHistory ?? []),
         ...[...ctx.landed]
           .filter((x) => x.startsWith(exitPrefix))
           .flatMap((x) =>
@@ -1264,6 +1419,21 @@ export function boundLeaveSpecs(
     if (parts.length) {
       const id = `${exitPrefix}${t.lanes.map((l) => l.key.remoteChainSelector).join('.')}`
       exitIds.push(id)
+      // S9d M1: an exit that fits one transaction only with a lookup table gets one first
+      const tableIds: string[] = []
+      if (t.exit?.fit === 'table' && !t.exit.found) {
+        const tableId = stepId(ctx, 'createExitLookupTable', t.mint)
+        tableIds.push(tableId)
+        specs.push(
+          lookupTableStep<Name>(ctx, ctx, {
+            id: tableId,
+            name: 'createExitLookupTable',
+            summary: `create the lookup table of ${t.mint}'s exit (${t.exit.addresses.length} addresses): its unlinks, drop and closes fit one transaction only with it`,
+            addresses: t.exit.addresses.map((a) => new PublicKey(a)),
+            createdKey: `exitLookupTable:${t.mint}`,
+          }),
+        )
+      }
       specs.push(
         oneTransactionStep<Name>(
           ctx,
@@ -1271,7 +1441,7 @@ export function boundLeaveSpecs(
             id,
             name: 'dropAndUnlink',
             operation: 'dropAndUnlink',
-            dependsOn: t.lanes.map((l) => drains.get(laneKeyOf(l.key))!),
+            dependsOn: [...t.lanes.map((l) => drains.get(laneKeyOf(l.key))!), ...tableIds],
             summary: `${t.mint} leaves its lanes in one owner transaction: unlink ${linked.length} hand-linked lane(s), drop ${removeChains.length} chain(s), close ${driven.length} driven lane(s) (no group pause; from here every lane of the mint stops)`,
             writeSet: [
               keys.member(t.mint),
@@ -1334,11 +1504,13 @@ export function boundLeaveSpecs(
 }
 
 /**
- * A group admin's deregistration (S9 revision 2, M2): (1) the token's remote tokens dropped by a
- * `CONNECTION_ROLE` holder (only this must land first: no crank can recreate a driven lane after
- * it), (2) per chain, after each lane's in-flight waits, its hand-linked lanes detached and its
- * driven lanes closed as a group role (pauses never block; the owner's inline settings are lost),
- * (3) the admin's membership close (`MemberFeesUnswept` reported, never refused).
+ * A group admin's deregistration (S9 revision 2, M2; S9d M2): a member with driven lanes waits for
+ * each lane's remote stop and inbound drain, then **one** `CONNECTION_ROLE` transaction drops every
+ * remote token and closes the driven lanes (a dropped lane is anyone's to close, so dropping first
+ * would let a crank close it before the drain, members.rs:1160-1172). A member with no driven lane
+ * drops its remote tokens first (no crank can recreate one after it). Per chain, after its waits,
+ * the hand-linked lanes are detached as a group role (pauses never block; the owner's inline settings
+ * are lost); then the admin's membership close (`MemberFeesUnswept` reported, never refused).
  * @internal
  */
 export function deregisterSpecs(
@@ -1352,41 +1524,57 @@ export function deregisterSpecs(
   for (const t of inputs.tokens) {
     const driven = t.lanes.filter((l) => l.driven).map((l) => l.key)
     const chains = t.member?.chains ?? []
+    // the drop first only when it closes nothing; with driven lanes it waits for their drains
+    const dropFirst = !driven.length
     let dropId: string | undefined
-    if (t.member && chains.length) {
+    const dropStep = (dependsOn: string[]) => {
       dropId = stepId(ctx, 'dropMemberRemoteTokens', t.mint)
-      specs.push(
-        opStep(
-          ctx,
-          {
-            id: dropId,
-            name: 'dropMemberRemoteTokens',
-            operation: 'setPoolGroupMemberRemoteTokens',
-            summary: `drop every remote token of ${t.mint} (${chains.length} chain(s)): no crank can recreate its driven lanes from here`,
-            writeSet: [keys.member(t.mint)],
-            guardReads: chains.map((c) => keys.chain(ctx.ref.group, c)),
-            signer: groupSigner(ctx, memberRemoteTokensGate(false)),
-            progress: chains.length,
-          },
-          POOL_GROUP_MEMBERSHIP_OPERATIONS.setPoolGroupMemberRemoteTokens,
-          {
-            ...opBase(ctx),
-            removeChains: chains.map((c) => ({ tokenAddress: t.mint, remoteChainSelector: c })),
-            ...(driven.length && { confirmDroppedLanes: driven }),
-          },
-        ),
+      return opStep(
+        ctx,
+        {
+          id: dropId,
+          name: 'dropMemberRemoteTokens',
+          operation: 'setPoolGroupMemberRemoteTokens',
+          dependsOn,
+          summary: driven.length
+            ? `drop every remote token of ${t.mint} (${chains.length} chain(s)) and close its ${driven.length} driven lane(s) in one transaction, after their drains (no crank closes a dropped lane before)`
+            : `drop every remote token of ${t.mint} (${chains.length} chain(s)): no crank can recreate its driven lanes from here`,
+          writeSet: [
+            keys.member(t.mint),
+            ...driven.map((l) => keys.lane(t.mint, l.remoteChainSelector)),
+          ],
+          guardReads: chains.map((c) => keys.chain(ctx.ref.group, c)),
+          signer: groupSigner(ctx, memberRemoteTokensGate(false)),
+          progress: chains.length,
+        },
+        POOL_GROUP_MEMBERSHIP_OPERATIONS.setPoolGroupMemberRemoteTokens,
+        {
+          ...opBase(ctx),
+          removeChains: chains.map((c) => ({ tokenAddress: t.mint, remoteChainSelector: c })),
+          ...(driven.length && {
+            confirmDroppedLanes: driven,
+            closeDroppedLanes: true,
+            confirmInFlightDrained: driven,
+            confirmRemoteOutboundStopped: driven,
+          }),
+        },
       )
     }
+    if (t.member && chains.length && dropFirst) specs.push(dropStep([]))
     const drains = waitsOf(ctx, parsed, t, remoteStop, specs)
     const exitIds: string[] = []
+    if (t.member && chains.length && !dropFirst) {
+      specs.push(dropStep(driven.map((l) => drains.get(laneKeyOf(l))!)))
+      exitIds.push(dropId!)
+    }
     for (const c of [...new Set(t.lanes.map((l) => l.key.remoteChainSelector))]) {
       const lanes = t.lanes.filter((l) => l.key.remoteChainSelector === c)
-      const after = [
-        ...(dropId ? [dropId] : []),
-        ...lanes.map((l) => drains.get(laneKeyOf(l.key))!),
-      ]
       const hand = lanes.filter((l) => !l.driven).map((l) => l.key)
       const drv = lanes.filter((l) => l.driven).map((l) => l.key)
+      const after = [
+        ...(dropFirst && dropId ? [dropId] : []),
+        ...lanes.map((l) => drains.get(laneKeyOf(l.key))!),
+      ]
       if (hand.length) {
         const id = stepId(ctx, 'detachPoolGroupMemberLanes', c, t.mint)
         exitIds.push(id)
@@ -1415,7 +1603,9 @@ export function deregisterSpecs(
           ),
         )
       }
-      if (drv.length) {
+      // driven lanes of a member that lists no chain any more (a resumed run): closed as a group
+      // role; otherwise the drop above closes them in its own transaction
+      if (drv.length && !(t.member && chains.length)) {
         const id = stepId(ctx, 'closePoolGroupLanes', c, t.mint)
         exitIds.push(id)
         specs.push(
@@ -1450,7 +1640,7 @@ export function deregisterSpecs(
         closeMemberStep(
           ctx,
           t,
-          [...(dropId ? [dropId] : []), ...exitIds],
+          [...new Set([...(dropId ? [dropId] : []), ...exitIds])],
           groupSigner(ctx, { kind: 'members' }),
           `a group admin removes ${t.mint} (pauses never block; fees a gate skips stay the token owner's: MemberFeesUnswept)`,
         ),
