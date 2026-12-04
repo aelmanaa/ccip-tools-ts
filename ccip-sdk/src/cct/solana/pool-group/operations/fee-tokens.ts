@@ -1,9 +1,9 @@
 /**
  * The group's fee tokens (2h group 3, G6, S9 §2.3, §2.5): `set_group_fee_tokens`, and what a join
- * and a leave need from the list. Program of record: chainlink-ccip-solana-2h c8169a8,
+ * and a leave need from the list. Program of record: chainlink-ccip-solana-2h 7b2843b,
  * `burnmint-token-pool/src/instructions/groups/membership.rs` (the TLV walk `:311-330`, the mint
  * filter `:347-367`, the sweep `Sweep::one` + `sweep_gate` + `owner_must_fail` `:454-596`,
- * `set_group_fee_tokens` `:607-680`) and `members.rs` (the join's +2 and the leave's +4 accounts
+ * `set_group_fee_tokens` `:603-693`) and `members.rs` (the join's +2 and the leave's +4 accounts
  * per listed token).
  *
  * The SDK follows the program's own Token-2022 TLV walk, not spl-token's `getExtensionTypes`: the

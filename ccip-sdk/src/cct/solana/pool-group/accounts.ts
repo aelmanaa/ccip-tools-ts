@@ -258,7 +258,7 @@ const LANE_EXT_REVISION_2H = 1
  * Reads the fixed tail fields 2h carved from 2g's `reserved[27]` (`ChainConfigV2Ext`), in order:
  * `ext_revision`, `type_source_ext[2]`, `trusted_pools_source`, `own_pool_legacy`,
  * `rate_limit_proof_session`, `own_pool_copied`, `ftf_override_paid_by_lane`, group 3's
- * `member_counted`, then `reserved[9]` (`btp/groups.rs:1551-1604` at `c8169a8`).
+ * `member_counted`, then `reserved[9]` (`btp/groups.rs:1597-1650` at `7b2843b`).
  */
 function laneTailCarved(c: Cursor) {
   const extRevision = c.u8()
@@ -531,7 +531,7 @@ export function decodePoolGroupMember(data: Buffer, account: string): PoolGroupM
 
 /**
  * Decodes a `GroupRegistry` at the length of its version, as `GroupRegistry::load` takes it
- * (`bm/state.rs` at `c8169a8`): version 1 at 82 bytes, version 2 at 211 bytes (the fee tokens after
+ * (`bm/state.rs` at `7b2843b`): version 1 at 82 bytes, version 2 at 211 bytes (the fee tokens after
  * the version-1 bytes). Any other version or length is refused.
  *
  * @param data - Raw account data.
@@ -981,7 +981,7 @@ const STATE_TAIL_ROWS: readonly {
   {
     extra: 64,
     marker: STATE_GROUP_PAUSE_MARKER,
-    // `StateGroupTail` (`btp/groups.rs:2344-2360` at `c8169a8`): marker[8] @0, group @8,
+    // `StateGroupTail` (`btp/groups.rs:2390-2406` at `7b2843b`): marker[8] @0, group @8,
     // paused_outbound @40, paused_inbound @41, member @42, left @43, member_index u32 @44,
     // linked_lane_count u32 @48, reserved[12] @52
     decode: (tail) => {
@@ -1046,7 +1046,7 @@ export function stateTailPause(
     : null
 }
 
-/** `MAX_GROUP_CHAINS` (`btp/groups.rs:52` at `c8169a8`): chains per pool group, records per policy. @internal */
+/** `MAX_GROUP_CHAINS` (`btp/groups.rs:52` at `7b2843b`): chains per pool group, records per policy. @internal */
 export const MAX_POOL_GROUP_CHAINS = 48
 
 /**

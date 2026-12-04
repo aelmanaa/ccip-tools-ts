@@ -37,7 +37,7 @@ import { type ParsedPoolGroupRef, listPoolGroupMembers, validateSelector } from 
 import { meta } from './lanes.ts'
 import { laneId } from './write-common.ts'
 
-/** `MAX_MEMBER_REMOTE_CHAINS` (`btp/groups.rs:2556` at `c8169a8`: `= MAX_GROUP_CHAINS`, 2h group 4). */
+/** `MAX_MEMBER_REMOTE_CHAINS` (`btp/groups.rs:2602` at `7b2843b`: `= MAX_GROUP_CHAINS`, 2h group 4). */
 const MAX_MEMBER_REMOTE_CHAINS = MAX_POOL_GROUP_CHAINS
 /** `MAX_REMOTE_ADDRESS_LEN` (groups.rs:1017). */
 const MAX_REMOTE_ADDRESS_LEN = 64

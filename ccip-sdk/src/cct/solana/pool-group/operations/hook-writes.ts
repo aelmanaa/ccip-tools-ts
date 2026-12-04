@@ -1099,7 +1099,7 @@ export function parseEngine(
   const provides = e('providesPoolData') ?? false
   if (typeof provides !== 'boolean')
     throw new CCTParamsInvalidError(operation, 'engine.providesPoolData', 'must be a boolean')
-  // `validate_engine_config` (groups/hooks.rs at c8169a8): a provider is called both ways
+  // `check_engine` (groups/hooks.rs:561-582 at 7b2843b): a provider is called both ways
   if (provides && !(onSend && onReceive))
     throw new CCTParamsInvalidError(
       operation,

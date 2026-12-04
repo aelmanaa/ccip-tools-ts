@@ -1,8 +1,8 @@
 /**
  * The token pause (2h G9, S8 §2.4, §3.5; S9 §2.6): `set_token_pause`, a token-wide pause per
  * direction of mints in a pool group, kept in the 64-byte group slot of each mint's pool `State`
- * (`StateGroupTail`, chainlink-ccip-solana-2h c8169a8 `base-token-pool/src/groups.rs:2344-2360`,
- * `burnmint-token-pool/src/instructions/groups/pause.rs:280-385`). Since 2h group 3 the slot also
+ * (`StateGroupTail`, chainlink-ccip-solana-2h 7b2843b `base-token-pool/src/groups.rs:2390-2406`,
+ * `burnmint-token-pool/src/instructions/groups/pause.rs:280-387`). Since 2h group 3 the slot also
  * holds the mint's bound membership: a mint bound in another group is refused
  * (`MintIsMemberOfOtherGroup`), and a slot whose mint left another group is taken only with the
  * token owner's signature and that group cut over, whose `Group` is the mint's proof account (N2).

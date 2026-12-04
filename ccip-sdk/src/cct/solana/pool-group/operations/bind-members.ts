@@ -2,8 +2,8 @@
  * The group's hold on its members' hand-linked lanes (2h group 3, S9 §2.3): `bind_group_member`
  * (G6: a member's slot names the group as bound, and its hand-linked lanes are counted) and
  * `detach_member_lanes` (G11: the group closes hand-linked lanes, EVM removal of a token's inline
- * records). Program of record: chainlink-ccip-solana-2h c8169a8,
- * `burnmint-token-pool/src/instructions/groups/membership.rs:683-897`.
+ * records). Program of record: chainlink-ccip-solana-2h 7b2843b,
+ * `burnmint-token-pool/src/instructions/groups/membership.rs:694-904`.
  *
  * @packageDocumentation
  */

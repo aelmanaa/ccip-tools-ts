@@ -98,7 +98,7 @@ export function decodeHookConfig(hook: Types['HookConfig']): PoolGroupHookConfig
 }
 
 /**
- * `ENGINE_PROVIDES_POOL_DATA` (`btp/groups.rs` at `c8169a8`): `PolicyEngineConfig.writable_statics`
+ * `ENGINE_PROVIDES_POOL_DATA` (`btp/groups.rs:465` at `7b2843b`): `PolicyEngineConfig.writable_statics`
  * bit 7, the engine provides the additional pool data on send (G12).
  * @internal
  */

@@ -1,7 +1,7 @@
 /**
  * What a join, a bind and a token pause check on a mint's group slot (2h group 3, G6, S9 §2.5,
  * §2.6, §4): one group per mint (invariant M, `MintIsMemberOfOtherGroup`), the left slot's proof
- * (N2, review M3: `require_left_slot_released`, `membership.rs:395-415` at c8169a8), and the lanes a
+ * (N2, review M3: `require_left_slot_released`, `membership.rs:239-253` at 7b2843b), and the lanes a
  * bind or join stops at once (rules 1, 2, 4 and 5 of `require_lane_membership`, the make-fail
  * guard A22/A23).
  *
