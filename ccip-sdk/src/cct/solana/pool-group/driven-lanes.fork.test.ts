@@ -600,7 +600,9 @@ describe(
         wallet: wallet(),
       })
       // on the unpaused chain (S9a review exit item): unlinked, D's lane trusts only its own pools
-      // (none), so the group's are dropped (A21), and the unlinked lane trusts no pool at all
+      // (none), so the group's are dropped (A21). S9c: D is a bound member, so its unlinked lane
+      // fails closed both ways (rule 1, MemberLaneNotLinked): the owner's own act, a warning, and
+      // no lane check runs on a lane that is not open after the write (no NO_REMOTE_POOL refusal)
       const chainRecord = await cct.getPoolGroupChain(c)
       const dropped = chainRecord.policy.connection.remotePools.map((p) => p.address)
       await assert.rejects(
@@ -611,24 +613,28 @@ describe(
         }),
         isParam('confirmDropped'),
       )
-      await assert.rejects(
-        cct.unlinkPoolGroupLanes({
-          ...c,
-          tokenAddresses: [D],
-          confirmDropped: [{ lane: lane(D), remotePools: dropped }],
-          getChain,
-          wallet: wallet(),
-        }),
-        (e: unknown) => {
-          const findings: unknown = e instanceof CCTParamsInvalidError ? e.context.findings : []
-          return (
-            isParam('guards')(e) &&
-            Array.isArray(findings) &&
-            findings.length > 0 &&
-            findings.every((f: unknown) => Reflect.get(Object(f), 'check') === 'NO_REMOTE_POOL')
-          )
-        },
+      const unlinkD = {
+        ...c,
+        tokenAddresses: [D],
+        confirmDropped: [{ lane: lane(D), remotePools: dropped }],
+        getChain,
+      }
+      const built = await cct.generateUnsignedUnlinkPoolGroupLanes({
+        ...unlinkD,
+        payer: owner.publicKey.toBase58(),
+      })
+      assert.ok(
+        built.findings.some(
+          (f) =>
+            f.check === 'MEMBER_LANE_UNLINKED' && f.tokenAddress === D && f.severity === 'warning',
+        ),
       )
+      await cct.unlinkPoolGroupLanes({ ...unlinkD, wallet: wallet() })
+      // the seven rules in a lane read on the fork: rule 1 both ways
+      const dLane = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane(D) })
+      assert.equal(dLane.poolGroupAddress, null)
+      assert.equal(dLane.failsClosed.outbound?.code, 'MemberLaneNotLinked')
+      assert.equal(dLane.failsClosed.inbound?.code, 'MemberLaneNotLinked')
       await cct.unlinkPoolGroupLanes({ ...c, tokenAddresses: [E], getChain, wallet: wallet() })
       let l = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane(E) })
       assert.equal(l.poolGroupAddress, null)

@@ -17,7 +17,7 @@ import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
 import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
-import { Connection, Keypair, LAMPORTS_PER_SOL } from '@solana/web3.js'
+import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { reachableRpcEndpoint, rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
@@ -34,6 +34,7 @@ import {
 import { SolanaChain } from '../../../solana/index.ts'
 import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
+import { cutoverMembershipStops } from './__tests__/cutover-stops.ts'
 import {
   FORK_FIXTURE_GROUPS,
   POOL_GROUPS_PROGRAM,
@@ -279,13 +280,39 @@ describe(
     it('step 13: the owner cuts over (explicit and irreversible); step 14 clears the legacy flags', async () => {
       for (const g of groups) {
         fresh()
+        // S9c: the live lanes of mints that are not bound members stop at the cutover (rule 6):
+        // the acknowledgement is exact (the fixtures' hand-linked lanes of mints that never joined)
+        const stoppedLanes = await cutoverMembershipStops(
+          chain,
+          POOL_GROUPS_PROGRAM,
+          new PublicKey(g),
+        )
+        if (stoppedLanes.length)
+          await assert.rejects(
+            cct.generateUnsignedSetPoolGroupParityCutover({
+              ...ref(g),
+              cutover: true,
+              confirmIrreversible: true,
+              payer: key.publicKey.toBase58(),
+            }),
+            (e: unknown) =>
+              e instanceof CCTParamsInvalidError && e.context.param === 'acknowledge.stoppedLanes',
+          )
         const cut = await cct.setPoolGroupParityCutover({
           ...ref(g),
           cutover: true,
           confirmIrreversible: true,
+          ...(stoppedLanes.length && { acknowledge: { stoppedLanes } }),
           wallet: new AnchorWallet(key),
         })
-        assert.deepEqual(cut.failsClosed, [])
+        const id = (l: { tokenAddress: string; remoteChainSelector: bigint }) =>
+          `${l.tokenAddress}:${l.remoteChainSelector}`
+        assert.deepEqual(cut.failsClosed.map(id).sort(), stoppedLanes.map(id).sort())
+        assert.ok(
+          cut.failsClosed.every(
+            (f) => f.code === 'LaneMintNotMember' || f.code === 'SubsetTokenNotFound',
+          ),
+        )
         const after = await pollFork(readGroup(g), (x) => x.parity.parityCutover)
         assert.equal(after.parity.parityCutover, true)
         fresh()

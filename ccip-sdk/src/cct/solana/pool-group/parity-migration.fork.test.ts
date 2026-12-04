@@ -42,6 +42,7 @@ import { CCTParamsInvalidError } from '../../errors.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
+import { cutoverMembershipStops } from './__tests__/cutover-stops.ts'
 import { POOL_GROUPS_PROGRAM, has2hBinary, upgradeForkTo2h } from './__tests__/fork-2h.ts'
 import { allowStandInOffRamp, poolStateOf, receiveOutcome } from './__tests__/receive-outcome.ts'
 import { type S7Manager, hasS7Build, loadS7 } from './__tests__/s7-frozen.ts'
@@ -265,6 +266,19 @@ describe(
      * Runs the plan with the key, then the stranger (the cranks), until neither lands a step.
      * @returns the last run's block, and every step landed by name
      */
+    /** Per group not cut over yet: the live lanes its cutover stops (rule 6 or 7), exactly. */
+    async function cutoverAcks() {
+      const out: Record<
+        string,
+        { stoppedLanes: { tokenAddress: string; remoteChainSelector: bigint }[] }
+      > = {}
+      for (const g of [E, O]) {
+        const stoppedLanes = await cutoverMembershipStops(chain, POOL_GROUPS_PROGRAM, g)
+        if (stoppedLanes.length) out[g.toBase58()] = { stoppedLanes }
+      }
+      return out
+    }
+
     async function drive(over: Record<string, unknown> = {}) {
       const names: PoolGroupParityMigrationStepName[] = []
       let blockedBy: { reason: string } | undefined
@@ -767,13 +781,19 @@ describe(
 
     it('review S8e M1: a cutover with acknowledged revision-0 lanes; the clear skips the record a revision-0 lane still reads (a finding, not a block) and the other group goes on', async () => {
       const acked = [lane(0), lane(2), lane(3)]
+      // S9c: the live lanes of mints that are not bound members stop at the cutover (rule 6), listed
+      // exactly (S9d's planner resolves them)
+      const stops = await cutoverAcks()
       const cut = await drive({
         cutover: true,
         confirmIrreversible: true,
         bindingDecimals: { [E.toBase58()]: { group: 9 } },
         acknowledge: {
           failClosedLanes: [lane(1)],
-          cutover: { [E.toBase58()]: { revisionZeroLanes: acked } },
+          cutover: {
+            ...stops,
+            [E.toBase58()]: { ...stops[E.toBase58()], revisionZeroLanes: acked },
+          },
         },
       })
       assert.equal(cut.blockedBy, undefined, cut.blockedBy?.reason ?? '')
@@ -788,7 +808,10 @@ describe(
           bindingDecimals: { [E.toBase58()]: { group: 9 } },
           acknowledge: {
             failClosedLanes: [lane(1)],
-            cutover: { [E.toBase58()]: { revisionZeroLanes: acked } },
+            cutover: {
+              ...stops,
+              [E.toBase58()]: { ...stops[E.toBase58()], revisionZeroLanes: acked },
+            },
           },
         }),
         payer,
@@ -801,8 +824,15 @@ describe(
       assert.ok(skip, 'the skipped record is reported')
       assert.match(skip.reason, new RegExp(L[0]!))
       // the cut-over revision-0 lanes now fail closed, as acknowledged
+      // (a lane of a mint that is not a bound member fails the membership rule first: rule 6)
       const l2 = await cct.getPoolGroupLane({ poolProgramAddress: program, ...lane(2) })
-      assert.equal(l2.failsClosed.outbound?.code, 'LaneNotMigrated')
+      const l2Stopped = Object.values(stops).some((a) =>
+        a.stoppedLanes.some((x) => x.tokenAddress === l2.tokenAddress),
+      )
+      assert.equal(
+        l2.failsClosed.outbound?.code,
+        l2Stopped ? 'LaneMintNotMember' : 'LaneNotMigrated',
+      )
     })
 
     it('the fixes unblock it; after the cutover the lanes migrate and the legacy flags are cleared', async () => {
@@ -838,11 +868,12 @@ describe(
         })
       }
       await fixFee(1)
+      const stops = await cutoverAcks()
       const migrated = await drive({
         cutover: true,
         confirmIrreversible: true,
         clearLegacyPools: false,
-        acknowledge: { failClosedLanes: [lane(0)] },
+        acknowledge: { failClosedLanes: [lane(0)], cutover: stops },
       })
       assert.equal(migrated.blockedBy, undefined, migrated.blockedBy?.reason ?? '')
       fresh()
@@ -857,7 +888,7 @@ describe(
       const done = await drive({
         cutover: true,
         confirmIrreversible: true,
-        acknowledge: { failClosedLanes: [lane(0)] },
+        acknowledge: { failClosedLanes: [lane(0)], cutover: stops },
       })
       assert.equal(done.blockedBy, undefined, done.blockedBy?.reason ?? '')
       assert.ok(done.names.includes('clearPoolGroupRecordLegacyPools'))

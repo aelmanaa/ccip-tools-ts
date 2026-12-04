@@ -41,6 +41,7 @@ import {
 import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
+import { cutoverMembershipStops } from './__tests__/cutover-stops.ts'
 import { POOL_GROUPS_PROGRAM, has2hBinary, upgradeForkTo2h } from './__tests__/fork-2h.ts'
 import { hasS7Build, loadS7 } from './__tests__/s7-frozen.ts'
 import { decodePoolGroupIdlAccount } from './accounts.ts'
@@ -143,6 +144,9 @@ describe(
 
     it('after the upgrade: the vault migrates, binds and cuts over in batches; the record table carries the 24-record writers inside vaultTransactionExecute', async () => {
       await upgradeForkTo2h(chain)
+      // S9c: the live lanes of mints that are not bound members stop at the cutover (rule 6),
+      // acknowledged exactly (S9d's planner resolves them)
+      const stoppedLanes = await cutoverMembershipStops(chain, POOL_GROUPS_PROGRAM, O)
       const vault = squads.vault.toBase58()
       const lookupTableAddresses: string[] = []
       const landed: string[] = []
@@ -161,6 +165,9 @@ describe(
           actors: { 'pool-group-owner': vault, 'pool-group-role': vault },
           cutover: true,
           confirmIrreversible: true,
+          ...(stoppedLanes.length && {
+            acknowledge: { cutover: { [O.toBase58()]: { stoppedLanes } } },
+          }),
           landedStepIds: landed,
           ...(runId && { runId }),
           solana: {
