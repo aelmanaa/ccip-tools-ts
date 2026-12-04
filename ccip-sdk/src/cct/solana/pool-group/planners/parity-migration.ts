@@ -302,6 +302,45 @@ const onChain = <T extends { poolGroupAddress: string; remoteChainSelector: bigi
       x.poolGroupAddress === g && (selector === undefined || x.remoteChainSelector === selector),
   )
 
+/**
+ * The seal of an FTF repair's lane set in its step id (review S8e M2): the set's hash, then the set
+ * as a hex bitmap over `drawing` (the chain's lanes drawing RATE_LIMIT from a record, sorted), or
+ * `-` when a lane is not among them. @internal
+ */
+export function sealRepair(
+  mints: readonly string[],
+  drawing: readonly string[],
+  selector: bigint,
+): string {
+  const hash = laneSetHash(
+    mints.map((tokenAddress) => ({ tokenAddress, remoteChainSelector: selector })),
+  )
+  let bits = 0n
+  for (const m of mints) {
+    const i = drawing.indexOf(m)
+    if (i < 0) return `${hash}/-`
+    bits |= 1n << BigInt(i)
+  }
+  return `${hash}/${bits.toString(16)}`
+}
+
+/** The lane set a {@link sealRepair} seal names, when it decodes and its hash matches. @internal */
+export function unsealRepair(
+  seal: string,
+  drawing: readonly string[],
+  selector: bigint,
+): string[] | undefined {
+  const [hash, map] = seal.split('/')
+  if (!hash || !map || !/^[0-9a-f]+$/.test(map)) return undefined
+  const bits = BigInt(`0x${map}`)
+  const mints = drawing.filter((_, i) => (bits >> BigInt(i)) & 1n)
+  if (bits >> BigInt(drawing.length)) return undefined
+  const again = laneSetHash(
+    mints.map((tokenAddress) => ({ tokenAddress, remoteChainSelector: selector })),
+  )
+  return again === hash ? mints : undefined
+}
+
 /** One group's steps, from its status. @internal */
 export async function expandGroup(
   ctx: PlannerContext,
@@ -475,14 +514,26 @@ export async function expandGroup(
   repairedByRun.set(runCtx, repaired)
   for (const selector of selectors) {
     const repair = onChain(status.ftfRepair, G, selector)
-    // review S8e M2: the repair's step id seals the lane set it repairs, so a resume in a new run
-    // context refills exactly those lanes, or, when the state moved, only lanes whose governed
-    // override is still empty; never every lane drawing RATE_LIMIT from a record
+    // review S8e M2: the repair's step id seals the lane set it repairs (a hash, and the set as a
+    // bitmap over the chain's lanes drawing RATE_LIMIT from a record), so a resume in a new run
+    // context refills exactly those lanes; never every drawing lane, never a lane only because its
+    // governed buckets are empty (a 2g-governed override can be empty too)
     const ftfPrefix = stepId(ctx, 'initPoolGroupLaneFtfBuckets', selector)
-    const sealedFor = (mints: readonly string[]) =>
-      laneSetHash(mints.map((tokenAddress) => ({ tokenAddress, remoteChainSelector: selector })))
+    const drawing = [
+      ...new Set(
+        status.decimalsPerTarget
+          .filter((t) => t.poolGroupAddress === G)
+          .flatMap((t) =>
+            t.lanes.filter((l) => l.remoteChainSelector === selector).map((l) => l.tokenAddress),
+          ),
+      ),
+    ].sort((x, y) => x.localeCompare(y))
     const ftfId = repair.length
-      ? `${ftfPrefix}/${laneSetHash(repair)}`
+      ? `${ftfPrefix}/${sealRepair(
+          repair.map((l) => l.tokenAddress),
+          drawing,
+          selector,
+        )}`
       : ([...ctx.landed].find((id) => id.startsWith(`${ftfPrefix}/`)) ?? ftfPrefix)
     const resetId = stepId(ctx, 'resetPoolGroupLaneBuckets', selector)
     if (repair.length) {
@@ -531,21 +582,23 @@ export async function expandGroup(
     let lanes: string[] = []
     if (repair.length) {
       lanes = repair.map((l) => l.tokenAddress)
-      // a repair of the same set that landed in part earlier: its lanes are governed and empty now
+      // a repair that landed in part earlier: its other lanes are refilled with these
       const earlier = [...ctx.landed].find((id) => id.startsWith(`${ftfPrefix}/`) && id !== ftfId)
-      const all = [...new Set([...empty, ...lanes])]
-      if (earlier && !ctx.landed.has(resetId) && earlier.endsWith(`/${sealedFor(all)}`)) lanes = all
+      const sealed = earlier && unsealRepair(earlier.slice(ftfPrefix.length + 1), drawing, selector)
+      if (sealed && !ctx.landed.has(resetId)) lanes = [...new Set([...sealed, ...lanes])]
     } else if (ctx.landed.has(ftfId) && !ctx.landed.has(resetId)) {
-      const known = repaired.get(`${G}:${selector}`)
-      lanes = known ?? empty
-      if (!known && !ftfId.endsWith(`/${sealedFor(empty)}`))
+      const sealed =
+        repaired.get(`${G}:${selector}`) ??
+        unsealRepair(ftfId.slice(ftfPrefix.length + 1), drawing, selector)
+      if (sealed) lanes = sealed
+      else
         findings.push({
           check: 'FTF_BUCKET_MISSING',
           severity: 'warning',
           tokenAddress: '',
           remoteChainSelector: selector,
           recordType: 'rateLimit',
-          reason: `resetPoolGroupLaneBuckets toward ${selector}: the lanes whose governed FTF buckets are still empty are not the set the landed FTF repair sealed (some were refilled or changed since): only the ${empty.length} empty one(s) are refilled`,
+          reason: `resetPoolGroupLaneBuckets toward ${selector}: the lanes the landed FTF repair covered cannot be recovered from its step id (the chain's lanes changed since), so nothing is refilled automatically: refill the repaired lanes with resetPoolGroupLaneBuckets (policyId 'bySource'); lanes whose governed FTF buckets are empty now: ${empty.join(', ') || 'none'}`,
         })
     }
     if (!lanes.length) continue

@@ -34,7 +34,10 @@ import {
   surfnetRequest,
 } from '../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../solana/index.ts'
-import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
+import {
+  deriveTokenPoolChainConfigOverridePda,
+  deriveTokenPoolChainConfigV2Pda,
+} from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'
 import { SolanaTokenManager } from '../index.ts'
@@ -206,7 +209,13 @@ describe(
               await receiveOutcome(
                 conn,
                 POOL_GROUPS_PROGRAM,
-                { mint: new PublicKey(m), selector: SEPOLIA, sourcePool: pool, format },
+                {
+                  mint: new PublicKey(m),
+                  selector: SEPOLIA,
+                  sourcePool: pool,
+                  sourcePoolBytes: remote.poolAddresses[0]?.address.length ?? 20,
+                  format,
+                },
                 {
                   remoteToken: Buffer.from(remote.tokenAddress.address),
                   remoteDecimals: remote.decimals,
@@ -513,7 +522,11 @@ describe(
       const plan0 = await cct.getPoolGroupParityMigrationPlan({ ...params(), payer })
       runId = plan0.runId
       const repairs = plan0.steps.filter((s) => s.name === 'initPoolGroupLaneFtfBuckets')
-      assert.ok(repairs.length >= 2, 'a repair per group')
+      // 8vAdkK is at version 3 already (the stranger migrated it); 2vT87r follows in the drive
+      assert.ok(
+        repairs.some((r) => r.id.includes(`/${E.toBase58()}/`)),
+        'the repair of 8vAdkK',
+      )
       const repairedOf = new Map<string, string[]>()
       for (const step of repairs) {
         const [, group, , selector] = step.id.split('/')
@@ -547,7 +560,7 @@ describe(
         landedStepIds: landed,
       })
       const resets = resumed.steps.filter((s) => s.name === 'resetPoolGroupLaneBuckets')
-      assert.equal(resets.length, repairs.length)
+      assert.equal(resets.length, repairs.length, 'a reset per landed repair, none for other lanes')
       for (const step of resets) {
         const [, group, , selector] = step.id.split('/')
         const mints: unknown = Reflect.get(step.inputs, 'tokenAddresses')
@@ -598,8 +611,22 @@ describe(
       // M2 on the fork: the repaired lanes' FTF buckets were refilled, L0's override left as it was
       assert.deepEqual(await overrideTokens(L[0]!), l0Before)
       for (const mint of repairedOf.get(`${E.toBase58()}/${SEPOLIA}`)!) {
-        const t = await overrideTokens(mint)
-        assert.ok(t && t.outbound > 0n && t.inbound > 0n, `${mint}'s FTF buckets refilled`)
+        const address = deriveTokenPoolChainConfigOverridePda(
+          POOL_GROUPS_PROGRAM,
+          SEPOLIA,
+          new PublicKey(mint),
+        )
+        const o = decodePoolGroupIdlAccount(
+          'chainConfigOverride',
+          (await fork.connection!.getAccountInfo(address))!.data,
+          address.toBase58(),
+        )
+        for (const b of [o.base.inboundRateLimit, o.base.outboundRateLimit])
+          assert.equal(
+            b.tokens.toString(),
+            b.cfg.capacity.toString(),
+            `${mint}'s FTF buckets refilled to their capacity`,
+          )
       }
       assert.equal(lanes.find((l) => l.tokenAddress === L[1])!.typeSource?.rateLimit.kind, 'inline')
       const named = await cct.getPoolGroupPolicy({ ...ref(E), policyId: policies.rateLimit! })

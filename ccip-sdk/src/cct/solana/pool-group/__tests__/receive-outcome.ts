@@ -27,6 +27,7 @@ import { AbiCoder, getBytes, toBeHex, zeroPadValue } from 'ethers'
 
 import { surfnetRequest } from '../../../../solana/__tests__/surfpool.ts'
 import { sighash } from '../../../../solana/coder.ts'
+import { getTokenAdminRegistryConfig } from '../../../../solana/token-admin-registry.ts'
 import { deriveTokenPoolChainConfigOverridePda } from '../../../../solana/token-pool.ts'
 import { anchorLogError } from '../../../../solana/utils.ts'
 import { bytesToBuffer, toLeArray } from '../../../../utils.ts'
@@ -48,8 +49,10 @@ const RECEIVER = Keypair.generate().publicKey
 export type ReceiveProbe = {
   mint: PublicKey
   selector: bigint
-  /** The source pool, as the remote chain names it (EVM: 20 bytes, sent left-padded to 32). */
+  /** The source pool, as the remote chain names it (`0x…` for EVM). */
   sourcePool: string
+  /** The source pool's byte length in the message: the length the lane stores its pools in. */
+  sourcePoolBytes: number
   format: 'legacy' | 'long'
 }
 
@@ -93,6 +96,7 @@ async function resolve(
   state: PublicKey,
   authority: PublicKey,
   input: Record<string, unknown>,
+  payer: PublicKey,
 ): Promise<{ accounts: AccountMeta[]; tables: AddressLookupTableAccount[] }> {
   // `TokenPoolCpiResolutionInputs::ReleaseOrMint` is variant 1
   let inputs = Buffer.concat([
@@ -115,7 +119,7 @@ async function resolve(
         }),
       ]),
     })
-    const sim = await simulate(connection, [ix], [])
+    const sim = await simulate(connection, [ix], [], payer)
     const data = sim.returnData?.data[0]
     if (sim.err || !data) throw new Error(`resolution failed: ${outcomeOf(sim)}`)
     const out = poolGroupsCoder.types.decode<{
@@ -150,7 +154,7 @@ async function simulate(
   connection: Connection,
   instructions: TransactionInstruction[],
   tables: AddressLookupTableAccount[],
-  payer: PublicKey = RECEIVER,
+  payer: PublicKey,
 ): Promise<Sim> {
   const message = new TransactionMessage({
     payerKey: payer,
@@ -215,14 +219,16 @@ export async function receiveOutcome(
       beBytes: [...getBytes(zeroPadValue(toBeHex(10n ** BigInt(lane.remoteDecimals)), 32))],
     },
     localToken: probe.mint,
-    sourcePoolAddress: { address: Buffer.from(getBytes(zeroPadValue(probe.sourcePool, 32))) },
+    sourcePoolAddress: {
+      address: Buffer.from(getBytes(zeroPadValue(probe.sourcePool, probe.sourcePoolBytes))),
+    },
     sourcePoolData: Buffer.from(poolData),
     requestedFinalityConfig: { flags: 0, blockDepth: 0 },
     receiverUsage: { deriveAtaDontCreate: {} },
   }
   let resolved
   try {
-    resolved = await resolve(connection, program, pool.address, authority, input)
+    resolved = await resolve(connection, program, pool.address, authority, input, payer)
   } catch (err) {
     return `resolve: ${err instanceof Error ? err.message : String(err)}`
   }
@@ -265,5 +271,16 @@ export async function receiveOutcome(
     probe.mint,
     tokenProgram,
   )
-  return outcomeOf(await simulate(connection, [ata, mintIx], resolved.tables, payer))
+  // the token's pool lookup table, as the OffRamp loads it
+  const registry = await getTokenAdminRegistryConfig(connection, pool.router, probe.mint)
+  const tokenTable =
+    registry.lookupTable && (await connection.getAddressLookupTable(registry.lookupTable)).value
+  return outcomeOf(
+    await simulate(
+      connection,
+      [ata, mintIx],
+      [...(tokenTable ? [tokenTable] : []), ...resolved.tables],
+      payer,
+    ),
+  )
 }

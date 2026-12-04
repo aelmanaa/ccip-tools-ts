@@ -13,9 +13,8 @@ import { CCIPLaneConfigIncompleteError } from '../../../errors/index.ts'
 import { networkInfo } from '../../../networks.ts'
 import { GROUP, PROGRAM, SEPOLIA } from './fixtures.test.helpers.ts'
 import { parityMigrationFollowUps } from './operations/migration.ts'
-import { laneSetHash } from './planners/bind-decimals.ts'
 import type { PlannerContext } from './planners/context.ts'
-import { expandGroup, parseParity } from './planners/parity-migration.ts'
+import { expandGroup, parseParity, sealRepair, unsealRepair } from './planners/parity-migration.ts'
 import type { PoolGroupParityStatus } from './planners/types.ts'
 
 const silent = { debug() {}, info() {}, warn() {}, error() {} }
@@ -182,17 +181,22 @@ describe('S8f: the migration expansion over a mocked status', () => {
       }),
     )
     const repair = first.specs.find((s) => s.step.name === 'initPoolGroupLaneFtfBuckets')!
-    assert.ok(repair.step.id.endsWith(`/${laneSetHash([key(a), key(b)])}`))
+    const drawingOrder = [a, b, other].sort((x, y) => x.localeCompare(y))
+    assert.ok(repair.step.id.endsWith(`/${sealRepair([a, b], drawingOrder, SEPOLIA)}`))
+    assert.deepEqual(
+      unsealRepair(sealRepair([a, b], drawingOrder, SEPOLIA), drawingOrder, SEPOLIA),
+      [a, b].sort((x, y) => drawingOrder.indexOf(x) - drawingOrder.indexOf(y)),
+    )
     const reset = first.specs.find((s) => s.step.name === 'resetPoolGroupLaneBuckets')!
     assert.deepEqual(reset.step.inputs.tokenAddresses, [a, b])
     assert.deepEqual(reset.step.dependsOn, [repair.step.id])
 
-    // a fresh process: the repair landed (its id passed back), the state shows its lanes governed
-    // and empty; `other` draws RATE_LIMIT from the record too and is never refilled
+    // a fresh process: the repair landed (its id passed back); `other` draws RATE_LIMIT from the
+    // record too, and its governed override is empty (2g emptied it): it is never refilled
     const resumed = await expand(
       statusOf({
         decimalsPerTarget: [drawing],
-        ftfRefill: [a, b].map((m) => ({ ...key(m), poolGroupAddress: G })),
+        ftfRefill: [a, b, other].map((m) => ({ ...key(m), poolGroupAddress: G })),
       }),
       {},
       [repair.step.id],
@@ -202,24 +206,28 @@ describe('S8f: the migration expansion over a mocked status', () => {
       [...(again.step.inputs.tokenAddresses as string[])].sort((x, y) => x.localeCompare(y)),
       [a, b].sort((x, y) => x.localeCompare(y)),
     )
-    assert.ok(!resumed.findings.some((f) => /resetPoolGroupLaneBuckets toward/.test(f.reason)))
 
-    // the state moved (b was refilled meanwhile): only the still-empty lane, with a warning
+    // the chain's drawing lanes changed since (a lane added): the seal no longer decodes, so
+    // nothing is refilled automatically, with a warning naming what to do
     const moved = await expand(
       statusOf({
-        decimalsPerTarget: [drawing],
+        decimalsPerTarget: [
+          { ...drawing, lanes: [...drawing.lanes, { ...key(mint()), decimals: 9 }] },
+        ],
         ftfRefill: [{ ...key(a), poolGroupAddress: G }],
       }),
       {},
       [repair.step.id],
     )
-    const only = moved.specs.find((s) => s.step.name === 'resetPoolGroupLaneBuckets')!
-    assert.deepEqual(only.step.inputs.tokenAddresses, [a])
-    assert.ok(moved.findings.some((f) => /not the set the landed FTF repair sealed/.test(f.reason)))
+    assert.ok(!moved.specs.some((s) => s.step.name === 'resetPoolGroupLaneBuckets'))
+    assert.ok(moved.findings.some((f) => /cannot be recovered from its step id/.test(f.reason)))
 
-    // nothing repaired, nothing empty: no reset at all
-    const none = await expand(statusOf({ decimalsPerTarget: [drawing] }), {}, [repair.step.id])
-    assert.ok(!none.specs.some((s) => s.step.name === 'resetPoolGroupLaneBuckets'))
+    // once the reset landed too, nothing more
+    const done = await expand(statusOf({ decimalsPerTarget: [drawing] }), {}, [
+      repair.step.id,
+      again.step.id,
+    ])
+    assert.ok(!done.specs.some((s) => s.step.name === 'resetPoolGroupLaneBuckets'))
   })
 
   it('review S8e M3: a mixed target never binds at a silent majority; the block names the values', async () => {

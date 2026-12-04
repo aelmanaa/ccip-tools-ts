@@ -738,9 +738,9 @@ export type PoolGroupParityStatus = {
   })[]
   /**
    * Lanes with RATE_LIMIT from a record whose governed FTF override holds 0 tokens in both FTF
-   * buckets: the state an override is in right after the G1 repair (`initPoolGroupLaneFtfBuckets`)
-   * and before its refill. A resumed migration refills these, and only these, when its run did not
-   * repair them itself.
+   * buckets: an override right after the G1 repair (`initPoolGroupLaneFtfBuckets`) and before its
+   * refill, or one the 2g program governed and emptied. Information: the migration refills the
+   * lanes its repair step sealed, not this list.
    */
   ftfRefill: (MultiTokenPoolLaneKey & {
     /** The pool group. */
