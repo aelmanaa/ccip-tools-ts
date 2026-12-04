@@ -13,19 +13,13 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
-import {
-  type AccountMeta,
-  type TransactionInstruction,
-  PublicKey,
-  SystemProgram,
-} from '@solana/web3.js'
+import { type AccountMeta, type TransactionInstruction, PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
-import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
 import {
   type GroupChainPolicyAccount,
@@ -60,6 +54,7 @@ import {
   parseLaneKeys,
   proposalBase,
   sealLanes,
+  setLanePauseInstruction,
   signerRole,
   unsealLanes,
 } from './write-common.ts'
@@ -576,7 +571,6 @@ export class SetPoolGroupLanePause extends PoolGroupWriteOperation<
     const expected = { [`lanes.${mint.toBase58()}.paused`]: current }
     if (!byFlags.size) return { group: ref.group, items: [], judge: null, expected, extra: {} }
     const program = createPoolGroupProgram(chain, ref.program, parsed.payer)
-    const state = deriveTokenPoolConfigPda(ref.program, mint)
     const items = []
     for (const { flags, selectors: chunk } of byFlags.values()) {
       const lanes = chunk.map((selector) => ({
@@ -595,18 +589,7 @@ export class SetPoolGroupLanePause extends PoolGroupWriteOperation<
           chain,
           parsed,
           lanes,
-          (metas) =>
-            program.methods
-              .setLanePause({ mint, pausedOutbound: flags[0], pausedInbound: flags[1] })
-              .accountsStrict({
-                state,
-                group: ref.group,
-                authority,
-                systemProgram: SystemProgram.programId,
-                ...eventAccounts(ref.program),
-              })
-              .remainingAccounts(metas)
-              .instruction(),
+          (metas) => setLanePauseInstruction(program, ref, mint, authority, flags, metas),
           {
             [authority.toBase58()]: signerRole(group.owner, authority),
           },

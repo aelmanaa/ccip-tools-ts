@@ -48,7 +48,7 @@ import {
   deriveTokenPoolChainConfigPda,
   deriveTokenPoolFeeVaultPda,
 } from '../../programs/token-pool.ts'
-import { parsePublicKey } from '../../validate.ts'
+import { parseOptionalPublicKey, parsePublicKey } from '../../validate.ts'
 import {
   type PoolGroupStateTail,
   decodePoolGroupChainConfigV2,
@@ -114,6 +114,7 @@ import {
   readPoolStates,
   requireExpectedGroupOwner,
   sealLanes,
+  setLanePauseInstruction,
   signerRole,
   unsealLanes,
 } from './write-common.ts'
@@ -566,7 +567,12 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
 
 // ─── unlink_lanes ────────────────────────────────────────────────────────────────────────────
 
-type ParsedUnlink = ParsedGroupWrite & { selector: bigint; lanes: LaneMints }
+type ParsedUnlink = ParsedGroupWrite & {
+  selector: bigint
+  lanes: LaneMints
+  /** The pauser lifting the lanes' own group pause in the same transaction (S9d B1). */
+  liftBy?: PublicKey
+}
 
 /** The named policy records a lane references on its chain (the unlink's derivation, reused by detach). @internal */
 export const laneRecords = (program: PublicKey, s: PoolGroupLaneState) =>
@@ -588,10 +594,18 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
     const mints = parseTokenAddresses(this.name, params.tokenAddresses)
     if (!mints?.length)
       throw new CCTParamsInvalidError(this.name, 'tokenAddresses', 'must name at least one lane')
+    const liftBy = parseOptionalPublicKey(this.name, 'liftLanePauseBy', params.liftLanePauseBy)
+    if (liftBy && params.budget?.executor === 'squads-v4')
+      throw new CCTParamsInvalidError(
+        this.name,
+        'liftLanePauseBy',
+        'a Squads vault signs alone: lift the lane pause in its own proposal first (setPoolGroupLanePause), then unlink',
+      )
     return {
       ...parseGroupWrite(this.name, params),
       selector: validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector),
       lanes: { mints },
+      ...(liftBy && { liftBy }),
     }
   }
 
@@ -609,7 +623,7 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
     const { ref, authority, selector } = parsed
     const mints = await mintsOf(this.name, chain, ref.program, parsed.lanes)
     const gcpAddress = poolGroupPdas.groupChain(ref.program, ref.group, selector)
-    await readPoolGroup(this.name, chain, ref)
+    const { group } = await readPoolGroup(this.name, chain, ref)
     const pools = await readPoolStates(this.name, chain, ref.program, mints, authority)
     const states = await readPoolGroupLaneStates(
       chain,
@@ -632,8 +646,11 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
           `tokenAddresses[${i}]`,
           `${where} is group-driven (LaneGroupDriven): it leaves with closePoolGroupLanes, after the member drops the chain or the group stops admitting it`,
         )
-      // G11 (lanes.rs:478-488): the token owner cannot move a lane out of its group's pause
-      const pause = unlinkBlockingPause(s, pools[i]!.tail, ref.group)
+      // G11 (lanes.rs:478-488): the token owner cannot move a lane out of its group's pause; with
+      // `liftLanePauseBy` the lane's own pause is lifted first in the same transaction (S9d B1)
+      const pause = unlinkBlockingPause(s, pools[i]!.tail, ref.group, {
+        laneLifted: !!parsed.liftBy,
+      })
       if (pause)
         throw new CCTParamsInvalidError(
           this.name,
@@ -643,8 +660,18 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
       const t = pools[i]!.tail
       if (t.layout === 'group64' && t.member && t.group === ref.group.toBase58())
         boundLanes.push(mint.toBase58())
+      const paused: readonly [boolean, boolean] = [s.ext.pausedOutbound, s.ext.pausedInbound]
+      if (parsed.liftBy && (paused[0] || paused[1]))
+        requireGate(
+          this.name,
+          group,
+          parsed.liftBy,
+          { kind: 'pause', current: paused, requested: [false, false] },
+          'set_lane_pause',
+        )
       return {
         mint,
+        lifted: !!parsed.liftBy && (paused[0] || paused[1]),
         refs: laneRecords(ref.program, s),
         metas: [
           meta(pools[i]!.address, true), // 2h group 3: `State` writable (releases the count)
@@ -655,6 +682,22 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
       }
     })
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
+    // S9d B1: each paused lane's `set_lane_pause(false, false)` by the pauser, in the unlink's own
+    // transaction and before it (the prelude), so the judge simulates both: the post-state is the
+    // unlinked lane, never a live linked one
+    const lifts = new Map<string, TransactionInstruction>()
+    for (const l of lanes.filter((x) => x.lifted))
+      lifts.set(
+        l.mint.toBase58(),
+        await setLanePauseInstruction(
+          client,
+          ref,
+          l.mint,
+          parsed.liftBy!,
+          [false, false],
+          [meta(deriveTokenPoolChainConfigV2Pda(ref.program, selector, l.mint), true)],
+        ),
+      )
     const items = await fittedItems(
       this.name,
       chain,
@@ -680,9 +723,20 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
           .instruction()
       },
       {
-        signerRoles: { [authority.toBase58()]: 'pool-owner' },
+        signerRoles: {
+          [authority.toBase58()]: 'pool-owner',
+          ...(parsed.liftBy &&
+            lifts.size && { [parsed.liftBy.toBase58()]: signerRole(group.owner, parsed.liftBy) }),
+        },
         tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
         describe: (l) => `the lane of ${l.mint.toBase58()}`,
+        ...(lifts.size && {
+          preludeOf: (chunk: typeof lanes) =>
+            chunk.flatMap((l) => {
+              const ix = lifts.get(l.mint.toBase58())
+              return ix ? [ix] : []
+            }),
+        }),
       },
     )
     return {
@@ -700,6 +754,7 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
       expected: {
         [`lanes.${selector}.linked`]: mints.map((m) => [m.toBase58(), true]),
         [`lanes.${selector}.records`]: lanes.map((l) => [l.mint.toBase58(), l.refs]),
+        ...(lifts.size && { [`lanes.${selector}.pauseLiftedBy`]: parsed.liftBy!.toBase58() }),
       },
       // a bound member's unlinked lane fails closed (rule 1): the owner's own act, a warning
       findings: boundLanes.map((mint) => ({
@@ -1292,11 +1347,16 @@ export function unlinkBlockingPause(
   state: Pick<PoolGroupLaneState, 'groupChain' | 'ext'>,
   tail: PoolGroupStateTail,
   group: PublicKey,
+  opts: {
+    /** The lane's own pause is lifted in the unlink's transaction (S9d B1): only it is skipped. */
+    laneLifted?: boolean
+  } = {},
 ): string | null {
   const r = state.groupChain?.record
   if (r?.groupPaused) return 'the group pause'
   if (r?.pausedOutbound || r?.pausedInbound) return "the chain's pause"
-  if (state.ext?.pausedOutbound || state.ext?.pausedInbound) return "the lane's pause"
+  if (!opts.laneLifted && (state.ext?.pausedOutbound || state.ext?.pausedInbound))
+    return "the lane's pause"
   if (
     tail.layout === 'group64' &&
     tail.group === group.toBase58() &&

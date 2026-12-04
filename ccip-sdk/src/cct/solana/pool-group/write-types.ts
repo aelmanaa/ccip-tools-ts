@@ -1638,6 +1638,14 @@ export type UnlinkPoolGroupLanesParams = PoolGroupWriteParams & {
   remoteChainSelector: bigint
   /** The lanes, by mint. */
   tokenAddresses: string[]
+  /**
+   * The group's pauser (its owner or an `UNPAUSER_ROLE` holder) that lifts the lanes' own group
+   * pause in the same transaction, right before the unlink (`set_lane_pause(false, false)`): the
+   * removal's pause flow (S9d B1), so no window reopens a lane. A lane's own pause then no longer
+   * refuses the unlink (the group, chain and token pauses still do), the transaction needs both
+   * signers, and it is judged on the post-state of both instructions. Not with `'squads-v4'`.
+   */
+  liftLanePauseBy?: string
 }
 
 /** One lane to create in a pool group by hand. */

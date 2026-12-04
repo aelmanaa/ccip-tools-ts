@@ -6,7 +6,12 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
-import { type AccountMeta, type TransactionInstruction, PublicKey } from '@solana/web3.js'
+import {
+  type AccountMeta,
+  type TransactionInstruction,
+  PublicKey,
+  SystemProgram,
+} from '@solana/web3.js'
 
 import type { LaneRecordType } from '../../../../chain.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
@@ -30,6 +35,7 @@ import { toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
 import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
 import { poolGroupProgramError } from '../program-errors.ts'
+import type { createPoolGroupProgram } from '../program.ts'
 import { type PoolState, poolState } from '../remote-lane.ts'
 import {
   type GroupRoleFacts,
@@ -708,4 +714,31 @@ export function sealedLaneKeys(value: unknown): PoolGroupLaneKey[] {
       ? [{ tokenAddress, remoteChainSelector: BigInt(selector) }]
       : []
   })
+}
+
+/**
+ * One `set_lane_pause` instruction: the lanes of `mint` whose `ChainConfigV2`s `metas` names set to
+ * `flags` by `authority` (the pause op's builder; the removal's unlink lifts the group's lane pause
+ * with it in its own transaction, S9d B1).
+ * @internal
+ */
+export function setLanePauseInstruction(
+  program: ReturnType<typeof createPoolGroupProgram>,
+  ref: Pick<ParsedPoolGroupRef, 'program' | 'group'>,
+  mint: PublicKey,
+  authority: PublicKey,
+  flags: readonly [boolean, boolean],
+  metas: AccountMeta[],
+): Promise<TransactionInstruction> {
+  return program.methods
+    .setLanePause({ mint, pausedOutbound: flags[0], pausedInbound: flags[1] })
+    .accountsStrict({
+      state: deriveTokenPoolConfigPda(ref.program, mint),
+      group: ref.group,
+      authority,
+      systemProgram: SystemProgram.programId,
+      ...eventAccounts(ref.program),
+    })
+    .remainingAccounts(metas)
+    .instruction()
 }
