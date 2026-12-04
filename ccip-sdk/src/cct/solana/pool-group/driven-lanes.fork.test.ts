@@ -310,6 +310,59 @@ describe(
       )
     })
 
+    it('a group role closes an admitted driven lane (asGroupRole, G11): byGroupRole from the landed event; the crank brings it back', async () => {
+      const c = { ...g, remoteChainSelector: SEPOLIA }
+      // D's lane is admitted and live: the role pauses the chain's driven lanes, then closes it
+      await cct.setPoolGroupChainLanes({ ...c, drivenLanesPaused: true, wallet: wallet() })
+      // without the flag a still-admitted lane is the member's opt-out: refused
+      await assert.rejects(
+        cct.generateUnsignedClosePoolGroupLanes({
+          ...c,
+          tokenAddresses: [D],
+          confirmInFlightDrained: [lane(D)],
+          payer: owner.publicKey.toBase58(),
+        }),
+        (err: unknown) => isParam('tokenAddresses')(err) && /asGroupRole/.test(String(err)),
+      )
+      const r = await cct.closePoolGroupLanes({
+        ...c,
+        tokenAddresses: [D],
+        asGroupRole: true,
+        confirmInFlightDrained: [lane(D)],
+        getChain,
+        wallet: wallet(),
+      })
+      assert.equal(r.byGroupRole, true)
+      assert.ok(
+        r.events?.some((e) => e.name === 'GroupLaneClosed' && e.data.byGroupRole),
+        'the landed GroupLaneClosed says a role closed it',
+      )
+      assert.deepEqual(
+        await cct.getPoolGroupLanes({ ...g, remoteChainSelector: SEPOLIA, kind: 'driven' }),
+        [],
+      )
+      // the member is still admitted: the crank rematerializes it (paused), and the lift makes it
+      // live again for the round trip
+      await cct.materializePoolGroupLanes({
+        ...c,
+        tokenAddresses: [D],
+        getChain,
+        wallet: wallet(),
+      })
+      await cct.setPoolGroupChainLanes({
+        ...c,
+        drivenLanesPaused: false,
+        acknowledgeLiveAdmission: [lane(D)],
+        getChain,
+        wallet: wallet(),
+      })
+      const back = await cct.getPoolGroupLanes({ ...c, kind: 'driven' })
+      assert.deepEqual(
+        back.map((l) => l.tokenAddress),
+        [D],
+      )
+    })
+
     it('round trip: pause, D drops its chain and closes its lane in one write, memberships close', async () => {
       const c = { ...g, remoteChainSelector: SEPOLIA }
       // dropping a live lane needs its confirmation
