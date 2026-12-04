@@ -375,6 +375,25 @@ describe(
 
     it('linked lanes (M7): init, pool data long with a UID, unlink refused without confirmDropped and on a lane that trusts no pool', async () => {
       const c = { ...g, remoteChainSelector: SEPOLIA }
+      // 2h group 3: linking needs the bound membership (MintNotGroupMember). D and E left in the
+      // round trip, so their slots are marked left in this group: they rejoin it (no proof needed,
+      // the slot names this group) without remote tokens, i.e. with hand-linked lanes only
+      await cct.joinPoolGroup({
+        ...g,
+        poolGroupMembers: [
+          { tokenAddress: D, remoteTokens: [] },
+          { tokenAddress: E, remoteTokens: [] },
+        ],
+        wallet: wallet(),
+      })
+      for (const t of [D, E]) {
+        const m = await cct.getPoolGroupTokenMembership({
+          poolProgramAddress: PROGRAM,
+          tokenAddress: t,
+        })
+        assert.equal(m.membership?.member, true)
+        assert.equal(m.membership.group, G2)
+      }
       // the chain paused both ways: no linked lane goes live, so no make-live check runs
       await cct.setPoolGroupChainPause({
         ...c,
@@ -458,35 +477,17 @@ describe(
         getChain,
         wallet: wallet(),
       })
-      // unlinked, the lane trusts only its own pools (none): the group's are dropped (A21)
-      const record = await cct.getPoolGroupChain(c)
-      const dropped = record.policy.connection.remotePools.map((p) => p.address)
+      // 2h group 4 G11: the token owner cannot unlink a lane its group holds paused (the chain is
+      // paused both ways here): the program refuses in the simulation, before the SDK's
+      // confirmDropped and NO_REMOTE_POOL judgements (S9b adds the pre-flight and moves this
+      // coverage onto an unpaused chain)
       await assert.rejects(
         cct.generateUnsignedUnlinkPoolGroupLanes({
           ...c,
           tokenAddresses: [D],
           payer: owner.publicKey.toBase58(),
         }),
-        isParam('confirmDropped'),
-      )
-      // unlinked, the lane is a standard lane that trusts no pool: the guard refuses it
-      await assert.rejects(
-        cct.unlinkPoolGroupLanes({
-          ...c,
-          tokenAddresses: [D],
-          confirmDropped: [{ lane: lane(D), remotePools: dropped }],
-          getChain,
-          wallet: wallet(),
-        }),
-        (e: unknown) => {
-          const findings: unknown = e instanceof CCTParamsInvalidError ? e.context.findings : []
-          return (
-            isParam('guards')(e) &&
-            Array.isArray(findings) &&
-            findings.length > 0 &&
-            findings.every((f: unknown) => Reflect.get(Object(f), 'check') === 'NO_REMOTE_POOL')
-          )
-        },
+        (e: unknown) => isParam('simulation')(e) && /LanePausedByGroup/.test(String(e)),
       )
     })
 
@@ -541,6 +542,23 @@ describe(
             isEnabled: true,
           },
         },
+        getChain,
+        wallet: wallet(),
+      })
+      // G11: the owner's unlink needs the chain unpaused (the earlier test left it paused); D's
+      // lane drops its UID first, or the lift's make-live check refuses it (UID_MISMATCH)
+      await cct.setPoolGroupLanePoolData({
+        poolProgramAddress: PROGRAM,
+        ...lane(D),
+        poolDataFormat: 'long',
+        uid: null,
+        getChain,
+        wallet: wallet(),
+      })
+      await cct.setPoolGroupChainPause({
+        ...c,
+        pausedOutbound: false,
+        pausedInbound: false,
         getChain,
         wallet: wallet(),
       })
