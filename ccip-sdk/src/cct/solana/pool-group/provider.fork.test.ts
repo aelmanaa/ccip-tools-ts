@@ -20,7 +20,7 @@
  * - a same-instance config change (the provider bit) keeps the engine attached (`detached: false`;
  *   the rules fail every detach, so a detach would fail the write);
  * - the lock budget: a swap with detach at a named policy's 48-record default is refused before any
- *   RPC with the program's count (`EngineSwapTooManyAccounts` backstop) and the fixes.
+ *   send (after the op reads the group) with the program's count (`EngineSwapTooManyAccounts` backstop) and the fixes.
  *
  * Every write lands on the local fork only.
  *
@@ -463,7 +463,7 @@ describe(
       })
     })
 
-    it("the lock budget: a swap with detach at a named policy's 48-record default is refused before any RPC, with the program's count and the fixes", async () => {
+    it("the lock budget: a swap with detach at a named policy's 48-record default is refused by the op before any send, with the program's count and the fixes", async () => {
       fresh()
       const { group, selectors } = await createForkGroup48(cct, PROGRAM, wallet())
       const gref = { poolProgramAddress: PROGRAM, poolGroupAddress: group }
@@ -523,7 +523,7 @@ describe(
       // engine B: another program and 4 other statics, detaching A: 4 + 48 + 1 + 10 + 1 = 64 by
       // the program's count, plus the policy account the SDK passes
       const b: PoolGroupPolicyEngine = {
-        // another executable program the pool allows as an engine (the refusal comes before any RPC)
+        // another executable program the pool allows as an engine (the op refuses before any send)
         program: MEMO_PROGRAM,
         staticAccounts: [0, 1, 2, 3].map(() => Keypair.generate().publicKey.toBase58()),
         writableStatics: [],
