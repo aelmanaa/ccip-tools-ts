@@ -380,6 +380,7 @@ async function expandGroup(
     records.filter((r) => r.version < 2).length + policies.filter((p) => p.version < 2).length
   if (v1) {
     const id = stepId(ctx, 'migratePoolGroupRecords')
+    const dependsOn = [...after, ...early]
     early.push(id)
     specs.push(
       opStep(
@@ -388,7 +389,7 @@ async function expandGroup(
           id,
           name: 'migratePoolGroupRecords',
           operation: 'migratePoolGroupRecords',
-          dependsOn: [...after, ...early],
+          dependsOn,
           summary: `migrate ${v1} version-1 chain record(s) and policies to version 2 (permissionless)`,
           writeSet: [keys.group(group), ...selectors.map((s) => keys.chain(group, s))],
           guardReads: [],

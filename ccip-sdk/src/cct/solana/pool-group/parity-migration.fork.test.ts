@@ -1,0 +1,554 @@
+/**
+ * S8e: `migratePoolGroupToParity` end to end on a Surfpool fork of Devnet. Before the 2h upgrade
+ * the frozen S7 build (`MTTP_S7_SDK`, M7) writes 2g scenarios onto the real 2g groups 8vAdkK (6
+ * linked lanes on Sepolia) and 2vT87r (1 lane): a legacy-flagged record pool, a case-(iii) lane on
+ * an empty record, an overhead-drift lane (R5), a disabled inline fee and a 10,000 bps one (G5), a
+ * standard FTF override, a named RATE_LIMIT policy, and mixed decimals on the group target. Then:
+ * the pre-flight on 2g, the upgrade, a third party migrating a lane early, the planner with a
+ * stranger as `crankPayer` up to the post-check (the blockers block, the unacknowledged G5 lane is
+ * left at revision 0), the fixes, and the cutover with the legacy clear. A test key holds every
+ * role and the ownership through the role-table cheatcode. Every write lands on the local fork only.
+ *
+ * Run (through the private-RPC wrapper): `FORK_TESTS=1 MTTP_S7_SDK=<worktree of 2c857e1d> node
+ * --test src/cct/solana/pool-group/parity-migration.fork.test.ts` (needs `surfpool` and the 2h
+ * binary).
+ */
+
+import assert from 'node:assert/strict'
+import { after, before, describe, it } from 'node:test'
+
+import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
+import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
+
+import '../../../index.ts'
+import { reachableRpcEndpoint, rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
+import type { ChainGetter } from '../../../chain.ts'
+import { EVMChain } from '../../../evm/index.ts'
+import { networkInfo } from '../../../networks.ts'
+import {
+  type SurfpoolInstance,
+  isSurfpoolAvailable,
+  pollFork,
+  startFork,
+  stopFork,
+  surfnetRequest,
+} from '../../../solana/__tests__/surfpool.ts'
+import { SolanaChain } from '../../../solana/index.ts'
+import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
+import { CCTParamsInvalidError } from '../../errors.ts'
+import { SolanaTokenManager } from '../index.ts'
+import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
+import { POOL_GROUPS_PROGRAM, has2hBinary, upgradeForkTo2h } from './__tests__/fork-2h.ts'
+import { type S7Manager, hasS7Build, loadS7 } from './__tests__/s7-frozen.ts'
+import { decodePoolGroupIdlAccount } from './accounts.ts'
+import type { PoolGroupParityMigrationStepName } from './planners/types.ts'
+import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
+
+const E = new PublicKey('8vAdkKLVbYvrfpNF7bZYAHGuBs3T4GwBrT36cK8u7raH')
+const O = new PublicKey('2vT87rBXGGNfWgWTvLNT8HthcPQ1FcEaKqNu2nBMmU6B')
+const PORT = 18_995
+const SEPOLIA = networkInfo('ethereum-testnet-sepolia').chainSelector
+const program = POOL_GROUPS_PROGRAM.toBase58()
+/** The Sepolia MTTP pool E's lanes trust, and another Sepolia MTTP pool flagged for legacy data. */
+const MTTP = '0x6304228a2908E45fC87f6cc685E6fC309f5A8624'
+const FLAGGED = '0x0Ca7c8ddFba890a4aC3398DB9E22FA11462D1589'
+const fee = (over: Record<string, unknown> = {}) => ({
+  destGasOverhead: 200_000,
+  destBytesOverhead: 192,
+  finalityFeeUSDCents: 0,
+  fastFinalityFeeUSDCents: 0,
+  finalityTransferFeeBps: 10,
+  fastFinalityTransferFeeBps: 10,
+  isEnabled: true,
+  ...over,
+})
+const rl = { enabled: true, capacity: 1_000_000_000_000n, rate: 1_000_000_000n }
+/** The gas overhead that marks an S7-written lane fee for the fork patch. */
+const MARK = 271_828
+
+describe(
+  'S8e: migratePoolGroupToParity on 2g scenarios written by the frozen S7 build (Devnet fork)',
+  { skip: !isSurfpoolAvailable() || !has2hBinary() || !hasS7Build(), timeout: 2_400_000 },
+  () => {
+    const fork: { surfpool?: SurfpoolInstance; connection?: Connection } = {}
+    let chain: SolanaChain
+    let cct: SolanaTokenManager
+    let s7: S7Manager
+    let getChain: ChainGetter
+    let s7GetChain: (selector: bigint) => Promise<unknown>
+    const key = Keypair.generate()
+    const stranger = Keypair.generate()
+    const payer = key.publicKey.toBase58()
+    const ref = (g: PublicKey) => ({ poolProgramAddress: program, poolGroupAddress: g.toBase58() })
+    let L: string[] = []
+    const lane = (i: number) => ({ tokenAddress: L[i]!, remoteChainSelector: SEPOLIA })
+    const policies: { connEmpty?: number; connLong?: number; fee32?: number; rateLimit?: number } =
+      {}
+    const fresh = () => {
+      chain = new SolanaChain(
+        new Connection(fork.connection!.rpcEndpoint, 'confirmed'),
+        networkInfo('solana-devnet'),
+        { apiClient: null },
+      )
+      cct = SolanaTokenManager.fromChain(chain)
+    }
+    const readGroup = (g: PublicKey) => async () =>
+      decodePoolGroupIdlAccount('group', (await fork.connection!.getAccountInfo(g))!.data, 'g')
+    /** One S7 (2g) write, signed by the test key. */
+    const w7 = async (op: string, params: Record<string, unknown>) =>
+      s7[op]!({ poolProgramAddress: program, wallet: new AnchorWallet(key), ...params })
+    const classes = (over: Record<string, unknown>) => ({
+      connection: { kind: 'default' },
+      fee: { kind: 'default' },
+      rateLimit: { kind: 'default' },
+      security: { kind: 'inline' },
+      ...over,
+    })
+    /** Sets a mint's `State.config.decimals` (byte 73). */
+    async function setDecimals(mint: string, decimals: number) {
+      const address = deriveTokenPoolConfigPda(POOL_GROUPS_PROGRAM, new PublicKey(mint))
+      const info = (await fork.connection!.getAccountInfo(address))!
+      const data = Buffer.from(info.data)
+      data.writeUInt8(decimals, 73)
+      await surfnetRequest(fork.connection!, 'surfnet_setAccount', [
+        address.toBase58(),
+        {
+          data: data.toString('hex'),
+          lamports: info.lamports,
+          owner: info.owner.toBase58(),
+          executable: false,
+        },
+      ])
+    }
+    /**
+     * Rewrites a lane's own fee config on the fork (`ChainConfigV2.token_transfer_fee_config`,
+     * located by the marked gas overhead S7 wrote: gas u32, bytes u32, two fees u32, two bps u16,
+     * enabled).
+     */
+    async function patchLaneFee(mint: string, edit: (fee: Buffer) => void) {
+      const address = deriveTokenPoolChainConfigV2Pda(
+        POOL_GROUPS_PROGRAM,
+        SEPOLIA,
+        new PublicKey(mint),
+      )
+      const info = (await fork.connection!.getAccountInfo(address))!
+      const data = Buffer.from(info.data)
+      const marker = Buffer.alloc(8)
+      marker.writeUInt32LE(MARK, 0)
+      marker.writeUInt32LE(192, 4)
+      const at = data.indexOf(marker)
+      assert.ok(at > 0 && data.indexOf(marker, at + 1) < 0, 'the marked fee is found once')
+      edit(data.subarray(at, at + 21))
+      await surfnetRequest(fork.connection!, 'surfnet_setAccount', [
+        address.toBase58(),
+        {
+          data: data.toString('hex'),
+          lamports: info.lamports,
+          owner: info.owner.toBase58(),
+          executable: false,
+        },
+      ])
+      await pollFork(
+        async () => (await fork.connection!.getAccountInfo(address))!.data.equals(data),
+        (same) => same,
+      )
+    }
+    const params = (over: Record<string, unknown> = {}) => ({
+      poolProgramAddress: program,
+      poolGroupAddresses: [E.toBase58(), O.toBase58()],
+      getChain,
+      actors: { 'pool-group-owner': payer, 'pool-group-role': payer },
+      solana: { crankPayer: stranger.publicKey.toBase58() },
+      ...over,
+    })
+    let runId: string | undefined
+    const landed: string[] = []
+    /**
+     * Runs the plan with the key, then the stranger (the cranks), until neither lands a step.
+     * @returns the last run's block, and every step landed by name
+     */
+    async function drive(over: Record<string, unknown> = {}) {
+      const names: PoolGroupParityMigrationStepName[] = []
+      let blockedBy: { reason: string } | undefined
+      for (let round = 0; round < 20; round++) {
+        let progress = false
+        for (const k of [key, stranger]) {
+          fresh()
+          const r = await cct.migratePoolGroupToParity({
+            ...params(over),
+            ...(runId && { runId }),
+            landedStepIds: landed,
+            wallet: new AnchorWallet(k),
+          })
+          runId = r.runId
+          landed.push(...r.steps.map((s) => s.id))
+          names.push(...r.steps.map((s) => s.name))
+          if (r.steps.length) progress = true
+          blockedBy = r.blockedBy
+        }
+        if (!progress) break
+      }
+      return { names, blockedBy }
+    }
+
+    before(async () => {
+      const started = await startFork({ upstreamUrl: rpcEndpoint('RPC_SOLANA_DEVNET'), port: PORT })
+      Object.assign(fork, started)
+      fresh()
+      for (const k of [key, stranger]) {
+        const sig = await started.connection.requestAirdrop(k.publicKey, 50 * LAMPORTS_PER_SOL)
+        await started.connection.confirmTransaction(sig, 'confirmed')
+      }
+      const sepoliaUrl = await reachableRpcEndpoint('RPC_SEPOLIA')
+      const sepolia = await EVMChain.fromUrl(sepoliaUrl)
+      getChain = (selector) =>
+        selector === SEPOLIA
+          ? Promise.resolve(sepolia)
+          : Promise.reject(new CCTParamsInvalidError('test', 'getChain', `no RPC for ${selector}`))
+      const loaded = await loadS7(new Connection(started.connection.rpcEndpoint, 'confirmed'))
+      s7 = loaded.manager
+      const s7Sepolia = await loaded.evmChain(sepoliaUrl)
+      s7GetChain = (selector) =>
+        selector === SEPOLIA ? Promise.resolve(s7Sepolia) : Promise.reject(new Error('no RPC'))
+      for (const g of [E, O]) {
+        await setGroupRolesOnFork(started.connection, g, allRoles(key.publicKey), key.publicKey)
+        await pollFork(readGroup(g), (x) => x.owner.equals(key.publicKey))
+      }
+      L = (await cct.getPoolGroupLanes(ref(E))).map((l) => l.tokenAddress).sort()
+      assert.equal(L.length, 6)
+    })
+    after(() => stopFork(fork))
+
+    it('2g (frozen S7 build): the scenarios are written on the 2g program', async () => {
+      const g = { poolGroupAddress: E.toBase58() }
+      const lanes = (i: number) => ({ ...g, remoteChainSelector: SEPOLIA, tokenAddresses: [L[i]] })
+      // a legacy-flagged pool on the group's Sepolia record
+      await w7('setPoolGroupChainPolicy', {
+        ...g,
+        remoteChainSelector: SEPOLIA,
+        section: {
+          policyClass: 'connection',
+          connection: {
+            remotePools: [
+              { address: MTTP, allowLegacyPoolData: false },
+              { address: FLAGGED, allowLegacyPoolData: true },
+            ],
+          },
+        },
+        detachFromPoolGroupDefault: true,
+        getChain: s7GetChain,
+      })
+      // L0: an inline fee without gas (G5: DestOverheadNotFound once converted) and an FTF override
+      // written while RATE_LIMIT was inline (2g governs it when RATE_LIMIT moves back); L1: a 10,000 bps inline fee (G5), its mint at 6
+      // decimals (the group target turns mixed). The S7 SDK refuses both fees on a live lane (its
+      // lane check), so a valid marked fee is written with it and its two fields are then set on the
+      // fork; a disabled fee cannot exist on 2g while CONNECTION is a long record.
+      const ownFee = (i: number) =>
+        w7('setPoolGroupMemberLaneInline', {
+          ...g,
+          tokenAddress: L[i],
+          remoteChainSelector: SEPOLIA,
+          update: { kind: 'configV2', tokenTransferFeeConfig: fee({ destGasOverhead: MARK }) },
+          getChain: s7GetChain,
+        })
+      await ownFee(0)
+      await w7('assignPoolGroupLanePolicies', {
+        ...lanes(0),
+        classSource: classes({ fee: { kind: 'inline' }, rateLimit: { kind: 'inline' } }),
+        getChain: s7GetChain,
+      })
+      await w7('setPoolGroupMemberLaneInline', {
+        ...g,
+        tokenAddress: L[0],
+        remoteChainSelector: SEPOLIA,
+        update: { kind: 'fastFinalityRateLimits', inbound: rl, outbound: rl },
+      })
+      await w7('assignPoolGroupLanePolicies', {
+        ...lanes(0),
+        classSource: classes({ fee: { kind: 'inline' } }),
+        getChain: s7GetChain,
+      })
+      await patchLaneFee(L[0]!, (f) => f.writeUInt32LE(0, 0))
+      await ownFee(1)
+      await w7('assignPoolGroupLanePolicies', {
+        ...lanes(1),
+        classSource: classes({ fee: { kind: 'inline' } }),
+        getChain: s7GetChain,
+      })
+      await patchLaneFee(L[1]!, (f) => {
+        f.writeUInt32LE(200_000, 0)
+        f.writeUInt16LE(10_000, 16)
+        f.writeUInt16LE(10_000, 18)
+      })
+      await setDecimals(L[1]!, 6)
+      // both G5 lanes paused: their remote side is not registered on Sepolia, so the lane check
+      // refuses any FEE or RATE_LIMIT write on them while live (the pause does not change G5)
+      for (const i of [0, 1])
+        await w7('setPoolGroupLanePause', {
+          ...g,
+          tokenAddress: L[i],
+          remoteChainSelectors: [SEPOLIA],
+          pausedOutbound: true,
+          pausedInbound: true,
+        })
+      // L2: case (iii): no own pools, CONNECTION from a policy record with no pools (paused first)
+      const created = async (classesOf: string[]) => {
+        const r = await w7('createPoolGroupPolicy', { ...g, classes: classesOf })
+        const id = Reflect.get(Object(r), 'policyId')
+        assert.equal(typeof id, 'number')
+        await w7('initPoolGroupPolicyChainRecord', {
+          ...g,
+          policyId: id,
+          remoteChainSelector: SEPOLIA,
+        })
+        return id as number
+      }
+      policies.connEmpty = await created(['connection'])
+      await w7('setPoolGroupLanePause', {
+        ...g,
+        tokenAddress: L[2],
+        remoteChainSelectors: [SEPOLIA],
+        pausedOutbound: true,
+        pausedInbound: true,
+      })
+      await w7('setPoolGroupMemberLaneInline', {
+        ...g,
+        tokenAddress: L[2],
+        remoteChainSelector: SEPOLIA,
+        update: { kind: 'remote', remotePoolAddresses: [] },
+      })
+      await w7('assignPoolGroupLanePolicies', {
+        ...lanes(2),
+        classSource: classes({ connection: { kind: 'policy', policyId: policies.connEmpty } }),
+        confirmDropped: [{ lane: lane(2), remotePools: [MTTP, FLAGGED] }],
+      })
+      // L3: the overhead drift: CONNECTION from a long record, FEE from a record with 32 bytes
+      policies.connLong = await created(['connection'])
+      await w7('editPoolGroupPolicyChainRecord', {
+        ...g,
+        policyId: policies.connLong,
+        remoteChainSelector: SEPOLIA,
+        section: {
+          policyClass: 'connection',
+          connection: {
+            remotePools: [{ address: MTTP, allowLegacyPoolData: false }],
+            poolDataFormat: 'long',
+          },
+        },
+        detachFromPolicyDefault: true,
+      })
+      policies.fee32 = await created(['fee'])
+      await w7('editPoolGroupPolicyChainRecord', {
+        ...g,
+        policyId: policies.fee32,
+        remoteChainSelector: SEPOLIA,
+        section: { policyClass: 'fee', tokenTransferFeeConfig: fee() },
+        detachFromPolicyDefault: true,
+      })
+      await w7('setPoolGroupLanePause', {
+        ...g,
+        tokenAddress: L[3],
+        remoteChainSelectors: [SEPOLIA],
+        pausedOutbound: true,
+        pausedInbound: true,
+      })
+      await w7('assignPoolGroupLanePolicies', {
+        ...lanes(3),
+        classSource: classes({
+          connection: { kind: 'policy', policyId: policies.connLong },
+          fee: { kind: 'policy', policyId: policies.fee32 },
+        }),
+        confirmDropped: [{ lane: lane(3), remotePools: [FLAGGED] }],
+      })
+      // 2g refuses the assignment over a short fee record, but not lowering the record afterwards
+      // (the lane's CONNECTION is not inline, so the record carries no demand): the drift
+      await w7('editPoolGroupPolicyChainRecord', {
+        ...g,
+        policyId: policies.fee32,
+        remoteChainSelector: SEPOLIA,
+        section: { policyClass: 'fee', tokenTransferFeeConfig: { destBytesOverhead: 32 } },
+      })
+      // L4, L5: RATE_LIMIT from a named policy (a uniform named target)
+      policies.rateLimit = await created(['rateLimit'])
+      await w7('assignPoolGroupLanePolicies', {
+        ...g,
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: [L[4], L[5]],
+        classSource: classes({ rateLimit: { kind: 'policy', policyId: policies.rateLimit } }),
+        getChain: s7GetChain,
+      })
+    })
+
+    it('on 2g: getPoolGroupParityStatus lists the scenarios with their before-the-upgrade fixes; the plan waits for the upgrade', async () => {
+      fresh()
+      const status = await cct.getPoolGroupParityStatus({
+        poolProgramAddress: program,
+        poolGroupAddresses: [E.toBase58(), O.toBase58()],
+      })
+      assert.equal(status.parity2h, false)
+      assert.ok(status.extend && status.extend.allocatedBytes > 0)
+      const ids = (xs: readonly { tokenAddress: string }[]) => xs.map((x) => x.tokenAddress).sort()
+      assert.deepEqual(ids(status.emptyRemotePoolRecords), [L[2]])
+      assert.ok(status.emptyRemotePoolRecords[0]!.beforeUpgrade)
+      assert.deepEqual(ids(status.overheadDrift), [L[3]])
+      const codeOf = (i: number) =>
+        status.failClosedAfterMigration.find((x) => x.tokenAddress === L[i])?.code
+      assert.equal(status.failClosedAfterMigration.length, 2)
+      assert.equal(codeOf(0), 'DestOverheadNotFound')
+      assert.equal(codeOf(1), 'InvalidTokenTransferFeeBps')
+      const flagged = status.flaggedRecords.find((r) => r.poolGroupAddress === E.toBase58())
+      assert.ok(flagged && flagged.policyId === null && flagged.lanes.length > 0)
+      const target = (g: PublicKey, t: 'group' | number) =>
+        status.decimalsPerTarget.find(
+          (x) =>
+            x.poolGroupAddress === g.toBase58() &&
+            (t === 'group'
+              ? x.target === 'group'
+              : x.target !== 'group' && x.target.policyId === t),
+        )
+      assert.deepEqual(target(E, 'group')?.values, [6, 9])
+      assert.equal(target(E, policies.rateLimit!)?.uniform, true)
+      assert.equal(target(O, 'group')?.uniform, true)
+      // the G1 list: every lane with RATE_LIMIT from a record and no governed override. L0's own
+      // override (written while RATE_LIMIT was inline) was governed by the 2g program when
+      // RATE_LIMIT moved back onto the record, so it is not listed (no takeover is left for 2h)
+      assert.deepEqual(
+        status.ftfRepair.map((x) => x.tokenAddress).sort(),
+        [...L.slice(1), (await cct.getPoolGroupLanes(ref(O)))[0]!.tokenAddress].sort(),
+      )
+      assert.ok(status.ftfRepair.every((x) => x.action === 'create'))
+      assert.equal(status.revisionZeroLanes.length, 7)
+      assert.ok(status.blockers.length >= 3)
+      const plan = await cct.getPoolGroupParityMigrationPlan({ ...params(), payer })
+      assert.match(plan.blockedBy?.reason ?? '', /^programUpgrade:/)
+      assert.deepEqual(
+        plan.steps.map((s) => s.name),
+        ['awaitProgramUpgrade'],
+      )
+    })
+
+    it('after the upgrade: a third party migrates a lane early; the plan skips it, binds the uniform targets before the lanes, repairs FTF, leaves the G5 lane at revision 0, binds the mixed group after the lanes, and the post-check blocks on the blockers', async () => {
+      await upgradeForkTo2h(chain)
+      fresh()
+      // the group and records first (a stranger cranks them), then the early lane
+      await cct.migratePoolGroup({ ...ref(E), wallet: new AnchorWallet(stranger) })
+      await pollFork(readGroup(E), (x) => x.version === 3)
+      fresh()
+      await cct.migratePoolGroupRecords({ ...ref(E), wallet: new AnchorWallet(stranger) })
+      fresh()
+      const early = await pollFork(
+        async () => {
+          fresh()
+          return cct.migratePoolGroupLanes({
+            ...ref(E),
+            remoteChainSelector: SEPOLIA,
+            tokenAddresses: [L[5]!],
+            wallet: new AnchorWallet(stranger),
+          })
+        },
+        (r) => r.conversions.length === 1,
+      )
+      assert.equal(early.conversions[0]!.tokenAddress, L[5])
+      const run = await drive({ acknowledge: { failClosedLanes: [lane(1)] } })
+      // the early lane is never in a migration step of the plan
+      const steps = landed.filter((id) => id.includes('/migratePoolGroupLanes/'))
+      assert.ok(steps.length > 0)
+      // order: the uniform bindings before the lanes, the mixed binding after
+      const first = (n: PoolGroupParityMigrationStepName) => run.names.indexOf(n)
+      assert.ok(first('bindUniformTargets') >= 0, run.names.join(','))
+      assert.ok(first('bindUniformTargets') < first('migratePoolGroupLanes'))
+      assert.ok(first('initPoolGroupLaneFtfBuckets') < first('migratePoolGroupLanes'))
+      assert.ok(first('resetPoolGroupLaneBuckets') < first('migratePoolGroupLanes'))
+      assert.ok(first('bindMixedTargets') > first('migratePoolGroupLanes'))
+      assert.match(run.blockedBy?.reason ?? '', /postCheck of 8vAdk/)
+      fresh()
+      const lanes = await cct.getPoolGroupLanes(ref(E))
+      const rev = (i: number) => lanes.find((l) => l.tokenAddress === L[i])!.extRevision
+      assert.equal(rev(0), 0, 'the unacknowledged G5 lane stays at revision 0')
+      assert.equal(rev(1), 1, 'the acknowledged G5 lane is migrated')
+      assert.equal(rev(2), 0, 'case (iii) blocks')
+      assert.equal(rev(3), 0, 'the overhead drift blocks')
+      assert.equal(rev(4), 1)
+      const l0 = lanes.find((l) => l.tokenAddress === L[0])!
+      assert.equal(l0.ftfOverride, 'governed', 'its override stays governed')
+      assert.equal(l0.failsClosed.outbound, null, 'at revision 0 the fee without gas still sends')
+      const g = await cct.getPoolGroup(ref(E))
+      assert.equal(g.parity.rateLimitDecimals, 9, 'the mixed group bound after the lanes')
+      assert.equal(lanes.find((l) => l.tokenAddress === L[1])!.typeSource?.rateLimit.kind, 'inline')
+      const named = await cct.getPoolGroupPolicy({ ...ref(E), policyId: policies.rateLimit! })
+      assert.equal(named.rateLimitDecimals, 9, 'the uniform named target bound before the lanes')
+      assert.equal((await cct.getPoolGroup(ref(O))).parity.rateLimitDecimals, 9)
+    })
+
+    it('the fixes unblock it; with cutover the owner cuts over and the legacy flags are cleared', async () => {
+      fresh()
+      // case (iii): the record gets its pools in long; overhead drift: the fee record covers 192 B
+      await cct.editPoolGroupPolicyChainRecord({
+        ...ref(E),
+        policyId: policies.connEmpty!,
+        remoteChainSelector: SEPOLIA,
+        section: { recordType: 'remotePool', remotePools: [MTTP], poolDataFormat: 'long' },
+        getChain,
+        wallet: new AnchorWallet(key),
+      })
+      fresh()
+      await cct.editPoolGroupPolicyChainRecord({
+        ...ref(E),
+        policyId: policies.fee32!,
+        remoteChainSelector: SEPOLIA,
+        section: { recordType: 'destOverhead', destBytesOverhead: 192 },
+        getChain,
+        wallet: new AnchorWallet(key),
+      })
+      // the G5 lanes: L1 (migrated, acknowledged) gets a fee below 10,000 bps; L0 is migrated
+      // acknowledged, then gets an enabled fee
+      const fixFee = async (i: number) => {
+        fresh()
+        await cct.setPoolGroupMemberLaneInline({
+          ...ref(E),
+          ...lane(i),
+          update: { kind: 'configV2', tokenTransferFeeConfig: fee() },
+          getChain,
+          wallet: new AnchorWallet(key),
+        })
+      }
+      await fixFee(1)
+      const migrated = await drive({ acknowledge: { failClosedLanes: [lane(0)] } })
+      assert.equal(migrated.blockedBy, undefined, migrated.blockedBy?.reason ?? '')
+      fresh()
+      const l0 = await cct.getPoolGroupLane({ poolProgramAddress: program, ...lane(0) })
+      assert.equal(l0.extRevision, 1)
+      assert.equal(
+        l0.failsClosed.outbound?.code,
+        'DestOverheadNotFound',
+        'acknowledged: it fails closed',
+      )
+      await fixFee(0)
+      const done = await drive({
+        cutover: true,
+        confirmIrreversible: true,
+        acknowledge: { failClosedLanes: [lane(0)] },
+      })
+      assert.equal(done.blockedBy, undefined, done.blockedBy?.reason ?? '')
+      assert.ok(done.names.includes('setPoolGroupParityCutover'))
+      assert.ok(done.names.includes('clearPoolGroupRecordLegacyPools'))
+      for (const g of [E, O]) {
+        const x = await pollFork(readGroup(g), (y) => y.parity.parityCutover)
+        assert.equal(x.version, 3)
+      }
+      fresh()
+      const status = await cct.getPoolGroupParityStatus({
+        poolProgramAddress: program,
+        poolGroupAddresses: [E.toBase58(), O.toBase58()],
+      })
+      assert.deepEqual(status.revisionZeroLanes, [])
+      assert.deepEqual(status.flaggedRecords, [])
+      assert.ok(status.records.every((r) => r.version === 2))
+      assert.deepEqual(status.ftfRepair, [])
+      for (const l of await cct.getPoolGroupLanes(ref(E))) {
+        assert.equal(l.extRevision, 1)
+        assert.equal(l.parityCutover, true)
+      }
+    })
+  },
+)

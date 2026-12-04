@@ -616,80 +616,162 @@ export type PoolGroupParityStatus = {
   observedAt: bigint
   /** Each group: its account version (1/2/3), owner and parity state. */
   groups: {
+    /** The pool group. */
     poolGroupAddress: string
+    /** The account version. */
     version: number
+    /** The owner. */
     owner: string
+    /** Whether the group passed its parity cutover. */
     parityCutover: boolean
     /** The group's RATE_LIMIT decimals binding; `null` when unbound. */
     rateLimitDecimals: number | null
     /** The open binding session, if any. */
     bindingSession: {
+      /** The session id. */
       id: number
+      /** The target's policy, or `null` for the group's records. */
       targetPolicyId: number | null
+      /** The decimals. */
       decimals: number
+      /** Begun with `force`. */
       force: boolean
     } | null
   }[]
   /** Every chain record and its version (1 before `migratePoolGroupRecords`). */
-  records: (PoolGroupParityRecordRef & { version: number })[]
+  records: (PoolGroupParityRecordRef & {
+    /** The account version (1 before migratePoolGroupRecords). */
+    version: number
+  })[]
   /** Named policies: version, the types they carry and their binding. */
   policies: {
+    /** The pool group. */
     poolGroupAddress: string
+    /** The named policy. */
     policyId: number
+    /** The account version. */
     version: number
+    /** The types it carries. */
     recordTypes: string[]
+    /** The RATE_LIMIT decimals binding; `null` when unbound. */
     rateLimitDecimals: number | null
   }[]
   /** Records holding remote pools flagged for legacy pool data, and the lanes reading them. */
-  flaggedRecords: (PoolGroupParityRecordRef & { pools: string[]; lanes: MultiTokenPoolLaneKey[] })[]
+  flaggedRecords: (PoolGroupParityRecordRef & {
+    /** The pools (or their count). */
+    pools: string[]
+    /** The lanes reading it. */
+    lanes: MultiTokenPoolLaneKey[]
+  })[]
   /** Mints whose pool `State` carries bytes no known tail explains (the token pause refuses them). */
-  stateSlack: { tokenAddress: string; extraBytes: number; fix: string }[]
+  stateSlack: {
+    /** The mint. */
+    tokenAddress: string
+    /** Bytes past the standard length. */
+    extraBytes: number
+    /** What to do. */
+    fix: string
+  }[]
   /** Lanes with more than 32 own pools once converted (`TooManyLaneRemotePools`). */
   ownPoolsOverflow: PoolGroupParityLaneItem[]
   /** Per RATE_LIMIT target: its binding, the lanes drawing from it with their mint decimals. */
   decimalsPerTarget: {
+    /** The pool group. */
     poolGroupAddress: string
     /** `'group'`, or the named policy. */
-    target: 'group' | { policyId: number }
+    target:
+      | 'group'
+      | {
+          /** The named policy. */
+          policyId: number
+        }
     /** The bound decimals; `null` when unbound. */
     bound: number | null
     /** The lanes drawing RATE_LIMIT from it. */
-    lanes: (MultiTokenPoolLaneKey & { decimals: number })[]
+    lanes: (MultiTokenPoolLaneKey & {
+      /** The mint's decimals. */
+      decimals: number
+    })[]
     /** Their distinct mint decimals. */
     values: number[]
     /** One value (or no lane): the binding runs right after the records (step 5b). */
     uniform: boolean
   }[]
   /** Groups whose onboarding is frozen until bound (unbound groups on a 2h program, M2). */
-  onboardingFrozen: { poolGroupAddress: string; reason: string }[]
+  onboardingFrozen: {
+    /** The pool group. */
+    poolGroupAddress: string
+    /** Why. */
+    reason: string
+  }[]
   /** Records whose stored lane total differs from the lanes found (`member_lane_count`, `lane_ref_count`). */
-  laneTotalDrift: (PoolGroupParityRecordRef & { stored: number; found: number; fix: string })[]
+  laneTotalDrift: (PoolGroupParityRecordRef & {
+    /** The total the record stores. */
+    stored: number
+    /** The lanes found. */
+    found: number
+    /** What to do. */
+    fix: string
+  })[]
   /** Case (iii) lanes on a record with no remote pools (`MigrationNeedsRecordPools`): blockers. */
   emptyRemotePoolRecords: PoolGroupParityLaneItem[]
   /** Case (ii) lanes whose DestOverhead record does not cover the long data they will send (R5). */
   overheadDrift: PoolGroupParityLaneItem[]
   /** Lanes with RATE_LIMIT from a record and no governed FTF override (G1): steps 6-7. */
-  ftfRepair: (MultiTokenPoolLaneKey & { poolGroupAddress: string; action: 'create' | 'takeOver' })[]
+  ftfRepair: (MultiTokenPoolLaneKey & {
+    /** The pool group. */
+    poolGroupAddress: string
+    /** `'create'` a new override, or `'takeOver'` a standard one (governed and emptied). */
+    action: 'create' | 'takeOver'
+  })[]
   /** Lanes that fail closed once at revision 1 (G5: a fee missing, disabled, without gas, 10,000 bps, under 32 bytes). */
-  failClosedAfterMigration: (PoolGroupParityLaneItem & { code: string })[]
+  failClosedAfterMigration: (PoolGroupParityLaneItem & {
+    /** The program error once migrated. */
+    code: string
+  })[]
   /** Records whose fee charges 10,000 bps or enables a fee without gas (dormant until 2h reads them). */
   failClosedRecords: (PoolGroupParityRecordRef & {
+    /** Why. */
     reason: string
+    /** What to do. */
     fix: string
+    /** A fix to make before the upgrade, with SDK ≤ mttp/s7. */
     beforeUpgrade?: boolean
   })[]
   /** Pre-2h `Legacy32` records with pools: they can only lose pools, or move to long (G8). */
-  legacyRecords: (PoolGroupParityRecordRef & { pools: number; fix: string })[]
+  legacyRecords: (PoolGroupParityRecordRef & {
+    /** The pools (or their count). */
+    pools: number
+    /** What to do. */
+    fix: string
+  })[]
   /** Linked lanes at revision 0 (group-driven ones included): step 10's input, a cutover blocker. */
-  revisionZeroLanes: (MultiTokenPoolLaneKey & { poolGroupAddress: string; groupDriven: boolean })[]
+  revisionZeroLanes: (MultiTokenPoolLaneKey & {
+    /** The pool group. */
+    poolGroupAddress: string
+    /** A group-driven lane. */
+    groupDriven: boolean
+  })[]
   /** Lanes that could not be read (each with why). */
-  unreadableLanes: (MultiTokenPoolLaneKey & { poolGroupAddress: string; reason: string })[]
+  unreadableLanes: (MultiTokenPoolLaneKey & {
+    /** The pool group. */
+    poolGroupAddress: string
+    /** Why. */
+    reason: string
+  })[]
   /**
    * The program's allocation for the upgrade (2g only): the ELF bytes its `ProgramData` holds now
    * and, with `newProgramSize`, how much `solana program extend` must add (note 15 recommends
    * 200 KiB, 256 KiB with group 3).
    */
-  extend: { allocatedBytes: number; newProgramSize?: number; extendBytes?: number } | null
+  extend: {
+    /** The ELF bytes the `ProgramData` holds now. */
+    allocatedBytes: number
+    /** The 2h binary size given. */
+    newProgramSize?: number
+    /** Bytes `solana program extend` must add at least. */
+    extendBytes?: number
+  } | null
   /** Messages toward this chain the CCIP API reports not executed, for the G1 lanes' tokens (best effort). */
   pendingInboundFtf?: {
     /** Whether the API could be asked. */
@@ -698,9 +780,13 @@ export type PoolGroupParityStatus = {
     note: string
     /** The messages. */
     messages: {
+      /** The CCIP message id. */
       messageId: string
+      /** Its status in the CCIP API. */
       status: string
+      /** The source chain. */
       remoteChainSelector: bigint
+      /** The mint. */
       tokenAddress: string
     }[]
   }
@@ -740,7 +826,15 @@ export type SolanaMigratePoolGroupToParityParams = MultiTokenPoolPlanOptions &
      * `policies` by policy id. Omitted, the value most of its lanes have (a tie blocks); the lanes
      * with other decimals move to inline RATE_LIMIT first.
      */
-    bindingDecimals?: Record<string, { group?: number; policies?: Record<number, number> }>
+    bindingDecimals?: Record<
+      string,
+      {
+        /** The group's chain records. */
+        group?: number
+        /** Named policies, by id. */
+        policies?: Record<number, number>
+      }
+    >
     /** What the migration and the cutover may leave failing closed, listed exactly. */
     acknowledge?: {
       /** G5 lanes migrated anyway (they fail closed once converted); unlisted ones stay at revision 0. */
@@ -749,8 +843,16 @@ export type SolanaMigratePoolGroupToParityParams = MultiTokenPoolPlanOptions &
       cutover?: Record<
         string,
         {
+          /** Linked lanes left at revision 0 (they fail `LaneNotMigrated`). */
           revisionZeroLanes?: MultiTokenPoolLaneKey[]
-          unboundTargets?: ('group' | { policyId: number })[]
+          /** Unbound targets with lanes drawing from them (they fail `RateLimitDecimalsUnbound`). */
+          unboundTargets?: (
+            | 'group'
+            | {
+                /** The named policy. */
+                policyId: number
+              }
+          )[]
         }
       >
     }
