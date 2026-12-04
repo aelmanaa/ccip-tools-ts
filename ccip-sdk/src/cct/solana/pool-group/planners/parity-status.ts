@@ -40,6 +40,7 @@ import {
   isUnread,
   laneFailsClosed,
   laneFeeFailure,
+  laneMembershipFailure,
   laneSectionsFor,
 } from '../lane.ts'
 import { decodeOwned, listProgramAccounts, memcmp } from '../operations/common.ts'
@@ -505,10 +506,12 @@ function applyGroup(
           true,
         ),
       )
-    // review S8e minor 3: G5 on the converted lane, judged alone
-    const converted = laneFeeFailure(
-      convertedLaneState(s, predicted, record?.poolDataFormat ?? null),
-    )
+    // review S8e minor 3: G5 on the converted lane, judged alone; S9c: a lane a membership rule
+    // stops (a mint that is not a bound member after the cutover, rule 6) fails closed whatever
+    // its fee, so its conversion brings no new failure (as the migration's judge sees it)
+    const convertedState = convertedLaneState(s, predicted, record?.poolDataFormat ?? null)
+    const stopped = laneMembershipFailure(convertedState)
+    const converted = stopped && !isUnread(stopped) ? undefined : laneFeeFailure(convertedState)
     if (converted && isUnread(converted))
       status.unreadableLanes.push({
         ...key,
