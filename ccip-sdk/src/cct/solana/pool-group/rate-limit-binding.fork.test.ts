@@ -17,7 +17,8 @@ import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
 
 import '../../../index.ts'
-import { rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
+import { reachableRpcEndpoint, rpcEndpoint } from '../../../../../scripts/test-endpoints.ts'
+import { EVMChain } from '../../../evm/index.ts'
 import { networkInfo } from '../../../networks.ts'
 import {
   type SurfpoolInstance,
@@ -103,6 +104,60 @@ describe(
         poolGroupsCoder.types.encode('GroupChainPolicy', v).copy(d, 8)
         return d
       })
+    /** Rewrites one IDL type stored at offset 8 of an account. */
+    const patchType = (
+      address: PublicKey,
+      type: string,
+      edit: (v: Record<string, unknown>) => void,
+    ) =>
+      patch(address, (d) => {
+        const v = poolGroupsCoder.types.decode<Record<string, unknown>>(type, d.subarray(8))
+        edit(v)
+        poolGroupsCoder.types.encode(type, v).copy(d, 8)
+        return d
+      })
+    /** Unbinds a bound group on the fork (its parity and its chain records' mirror), to reuse it. */
+    async function unbind(g: PublicKey) {
+      const decoded = await readGroup(g)()
+      await patchType(g, 'Group', (v) => {
+        const parity = v.parity as Record<string, unknown>
+        parity.rateLimitDecimalsSet = false
+        parity.rateLimitDecimals = 0
+      })
+      for (const sel of decoded.chainSelectors)
+        await patchType(
+          poolGroupPdas.groupChain(POOL_GROUPS_PROGRAM, g, BigInt(sel.toString())),
+          'GroupChainPolicy',
+          (v) => {
+            v.rateLimitDecimalsSet = false
+            v.rateLimitDecimals = 0
+          },
+        )
+      await pollFork(readGroup(g), (x) => !x.parity.rateLimitDecimalsSet)
+      fresh()
+    }
+    /** Makes a 2h policy (bound at creation) and its records unbound, as a pre-2h policy is. */
+    async function unbindPolicy(g: PublicKey, policyId: number, selectors: bigint[]) {
+      const policy = poolGroupPdas.policy(POOL_GROUPS_PROGRAM, g, policyId)
+      await patchType(policy, 'Policy', (v) => {
+        v.rateLimitDecimalsSet = false
+        v.rateLimitDecimals = 0
+      })
+      for (const sel of selectors)
+        await patchType(
+          poolGroupPdas.policyChain(POOL_GROUPS_PROGRAM, policy, sel),
+          'PolicyChainRecord',
+          (v) => {
+            v.rateLimitDecimalsSet = false
+            v.rateLimitDecimals = 0
+          },
+        )
+      await pollFork(
+        () => cct.getPoolGroupPolicy({ ...ref(g), policyId }),
+        (p) => p.rateLimitDecimals === null,
+      )
+      fresh()
+    }
     /** The test key holds every role, and owns the group. */
     async function takeOver(g: PublicKey) {
       await setGroupRolesOnFork(chain.connection, g, allRoles(key.publicKey), key.publicKey)
@@ -172,6 +227,60 @@ describe(
         'the waves hold disjoint lanes',
       )
       assert.match(plan.steps[0]!.summary, /freezes links, lane creations, joins, materializations/)
+    })
+
+    it('review S8d minor 13 / S8d leftover: the open session freezes a link and the onboarding planner; the resumed run lands the binding', async () => {
+      await begin(EIGHT)
+      const all = 'default' as const
+      // a link refused before any simulation (RateLimitBindingInProgress)
+      await assert.rejects(
+        cct.generateUnsignedLinkPoolGroupLanes({
+          ...ref(EIGHT),
+          remoteChainSelector: SEPOLIA,
+          tokenAddresses: [lanes[0]!.tokenAddress],
+          typeSource: {
+            connection: all,
+            remotePool: all,
+            rateLimit: all,
+            fee: all,
+            destOverhead: all,
+            security: 'inline',
+          },
+          payer,
+        }),
+        (e: unknown) => e instanceof CCTParamsInvalidError && /binding session/.test(e.message),
+      )
+      // the onboarding planner reports the freeze (blockedBy), never builds the frozen steps
+      const onboarding = await cct.getMultiTokenPoolTokenOnboardingPlan({
+        ...ref(EIGHT),
+        payer,
+        tokens: [
+          {
+            tokenAddress: '9f8hfytiF6aiEgVuvPyGLEztWjipruyeF2H3JZmMBQEh',
+            remoteTokens: [
+              {
+                remoteChainSelector: SEPOLIA,
+                remoteTokenAddress: '0xcd686cd10978a16d0a93375ac8de9aa141eed2f1',
+                remoteTokenDecimals: 18,
+              },
+            ],
+          },
+        ],
+        solana: { laneKind: 'linked' },
+      })
+      assert.match(onboarding.blockedBy?.reason ?? '', /rateLimitBindingSession/)
+      // the run resumes the session it did not begin (no cancel): proves, finishes, lands bound
+      const run = await cct.bindPoolGroupRateLimitDecimals({ ...ref(EIGHT), wallet: wallet() })
+      assert.equal(run.blockedBy, undefined, run.blockedBy?.reason ?? '')
+      assert.deepEqual(
+        run.steps.map((x) => x.name),
+        ['proveLanes', 'finishBinding'],
+      )
+      const g = await pollFork(readGroup(EIGHT), (x) => x.parity.rateLimitDecimalsSet)
+      assert.equal(g.parity.rateLimitDecimals, 9)
+      assert.equal(g.parity.bindingActive, false)
+      // unbound again for the next tests (fork cheatcode)
+      await unbind(EIGHT)
     })
 
     it('M5: a lane set changed between the read and Begin is a CCTStateChangedError; cancel recovers', async () => {
@@ -256,7 +365,7 @@ describe(
         decimals: 9,
       })
       assert.deepEqual(
-        plan.steps.map((s) => s.name),
+        [...new Set(plan.steps.map((s) => s.name))],
         ['moveStrandedLanesInline', 'beginBinding', 'proveLanes', 'finishBinding'],
       )
       // force with a wrong list is refused: it must name exactly the stranded lanes
@@ -277,14 +386,23 @@ describe(
       })
       assert.equal(run.blockedBy, undefined, run.blockedBy?.reason ?? '')
       assert.deepEqual(
-        run.steps.map((s) => s.name),
+        [...new Set(run.steps.map((s) => s.name))],
         ['moveStrandedLanesInline', 'beginBinding', 'proveLanes', 'finishBinding'],
       )
+      // review S8d M-C: the moved lane's inline buckets are reported, and a disabled one is written
+      // with the record's limit in the mint's decimals
+      const limits = run.findings.filter((f) => /moving RATE_LIMIT inline applies/.test(f.reason))
+      assert.ok(limits.length > 0, 'the moved lane limits are reported')
       const g = await pollFork(readGroup(EIGHT), (x) => x.parity.rateLimitDecimalsSet)
       assert.equal(g.parity.rateLimitDecimals, 9)
       fresh()
       const moved = await cct.getPoolGroupLane({ poolProgramAddress: program, ...odd })
       assert.equal(moved.typeSource?.rateLimit.kind, 'inline')
+      if (limits.some((f) => /the plan writes/.test(f.reason)))
+        assert.ok(
+          run.steps.filter((s) => s.name === 'moveStrandedLanesInline').length > 1,
+          'the bucket write landed',
+        )
       assert.equal(moved.failsClosed.outbound, null, moved.failsClosed.outbound?.reason ?? '')
       assert.equal(moved.failsClosed.inbound, null)
       for (const l of lanes.slice(0, 5)) {
@@ -421,6 +539,139 @@ describe(
         (p) => p.rateLimitDecimals !== null,
       )
       assert.equal(bound.rateLimitDecimals, 6)
+    })
+
+    it('review S8d M-A: cancelOpenSession cancels the stale session once, then lands its own Begin and Finish', async () => {
+      fresh()
+      const created = await cct.createPoolGroupPolicy({
+        ...ref(DRIVEN),
+        recordTypes: ['rateLimit'],
+        rateLimitDecimals: 9,
+        wallet: wallet(),
+      })
+      await unbindPolicy(DRIVEN, created.policyId, [])
+      // someone else's session on it, at other decimals
+      await cct.setPoolGroupRateLimitDecimals({
+        ...ref(DRIVEN),
+        policyId: created.policyId,
+        step: { kind: 'begin', decimals: 6, force: false },
+        wallet: wallet(),
+      })
+      await pollFork(readGroup(DRIVEN), (x) => x.parity.bindingActive)
+      fresh()
+      const run = await cct.bindPoolGroupRateLimitDecimals({
+        ...ref(DRIVEN),
+        policyId: created.policyId,
+        decimals: 9,
+        cancelOpenSession: true,
+        wallet: wallet(),
+      })
+      assert.equal(run.blockedBy, undefined, run.blockedBy?.reason ?? '')
+      assert.deepEqual(
+        run.steps.map((x) => x.name),
+        ['cancelBindingSession', 'beginBinding', 'finishBinding'],
+      )
+      const bound = await pollFork(
+        () => cct.getPoolGroupPolicy({ ...ref(DRIVEN), policyId: created.policyId }),
+        (p) => p.rateLimitDecimals !== null,
+      )
+      assert.equal(bound.rateLimitDecimals, 9)
+      assert.equal((await readGroup(DRIVEN)()).parity.bindingActive, false)
+    })
+
+    it('review S8d minor 13: a named target with chain records and lanes proves through its PolicyChainRecord', async () => {
+      fresh()
+      const created = await cct.createPoolGroupPolicy({
+        ...ref(EIGHT),
+        recordTypes: ['rateLimit'],
+        rateLimitDecimals: 9,
+        wallet: wallet(),
+      })
+      const policyId = created.policyId
+      await cct.initPoolGroupPolicyChainRecord({
+        ...ref(EIGHT),
+        policyId,
+        remoteChainSelector: SEPOLIA,
+        wallet: wallet(),
+      })
+      fresh()
+      const named = lanes.slice(0, 2)
+      const dflt = { kind: 'default' } as const
+      await cct.assignPoolGroupLanePolicies({
+        ...ref(EIGHT),
+        remoteChainSelector: SEPOLIA,
+        tokenAddresses: named.map((l) => l.tokenAddress),
+        typeSource: {
+          connection: dflt,
+          remotePool: { kind: 'inline' },
+          rateLimit: { kind: 'policy', policyId },
+          fee: dflt,
+          destOverhead: dflt,
+          security: { kind: 'inline' },
+        },
+        // the lanes' trust as migrate_lanes left it (case ii)
+        trustedPoolsSource: { kind: 'default' },
+        getChain: async () => EVMChain.fromUrl(await reachableRpcEndpoint('RPC_SEPOLIA')),
+        wallet: wallet(),
+      })
+      await unbindPolicy(EIGHT, policyId, [SEPOLIA])
+      const plan = await cct.getPoolGroupRateLimitDecimalsBindingPlan({
+        ...ref(EIGHT),
+        policyId,
+        payer,
+      })
+      assert.equal(plan.blockedBy, undefined, plan.blockedBy?.reason ?? '')
+      assert.deepEqual(
+        plan.steps.map((x) => [x.name, x.progress]),
+        [
+          ['beginBinding', 1],
+          ['proveLanes', 2],
+          ['finishBinding', 1],
+        ],
+      )
+      const run = await cct.bindPoolGroupRateLimitDecimals({
+        ...ref(EIGHT),
+        policyId,
+        wallet: wallet(),
+      })
+      assert.equal(run.blockedBy, undefined, run.blockedBy?.reason ?? '')
+      const bound = await pollFork(
+        () => cct.getPoolGroupPolicy({ ...ref(EIGHT), policyId }),
+        (p) => p.rateLimitDecimals !== null,
+      )
+      assert.equal(bound.rateLimitDecimals, 9)
+      fresh()
+      const record = await cct.getPoolGroupPolicyChainRecord({
+        ...ref(EIGHT),
+        policyId,
+        remoteChainSelector: SEPOLIA,
+      })
+      assert.equal(record.rateLimitDecimals, 9)
+    })
+
+    it('review S8d M-B: the G1 repair governs the driven lanes too; their FTF transfers pass', async () => {
+      fresh()
+      const selectors = (await cct.getPoolGroup(ref(DRIVEN))).remoteChainSelectors
+      for (const remoteChainSelector of selectors) {
+        await cct.initPoolGroupLaneFtfBuckets({
+          ...ref(DRIVEN),
+          remoteChainSelector,
+          wallet: wallet(),
+        })
+        fresh()
+      }
+      const read = await pollFork(
+        async () => {
+          fresh()
+          return cct.getPoolGroupLanes(ref(DRIVEN))
+        },
+        (ls) => ls.every((l) => l.ftfOverride === 'governed'),
+      )
+      assert.ok(read.some((l) => l.kind === 'driven'))
+      for (const l of read) {
+        assert.equal(l.ftfOverride, 'governed', `${l.tokenAddress} → ${l.remoteChainSelector}`)
+        assert.deepEqual(l.failsClosedFtf, { outbound: null, inbound: null })
+      }
     })
   },
 )

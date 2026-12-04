@@ -67,21 +67,29 @@ import { POOL_GROUP_PAUSE_OPERATIONS } from './pool-group/operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './pool-group/operations/policies.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from './pool-group/operations/security.ts'
 import { POOL_GROUP_TOKEN_PAUSE_OPERATIONS } from './pool-group/operations/token-pause.ts'
-import { SOLANA_MULTI_TOKEN_POOL_PLANNERS } from './pool-group/planners/index.ts'
+import {
+  SOLANA_MULTI_TOKEN_POOL_PLANNERS,
+  getPoolGroupParityStatus,
+} from './pool-group/planners/index.ts'
 import type {
   ExecuteBindPoolGroupRateLimitDecimalsParams,
   ExecuteEnableMultiTokenPoolChainParams,
+  ExecuteMigratePoolGroupToParityParams,
   ExecuteOnboardMultiTokenPoolTokensParams,
   ExecutePoolGroupPlanResult,
   ExecuteRemoveMultiTokenPoolTokenParams,
   GenerateBindPoolGroupRateLimitDecimalsParams,
   GenerateEnableMultiTokenPoolChainParams,
+  GenerateMigratePoolGroupToParityParams,
   GenerateOnboardMultiTokenPoolTokensParams,
   GeneratePoolGroupPlanResult,
   GenerateRemoveMultiTokenPoolTokenParams,
+  GetPoolGroupParityStatusParams,
   PoolGroupChainEnablementStepName,
   PoolGroupLeaveStepName,
   PoolGroupOnboardingStepName,
+  PoolGroupParityMigrationStepName,
+  PoolGroupParityStatus,
   PoolGroupPlan,
   PoolGroupRateLimitBindingStepName,
 } from './pool-group/planners/types.ts'
@@ -7568,6 +7576,86 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
 
   /**
+   * Reads the 2h migration pre-flight of pool groups (every group of the program by default): per
+   * group its versions and parity state, and the lists the migration meets with their fixes (flagged
+   * records, decimals per RATE_LIMIT target, case (iii) lanes on empty records, the overhead drift,
+   * the G1 FTF repair, lanes that fail closed once migrated, revision-0 lanes, lane total drift).
+   * @remarks Read-only; works on a 2g program (before the upgrade: the fixes it lists are made with
+   * SDK ≤ mttp/s7, `beforeUpgrade`) and on a 2h one. The same object the migration plan reports.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid, a group does not exist, or the RPC
+   * refuses `getProgramAccounts` (pass `poolGroupAddresses`; the lanes need it)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @example
+   * ```ts
+   * const status = await sol.getPoolGroupParityStatus({ poolProgramAddress })
+   * console.log(status.blockers)
+   * ```
+   */
+  getPoolGroupParityStatus(opts: GetPoolGroupParityStatusParams): Promise<PoolGroupParityStatus> {
+    return getPoolGroupParityStatus(this.chain, opts)
+  }
+  /**
+   * Plans the 2h migration of pool groups (S8 §2.7.2): the group and records, the uniform
+   * RATE_LIMIT bindings, the FTF repair and refill, the lanes, the mixed bindings, the post-check,
+   * and with `cutover` the one-way cutover and the legacy clear. Builds nothing.
+   * @remarks On a 2g program it stops at `awaitProgramUpgrade`, with the fixes to make before the
+   * upgrade. The ordering is advisory (the permissionless steps can be run by anyone): every step
+   * re-reads the state. A lane that fails closed once converted (G5) stays at revision 0 unless
+   * `acknowledge.failClosedLanes` lists it, and blocks the cutover.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a step's op
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @example
+   * ```ts
+   * const plan = await sol.getPoolGroupParityMigrationPlan({ poolProgramAddress, payer })
+   * ```
+   */
+  getPoolGroupParityMigrationPlan(
+    opts: GenerateMigratePoolGroupToParityParams,
+  ): Promise<PoolGroupPlan<PoolGroupParityMigrationStepName>> {
+    return SOLANA_MULTI_TOKEN_POOL_PLANNERS.parityMigration.plan(this.chain, opts)
+  }
+  /**
+   * Builds every ready step of the 2h migration of pool groups, each by its own op on current state.
+   * @remarks Pass back `landedStepIds` (the bindings seal their lane set in the begin step id, and
+   * the FTF refill follows this run's repair) and, once `createPoolGroupRecordTable` landed, its
+   * `created.recordLookupTable` in `solana.budget.lookupTableAddresses`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a step's op
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @example
+   * ```ts
+   * const r = await sol.generateUnsignedMigratePoolGroupToParity({ poolProgramAddress, payer: vault, landedStepIds })
+   * ```
+   */
+  generateUnsignedMigratePoolGroupToParity(
+    opts: GenerateMigratePoolGroupToParityParams,
+  ): Promise<GeneratePoolGroupPlanResult<PoolGroupParityMigrationStepName>> {
+    return SOLANA_MULTI_TOKEN_POOL_PLANNERS.parityMigration.generate(this.chain, opts)
+  }
+  /**
+   * Runs the 2h migration of pool groups with `opts.wallet`: lands each ready step it is the actor
+   * of and re-plans.
+   * @remarks Stops at a step for another actor (a `crankPayer`, the owner of another group) or a
+   * block (`blockedBy`): run it again with that signer. With `cutover: true` and
+   * `confirmIrreversible: true` it ends with the one-way cutover once the post-check passes.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a step's op
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails (`context.executedSteps` lists the landed steps)
+   * @example
+   * ```ts
+   * const { steps, blockedBy } = await sol.migratePoolGroupToParity({ poolProgramAddress, wallet })
+   * ```
+   */
+  migratePoolGroupToParity(
+    opts: ExecuteMigratePoolGroupToParityParams,
+  ): Promise<ExecutePoolGroupPlanResult<PoolGroupParityMigrationStepName>> {
+    return SOLANA_MULTI_TOKEN_POOL_PLANNERS.parityMigration.execute(this.chain, opts)
+  }
+
+  /**
    * Reads the family-neutral view of one lane (same params and result as on EVM).
    * @remarks Read-only: needs no wallet and builds no transaction. `poolAddress` is the pool
    * program; omitted, the program of the mint's existing pool. Buckets and the fee config are what
@@ -7669,26 +7757,34 @@ export type * from './pool-group/types.ts'
 export {
   type ExecuteBindPoolGroupRateLimitDecimalsParams,
   type ExecuteEnableMultiTokenPoolChainParams,
+  type ExecuteMigratePoolGroupToParityParams,
   type ExecuteOnboardMultiTokenPoolTokensParams,
   type ExecutePoolGroupPlanResult,
   type ExecuteRemoveMultiTokenPoolTokenParams,
   type GenerateBindPoolGroupRateLimitDecimalsParams,
   type GenerateEnableMultiTokenPoolChainParams,
+  type GenerateMigratePoolGroupToParityParams,
   type GenerateOnboardMultiTokenPoolTokensParams,
   type GeneratePoolGroupPlanResult,
   type GenerateRemoveMultiTokenPoolTokenParams,
+  type GetPoolGroupParityStatusParams,
   type PoolGroupChainEnablementStepName,
   type PoolGroupExecutedPlanStep,
   type PoolGroupLeaveStepName,
   type PoolGroupOnboardingCreate,
   type PoolGroupOnboardingCreateChain,
   type PoolGroupOnboardingStepName,
+  type PoolGroupParityLaneItem,
+  type PoolGroupParityMigrationStepName,
+  type PoolGroupParityRecordRef,
+  type PoolGroupParityStatus,
   type PoolGroupPlan,
   type PoolGroupRateLimitBindingStepName,
   type PoolGroupReadyStep,
   type PoolGroupRunIds,
   type SolanaBindPoolGroupRateLimitDecimalsParams,
   type SolanaEnableMultiTokenPoolChainParams,
+  type SolanaMigratePoolGroupToParityParams,
   type SolanaMultiTokenPoolChainRemoteToken,
   type SolanaMultiTokenPoolOnboardingToken,
   type SolanaMultiTokenPoolPlannerExecutionOptions,
@@ -7699,6 +7795,7 @@ export {
   POOL_GROUP_CHAIN_ENABLEMENT_STEPS,
   POOL_GROUP_LEAVE_STEPS,
   POOL_GROUP_ONBOARDING_STEPS,
+  POOL_GROUP_PARITY_MIGRATION_STEPS,
   POOL_GROUP_RATE_LIMIT_BINDING_STEPS,
 } from './pool-group/planners/types.ts'
 export type * from './pool-group/write-types.ts'

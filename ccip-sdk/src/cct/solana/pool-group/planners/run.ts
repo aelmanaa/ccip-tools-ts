@@ -105,6 +105,7 @@ export async function generateFlow<Name extends string>(
       ...(b.snapshot && { snapshot: b.snapshot }),
       findings: b.findings,
       ...(b.followUps && { followUps: b.followUps }),
+      ...(b.created && { created: b.created }),
     })
   }
   return { ...plan, ready: built, payer: ctx.payer }

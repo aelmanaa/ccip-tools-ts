@@ -20,13 +20,16 @@ import '../../../index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import type { PoolGroupClassSourceByte, PoolGroupLaneExt } from './accounts.ts'
 import { GROUP, PROGRAM, SEPOLIA, hex } from './fixtures.test.helpers.ts'
-import type { PoolGroupLaneState } from './lane.ts'
+import { type PoolGroupLaneState, laneFailsClosed } from './lane.ts'
 import { overheadDriftReason, predictLaneConversion } from './operations/migration.ts'
 import { flaggedRecordRemovals } from './operations/parity-guards.ts'
 import { takenPausedMints } from './operations/token-pause.ts'
 import { sealedLaneKeys } from './operations/write-common.ts'
 import { packPoolGroupTransactions, recordTableHint } from './packer.ts'
 import { bindingMembers, scaleAmount, strandedInlineLimits } from './planners/bind-decimals.ts'
+import { majorityDecimals, needsRecordTable, parseParity } from './planners/parity-migration.ts'
+import { convertedLaneState } from './planners/parity-status.ts'
+import { POOL_GROUP_PARITY_MIGRATION_STEPS } from './planners/types.ts'
 
 const silent = { debug() {}, info() {}, warn() {}, error() {} }
 const PAYER = Keypair.generate().publicKey
@@ -390,5 +393,83 @@ describe('S8c m6: a RemotePool record write that removes any pool looks for conv
     )
     assert.equal(listed, 1)
     assert.equal(r.findings[0]?.check, 'REMOTE_LANE_MISMATCH')
+  })
+})
+
+describe('S8e migration planner: pure rules', () => {
+  it('the step tuple keeps the design order (§2.7.2), the binding before and after the lanes', () => {
+    const at = (n: (typeof POOL_GROUP_PARITY_MIGRATION_STEPS)[number]) =>
+      POOL_GROUP_PARITY_MIGRATION_STEPS.indexOf(n)
+    assert.ok(at('awaitProgramUpgrade') < at('migratePoolGroup'))
+    assert.ok(at('migratePoolGroupRecords') < at('bindUniformTargets'))
+    assert.ok(at('bindUniformTargets') < at('initPoolGroupLaneFtfBuckets'))
+    assert.ok(at('resetPoolGroupLaneBuckets') < at('migratePoolGroupLanes'))
+    assert.ok(at('migratePoolGroupLanes') < at('bindMixedTargets'))
+    assert.ok(at('postCheck') < at('setPoolGroupParityCutover'))
+    assert.ok(at('setPoolGroupParityCutover') < at('clearPoolGroupRecordLegacyPools'))
+  })
+  it('majorityDecimals: the most common value; a tie is none', () => {
+    assert.equal(majorityDecimals([9, 9, 6]), 9)
+    assert.equal(majorityDecimals([9, 6]), null)
+    assert.equal(majorityDecimals([]), null)
+  })
+  it('needsRecordTable: above 20 keys in Squads, 28 from a wallet (§2.6 measurements)', () => {
+    assert.equal(needsRecordTable(20, true), false)
+    assert.equal(needsRecordTable(21, true), true)
+    assert.equal(needsRecordTable(28, false), false)
+    assert.equal(needsRecordTable(29, false), true)
+  })
+  it('parseParity: cutover needs confirmIrreversible; lists and decimals checked before any RPC', () => {
+    const base = { poolProgramAddress: PROGRAM.toBase58(), payer: PAYER.toBase58() }
+    assert.throws(
+      () => parseParity({ ...base, cutover: true }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && e.context.param === 'confirmIrreversible',
+    )
+    assert.throws(
+      () => parseParity({ ...base, bindingDecimals: { [GROUP.toBase58()]: { group: 300 } } }),
+      CCTParamsInvalidError,
+    )
+    assert.throws(() => parseParity({ ...base, poolGroupAddresses: [] }), CCTParamsInvalidError)
+    const ok = parseParity({ ...base, cutover: true, confirmIrreversible: true })
+    assert.equal(ok.parsed.clearLegacyPools, true)
+    assert.equal(parseParity(base).parsed.clearLegacyPools, false)
+  })
+})
+
+describe('S8e pre-flight: G5 judged on the lane as migrate_lanes leaves it', () => {
+  const rev0 = ext({
+    extRevision: 0,
+    typeSource: { ...ext().typeSource, connection: dflt, remotePool: dflt, rateLimit: inline },
+  })
+  const own = [Buffer.from(hex(`0x${'22'.repeat(20)}`))]
+  it('a revision-0 lane with an inline fee disabled passes now and fails LaneFeeNotFound once converted', () => {
+    const s = laneState({ ext: rev0 })
+    ;(s as { v2: unknown }).v2 = {
+      lane: {
+        fee: {
+          destGasOverhead: 200_000,
+          destBytesOverhead: 192,
+          finalityFeeUSDCents: 0,
+          fastFinalityFeeUSDCents: 0,
+          finalityTransferFeeBps: 0,
+          fastFinalityTransferFeeBps: 0,
+          isEnabled: false,
+        },
+      },
+    }
+    const now = laneFailsClosed(s)
+    assert.ok(Array.isArray(now) && now.length === 0)
+    const predicted = predictLaneConversion(own, { remotePools: [] })
+    assert.ok('case' in predicted)
+    const converted = convertedLaneState(s, predicted, { long: {} } as never)
+    assert.equal(converted.ext!.extRevision, 1)
+    assert.equal(converted.ext!.typeSource.remotePool.kind, 'inline')
+    assert.deepEqual(converted.ext!.trustedPoolsSource, dflt)
+    const fails = laneFailsClosed(converted)
+    assert.ok(Array.isArray(fails))
+    assert.equal(fails.length, 1)
+    assert.equal(fails[0]!.code, 'LaneFeeNotFound')
+    assert.deepEqual(fails[0]!.directions, ['outbound'])
   })
 })

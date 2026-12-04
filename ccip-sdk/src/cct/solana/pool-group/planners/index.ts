@@ -13,29 +13,36 @@ import { isWallet } from '../../../../solana/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-engine.ts'
 import { parsePublicKey } from '../../validate.ts'
-import type { ParsedPoolGroupRef } from '../operations/common.ts'
+import { type ParsedPoolGroupRef, parsePoolGroupProgram } from '../operations/common.ts'
 import { parseLiveCheck } from '../write-operation.ts'
 import type { SolanaTxBudget } from '../write-types.ts'
 import { expandBinding, parseBinding } from './bind-decimals.ts'
 import { type Expansion, type PlannerContext, parsePlannerSigner } from './context.ts'
 import { expandEnablement, parseEnablement } from './enable-chain.ts'
 import { expandOnboarding, parseOnboarding } from './onboard.ts'
+import { expandParity, parseParity } from './parity-migration.ts'
+import { readParityStatus } from './parity-status.ts'
 import { expandRemoval, parseRemoval } from './remove-token.ts'
 import { type RunOptions, executeFlow, generateFlow, planFlow } from './run.ts'
 import type {
   ExecuteBindPoolGroupRateLimitDecimalsParams,
   ExecuteEnableMultiTokenPoolChainParams,
+  ExecuteMigratePoolGroupToParityParams,
   ExecuteOnboardMultiTokenPoolTokensParams,
   ExecutePoolGroupPlanResult,
   ExecuteRemoveMultiTokenPoolTokenParams,
   GenerateBindPoolGroupRateLimitDecimalsParams,
   GenerateEnableMultiTokenPoolChainParams,
+  GenerateMigratePoolGroupToParityParams,
   GenerateOnboardMultiTokenPoolTokensParams,
   GeneratePoolGroupPlanResult,
   GenerateRemoveMultiTokenPoolTokenParams,
+  GetPoolGroupParityStatusParams,
   PoolGroupChainEnablementStepName,
   PoolGroupLeaveStepName,
   PoolGroupOnboardingStepName,
+  PoolGroupParityMigrationStepName,
+  PoolGroupParityStatus,
   PoolGroupPlan,
   PoolGroupRateLimitBindingStepName,
 } from './types.ts'
@@ -168,6 +175,44 @@ const binding: Flow<
   },
 }
 
+const parityMigration: Flow<
+  PoolGroupParityMigrationStepName,
+  GenerateMigratePoolGroupToParityParams
+> = {
+  name: 'migratePoolGroupToParity',
+  prepare(chain, params, payer) {
+    const { program, parsed } = parseParity(params)
+    // the run spans groups: each step names its own; the context's group is the first one
+    const ref = { program, group: parsed.groups?.[0] ?? program }
+    const { ctx, options } = contextOf(this.name, chain, ref, params, payer)
+    return { ctx, options, expand: () => expandParity(ctx, parsed) }
+  },
+}
+
+/**
+ * `getPoolGroupParityStatus`: the 2h migration pre-flight (read-only; 2g and 2h).
+ * @throws {@link CCTParamsInvalidError} if a param is invalid, a group does not exist, or the RPC
+ *   refuses `getProgramAccounts`
+ * @internal
+ */
+export function getPoolGroupParityStatus(
+  chain: SolanaChain,
+  params: GetPoolGroupParityStatusParams,
+): Promise<PoolGroupParityStatus> {
+  const operation = 'getPoolGroupParityStatus'
+  const program = parsePoolGroupProgram(operation, params)
+  const groups = params.poolGroupAddresses?.map((g, i) =>
+    parsePublicKey(operation, `poolGroupAddresses[${i}]`, g),
+  )
+  if (params.newProgramSize !== undefined && !Number.isInteger(params.newProgramSize))
+    throw new CCTParamsInvalidError(operation, 'newProgramSize', 'must be an integer')
+  return readParityStatus(operation, chain, program, {
+    ...(groups && { groups }),
+    ...(params.newProgramSize !== undefined && { newProgramSize: params.newProgramSize }),
+    ...(params.pendingInboundFtf && { pendingInboundFtf: true }),
+  })
+}
+
 /** The three forms of one flow. */
 function forms<
   Name extends string,
@@ -227,4 +272,9 @@ export const SOLANA_MULTI_TOKEN_POOL_PLANNERS = {
     GenerateBindPoolGroupRateLimitDecimalsParams,
     ExecuteBindPoolGroupRateLimitDecimalsParams
   >(binding, ({ wallet: _w, computeUnits: _c, ...rest }, payer) => ({ ...rest, payer })),
+  parityMigration: forms<
+    PoolGroupParityMigrationStepName,
+    GenerateMigratePoolGroupToParityParams,
+    ExecuteMigratePoolGroupToParityParams
+  >(parityMigration, ({ wallet: _w, computeUnits: _c, ...rest }, payer) => ({ ...rest, payer })),
 } as const

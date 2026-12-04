@@ -438,32 +438,62 @@ export async function expandBinding(
     for (const m of moves) {
       const id = stepId(ctx, 'moveStrandedLanesInline', m.remoteChainSelector, m.tokenAddresses[0])
       moveIds.push(id)
-      specs.push(
-        opStep(
-          ctx,
-          {
-            id,
-            name: 'moveStrandedLanesInline',
-            operation: 'assignPoolGroupLanePolicies',
-            ...(cancelId && { dependsOn: [cancelId] }),
-            summary: `move RATE_LIMIT of ${m.tokenAddresses.length} lane(s) toward ${m.remoteChainSelector} inline (their mint decimals differ from ${decimals})`,
-            writeSet: m.tokenAddresses.map((t) => keys.lane(t, m.remoteChainSelector)),
-            guardReads: [],
-            signer: groupSigner(ctx, {
-              kind: 'token',
-              needed: { all: roleBit('RATE_LIMIT_ROLE') },
-            }),
-            progress: m.tokenAddresses.length,
-          },
-          POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies,
-          {
-            ...opBase(ctx),
-            remoteChainSelector: m.remoteChainSelector,
-            tokenAddresses: m.tokenAddresses,
-            typeSource: m.typeSource,
-          },
-        ),
+      const moveSpec = opStep(
+        ctx,
+        {
+          id,
+          name: 'moveStrandedLanesInline',
+          operation: 'assignPoolGroupLanePolicies',
+          ...(cancelId && { dependsOn: [cancelId] }),
+          summary: `move RATE_LIMIT of ${m.tokenAddresses.length} lane(s) toward ${m.remoteChainSelector} inline (their mint decimals differ from ${decimals})`,
+          writeSet: m.tokenAddresses.map((t) => keys.lane(t, m.remoteChainSelector)),
+          guardReads: [],
+          signer: groupSigner(ctx, {
+            kind: 'token',
+            needed: { all: roleBit('RATE_LIMIT_ROLE') },
+          }),
+          progress: m.tokenAddresses.length,
+        },
+        POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies,
+        {
+          ...opBase(ctx),
+          remoteChainSelector: m.remoteChainSelector,
+          tokenAddresses: m.tokenAddresses,
+          typeSource: m.typeSource,
+        },
       )
+      // an unsigned caller gets the bucket writes as follow-ups too (the next call's expansion no
+      // longer sees the lanes stranded)
+      const writes = m.limits.filter((l) => l.action === 'write')
+      const run = moveSpec.run
+      if (run && writes.length)
+        moveSpec.run = {
+          ...run,
+          generate: async (payer) => {
+            const built = await run.generate(payer)
+            return {
+              ...built,
+              followUps: [
+                ...(built.followUps ?? []),
+                ...writes.map((w) => ({
+                  operation: 'setPoolGroupMemberLaneInline',
+                  reason: `after the move, write the ${w.direction} rate limit of the lane of ${w.tokenAddress}: the stored inline bucket is disabled (the record's limit in the mint's decimals)`,
+                  inputs: {
+                    tokenAddress: w.tokenAddress,
+                    remoteChainSelector: m.remoteChainSelector,
+                    update: {
+                      kind: 'rateLimitBucket',
+                      direction: w.direction,
+                      fastFinality: false,
+                      config: w.scaled,
+                    },
+                  },
+                })),
+              ],
+            }
+          },
+        }
+      specs.push(moveSpec)
       // M-C: the move applies each lane's stored inline buckets; show them, and write the record's
       // limits scaled to the mint's decimals where the stored one is disabled
       for (const l of m.limits) {
@@ -487,40 +517,31 @@ export async function expandBinding(
           l.tokenAddress,
           `bucket-${l.direction}`,
         )
+        const write: BucketWrite = {
+          moveId: id,
+          bucketId,
+          tokenAddress: l.tokenAddress,
+          remoteChainSelector: m.remoteChainSelector,
+          direction: l.direction,
+          config: l.scaled,
+          mintDecimals: l.mintDecimals,
+        }
+        // remembered for the run: once the move lands the lane is no longer stranded, so the
+        // expansion that follows would not plan the write from the stranded set
+        const remembered = bucketWrites.get(ctx.landed) ?? []
+        if (!remembered.some((w) => w.bucketId === bucketId)) remembered.push(write)
+        bucketWrites.set(ctx.landed, remembered)
         moveIds.push(bucketId)
-        specs.push(
-          opStep(
-            ctx,
-            {
-              id: bucketId,
-              name: 'moveStrandedLanesInline',
-              operation: 'setPoolGroupMemberLaneInline',
-              dependsOn: [id],
-              summary: `write the ${l.direction} rate limit of the lane of ${l.tokenAddress} toward ${m.remoteChainSelector} (inline now): ${l.scaled.capacity} at ${l.scaled.rate}/s, the record's limit in the mint's ${l.mintDecimals} decimals`,
-              writeSet: [keys.lane(l.tokenAddress, m.remoteChainSelector)],
-              guardReads: [],
-              signer: groupSigner(ctx, {
-                kind: 'token',
-                needed: { all: roleBit('RATE_LIMIT_ROLE') },
-              }),
-            },
-            POOL_GROUP_MEMBER_ADMIN_OPERATIONS.setPoolGroupMemberLaneInline,
-            {
-              ...opBase(ctx),
-              tokenAddress: l.tokenAddress,
-              remoteChainSelector: m.remoteChainSelector,
-              update: {
-                kind: 'rateLimitBucket' as const,
-                direction: l.direction,
-                fastFinality: false,
-                config: l.scaled,
-              },
-            },
-          ),
-        )
+        specs.push(bucketStep(ctx, write))
       }
     }
   }
+  // bucket writes of moves this run landed, not landed yet (the lanes are not stranded any more)
+  for (const w of bucketWrites.get(ctx.landed) ?? [])
+    if (ctx.landed.has(w.moveId) && !ctx.landed.has(w.bucketId) && !moveIds.includes(w.bucketId)) {
+      moveIds.push(w.bucketId)
+      specs.push(bucketStep(ctx, { ...w, landedMove: true }))
+    }
 
   // ── begin ──
   let beginId: string | undefined
@@ -778,6 +799,54 @@ async function strandedMoves(
     out.set(key, entry)
   }
   return [...out.values()]
+}
+
+/** An inline bucket write that follows a fix-first move (review S8d M-C). */
+type BucketWrite = {
+  moveId: string
+  bucketId: string
+  tokenAddress: string
+  remoteChainSelector: bigint
+  direction: 'outbound' | 'inbound'
+  config: RateLimitConfig
+  mintDecimals: number
+  /** The move landed already: the write depends on nothing left in the plan. */
+  landedMove?: boolean
+}
+
+/**
+ * The bucket writes of a run's moves, by the run's landed-ids set (one per signed run). An unsigned
+ * caller gets each as a follow-up of the move instead (`setPoolGroupMemberLaneInline`).
+ */
+const bucketWrites = new WeakMap<Set<string>, BucketWrite[]>()
+
+/** The inline bucket write step of a moved lane. */
+function bucketStep(ctx: PlannerContext, w: BucketWrite): StepSpec<Name> {
+  return opStep(
+    ctx,
+    {
+      id: w.bucketId,
+      name: 'moveStrandedLanesInline',
+      operation: 'setPoolGroupMemberLaneInline',
+      dependsOn: w.landedMove ? [] : [w.moveId],
+      summary: `write the ${w.direction} rate limit of the lane of ${w.tokenAddress} toward ${w.remoteChainSelector} (inline now): ${w.config.capacity} at ${w.config.rate}/s, the record's limit in the mint's ${w.mintDecimals} decimals`,
+      writeSet: [keys.lane(w.tokenAddress, w.remoteChainSelector)],
+      guardReads: [],
+      signer: groupSigner(ctx, { kind: 'token', needed: { all: roleBit('RATE_LIMIT_ROLE') } }),
+    },
+    POOL_GROUP_MEMBER_ADMIN_OPERATIONS.setPoolGroupMemberLaneInline,
+    {
+      ...opBase(ctx),
+      tokenAddress: w.tokenAddress,
+      remoteChainSelector: w.remoteChainSelector,
+      update: {
+        kind: 'rateLimitBucket' as const,
+        direction: w.direction,
+        fastFinality: false,
+        config: w.config,
+      },
+    },
+  )
 }
 
 /** Scales a token amount counted in `from` decimals to `to` decimals (floor). @internal */
