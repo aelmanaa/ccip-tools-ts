@@ -545,18 +545,21 @@ export function parseFeeTokenList(
 }
 
 /**
- * The router the pool program's `PoolConfig` names (the default of `'billing'`); `undefined` when it
- * cannot be read. @internal
+ * The router the pool program's `PoolConfig` names (the default of `'billing'`); `undefined` when
+ * there is no `PoolConfig` or it names none (the default key). A failed read throws: the caller
+ * decides whether that is an error or informational (S9e review m2: a failed read is never "no
+ * router").
+ * @throws the RPC's error, or a decode error for an account that is not a `PoolConfig`
+ * @internal
  */
 export async function poolProgramRouter(
   chain: SolanaChain,
   program: PublicKey,
 ): Promise<PublicKey | undefined> {
   const address = deriveTokenPoolGlobalConfigPda(program)
-  return chain.connection
-    .getAccountInfo(address)
-    .then((info) => (info ? decodeOwned('poolConfig', info, address, program).router : undefined))
-    .catch(() => undefined)
+  const info = await chain.connection.getAccountInfo(address)
+  const router = info ? decodeOwned('poolConfig', info, address, program).router : undefined
+  return router && !router.equals(PublicKey.default) ? router : undefined
 }
 
 // ─── set_group_fee_tokens ────────────────────────────────────────────────────────────────────
@@ -665,7 +668,13 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       'set_group_fee_tokens',
     )
     // the router whose enabled billing tokens the default lists and the coverage warning reads
-    const router = parsed.router ?? (await poolProgramRouter(chain, ref.program))
+    // a failed read refuses 'billing' with the RPC's error; an explicit list only loses the warning
+    const router =
+      parsed.router ??
+      (await poolProgramRouter(chain, ref.program).catch((err: unknown) => {
+        if (parsed.feeTokens === 'billing') throw err
+        return undefined
+      }))
     let billing: string[] | undefined
     if (router)
       billing = await enabledBillingTokens(chain, router).catch((err: unknown) => {
@@ -678,7 +687,9 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
         throw new CCTParamsInvalidError(
           this.name,
           'router',
-          "'billing' lists the enabled billing tokens of the pool program's router, which cannot be read: pass router, or an explicit list",
+          router
+            ? "'billing' lists the enabled billing tokens of the pool program's router, which cannot be read: pass router, or an explicit list"
+            : "'billing' lists the enabled billing tokens of the pool program's router, and its PoolConfig names none: pass router, or an explicit list",
         )
       list = billing.map((t) => new PublicKey(t))
       if (list.length > MAX_POOL_GROUP_FEE_TOKENS)

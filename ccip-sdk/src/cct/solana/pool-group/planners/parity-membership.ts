@@ -175,7 +175,7 @@ export async function readBillingTokens(
   chain: SolanaChain,
   program: PublicKey,
 ): Promise<string[] | null> {
-  const router = await poolProgramRouter(chain, program)
+  const router = await poolProgramRouter(chain, program).catch(() => undefined)
   if (!router) return null
   return enabledBillingTokens(chain, router).catch(() => null)
 }

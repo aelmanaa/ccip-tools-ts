@@ -27,7 +27,7 @@ const SIMULATED_RECEIVER = `0x${'11'.repeat(20)}`
  * Simulates one send of 1 unit per lane with `prelude` (the engine write) before it, through core
  * `simulateLockOrBurn`. A pool refusal is `refused` with its error name; any other failure is
  * `error` with its message (a write too large to simulate with a send, a lane without a Router
- * lookup table). Never throws.
+ * lookup table, a `PoolConfig` that names no Router or could not be read). Never throws.
  * @param chain - The Solana chain.
  * @param program - The pool program (its `PoolConfig` names the Router).
  * @param lanes - The provider lanes, in order.
@@ -45,7 +45,14 @@ export async function simulateProviderSends(
   },
   sender: PublicKey,
 ): Promise<PoolGroupProviderSend[]> {
-  const router = await poolProgramRouter(chain, program)
+  // a failed read is an error outcome naming the failure, never the verdict "no Router" (S9e review m2)
+  let router: PublicKey | undefined
+  let unread: string | undefined
+  try {
+    router = await poolProgramRouter(chain, program)
+  } catch (err) {
+    unread = `reading the pool program's PoolConfig failed: ${err instanceof Error ? err.message : String(err)}`
+  }
   const instructions = prelude.instructions.filter(
     (ix) => !ix.programId.equals(ComputeBudgetProgram.programId),
   )
@@ -53,7 +60,11 @@ export async function simulateProviderSends(
   for (const lane of lanes) {
     const key = { tokenAddress: lane.tokenAddress, remoteChainSelector: lane.remoteChainSelector }
     if (!router) {
-      out.push({ ...key, outcome: 'error', error: `the pool program's PoolConfig names no Router` })
+      out.push({
+        ...key,
+        outcome: 'error',
+        error: unread ?? `the pool program's PoolConfig names no Router`,
+      })
       continue
     }
     try {

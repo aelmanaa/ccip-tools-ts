@@ -151,6 +151,26 @@ describe('S9e: simulateProviderSends', () => {
     assert.match(out[0]!.error ?? '', /names no Router/)
     assert.equal(calls.length, 0)
   })
+
+  it('S9e review m2: a failed PoolConfig read is an error naming the failure, not "no Router"', async () => {
+    const { chain, calls } = chainFor(ROUTER, () => ({ destPoolData: '0x' }))
+    Object.assign(chain.connection, {
+      getAccountInfo: () => Promise.reject(new Error('429 Too Many Requests')),
+    })
+    const out = await simulateProviderSends(
+      chain,
+      PROGRAM,
+      [lane(1), lane(2)],
+      { instructions: [write] },
+      PROGRAM,
+    )
+    for (const r of out) {
+      assert.equal(r.outcome, 'error')
+      assert.match(r.error ?? '', /PoolConfig failed: 429 Too Many Requests/)
+      assert.doesNotMatch(r.error ?? '', /names no Router/)
+    }
+    assert.equal(calls.length, 0)
+  })
 })
 
 describe('S9e review M1: a proposal re-check judges with the lookup tables it compiles with', () => {
