@@ -143,6 +143,84 @@ Driven lanes are the default and the path that scales. A token joins once. The g
 
 A driven lane is still a pair of Solana accounts the Router derives, one pair per mint and chain. `closePoolGroupLanes` closes, for anyone, a lane the record no longer admits or the member no longer lists, and returns the rent to whoever paid for it.
 
+## Pool-data providers
+
+On EVM, a token's additional pool data comes from an `IAdditionalPoolDataProvider` (for example a token-UID provider). On Solana it comes from the policy engine of the lane's SECURITY source: an engine whose config sets `providesPoolData` (bit 7 of the program's `writable_statics`). On each send, the pool calls the engine and puts what it returns into the long pool-data format as the additional data. On each receive, the engine sees the whole source pool data and can refuse it.
+
+A provider engine must run in both directions (`onSend` and `onReceive`), or the write is refused (`ProviderNeedsBothDirections`). A lane that draws SECURITY from it must send the long format and must not carry a UID: the lane check reports `POOL_DATA_PROVIDER_CONFLICT`, and the program refuses the send (`ProviderRequiresLongPoolData`, `AdditionalPoolDataConflict`).
+
+### Turn a provider on
+
+`setPoolGroupPolicyEngine` sets the engine on a SECURITY target: the group default (no `remoteChainSelector` and no `policyId`), a chain record, or a named policy. Turning `providesPoolData` on makes every send of every live lane that draws SECURITY from the target depend on the engine's answer. So the write is refused unless `acknowledgeProviderLanes` lists exactly those lanes, or `confirmProvider` is `true`. The result lists them in `providerLanes`.
+
+With `simulateProviderSends: true`, the SDK also simulates one send of 1 unit on each of those lanes against the new config, with the payer as sender. The engine write and the send run in one simulated transaction, so nothing lands. Each result is in `providerSends`: `ok` with the `destPoolData` the message would carry, `refused` with the pool's error name, or `error` when the simulation itself failed. A refused send does not refuse the write: read the results before you sign.
+
+```typescript
+import type { PoolGroupPolicyEngine } from '@chainlink/ccip-sdk/cct/solana'
+
+const engine: PoolGroupPolicyEngine = {
+  program: process.env.PROVIDER_ENGINE!,
+  staticAccounts: [process.env.PROVIDER_RULES!],
+  writableStatics: [],
+  onSend: true,
+  onReceive: true,
+  providesPoolData: true,
+}
+const providerWrite = await sol.generateUnsignedSetPoolGroupPolicyEngine({
+  ...group, // no remoteChainSelector and no policyId: the group default
+  engine,
+  acknowledgeProviderLanes: [{ tokenAddress: mint, remoteChainSelector: sepolia }],
+  simulateProviderSends: true,
+  payer: process.env.SECURITY_ADMIN!,
+})
+for (const send of providerWrite.providerSends ?? []) {
+  // 'ok': destPoolData is the long-format pool data, with the engine's bytes as its additional data
+  console.log(send.tokenAddress, send.outcome, send.destPoolData ?? send.error)
+}
+```
+
+`expectedPoolDataBytes` (default 512) is the most data you expect the engine to return. A lane whose destination bytes overhead is below `192 + pad32(n)` gets a warning. On a Devnet fork, a 32-byte answer made 224 bytes of pool data, and the marker alone made 192.
+
+A lane can also take its SECURITY inline: `setPoolGroupMemberLaneInline` with `kind: 'securityPolicyEngine'` takes `confirmProvider` for the same reason.
+
+The same simulation is available on its own: `SolanaChain.simulateLockOrBurn` takes a `prelude`, instructions it simulates first in the same transaction, before the pool's account resolution and before `lockOrBurn`. Use it to see what a send would carry after a configuration change, without landing the change:
+
+```typescript
+import type { TransactionInstruction } from '@solana/web3.js'
+
+declare const engineWrite: TransactionInstruction[] // the instructions of an unsigned write
+const preview = await chain.simulateLockOrBurn({
+  onRamp: process.env.SOLANA_ROUTER!, // the Router the pool program names
+  destChainSelector: sepolia,
+  token: mint,
+  amount: 1n,
+  originalSender: process.env.SENDER!, // a real key: a pool refusal is then a verdict
+  receiver: `0x${'11'.repeat(20)}`,
+  prelude: { instructions: engineWrite },
+})
+console.log(preview.destPoolData)
+```
+
+A failure in a `prelude` instruction is thrown as it is. A pool refusal of the send is `CCIPSourcePoolRevertError`.
+
+### Swapping engines and the 64-lock limit
+
+The program counts a swap with detach as 4 accounts, plus the target's records, the hook authority, the distinct keys of both engines and the compute budget. Above 64 it refuses with `EngineSwapTooManyAccounts`. The SDK counts the transaction's locks before any RPC (adding the Squads execute accounts under `executor: 'squads-v4'`) and refuses with the fixes: pass `skipDetach: true` (the old engine keeps its attach record), write a new config of the same engine instance (same program and static accounts, which never detaches), or remove the engine (`engine: null`) and set the new one in a second write, with the affected lanes paused in between. On a Devnet fork, a swap with detach away from an engine with 4 static accounts, on a policy with 48 chain records, was refused this way. See [Wallets and multisig on Solana](./mttp-solana-wallets-multisig#groups-above-24-chains) for the measured limits under Squads.
+
+### Write a pool-data provider engine
+
+The pool program checks what a provider returns. An engine author must follow these rules:
+
+- **Return the data with the marker.** On send, end `check_transfer` with `set_return_data(&[0x01, data..])`: the marker byte `0x01`, then at most 512 bytes of additional data. The marker alone means empty data.
+- **Never return nothing.** No return data, or a first byte other than `0x01`, fails the send with `EnginePoolDataMissing` (6157). The pool never sends empty data in its place.
+- **Set the return data last.** Any CPI the engine makes after `set_return_data` resets the return data, to the callee's or to none. The pool then refuses the send.
+- **Return it from the engine itself.** Return data set by a program the engine called fails with `EnginePoolDataInvalid` (6153). More than 512 bytes after the marker fails with `EnginePoolDataTooLong` (6154).
+- **Validate on receive by failing.** On receive the engine gets the whole source pool data. An engine that requires data must refuse empty data and legacy pool data (which carries no additional data), as EVM's factory-UID provider does. The pool does not do it for the engine.
+- **Leave room in the call stack.** A program send runs sender, Router, pool, engine: the engine is at height 4 of Solana's 5, so it can make at most one CPI of its own.
+- **Authorize groups.** Any group can name any engine. Account 0 proves which group a call is for, not that the group may use the engine: keep an allowlist of groups, checked at `attach` and on every call, and key every writable state by the group.
+
+Turning a provider on stops every lane of the target that cannot use it until it is acknowledged, as described above. The program's own engine for tests (`test-policy-engine`) follows these rules; the SDK's fork tests run it as a provider.
+
 ## How the Solana API differs from EVM
 
 The planners and the cross-family reads share their plan model and result fields with EVM (see [the plan model](./mttp-plan-model)), but their parameters and transaction shapes are family-specific:
@@ -168,6 +246,7 @@ The planners and the cross-family reads share their plan model and result fields
 | Record types | 6 | 6 types, stored in 4 sections |
 | Subset of tokens on a chain | `onlySubsetTokens` and `applySubsetTokenUpdates` | lane mode `subset` and its bitmap |
 | A token leaves | TAR `setPool` to another pool | `closePoolGroupMembers`: the pool becomes standalone again |
+| Additional pool data provider | `IAdditionalPoolDataProvider` per token | the policy engine of the lane's SECURITY source, with `providesPoolData` |
 
 ## Differences in behaviour
 

@@ -202,6 +202,7 @@ For advanced flows the same building blocks are exported directly:
 
 - `simulateReleaseOrMint({ provider, pool, offRamp, input })` — simulate a destination pool's `releaseOrMint` and get the pool-computed destination amount, or the raw revert.
 - `simulateLockOrBurn({ provider, pool, onRamp, input, tokenArgs? })` — simulate the source pool's `lockOrBurn` to obtain the `destPoolData` and post-fee `destTokenAmount` a real transfer would carry.
+- `SolanaChain.simulateLockOrBurn({ onRamp, destChainSelector, token, amount, originalSender, receiver, prelude? })` — the Solana form. `prelude` holds instructions simulated first in the same transaction, before the pool's account resolution and `lockOrBurn`, so you can see what a send would carry after a configuration change without landing it (see [Pool-data providers](./cct/mttp-solana-pool-groups#pool-data-providers)).
 - `classifyPoolRevert(data)` — decode a raw pool revert (best-effort name) and whether it recovers on its own (`isTransient`) and is therefore worth retrying. Decode the full revert with `EVMChain.parse(data)`.
 
 ## CLI behavior

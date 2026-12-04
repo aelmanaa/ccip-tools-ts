@@ -110,6 +110,34 @@ A lane in a Solana pool group on the 2h pool program fails closed in more states
 
 Three existing codes also report 2h fail-closed states on Solana: `DEST_GAS_OVERHEAD_TOO_LOW` for a lane whose destination gas overhead is 0 (`DestOverheadNotFound`), `TRANSFER_FEE_ABOVE_CAP` for a basis-point fee of 10,000 or more (`InvalidTokenTransferFeeBps`), and `DEST_BYTES_OVERHEAD_TOO_LOW` for fewer than 32 destination bytes.
 
+### Solana pool-group membership, fee custody and providers
+
+On the 2h program a mint is a member of at most one group, and the group counts the hand-linked lanes of its bound members. The program enforces seven membership rules on every transfer; the lane check reports a broken one with the program error in the `reason`, and the send pre-flight refuses it. The other codes here come from the membership writes, the fee sweeps of a leave, the provider writes and the planners.
+
+| Code | Meaning | How to clear it |
+| --- | --- | --- |
+| `MEMBER_LANE_UNLINKED` | A lane of a bound member that is not linked to its group, a standalone or 1.6 lane included (`MemberLaneNotLinked`): every transfer reverts. | Link the lane to the group, close it, or leave the group. |
+| `MINT_NOT_MEMBER` | A linked lane whose mint is not a bound member of the lane's group: a member of another group, a member that left, another member index, or any non-member after the group's cutover (`LaneMintNotMember`): every transfer reverts. | Unlink or detach the lane, or join and bind the token. |
+| `MEMBER_LANE_UNCOUNTED` | A member's hand-linked lane that its membership does not count (`MemberLaneNotCounted`). | Bind the member with the lane (`bindPoolGroupMembers`). |
+| `SUBSET_EXCLUDED` | After the cutover, a hand-linked lane whose CONNECTION is the chain record, and whose member the record's subset does not admit (`SubsetTokenNotFound`). | Admit the member to the subset, or move CONNECTION inline. |
+| `POOL_DATA_PROVIDER_CONFLICT` | The lane's SECURITY engine provides pool data, and the lane sends a UID (`AdditionalPoolDataConflict`) or the legacy format (`ProviderRequiresLongPoolData`). | Clear the UID or set the format to long, or turn the provider off. |
+| `PROVIDER_DROPPED` | A write turns a pool-data provider off, because the engine it sets omits `providesPoolData`. A warning. | Pass `providesPoolData: true` to keep it. |
+| `EVENTS_UNREAD` | The events of a landed transaction could not be read; the result keeps its predicted fields. A warning. | Read them later with `getPoolGroupTransactionEvents`. |
+| `FEES_UNSWEPT` | A leave leaves a fee balance in the member's vault, because a gate (a frozen vault, a paused or hooked mint, a frozen or memo recipient) skips its sweep. A warning. | Clear the gate first if the balance should move. |
+| `SWEEP_DIFFERS` | A landed leave swept otherwise than predicted: the vault or a gate changed in between. A warning. | Read the leave's events for what moved. |
+| `LEFT_SLOT` | A leave leaves the mint's slot held by the group until that group cuts over. A warning. | Cut the group over before the token joins another group. |
+| `SLOT_TAKEN` | A write takes a mint's slot from another group, which drops that group's token pause of the mint. A warning. | Expected when the mint moves groups; check the old group's pause. |
+| `FEE_TOKEN_UNLISTED` | A token the Router bills in that the group's fee list leaves out: members' fees in it are not swept at a leave. A warning. | Add it with `setPoolGroupFeeTokens`, or withdraw those fees before a leave. |
+| `FEE_LIST_MOVES_BALANCE` | A fee-list change moves where a member's existing vault balance goes at its leave. A warning. | None needed if intended. |
+| `RECORD_TABLE_STALE` | A lookup table made for the group's records lacks an account the program now needs (the group registry). A warning. | Extend the table, or create a new one. |
+| `V1_LANES_UNCHECKED` | A join or bind of a mint with standalone lanes cannot check its 1.6-only lanes toward chains the SDK does not know. Those lanes stop too (rule 1). A warning. | Check those lanes yourself, or close them first. |
+| `LANE_COUNT_DRIFT` | A lane total or a member's counted-lane total drifted from the lanes (a clamped release, `LaneReleaseSaturated` or `MemberLaneCountSaturated`, or a recount). A warning. | Recount the lane totals (`getPoolGroupParityStatus` reports `laneTotalDrift`); report a member count that drifted. |
+| `DECIMALS_BOUND` | The RATE_LIMIT target is bound already. A warning. | Nothing to do. |
+| `OWN_POOLS_OVERFLOW` | A lane would hold more than 32 own pools once converted (`TooManyLaneRemotePools`). | Remove own pools before the migration. |
+| `MEMBER_LANE_STOPPED` | A migration step (bind, detach or cutover) stops a live lane through the membership rules, and the caller acknowledged it: its transfers revert from then on. A warning. | None: it records the acknowledged stop. |
+| `STATE_LAYOUT_INVALID` | A mint's pool `State` has bytes no 2h layout explains: every group-tail path refuses it (`InvalidStateLayout`). A warning of the migration pre-flight, which blocks on it. | Report it to the pool owner; the SDK cannot fix it. |
+| `GROWTH_RENT` | The 25th chain grows the group, and a named policy, to the 48-chain length once (192 bytes each, top-up only), paid by the step's signer. A warning; under Squads the plan is blocked while the vault holds less. | Fund the signer. Whole-set writers above 24 records need the record lookup table. |
+
 ## Stack findings
 
 `getMultiTokenPoolStack` audits a whole stack; the stack deployment planner returns the same audit in `stackFindings`. The codes are listed in [EVM stack](../mttp-evm-stack#reading-a-stack-back).

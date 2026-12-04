@@ -259,6 +259,34 @@ Some writes pass every chain record of the group: the cutover, the binding's Fin
 
 On a Devnet fork, migrating a 2g group with 24 chain records through a 2-of-3 vault took 3 approval rounds: the vault's batches executed the 24-record writers through the record table (36 account locks on the execute transaction), and a hot key outside the vault signed the table and the cranks.
 
+### Groups above 24 chains
+
+A group holds up to 48 chains, and a named policy up to 48 chain records. The 25th chain grows the `Group` account (and a named policy's `Policy` account, when the chain is added to it) to the 48-chain length once: 192 bytes each. The program only tops the account up to the rent of its new length; it never refunds. The enablement planner reports the amount in a `GROWTH_RENT` warning. The rent comes from the step's signer, so under Squads the vault pays it, and the plan is blocked (`growthRent`) while the vault holds less.
+
+Above 24 records, a whole-set writer needs the record lookup table, from a wallet as well as from a vault. The enablement planner adds a new chain record to the lookup tables in `solana.budget.lookupTableAddresses` that hold the group's other records and still have an authority (`appendToChainRecordLookupTable`). It never creates a table: a group without one needs it before its next whole-set write.
+
+Measured on a Devnet fork, on a fresh group with 48 EVM chains, every transaction using the record table (the group, its 48 records, the registry, the event authority and the program):
+
+| Writer at 48 records | Wallet: bytes / locks / CU limit | Squads execute: bytes / locks / CU limit |
+| --- | --- | --- |
+| `set_group_default`, Fee | 381 / 53 / 400,150 | 521 / 59 / 504,503 |
+| `set_group_default`, DestOverhead | 376 / 53 / 399,639 | 521 / 59 / 504,089 |
+| `set_group_settings` | 284 / 5 / 69,931 | 425 / 11 / 100,931 |
+| `set_parity_cutover` | not measured | 523 / 60 / 513,886 |
+| `set_policy_engine`, attach an engine with 1 static account | not measured | 620 / 62 / 553,544 |
+| `set_policy_engine`, attach an engine with 4 static accounts | not measured | refused (note 1) |
+| `set_policy_engine`, swap with detach | not measured | refused (note 2) |
+| `set_member_remote_tokens`, 48 chains | 841 / 9 / about 46,000, one transaction | not measured |
+
+Table notes:
+
+- Note 1: the packer refuses it before any send: 58 inner account locks, above the 56 it allows inside a vault message (it reserves 7 execute accounts and the table). The error is the packer's generic one ("does not fit a transaction alone"), without the engine fixes. Attach on a named policy with fewer records, or use an engine with fewer static accounts.
+- Note 2: the op refuses it before any send: 66 locks with the 5 Squads execute accounts (the program would count 61). The error names the fixes; see [Swapping engines and the 64-lock limit](./mttp-solana-pool-groups#swapping-engines-and-the-64-lock-limit).
+
+The Squads locks include the member, the Squads program and its accounts, the table and the compute budget. Dropping all 48 chains from a member is one transaction too. A bound member with 10 driven lanes left in one transaction, after a lookup table of its accounts (`createExitLookupTable`).
+
+When the 25th chain was added on the fork, the group grew from 4,230 to 4,422 bytes, and its lamports from 11,221,850 to 11,716,250: the rent of the new length exactly.
+
 ### How many approval rounds
 
 Rounds equal waves. A wave of T vault transactions, in steps of at most 20, takes at least ⌈T / 20⌉ batches, all proposed and approved in the same round. Each batch costs its proposer one `batchCreate`, one draft proposal, one `batchAddTransaction` per inner transaction and an activate; each member approval is one transaction; then one `batchExecuteTransaction` per inner transaction.
@@ -280,6 +308,19 @@ Table notes:
 - Note 2: planned in chunks of 3 mints whose ready steps went into one batch. The SDK now judges member closes one at a time and packs them: 10 member closes landed in 3 transactions.
 
 Onboarding 30 mints took 3 rounds rather than 2: a join transaction holds 1 or 2 members, so the join wave alone was 25 transactions, more than one batch of 20. A step is never split across batches, since its transactions may depend on each other and Squads may execute two batches in either order.
+
+### Removing bound members costs more rounds
+
+The removal rows above predate bound members. Since the 2h program binds members to their group, the removal planner takes each bound member out on its own: its exit (`dropAndUnlink`), a wait for its outbound messages to drain, then its leave. The vault therefore proposes the removals wave by wave, and the batching across tokens is gone. This is correct, but it costs more approvals, and the cost grows with the number of tokens.
+
+Measured on a Devnet fork with a 2-of-3 vault. The test proposed and approved each batch in its own round, so batches equal approval rounds there; signatures count one proposal, two approvals and one execute per inner transaction:
+
+| Remove N bound members | Wallet transactions | Squads batches | Squads signatures |
+| --- | --- | --- | --- |
+| N = 10 | 20 (17 with the earlier planner) | 11 (3 with the earlier planner) | 53 (34 with the earlier planner) |
+| N = 30 | 60 | 20 | 109 |
+
+This is a known cost of the current planner, not a limit of the program: each bound member waits on its own drain before its leave. Plan the approval rounds from the table above.
 
 ## Related
 

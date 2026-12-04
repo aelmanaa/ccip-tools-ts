@@ -111,6 +111,7 @@ The `solana` options and rules:
 - **`detachFromPoolGroupDefault`.** Writing a class of an existing record that still inherits the group default detaches it: later default writes no longer reach that chain. The plan refuses this until you pass `true`. A record the run created detaches on its own.
 - **`acknowledgeLiveAdmission`.** A live chain is never paused. On a chain whose lanes already run, the steps that open a new lane create it paused in the same transaction, and lift that lane's pause after its check. Admitting lanes there needs this flag; without it the plan is blocked.
 - **`remoteTokens` cannot widen admission.** They are accepted for admitted members only.
+- **Past 24 chains.** The 25th chain grows the group (and a named policy) to the 48-chain length once, 192 bytes each. The plan reports the rent in a `GROWTH_RENT` warning, and under Squads it is blocked (`growthRent`) until the vault holds that rent. Whole-set writers above 24 records need the record lookup table; see [Groups above 24 chains](./mttp-solana-wallets-multisig#groups-above-24-chains).
 
 ## Onboard tokens
 
@@ -282,7 +283,7 @@ const leave = await sol.getMultiTokenPoolTokenRemovalPlan({
 console.log(leave.blockedBy?.reason) // e.g. the Sepolia pool still sends this token
 ```
 
-To take several tokens out together, add them in `solana.tokenAddresses`: their pauses, closes and member closes share the plan's waves, so a multisig approves once per wave, not once per token.
+To take several tokens out together, add them in `solana.tokenAddresses`. Unbound members share the plan's waves (their pauses, closes and member closes), so a multisig approves once per wave. Bound members leave one by one: each exit, drain wait and leave is its own wave, so a vault approves more rounds as the number of tokens grows ([measured](./mttp-solana-wallets-multisig#removing-bound-members-costs-more-rounds)).
 
 After the member closes, the token's pool is a standalone pool again, with the same owner. Its group lanes are gone; the pool owner sets up standard lanes if it needs them.
 

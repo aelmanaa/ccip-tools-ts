@@ -170,7 +170,7 @@ Thrown by the token managers in `@chainlink/ccip-sdk/cct/*` and exported from th
 
 The pool-group operations of `@chainlink/ccip-sdk/cct/solana` check most program rules before they build a transaction, and refuse with the class in the table below. When the program itself refuses (in the write's simulation, or on chain), the SDK names the program error and adds what to do: `context.programError` holds the error name and `context.recovery` the fix, on `CCTParamsInvalidError` (a failed simulation, `context.param` `'simulation'`) and on `CCTTxFailedError` (a transaction that failed after it was sent). A code the SDK's copy of the program interface does not list is reported as `Custom(n)`: the program is newer than the SDK.
 
-These are the errors the pool program gained with its 2h version (codes 6112 to 6137). [Migrate pool groups to the 2h program](./cct/mttp-solana-migration-2h) explains the migration steps several of them refer to.
+These are the errors the pool program gained with its 2h version (codes 6112 to 6158). Codes 6138 to 6151 come with group membership and fee custody, 6152 to 6158 with pool-data providers ([Pool-data providers](./cct/mttp-solana-pool-groups#pool-data-providers)). [Migrate pool groups to the 2h program](./cct/mttp-solana-migration-2h) explains the migration steps several of them refer to.
 
 | Program error | Code | Raised before sending as | Recovery |
 |-------|------|-------------|----------|
@@ -200,6 +200,27 @@ These are the errors the pool program gained with its 2h version (codes 6112 to 
 | `DestOverheadNotFound` | 6135 | `CCIPLaneConfigIncompleteError` on send; lane check `DEST_GAS_OVERHEAD_TOO_LOW` | Set a destination gas overhead on the lane's DestOverhead source |
 | `InvalidTokenTransferFeeDestGasOverhead` | 6136 | `CCTParamsInvalidError` | The destination gas overhead must be non-zero when bytes are set |
 | `LegacyPoolDataOnPolicyRecord` | 6137 | `CCTParamsInvalidError` | Records gain pools in the long format only. A remote pool that needs legacy pool data goes in the lane's own inline pools (`allowLegacyPoolDataOnReceive`), with the lane's own format set by `setPoolGroupLanePoolData` |
+| `MintNotGroupMember` | 6138 | `CCTParamsInvalidError` | Join the token (`joinPoolGroup`), or bind a member that joined before 2h (`bindPoolGroupMembers`), before linking its lanes |
+| `GroupMemberHasLinkedLanes` | 6139 | `CCTParamsInvalidError` | The token owner unlinks the member's hand-linked lanes, or a `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or `CONNECTION_ROLE` holder detaches them (`detachPoolGroupMemberLanes`), then remove the member |
+| `MemberLaneNotLinked` | 6140 | `CCIPLaneConfigIncompleteError` on send; lane check `MEMBER_LANE_UNLINKED` | A bound member's lane outside its group is stopped: link it to the group, close it, or leave the group |
+| `LaneMintNotMember` | 6141 | `CCTParamsInvalidError`; `CCIPLaneConfigIncompleteError` on send; lane check `MINT_NOT_MEMBER` | The lane's group is not the token's bound group: unlink or detach the lane, or join and bind the token |
+| `MemberLaneNotCounted` | 6142 | `CCIPLaneConfigIncompleteError` on send; lane check `MEMBER_LANE_UNCOUNTED` | Count the lane with `bindPoolGroupMembers` |
+| `MintIsMemberOfOtherGroup` | 6143 | `CCTParamsInvalidError` | Leave the other group, or cut the group the token left over and pass its `Group` as the token's proof |
+| `FeeTokenVaultMissing` | 6144 | none: the SDK passes the fee accounts | Pass, per listed fee token and in list order, the fee mint and the member's fee vault |
+| `TooManyGroupFeeTokens` | 6145 | `CCTParamsInvalidError` | A group lists at most 4 fee tokens |
+| `InvalidFeeToken` | 6146 | `CCTParamsInvalidError` | A fee token is an initialized SPL Token mint, or a Token-2022 mint without MintCloseAuthority, DefaultAccountState, NonTransferable, PermanentDelegate, TransferHook or Pausable |
+| `MemberPausedByGroup` | 6147 | `CCTParamsInvalidError`; planners `blockedBy` (`groupPause`) | The group lifts its pause (or its token pause on this token), or a group admin removes the member |
+| `MembersNotBound` | 6148 | `CCTParamsInvalidError`; the migration's post-check | Bind every member (`bindPoolGroupMembers`), or remove the unbound ones |
+| `LanePausedByGroup` | 6149 | `CCTParamsInvalidError`; planners `blockedBy` | The group lifts its group, chain, lane or token pause, or a `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or `CONNECTION_ROLE` holder detaches or closes the lane |
+| `SubsetTokenNotFound` | 6150 | `CCIPLaneConfigIncompleteError` on send; lane check `SUBSET_EXCLUDED` | After the cutover the chain's subset does not admit the member: admit it, or move CONNECTION inline |
+| `MemberFeesFrozen` | 6151 | `CCTParamsInvalidError` for the owner's leave | Thaw or unpause the frozen vault, recipient or mint, or a group admin removes the member (the amount stays the token owner's) |
+| `ProviderNeedsBothDirections` | 6152 | `CCTParamsInvalidError` | A provider engine runs on send and on receive: set `onSend` and `onReceive` |
+| `EnginePoolDataInvalid` | 6153 | `CCIPSourcePoolRevertError` on send; `providerSends` `refused` | The return data came from another program than the engine: fix the engine, or clear `providesPoolData` |
+| `EnginePoolDataTooLong` | 6154 | `CCIPSourcePoolRevertError` on send; `providerSends` `refused` | The engine returned more than 512 bytes after the marker: fix the engine, or clear `providesPoolData` |
+| `AdditionalPoolDataConflict` | 6155 | `CCTParamsInvalidError`; `CCIPLaneConfigIncompleteError` on send; lane check `POOL_DATA_PROVIDER_CONFLICT` | Clear the lane's UID, or turn the provider off |
+| `ProviderRequiresLongPoolData` | 6156 | `CCTParamsInvalidError`; `CCIPLaneConfigIncompleteError` on send; lane check `POOL_DATA_PROVIDER_CONFLICT` | Set the lane's pool-data format to long (`setPoolGroupLanePoolData`) |
+| `EnginePoolDataMissing` | 6157 | `CCIPSourcePoolRevertError` on send; `providerSends` `refused`; a provider write needs `acknowledgeProviderLanes` or `confirmProvider` | The engine returned no data, or data without the `0x01` marker first (a CPI after `set_return_data` erases it): fix the engine, or clear `providesPoolData` |
+| `EngineSwapTooManyAccounts` | 6158 | `CCTParamsInvalidError` (`param` `skipDetach`), counted before any RPC | The swap with detach exceeds 64 account locks: pass `skipDetach: true`, write a new config of the same engine instance, or remove the engine (`engine: null`) and then set the new one, with the affected lanes paused in between |
 
 Two errors from before 2h carry a recovery too: `GroupNotMigrated` (run `migratePoolGroup`, permissionless), and Anchor's `AccountDidNotDeserialize` (3003) when the account that fails is the `group`: the group is at version 1 or 2 and the instruction needs version 3, so run `migratePoolGroup`.
 
