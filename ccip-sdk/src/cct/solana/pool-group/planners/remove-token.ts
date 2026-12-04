@@ -1244,8 +1244,25 @@ export function boundLeaveSpecs(
         },
       })
     const exitIds: string[] = []
+    // the step id names the chains it leaves, so the outbound drain is still awaited once the lanes
+    // are gone (a re-plan after it landed reads no lane of the mint)
+    const exitPrefix = `${stepId(ctx, 'dropAndUnlink', t.mint)}/`
+    const leftChains = [
+      ...new Set([
+        ...t.lanes.map((l) => l.key.remoteChainSelector),
+        ...[...ctx.landed]
+          .filter((x) => x.startsWith(exitPrefix))
+          .flatMap((x) =>
+            x
+              .slice(exitPrefix.length)
+              .split('.')
+              .filter((c) => /^\d+$/.test(c))
+              .map(BigInt),
+          ),
+      ]),
+    ]
     if (parts.length) {
-      const id = stepId(ctx, 'dropAndUnlink', t.mint)
+      const id = `${exitPrefix}${t.lanes.map((l) => l.key.remoteChainSelector).join('.')}`
       exitIds.push(id)
       specs.push(
         oneTransactionStep<Name>(
@@ -1269,7 +1286,8 @@ export function boundLeaveSpecs(
       )
     }
     // (4) the outbound drain: messages this chain sent before (3) executed on the remote side
-    const outIds = t.lanes.map((l) => {
+    const outIds = leftChains.map((c) => {
+      const l = { key: { tokenAddress: t.mint, remoteChainSelector: c } }
       const k = laneKeyOf(l.key)
       const id = stepId(ctx, 'awaitOutboundDrain', l.key.remoteChainSelector, t.mint)
       specs.push(

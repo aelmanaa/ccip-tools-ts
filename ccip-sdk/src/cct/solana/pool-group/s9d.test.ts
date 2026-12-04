@@ -471,14 +471,14 @@ describe('S9d: the migration steps over a mocked status (4b, 5a, the cutover sto
 })
 
 /** A removal context with no RPC behind it. */
-function ctxOf(squads = false): PlannerContext {
+function ctxOf(squads = false, landed: string[] = []): PlannerContext {
   return {
     operation: 'test',
     chain: { network: networkInfo('solana-devnet') } as unknown as SolanaChain,
     ref: { program: PROGRAM, group: GROUP },
     payer: PAYER,
     actor: PAYER,
-    landed: new Set(),
+    landed: new Set(landed),
     runId: 'r1',
     squads,
   }
@@ -544,6 +544,26 @@ describe('S9d: the removal modes (revision 2, M1 and M2)', () => {
     const close = x.specs.find((s) => s.step.name === 'closePoolGroupMembers')!
     assert.ok(close.step.dependsOn.includes(one.step.id))
     assert.equal(close.step.dependsOn.filter((d) => d.includes('/awaitOutboundDrain/')).length, 2)
+  })
+
+  it('leave, bound: once the owner transaction landed (no lane left), the leave still waits for the outbound drain', () => {
+    const first = expandRemovalFrom(ctxOf(), removal(), inputs(true), stopped)
+    const exit = first.specs.find((s) => s.step.name === 'dropAndUnlink')!.step.id
+    const gone = inputs(true)
+    gone.tokens[0]!.lanes = []
+    gone.tokens[0]!.member = { chains: [] }
+    const x = expandRemovalFrom(ctxOf(false, [exit]), removal(), gone, stopped)
+    const close = x.specs.find((s) => s.step.name === 'closePoolGroupMembers')!
+    assert.equal(close.step.dependsOn.filter((d) => d.includes('/awaitOutboundDrain/')).length, 2)
+    const drained = expandRemovalFrom(
+      ctxOf(false, [exit]),
+      removal({
+        confirmOutboundDrained: [lane(m), { tokenAddress: m, remoteChainSelector: SEPOLIA + 1n }],
+      }),
+      gone,
+      stopped,
+    )
+    assert.ok(drained.specs.some((s) => s.step.name === 'awaitOutboundDrain'))
   })
 
   it("leave, unbound: the pause flow, its unlink lifting the group's lane pause in the same transaction", () => {
