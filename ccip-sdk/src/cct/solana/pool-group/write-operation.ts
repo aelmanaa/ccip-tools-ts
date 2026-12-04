@@ -7,11 +7,7 @@
  * @packageDocumentation
  */
 
-import {
-  type PublicKey,
-  type TransactionInstruction,
-  AddressLookupTableAccount,
-} from '@solana/web3.js'
+import type { PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import { CCIPWalletInvalidError } from '../../../errors/index.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
@@ -658,9 +654,20 @@ export abstract class PoolGroupWriteOperation<
     chain: SolanaChain,
     ref: ParsedPoolGroupRef,
     snapshot: MultiTokenPoolSnapshot,
-    transactions: readonly { instructions: readonly TransactionInstruction[] }[],
+    transactions: readonly {
+      instructions: readonly TransactionInstruction[]
+      lookupTableAddresses?: readonly string[]
+    }[],
     liveCheck?: PoolGroupLiveCheckOptions,
   ): Promise<MultiTokenPoolSnapshotCheck> {
+    // the proposal's own lookup tables (a whole-set writer above 24 records compiles with its
+    // record table): the exact instructions are judged with them, read by address (S9e review M1)
+    const proposalTables = await readLookupTables(
+      this.name,
+      chain.connection,
+      [...new Set(transactions.flatMap((t) => t.lookupTableAddresses ?? []))],
+      'transactions.lookupTableAddresses',
+    )
     const instructions = proposalInstructions(ref.program, transactions)
     // every instruction of these ops names its pool group: it must be the one checked
     const groups = await Promise.all(instructions.map((ix) => this.proposalGroupOf(chain, ix)))
@@ -678,14 +685,6 @@ export abstract class PoolGroupWriteOperation<
       confirmCCVChanges: Reflect.get(options, 'confirmCCVChanges'),
     })
     const parsed = this.fromInstructions(ref, instructions, guardOptions, snapshot.expected)
-    const proposalTables = transactions.flatMap((t): AddressLookupTableAccount[] => {
-      const tables: unknown = Reflect.get(t, 'lookupTables')
-      return Array.isArray(tables)
-        ? tables.filter(
-            (x): x is AddressLookupTableAccount => x instanceof AddressLookupTableAccount,
-          )
-        : []
-    })
     let plan: PoolGroupWritePlan<X>
     let judgement: PoolGroupJudgement | null
     try {
@@ -702,7 +701,7 @@ export abstract class PoolGroupWriteOperation<
               ...guardOptions,
               ...(liveCheck && { liveCheck }),
               reportFindings: true,
-              // a proposal's own lookup tables (a Squads transaction carries them)
+              // the proposal's own lookup tables
               ...(proposalTables.length && { lookupTables: proposalTables }),
             },
             judgedGroups(

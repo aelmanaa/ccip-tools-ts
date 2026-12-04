@@ -969,6 +969,20 @@ export type GetPoolGroupRequiredCCVsResult = {
    */
   finalityApplied: boolean
 }
+/**
+ * One proposal transaction for `checkPoolGroupSnapshot`: its instructions, and the lookup tables it
+ * compiles with, as the write returned them (`lookupTables`, on an unsigned transaction) or as
+ * addresses (`lookupTableAddresses`, on a Squads transaction). The re-check judges the instructions
+ * with those tables: a whole-set writer above 24 records does not fit a transaction without its
+ * record table, so a proposal passed without them is refused as too large.
+ */
+export type PoolGroupSnapshotTransaction = Pick<
+  UnsignedSolanaTx,
+  'instructions' | 'lookupTables'
+> & {
+  /** The lookup tables' addresses (with or instead of `lookupTables`). */
+  lookupTableAddresses?: string[]
+}
 /** Params of `checkPoolGroupSnapshot`. */
 export type CheckPoolGroupSnapshotParams = PoolGroupRef & {
   /** The snapshot a pool-group op returned with the proposal. */
@@ -987,7 +1001,7 @@ export type CheckPoolGroupSnapshotParams = PoolGroupRef & {
          * (mirrors EVM's `transaction`). Compute-budget and nonce instructions are not part of the
          * hash.
          */
-        transaction: Pick<UnsignedSolanaTx, 'instructions'>
+        transaction: PoolGroupSnapshotTransaction
         /** Not with `transaction`. */
         transactions?: never
       }
@@ -996,7 +1010,7 @@ export type CheckPoolGroupSnapshotParams = PoolGroupRef & {
          * Every transaction of a multi-transaction write (or Squads batch step), in order: the
          * snapshot binds them as one ordered set.
          */
-        transactions: Pick<UnsignedSolanaTx, 'instructions'>[]
+        transactions: PoolGroupSnapshotTransaction[]
         /** Not with `transactions`. */
         transaction?: never
       }

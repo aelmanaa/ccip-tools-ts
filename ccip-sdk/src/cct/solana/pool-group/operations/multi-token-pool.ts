@@ -6,7 +6,7 @@
  * @packageDocumentation
  */
 
-import type { PublicKey } from '@solana/web3.js'
+import { PublicKey } from '@solana/web3.js'
 
 import { encodeFinality } from '../../../../extra-args.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
@@ -184,8 +184,14 @@ export class GetMultiTokenPoolTransferQuote extends SolanaQuery<
   }
 }
 
-/** The instructions of one proposal transaction, as the snapshot check takes them. @internal */
-export type PoolGroupProposalTx = Pick<UnsignedSolanaTx, 'instructions'>
+/**
+ * One proposal transaction, as the snapshot check takes it: its instructions and the addresses of
+ * the lookup tables it compiles with (a whole-set writer above 24 records needs its record table to
+ * fit, so the re-check judges with it too). @internal
+ */
+export type PoolGroupProposalTx = Pick<UnsignedSolanaTx, 'instructions'> & {
+  lookupTableAddresses: string[]
+}
 
 /** One op's snapshot re-check (`PoolGroupWriteOperation.recheck`). */
 type PoolGroupRecheck = (
@@ -332,11 +338,51 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
 ])
 
 /**
+ * The lookup-table addresses one proposal transaction carries: its `lookupTables` (an unsigned
+ * transaction's, read by their `key`, so a table from another copy of web3.js or a plain
+ * `{ key }` counts) and its `lookupTableAddresses` (a Squads transaction's), each once.
+ * @throws {@link CCTParamsInvalidError} if an entry is not a public key
+ */
+function proposalLookupTableAddresses(operation: string, param: string, tx: unknown): string[] {
+  const out = new Set<string>()
+  const tables: unknown = typeof tx === 'object' && tx ? Reflect.get(tx, 'lookupTables') : undefined
+  const addresses: unknown =
+    typeof tx === 'object' && tx ? Reflect.get(tx, 'lookupTableAddresses') : undefined
+  for (const [name, list, keyOf] of [
+    [
+      'lookupTables',
+      tables,
+      (t: unknown) => (typeof t === 'object' && t ? Reflect.get(t, 'key') : t),
+    ],
+    ['lookupTableAddresses', addresses, (t: unknown) => t],
+  ] as const) {
+    if (list === undefined) continue
+    if (!Array.isArray(list))
+      throw new CCTParamsInvalidError(operation, `${param}.${name}`, 'must be an array')
+    list.forEach((t: unknown, i) => {
+      // a PublicKey of any web3.js copy (its toBase58); any other object is refused as not a key
+      const key: unknown = keyOf(t)
+      const text: unknown =
+        key instanceof PublicKey
+          ? key.toBase58()
+          : typeof key === 'object' &&
+              key &&
+              'toBase58' in key &&
+              typeof key.toBase58 === 'function'
+            ? String(key.toBase58())
+            : key
+      out.add(parsePublicKey(operation, `${param}.${name}[${i}]`, text).toBase58())
+    })
+  }
+  return [...out]
+}
+
+/**
  * The proposal's transactions: `transaction`, or `transactions` (every transaction of the write, in
- * order); each must carry instructions.
+ * order); each must carry instructions, and keeps the lookup tables it compiles with.
  * @throws {@link CCTParamsInvalidError} if neither or both are given, or one has no instructions
  */
-function proposalTransactions(
+export function proposalTransactions(
   operation: string,
   params: CheckPoolGroupSnapshotParams,
 ): PoolGroupProposalTx[] {
@@ -355,14 +401,18 @@ function proposalTransactions(
   if (!list.length)
     throw new CCTParamsInvalidError(operation, 'transactions', 'must be a non-empty array')
   return list.map((tx, i) => {
+    const param = one ? 'transaction' : `transactions[${i}]`
     const instructions = (tx as Partial<PoolGroupProposalTx> | undefined)?.instructions
     if (!Array.isArray(instructions) || !instructions.length)
       throw new CCTParamsInvalidError(
         operation,
-        one ? 'transaction' : `transactions[${i}]`,
+        param,
         "must be a proposal's unsigned transaction, with its instructions",
       )
-    return { instructions }
+    return {
+      instructions,
+      lookupTableAddresses: proposalLookupTableAddresses(operation, param, tx),
+    }
   })
 }
 

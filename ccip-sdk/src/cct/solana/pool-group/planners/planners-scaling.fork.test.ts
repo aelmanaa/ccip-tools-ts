@@ -49,6 +49,7 @@ import {
 } from '../../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
+import type { MultiTokenPoolSnapshot } from '../../../multi-token-pool.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { forkTo2h, has2hBinary } from '../__tests__/fork-2h.ts'
@@ -608,7 +609,7 @@ describe(
           (
             payer: string,
             extra: Record<string, unknown>,
-          ) => Promise<{ transactions: PoolGroupUnsignedTx[] }>,
+          ) => Promise<{ transactions: PoolGroupUnsignedTx[]; snapshot?: MultiTokenPoolSnapshot }>,
         ][] = [
           [
             'set_group_default (fee)',
@@ -649,9 +650,18 @@ describe(
               }),
           ],
         ]
-        for (const [name, build] of writers) {
+        for (const [i, [name, build]] of writers.entries()) {
           const unsigned = await build(owner.publicKey.toBase58(), { budget })
           assert.equal(unsigned.transactions.length, 1, `${name}: one transaction`)
+          if (i === 0) {
+            // S9e review M1: the re-check judges the transaction with the tables it carries
+            const check = await cctOf().checkPoolGroupSnapshot({
+              ...ref,
+              snapshot: unsigned.snapshot!,
+              transaction: unsigned.transactions[0]!,
+            })
+            assert.equal(check.ok, true, `${name}: ${JSON.stringify(check.changed)}`)
+          }
           const m = measure(name, owner.publicKey, unsigned.transactions[0]!)
           rows.push(m)
           assert.ok(m.locks <= 64 && m.bytes <= 1232, JSON.stringify(m))
@@ -876,10 +886,31 @@ describe(
         }
         const viaSquads = async (
           name: string,
-          unsigned: { transactions: PoolGroupUnsignedTx[] },
+          unsigned: { transactions: PoolGroupUnsignedTx[]; snapshot?: MultiTokenPoolSnapshot },
+          recheck = false,
         ) => {
           assert.equal(unsigned.transactions.length, 1, `${name}: one vault transaction`)
           const tx = toPoolGroupSquadsTransaction(unsigned.transactions[0]!, vault.toBase58())
+          if (recheck) {
+            // S9e review M1: the proposal's re-check judges it with its record table (the vault
+            // transaction carries the addresses); without the table the 48 records do not fit
+            const check = await cctOf().checkPoolGroupSnapshot({
+              ...ref,
+              snapshot: unsigned.snapshot!,
+              transaction: tx,
+            })
+            assert.equal(check.ok, true, `${name}: ${JSON.stringify(check.changed)}`)
+            const bare = await cctOf().checkPoolGroupSnapshot({
+              ...ref,
+              snapshot: unsigned.snapshot!,
+              transaction: { instructions: tx.instructions },
+            })
+            assert.equal(bare.ok, false, `${name}: re-checked without its table`)
+            console.log(
+              `S9e 48 chains: ${name} re-checked without its table:`,
+              JSON.stringify(bare.changed),
+            )
+          }
           const index = await squads.propose(m1!, tx)
           await squads.approve(index, m1!, m2!)
           await squads.execute(m3!, index, tx)
@@ -893,8 +924,8 @@ describe(
           })
           assert.ok(size.locks <= 64, `${name}: ${size.locks} locks`)
         }
-        for (const [name, build] of writers)
-          await viaSquads(name, await build(vault.toBase58(), { budget: squadsBudget }))
+        for (const [i, [name, build]] of writers.entries())
+          await viaSquads(name, await build(vault.toBase58(), { budget: squadsBudget }), i === 0)
         read = await cctOf().getPoolGroup(ref)
         if (!read.parity.parityCutover)
           await viaSquads(

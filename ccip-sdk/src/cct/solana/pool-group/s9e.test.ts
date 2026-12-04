@@ -12,11 +12,15 @@ import { sha256, toUtf8Bytes } from 'ethers'
 import '../../../index.ts'
 import { CCIPSourcePoolRevertError } from '../../../errors/index.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
+import { canonicalHash } from '../../canonical.ts'
+import type { MultiTokenPoolSnapshot } from '../../multi-token-pool.ts'
 import { deriveTokenPoolGlobalConfigPda } from '../programs/token-pool.ts'
 import { poolGroupsCoder } from './accounts.ts'
+import { CheckPoolGroupSnapshot, proposalTransactions } from './operations/multi-token-pool.ts'
 import { simulateProviderSends } from './operations/provider-sends.ts'
 import { POOL_GROUP_PROGRAM_ERROR_RECOVERY, poolGroupProgramError } from './program-errors.ts'
 import { POOL_GROUPS_PROGRAM_IDL } from './program.ts'
+import { poolGroupInstructionsHash } from './snapshot.ts'
 
 const PROGRAM = Keypair.generate().publicKey
 const ROUTER = Keypair.generate().publicKey
@@ -146,5 +150,71 @@ describe('S9e: simulateProviderSends', () => {
     assert.equal(out[0]!.outcome, 'error')
     assert.match(out[0]!.error ?? '', /names no Router/)
     assert.equal(calls.length, 0)
+  })
+})
+
+describe('S9e review M1: a proposal re-check judges with the lookup tables it compiles with', () => {
+  const ix = new TransactionInstruction({ programId: PROGRAM, keys: [], data: Buffer.from([1]) })
+  const [t1, t2] = [Keypair.generate().publicKey, Keypair.generate().publicKey]
+
+  it("keeps an unsigned transaction's lookupTables (by key, any copy) and a Squads transaction's addresses, each once", () => {
+    const [one, two] = proposalTransactions('op', {
+      poolProgramAddress: PROGRAM.toBase58(),
+      poolGroupAddress: PROGRAM.toBase58(),
+      snapshot: {} as never,
+      transactions: [
+        // a table from another web3.js copy is read by its key
+        { instructions: [ix], lookupTables: [{ key: t1 } as never] },
+        {
+          instructions: [ix],
+          lookupTables: [{ key: t1 } as never],
+          lookupTableAddresses: [t2.toBase58(), t1.toBase58()],
+        },
+      ],
+    })
+    assert.deepEqual(one!.lookupTableAddresses, [t1.toBase58()])
+    assert.deepEqual(two!.lookupTableAddresses, [t1.toBase58(), t2.toBase58()])
+    assert.throws(
+      () =>
+        proposalTransactions('op', {
+          poolProgramAddress: PROGRAM.toBase58(),
+          poolGroupAddress: PROGRAM.toBase58(),
+          snapshot: {} as never,
+          transaction: { instructions: [ix], lookupTableAddresses: ['nope'] },
+        }),
+      (e: unknown) =>
+        e instanceof Error && /transaction\.lookupTableAddresses\[0\]/.test(e.message),
+    )
+  })
+
+  it('the re-check reads those tables: a missing one is refused by its param, before any re-plan', async () => {
+    const fields = {
+      observedAt: 1n,
+      operation: 'setPoolGroupDefault',
+      expected: {},
+      guardInputsHash: `0x${'00'.repeat(32)}`,
+      calldataHash: poolGroupInstructionsHash([ix]),
+    }
+    const snapshot: MultiTokenPoolSnapshot = { ...fields, hash: canonicalHash(fields) }
+    const read: string[] = []
+    const chain = {
+      connection: {
+        getSlot: () => Promise.resolve(10),
+        getAddressLookupTable: (key: PublicKey) => {
+          read.push(key.toBase58())
+          return Promise.resolve({ value: null })
+        },
+      },
+    } as unknown as SolanaChain
+    await assert.rejects(
+      new CheckPoolGroupSnapshot().query(chain, {
+        poolProgramAddress: PROGRAM.toBase58(),
+        poolGroupAddress: PROGRAM.toBase58(),
+        snapshot,
+        transaction: { instructions: [ix], lookupTableAddresses: [t1.toBase58()] },
+      }),
+      new RegExp(`transactions\\.lookupTableAddresses\\[0\\].*no lookup table at ${t1.toBase58()}`),
+    )
+    assert.deepEqual(read, [t1.toBase58()])
   })
 })

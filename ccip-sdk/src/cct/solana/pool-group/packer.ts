@@ -156,7 +156,7 @@ type Limits = {
 
 /**
  * Reads lookup tables and drops the entries extended in the current slot, which a transaction of
- * that slot cannot load.
+ * that slot cannot load. `param` names the addresses in errors.
  * @throws {@link CCTParamsInvalidError} if a table does not exist or is deactivated
  * @internal
  */
@@ -164,6 +164,7 @@ export async function readLookupTables(
   operation: string,
   connection: Connection,
   addresses: readonly string[],
+  param = 'budget.lookupTableAddresses',
 ): Promise<AddressLookupTableAccount[]> {
   if (!addresses.length) return []
   const [slot, tables] = await Promise.all([
@@ -174,13 +175,13 @@ export async function readLookupTables(
     if (!value)
       throw new CCTParamsInvalidError(
         operation,
-        `budget.lookupTableAddresses[${i}]`,
+        `${param}[${i}]`,
         `no lookup table at ${addresses[i]}`,
       )
     if (!value.isActive())
       throw new CCTParamsInvalidError(
         operation,
-        `budget.lookupTableAddresses[${i}]`,
+        `${param}[${i}]`,
         `the lookup table ${addresses[i]} is deactivated`,
       )
     const { lastExtendedSlot, lastExtendedSlotStartIndex } = value.state
