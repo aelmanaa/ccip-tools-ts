@@ -712,6 +712,20 @@ describe('Squads export', () => {
       [['s0', 's1'], ['s2', 's3'], ['s4']],
     )
     assert.deepEqual(otherActorSteps, [{ address: crank.toBase58(), stepIds: ['crank'] }])
+    // S8f (found by the Squads migration fork run): a crank paid by crankPayer, which signs only as
+    // the payer, is that key's step, not a refused vault transaction
+    const paid = await squadsTx()
+    const crankPayer = Keypair.generate().publicKey.toBase58()
+    const viaCrank = { ...paid, requiredSigners: [{ address: crankPayer, role: 'payer' as const }] }
+    const split = toPoolGroupSquadsBatch({
+      ready: [steps[0]!, { id: 'paid', transactions: [viaCrank] }],
+      vault,
+    })
+    assert.deepEqual(split.otherActorSteps, [{ address: crankPayer, stepIds: ['paid'] }])
+    assert.deepEqual(
+      split.batches.map((b) => b.stepIds),
+      [['s0']],
+    )
     assert.throws(
       () => toPoolGroupSquadsBatch({ ready: steps, vault, maxTransactionsPerBatch: 1 }),
       /more than a batch/,

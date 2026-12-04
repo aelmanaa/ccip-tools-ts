@@ -31,6 +31,12 @@ function otherSigner(unsigned: PoolGroupUnsignedTx, vault: string): string | und
   return undefined
 }
 
+/** The payer of a transaction built for another key than the vault (a crank payer), if any. */
+function otherPayer(unsigned: PoolGroupUnsignedTx, vault: string): string | undefined {
+  const payer = unsigned.requiredSigners.find((s) => s.role === 'payer')?.address
+  return payer !== undefined && payer !== vault ? payer : undefined
+}
+
 /** Why a transaction cannot go into a Squads vault message, or `undefined`. */
 function squadsRefusal(unsigned: PoolGroupUnsignedTx, vault: string): string | undefined {
   if (unsigned.outerInstructions === undefined || hasComputeBudget(unsigned.instructions))
@@ -143,7 +149,10 @@ export function toPoolGroupSquadsBatch(
   const others = new Map<string | undefined, string[]>()
   const vaultSteps: { index: number; step: (typeof params.ready)[number] }[] = []
   for (const [i, step] of params.ready.entries()) {
-    const other = step.transactions.map((tx) => otherSigner(tx, vault)).find((s) => s !== undefined)
+    // a step another key pays or signs (a crank paid by crankPayer, a lookup table) is that key's
+    const other = step.transactions
+      .map((tx) => otherPayer(tx, vault) ?? otherSigner(tx, vault))
+      .find((s) => s !== undefined)
     if (other !== undefined) {
       others.set(other, [...(others.get(other) ?? []), step.id])
       continue

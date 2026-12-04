@@ -25,7 +25,8 @@ import {
 } from '../../validate.ts'
 
 const MAX_ALT_ADDRESSES = 256
-const EXTEND_CHUNK_SIZE = 30
+/** Addresses per `ExtendLookupTable` instruction (one per transaction). @internal */
+export const EXTEND_CHUNK_SIZE = 30
 
 type AppendAdditionalAddressesParams = {
   additionalAddresses: string[]

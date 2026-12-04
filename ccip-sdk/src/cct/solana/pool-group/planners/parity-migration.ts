@@ -23,12 +23,16 @@ import {
   TransactionInstruction,
 } from '@solana/web3.js'
 
+import { ChainFamily } from '../../../../networks.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolPlanBlock,
 } from '../../../multi-token-pool.ts'
-import { AppendToLookupTable } from '../../token-admin-registry/operations/append-to-lookup-table.ts'
+import {
+  AppendToLookupTable,
+  EXTEND_CHUNK_SIZE,
+} from '../../token-admin-registry/operations/append-to-lookup-table.ts'
 import { CreateLookupTable } from '../../token-admin-registry/operations/create-lookup-table.ts'
 import { parsePublicKey, validateInteger } from '../../validate.ts'
 import { poolGroupRecordTableAddresses } from '../accounts.ts'
@@ -41,6 +45,7 @@ import { laneId, parseLaneKeys } from '../operations/write-common.ts'
 import { oneTransactionChecks } from '../packer.ts'
 import { roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
+import type { PoolGroupUnsignedTx } from '../write-types.ts'
 import { type ParsedBinding, expandBinding, laneSetHash } from './bind-decimals.ts'
 import {
   type Expansion,
@@ -1117,17 +1122,31 @@ function recordTableStep(
             payer: p,
             authority: p,
           })
-          const filled = await append.generate(ctx.chain, {
-            lookupTableAddress: made.lookupTableAddress,
-            additionalAddresses,
-            payer: p,
-            authority: p,
-          })
+          // the table does not exist before its creation lands, so the extends are built from the
+          // address the creation derives, without reading it (appendToLookupTable reads it)
+          const table = new PublicKey(made.lookupTableAddress)
+          const extendTxs: PoolGroupUnsignedTx[] = []
+          for (let i = 0; i < addresses.length; i += EXTEND_CHUNK_SIZE)
+            extendTxs.push(
+              toPlannerTx(
+                {
+                  family: ChainFamily.Solana,
+                  instructions: [
+                    AddressLookupTableProgram.extendLookupTable({
+                      payer: new PublicKey(p),
+                      authority: new PublicKey(p),
+                      lookupTable: table,
+                      addresses: addresses.slice(i, i + EXTEND_CHUNK_SIZE),
+                    }),
+                  ],
+                },
+                p,
+                [],
+                'lookup-table-authority',
+              ),
+            )
           return {
-            transactions: [
-              toPlannerTx(made, p, [], 'lookup-table-authority'),
-              toPlannerTx(filled, p, [], 'lookup-table-authority'),
-            ],
+            transactions: [toPlannerTx(made, p, [], 'lookup-table-authority'), ...extendTxs],
             findings: [],
             created: { recordLookupTable: made.lookupTableAddress },
           }
