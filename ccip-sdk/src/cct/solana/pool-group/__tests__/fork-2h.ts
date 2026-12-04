@@ -226,8 +226,9 @@ export async function migrateForkGroupTo2h(
 }
 
 /**
- * Runs a signed op, retrying a fork that has not served its blockhash yet (`Blockhash not found`,
- * `block height exceeded`): no program answer. At most three attempts.
+ * Runs a signed op or a fork read, retrying a fork that has not served its blockhash yet
+ * (`Blockhash not found`, `block height exceeded`) or whose upstream fetch of an uncached account
+ * failed (`from remote: datasource request`): no program answer. At most three attempts.
  */
 async function retried<T>(run: () => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt++) {
@@ -236,9 +237,14 @@ async function retried<T>(run: () => Promise<T>): Promise<T> {
     } catch (err) {
       const text =
         err instanceof Error
-          ? `${err.message} ${JSON.stringify(Reflect.get(err, 'context') ?? {}, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v))}`
+          ? `${err.message} ${JSON.stringify(Reflect.get(err, 'context') ?? {}, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v))} ${String(Reflect.get(err, 'data') ?? '')}`
           : String(err)
-      if (attempt < 3 && /Blockhash not found|block height exceeded/i.test(text)) {
+      // a fork read of an account it has not cached yet goes upstream: a transient upstream failure
+      // ("Failed to fetch accounts ... from remote") is retried like an expired blockhash
+      if (
+        attempt < 3 &&
+        /Blockhash not found|block height exceeded|from remote: datasource request/i.test(text)
+      ) {
         await new Promise((resolve) => setTimeout(resolve, 1_000))
         continue
       }
@@ -401,7 +407,7 @@ export async function setForkGroupFeeTokens(
   const { connection } = chain
   const cct = managerOf(chain)
   const ref = { poolProgramAddress: program.toBase58(), poolGroupAddress: group.toBase58() }
-  const { registry } = await cct.getPoolGroup(ref)
+  const { registry } = await retried(() => cct.getPoolGroup(ref))
   if (registry?.feeTokens.length) return { group: group.toBase58(), feeTokens: null }
   const registryAddress = poolGroupPdas.groupRegistry(program, group)
   const listed = async () => {

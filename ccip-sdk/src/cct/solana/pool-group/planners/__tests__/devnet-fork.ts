@@ -10,7 +10,11 @@ import { PublicKey } from '@solana/web3.js'
 
 import { rpcEndpoint } from '../../../../../../../scripts/test-endpoints.ts'
 import { networkInfo } from '../../../../../networks.ts'
-import { type SurfpoolInstance, startFork } from '../../../../../solana/__tests__/surfpool.ts'
+import {
+  type SurfpoolInstance,
+  startFork,
+  stopFork,
+} from '../../../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../../../solana/index.ts'
 import type { SolanaTokenManager } from '../../../index.ts'
 import { forkTo2h, trimForkStateToRent } from '../../__tests__/fork-2h.ts'
@@ -36,24 +40,32 @@ export async function forkFixture(port: number, owner: PublicKey) {
     port,
   })
   Object.assign(fork, started)
-  const chain = new SolanaChain(started.connection, networkInfo('solana-devnet'), {
+  try {
+    return { fork, chain: await prepareFork(started.connection, owner) }
+  } catch (err) {
+    // a failed setup must not leave its Surfpool running: the describe's `after` sees no fixture
+    await stopFork(fork)
+    throw err
+  }
+}
+
+/** The fixture's writes on a started fork: the 2h upgrade, the owner's roles and `State`s. */
+async function prepareFork(connection: SolanaChain['connection'], owner: PublicKey) {
+  const chain = new SolanaChain(connection, networkInfo('solana-devnet'), {
     apiClient: null,
   })
   // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
   await forkTo2h(chain)
   // 2g: the owner holds no configuration role until granted; the planner's actor holds every role
   if (!owner.equals(PublicKey.default))
-    await setGroupRolesOnFork(started.connection, new PublicKey(G2), allRoles(owner), owner)
+    await setGroupRolesOnFork(connection, new PublicKey(G2), allRoles(owner), owner)
   // the owner rewrite and (TODO(T): the trim, removed with the fix round's binary: the c8169a8
   // multi-member join refund defect) in one write
   for (const mint of [D, E])
-    await trimForkStateToRent(
-      started.connection,
-      new PublicKey(mint),
-      new PublicKey(PROGRAM),
-      (d) => owner.toBuffer().copy(d, STATE_OWNER_OFFSET),
+    await trimForkStateToRent(connection, new PublicKey(mint), new PublicKey(PROGRAM), (d) =>
+      owner.toBuffer().copy(d, STATE_OWNER_OFFSET),
     )
-  return { fork, chain }
+  return chain
 }
 
 /** The shared chain values, as G2's Sepolia record holds them (so no section is rewritten). */
