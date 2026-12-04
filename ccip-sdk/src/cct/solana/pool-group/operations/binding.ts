@@ -56,8 +56,10 @@ import {
 } from './write-common.ts'
 
 /**
- * Lanes per `Prove` transaction: 10 by default (988 B, about 102k CU measured, note 15), which
- * leaves room under a 200k-CU wallet budget; the packer still fits each one by bytes and simulation.
+ * Lanes per `Prove` transaction, measured on the Devnet fork (S8d,
+ * `migration-batches.fork.test.ts`): 1 lane 27.4k CU / 396 B, 10 lanes 90k CU / 990 B, 12 lanes
+ * 109k CU / 1,122 B, 14 lanes over 1,232 B; no heap failure. 10 (the design default) leaves room
+ * for a nonce or a budget instruction; the packer still fits each one by bytes and simulation.
  */
 export const PROVE_LANES_PER_TRANSACTION = 10
 

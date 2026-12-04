@@ -90,10 +90,12 @@ import {
 } from './write-common.ts'
 
 /**
- * Lanes per `migrate_lanes` transaction, measured on the Devnet fork (S8d): CU grows by about
- * 15k per lane and the bytes by 64 per lane, so 10 lanes stay under the 200k CU of a wallet that
- * adds its own compute budget, with room for the named records a batch passes. The packer still
- * fits each transaction by bytes and simulation.
+ * Lanes per `migrate_lanes` transaction, measured on the Devnet fork (S8d,
+ * `migration-batches.fork.test.ts`, 6 real lanes plus copies, no named record): 1 lane 27.7k CU
+ * and 428 B, 6 lanes 86k CU / 758 B, 10 lanes 151k CU / 1,022 B, 12 lanes 184k CU / 1,154 B, 14
+ * lanes over 1,232 B; no heap failure up to 12. 10 stays under the 200k CU of a wallet that adds
+ * its own compute budget and leaves room for the named records a batch passes (32 B each) and a
+ * budget instruction; the packer still fits each transaction by bytes and simulation.
  */
 export const MIGRATE_LANES_PER_TRANSACTION = 10
 
