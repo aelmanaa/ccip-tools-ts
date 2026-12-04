@@ -104,7 +104,7 @@ A rate limit taken from a record counts in that record's decimals: the group, an
 
 ### Faster-than-finality buckets
 
-A lane that takes RATE_LIMIT from a record has its own FTF override account, governed by the group: its FTF buckets follow the record's FTF limits. Lanes created under 2h get it at creation. Without it, the lane's FTF transfers fail closed (`FtfRateLimitBucketMissing`) wherever the record limits FTF; full finality is unaffected.
+A lane that takes RATE_LIMIT from a record has its own FTF override account, governed by the group: its FTF buckets follow the record's FTF limits. Lanes created under 2h get it at creation. Without it, the FTF transfers of a migrated (revision-1) lane fail closed (`FtfRateLimitBucketMissing`) wherever the record limits FTF; a revision-0 lane keeps the 2g rule (no override, the default bucket). Full finality is unaffected.
 
 ### Fees fail closed
 
@@ -173,7 +173,7 @@ The planners and the cross-family reads share their plan model and result fields
 
 ### A rate-limit write refills only what it changes
 
-On the 2h program, writing a bucket refills it to capacity only when its config changes, as on EVM. A write equal to the bucket's current config keeps what it holds: `setPoolGroupMemberLaneInline` builds nothing for it and logs a warning, which says how far below capacity the buckets are and that they refill at their rate. To refill a lane on a record, use `resetPoolGroupLaneBuckets`.
+On the 2h program, writing a bucket refills it to capacity only when its config changes. EVM differs: its rate limiter sets the bucket's tokens to the capacity on every write (`RateLimiter._setTokenBucketConfig`). A write equal to the bucket's current config keeps what it holds: `setPoolGroupMemberLaneInline` builds nothing for it and logs a warning, which says how far below capacity the buckets are and that they refill at their rate. To refill a lane on a record, use `resetPoolGroupLaneBuckets`.
 
 ```typescript
 import type { RateLimitConfig } from '@chainlink/ccip-sdk/cct/solana'

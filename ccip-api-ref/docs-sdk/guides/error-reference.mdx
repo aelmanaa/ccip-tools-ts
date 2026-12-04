@@ -185,7 +185,7 @@ These are the errors the pool program gained with its 2h version (codes 6112 to 
 | `PolicySectionRetired` | 6120 | `CCTParamsInvalidError` (the SDK never encodes a retired section) | An older SDK talking to a 2h program: upgrade the SDK |
 | `RemotePoolRecordNotFound` | 6121 | `CCIPLaneConfigIncompleteError` on send; lane check `REMOTE_POOL_RECORD_EMPTY` | Give the lane's RemotePool record pools (long format), or move RemotePool inline |
 | `RecordHasLegacyPools` | 6122 | `CCTParamsInvalidError` | Only removals before the parity cutover; after it, `clearPoolGroupRecordLegacyPools` |
-| `LegacyRemotePoolRecord` | 6123 | `CCTParamsInvalidError` | Set the lane's pool-data format first (`setPoolGroupLanePoolData`) |
+| `LegacyRemotePoolRecord` | 6123 | `CCTParamsInvalidError` | Set the lane's own pool-data format to long (`setPoolGroupLanePoolData`) before moving its remote pools to a long-format record |
 | `ParityCutoverNotSet` | 6124 | `CCTParamsInvalidError` | Run the parity cutover first |
 | `TokenPaused` | 6125 | `CCIPTokenTransferPausedError` on send; lane check `LANE_PAUSED` | Clear the token pause with `setPoolGroupTokenPause` (owner or `UNPAUSER_ROLE`) |
 | `TokenPauseNoRelationship` | 6126 | `CCTParamsInvalidError` | Pass `tokenOwner` (the token owner co-signs), or join or link the token first |
@@ -199,7 +199,7 @@ These are the errors the pool program gained with its 2h version (codes 6112 to 
 | `LaneFeeNotFound` | 6134 | `CCIPLaneConfigIncompleteError` on send; lane check `FEE_NOT_ENABLED` | Enable the fee on the lane's FEE source |
 | `DestOverheadNotFound` | 6135 | `CCIPLaneConfigIncompleteError` on send; lane check `DEST_GAS_OVERHEAD_TOO_LOW` | Set a destination gas overhead on the lane's DestOverhead source |
 | `InvalidTokenTransferFeeDestGasOverhead` | 6136 | `CCTParamsInvalidError` | The destination gas overhead must be non-zero when bytes are set |
-| `LegacyPoolDataOnPolicyRecord` | 6137 | `CCTParamsInvalidError` | Records gain pools in the long format only |
+| `LegacyPoolDataOnPolicyRecord` | 6137 | `CCTParamsInvalidError` | Records gain pools in the long format only. A remote pool that needs legacy pool data goes in the lane's own inline pools (`allowLegacyPoolDataOnReceive`), with the lane's own format set by `setPoolGroupLanePoolData` |
 
 Two errors from before 2h carry a recovery too: `GroupNotMigrated` (run `migratePoolGroup`, permissionless), and Anchor's `AccountDidNotDeserialize` (3003) when the account that fails is the `group`: the group is at version 1 or 2 and the instruction needs version 3, so run `migratePoolGroup`.
 

@@ -106,7 +106,7 @@ The status reads every group of the program with `getProgramAccounts` (pass `poo
 | `decimalsPerTarget` | Per RATE_LIMIT target (the group, or a named policy): the lanes drawing from it and their mints' decimals; `uniform` when they agree. | The binding input: uniform targets are bound early, mixed ones after the lanes. |
 | `onboardingFrozen` | Groups whose onboarding is frozen until bound. | Information; see [the bindings](#4-the-decimals-bindings). |
 | `laneTotalDrift` | Records whose stored lane count differs from the lanes found. | A count above the stored one is repaired by the owner at the binding's finish; a count below blocks the binding. |
-| `ftfRepair` | Lanes that take RATE_LIMIT from a record and have no governed FTF override; `action` `'takeOver'` for a standard override the repair will govern and empty. | Done by the planner after the upgrade. |
+| `ftfRepair` | Lanes that take RATE_LIMIT from a record and have no governed FTF override; `action` `'takeOver'` for a standard override the repair will govern and empty. | Done by the planner after the upgrade: the repair, then the refill. The repair creates empty buckets, so a lane whose refill is missed keeps an empty FTF bucket until `resetPoolGroupLaneBuckets` runs for it; the planner warns about every such lane (`ftfRefill`, `FTF_BUCKET_MISSING`). |
 | `revisionZeroLanes`, `unreadableLanes` | Linked lanes still at revision 0, and lanes that could not be read. | The lane migration's input; a revision-0 lane blocks the cutover. |
 | `stateSlack` | Pool `State` accounts with bytes no known layout explains. | None expected; the token pause refuses such a mint. Report it. |
 | `extend` | The program's current allocation, and with `newProgramSize` how many bytes `solana program extend` must add at least. | For the upgrade authority. |
@@ -121,14 +121,17 @@ The items with `beforeUpgrade: true` are 2g writes. This SDK encodes 2h writes o
 
 The upgrade authority extends the program by at least `status.extend.extendBytes` (`solana program extend`) and deploys the 2h binary. The SDK reads the program's features afresh after a deploy, so the same process can go on.
 
-Run steps 3 to 5 below in the same session, directly after the deploy: the window in which a third party can migrate a lane before its FTF override exists is then minutes.
+Run the migration (step 3 below) in the same session, directly after the deploy. What is urgent is the FTF repair, its refill and the fee check, not the cutover: a third party can migrate a lane as soon as the program is upgraded, and a migrated lane refuses FTF transfers while it has no FTF override or its FTF bucket is empty, and stops sending while its fee fails closed. Run this way, the window is minutes. The bindings, the cutover and the clear can follow later.
 
 ## 3. Run the migration
 
 `migratePoolGroupToParity` has the three planner forms. The signed form lands every step its wallet may sign and stops at the first step for another signer or at a block. Run it with each signer in turn, with the same `runId` and `landedStepIds`:
 
 ```typescript
-import type { MultiTokenPoolActorMatcher } from '@chainlink/ccip-sdk/cct/solana'
+import type {
+  MultiTokenPoolActorMatcher,
+  SolanaMigratePoolGroupToParityParams,
+} from '@chainlink/ccip-sdk/cct/solana'
 
 const owner = wallet('group-owner.json') // the groups' owner
 const rateLimitAdmin = wallet('rate-limit.json') // RATE_LIMIT_ROLE
@@ -142,11 +145,19 @@ const actors: MultiTokenPoolActorMatcher[] = [
     address: rateLimitAdmin.publicKey.toBase58(),
   },
 ]
+// what the migration may leave failing closed: pass the same on every call (empty to start)
+const acknowledge: NonNullable<SolanaMigratePoolGroupToParityParams['acknowledge']> = {
+  failClosedLanes: [],
+}
 const migration = {
   poolProgramAddress,
   getChain,
   actors,
-  solana: { crankPayer: crank.publicKey.toBase58() },
+  acknowledge,
+  solana: {
+    crankPayer: crank.publicKey.toBase58(),
+    lookupTablePayer: crank.publicKey.toBase58(), // one table payer for every call
+  },
 }
 const signers = new Map(
   [owner, rateLimitAdmin, crank].map((w) => [w.publicKey.toBase58(), w]),
@@ -177,7 +188,7 @@ What each part does, in the planner's order:
 - **The FTF repair and the refill.** `initPoolGroupLaneFtfBuckets` creates each listed lane's governed FTF override, or takes over and empties a standard one the token owner created (it then follows the group). The new buckets start empty, so `resetPoolGroupLaneBuckets` refills the default and FTF buckets of those lanes to the capacities of each lane's RATE_LIMIT source; the result lists the resets per source and both buckets of each lane in `refills`. `skipBucketReset: true` leaves them empty: FTF transfers then wait for the refill rate. The payer donates the override's rent; it belongs to the lane.
 - **The fail-closed check.** A lane of `failClosedAfterMigration` that is still failing is **skipped** by the lane migration: it stays at revision 0, keeps its 2g behaviour, keeps working, and blocks the cutover. To migrate it anyway, knowing it will fail closed, list it in `acknowledge.failClosedLanes`. The fee values are business decisions, so the planner never changes them.
 - **The dry run and the lanes.** The lane batches are simulated first; a batch the program refuses blocks with the program's log line. Then `migratePoolGroupLanes` converts the lanes, per chain, about 10 per transaction, each batch passing exactly the records its lanes use. Its result lists each lane's case and the remote pools copied in. The payer pays the growth: about 6,960 lamports per lane, and 250,560 per copied EVM pool.
-- **The post-check.** It re-reads that every group is at version 3, every record at version 2, no linked lane at revision 0, every RATE_LIMIT target that lanes draw from is bound, the FTF repairs done and the fail-closed list empty or acknowledged. It blocks with what remains.
+- **The post-check.** It re-reads that every group is at version 3, every record at version 2, no linked lane at revision 0, every RATE_LIMIT target that lanes draw from is bound, and the fail-closed list empty or acknowledged. It blocks with what remains, each item with its own remedy. Lanes still without an FTF override, and governed FTF buckets left empty, do not block: the post-check warns about them (`FTF_BUCKET_MISSING`).
 
 Without `cutover: true` the run ends there, with a warning that the group can be cut over.
 
@@ -208,6 +219,7 @@ const cut = await sol.migratePoolGroupToParity({
   ...migration,
   cutover: true,
   confirmIrreversible: true,
+  acknowledge, // the same acknowledge as every earlier call
   wallet: owner,
   landedStepIds,
   ...(runId && { runId }),
@@ -219,22 +231,33 @@ The owner's cutover is refused while the post-check finds:
 
 - a linked lane still at revision 0 (it would fail every transfer: `LaneNotMigrated`);
 - an unbound RATE_LIMIT target with lanes drawing from it (they would fail: `RateLimitDecimalsUnbound`);
-- a record still at version 1.
+- a group not at version 3, or a record still at version 1;
+- a migrated lane that fails closed (G5) and is not in `acknowledge.failClosedLanes`: fix its fee, or acknowledge it;
+- on an unbound target that lanes draw from, a stored lane total above the lanes found, so the binding cannot finish: recount with an RPC that serves `getProgramAccounts` in full, else report it to the program team, or acknowledge the target;
+- a lane that cannot be read: fix the lane, or the RPC.
 
-To cut over anyway, list exactly those lanes and targets in `acknowledge.cutover[<group address>]` (`revisionZeroLanes`, `unboundTargets`): they then fail closed. The cutover only warns, and does not refuse, on lanes whose FTF override is still missing (their FTF transfers fail closed; full finality keeps working) and on unbound targets that no lane draws from.
+To cut over anyway, list exactly those lanes and targets in `acknowledge.cutover[<group address>]` (`revisionZeroLanes`, `unboundTargets`): they then fail closed. Pass the same `acknowledge` (both `failClosedLanes` and `cutover`) on every call of the plan: each call judges the state with the acknowledgements it is given. The cutover only warns, and does not refuse, on lanes whose FTF override is still missing or whose governed FTF bucket is empty (their FTF transfers fail closed; full finality keeps working) and on unbound targets that no lane draws from.
 
 `clearPoolGroupRecordLegacyPools` runs only after the cutover, and only on records whose revision-0 lanes are all migrated: a lane at revision 0 still reads the record's legacy flags, and would lose the legacy data those pools send.
 
 ### FTF messages in flight
 
-An FTF message toward Solana that executes while its lane has no FTF override fails. The pre-flight's `pendingInboundFtf` lists the messages the CCIP API reported not executed before the upgrade (best effort: the API filters by token and chain, not by finality). Once the lanes are repaired, re-execute the ones that failed, for example with `ccip-cli manual-exec`.
+An FTF message toward Solana fails on a migrated (revision-1) lane in two states:
+
+- the lane has no FTF override yet (`FtfRateLimitBucketMissing`);
+- the lane was repaired but not refilled: its FTF bucket is empty, so the message fails the bucket's capacity check.
+
+A revision-0 lane keeps the 2g rule and is not affected. The pre-flight's `pendingInboundFtf` lists the messages the CCIP API reported not executed before the upgrade (best effort: the API filters by token and chain, not by finality). Once the lanes are repaired and refilled, re-execute the ones that failed, for example with `ccip-cli manual-exec`.
+
+The escape hatch, if a lane cannot be repaired in time: disable the FTF limit of the lane's RATE_LIMIT record (a RATE_LIMIT write with the FTF pair disabled, `RATE_LIMIT_ROLE`). FTF transfers then draw from the default bucket, as on 2g, and the override is not needed. Enable it again once the lane is repaired and refilled.
 
 ## With a multisig or a browser wallet
 
 The unsigned form returns each wave of ready steps, as for the other planners (see [Wallets and multisig on Solana](./mttp-solana-wallets-multisig)). Two things are specific to this migration:
 
 - **Pass back `landedStepIds` with the same `runId` on every call.** The binding's begin step id seals the lane set its session was planned on; without it, the planner compares the lanes only with a fresh read, and treats the open session as someone else's.
-- **The record lookup table.** The cutover and the binding's finish pass every chain record of the group, as do the other writers that reach every record (a group default write, the group settings, a CCV schedule, a rate-limit bucket write on a default). The planner adds the table when such a writer does not fit one transaction under your budget: with 24 chain records it does not fit a Squads vault message, while from a wallet it fits, unless named policies add their records or a durable nonce or the wallet's own compute budget takes the room. It reuses a table the table payer already holds with every address. The table is created from the slot of a recent block, which a vault proposal waiting for approvals cannot meet, so `createPoolGroupRecordTable` is signed by `solana.lookupTablePayer`, outside the vault. Once it landed, pass its `created.recordLookupTable` in `solana.budget.lookupTableAddresses` on every later call.
+- **Pass back every FTF repair step id too, once all of its transactions landed.** Each `initPoolGroupLaneFtfBuckets` step is one transaction (`ftfRepairLanesPerTransaction`, 10 lanes by default), and its id names its lanes; the refill (`resetPoolGroupLaneBuckets`) covers exactly the lanes of the repair ids it is given. A repair whose id is not passed back leaves its lanes with empty FTF buckets: the planner warns (`FTF_BUCKET_MISSING`, listing them) and does not refill them by itself. Then pass the id back, or refill those lanes with `resetPoolGroupLaneBuckets` (`policyId: 'bySource'`).
+- **The record lookup table.** The cutover and the binding's finish pass every chain record of the group, as do the other writers that reach every record (a group default write, the group settings, a CCV schedule, a rate-limit bucket write on a default). The planner adds the table when such a writer does not fit one transaction under your budget: with 24 chain records it does not fit a Squads vault message, while from a wallet it fits, unless named policies add their records or a durable nonce or the wallet's own compute budget takes the room. It reuses a table that holds every address and was created by a key of the run (the table payer, the payer, the authority or the crank payer). The table is created from the slot of a recent block, which a vault proposal waiting for approvals cannot meet, so `createPoolGroupRecordTable` is signed by `solana.lookupTablePayer`, outside the vault. Once it landed, pass its `created.recordLookupTable` in `solana.budget.lookupTableAddresses` on every later call.
 
 ```typescript
 const vault = process.env.SQUADS_VAULT! // the groups' owner and RATE_LIMIT_ROLE holder
