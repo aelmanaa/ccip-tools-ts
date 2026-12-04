@@ -200,6 +200,30 @@ async function stillValid(
 
 The planners re-check proposed steps on every call too: a step whose state moved comes back in `stalePendingSteps`.
 
+### After execution: read the events
+
+A signed op returns the events its transactions emitted in `events`, and reads its outcome from them (a bind's counted lanes, a leave's sweeps, a detach's refunds). A vault execution is not sent by the SDK, so read them yourself: the unsigned build lists the events it expects in `expectedEvents`, and `getPoolGroupTransactionEvents` decodes those of any landed transaction:
+
+```typescript
+async function executedAsExpected(
+  poolProgramAddress: string,
+  signature: string,
+  expectedEvents: string[],
+): Promise<boolean> {
+  const { events, findings } = await sol.getPoolGroupTransactionEvents({
+    poolProgramAddress,
+    signature,
+  })
+  // findings: accounting anomalies (LaneReleaseSaturated, MemberLaneCountSaturated), or a
+  // transaction the RPC could not serve yet (EVENTS_UNREAD): read it again later
+  for (const f of findings) console.warn(f.reason)
+  const names = new Set<string>(events.map((e) => e.name))
+  return expectedEvents.every((name) => names.has(name))
+}
+```
+
+An event that depends on state at landing (a leave's `MemberFeesUnswept`) is listed only when the build predicted it.
+
 ### Lookup tables and cranks
 
 Solana creates a lookup table from a slot of the last 512 (about 3 minutes), which a vault batch waiting for approvals cannot meet. So a Squads onboarding never plans a token's pool lookup table: while a token still needs `setPool` and has no `solana.poolLookupTableAddress`, the plan is blocked at that step. Create the table first, outside the vault, from any fee payer, then pass its address:

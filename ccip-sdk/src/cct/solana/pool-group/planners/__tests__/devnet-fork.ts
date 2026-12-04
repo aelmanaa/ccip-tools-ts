@@ -20,7 +20,7 @@ import {
 import { SolanaChain } from '../../../../../solana/index.ts'
 import type { SolanaTokenManager } from '../../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../../programs/token-pool.ts'
-import { forkTo2h } from '../../__tests__/fork-2h.ts'
+import { forkTo2h, trimForkStateToRent } from '../../__tests__/fork-2h.ts'
 import { allRoles, setGroupRolesOnFork } from '../../roles.test.helpers.ts'
 import type { SolanaMultiTokenPoolRemoteChainConfig } from '../types.ts'
 
@@ -71,6 +71,8 @@ export async function forkFixture(port: number, owner: PublicKey) {
       deriveTokenPoolConfigPda(new PublicKey(PROGRAM), new PublicKey(mint)).toBase58(),
       STATE_OWNER_OFFSET,
     )
+  // TODO(T): remove with the fix round's binary (the c8169a8 multi-member join refund defect)
+  for (const mint of [D, E]) await trimForkStateToRent(started.connection, new PublicKey(mint))
   return { fork, chain }
 }
 

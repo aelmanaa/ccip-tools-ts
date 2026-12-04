@@ -100,9 +100,7 @@ function tokenAccount(owner: PublicKey, amount: bigint, state = 1, extra?: Buffe
   return info(owner, extra ? Buffer.concat([d, extra]) : d)
 }
 const isParam = (param: string, text?: RegExp) => (e: unknown) =>
-  e instanceof CCTParamsInvalidError &&
-  e.context.param === param &&
-  (!text || text.test(e.message))
+  e instanceof CCTParamsInvalidError && e.context.param === param && (!text || text.test(e.message))
 
 describe('S9b: the program Token-2022 TLV walk and the fee-mint filter', () => {
   it('fee_token_extension_filter: harmless extensions pass, each of the six is refused by name', () => {

@@ -1600,6 +1600,12 @@ async function predictLeaveSweeps(
   })
 }
 
+/** An IDL enum value (`{ vaultFrozen: {} }`) as the program's variant name (`VaultFrozen`). */
+const reasonName = (v: object): string => {
+  const k = Object.keys(v)[0] ?? 'unknown'
+  return k.charAt(0).toUpperCase() + k.slice(1)
+}
+
 /**
  * The leave's sweeps as landed (`MemberFeesWithdrawn`, `MemberFeesUnswept`), replacing the
  * predicted ones; a difference from the prediction is a warning naming both (S9 §2.5).
@@ -1635,7 +1641,7 @@ export function leaveOutcomes(
                 feeTokenMint: p.feeTokenMint,
                 outcome: 'unswept',
                 amount: BigInt(landed.data.amount.toString()),
-                reason: Object.keys(landed.data.reason)[0] ?? 'unknown',
+                reason: reasonName(landed.data.reason),
               }
             : p
       if (actual.outcome !== p.outcome || actual.amount !== p.amount)

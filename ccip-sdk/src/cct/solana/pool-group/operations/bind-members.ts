@@ -579,7 +579,9 @@ export class DetachPoolGroupMemberLanes extends PoolGroupWriteOperation<
     return {
       group: ref.group,
       items,
-      judge: { failsClosedSeverity: 'warning' },
+      // the lanes close after the stop gate (paused both ways, or acknowledged): the pools they
+      // trusted are dropped by the close itself, which that gate confirms (A21 is not asked twice)
+      judge: { failsClosedSeverity: 'warning', drainConfirmed: stops.map((st) => st.key) },
       judgeEach: items.length > 1,
       expected: {
         [`lanes.${selector}.linked`]: mints.map((m) => [m.toBase58(), g]),

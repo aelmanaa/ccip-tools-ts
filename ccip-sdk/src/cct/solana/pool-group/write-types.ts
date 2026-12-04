@@ -1730,7 +1730,14 @@ export type JoinPoolGroupResult = {
   /** The lanes the join stops (rules 1 and 2), as acknowledged or paused. */
   stoppedLanes: PoolGroupLaneKey[]
   /** The fee vaults `withdrawFirst` empties in the join's transaction: per mint, the fee mint and amount. */
-  withdrawn: { tokenAddress: string; feeTokenMint: string; amount: bigint }[]
+  withdrawn: {
+    /** The joining mint. */
+    tokenAddress: string
+    /** The fee mint withdrawn. */
+    feeTokenMint: string
+    /** The amount, in its base units. */
+    amount: bigint
+  }[]
 }
 
 /**
@@ -1867,7 +1874,16 @@ export type BindPoolGroupMembersParams = PoolGroupWriteParams & {
 /** Result fields of `bindPoolGroupMembers`. */
 export type BindPoolGroupMembersResult = {
   /** Per member: its index, the lanes counted, and whether its slot was created (64 bytes of rent). From `GroupMemberBound` when signed. */
-  bound: { tokenAddress: string; memberIndex: number; lanesCounted: number; newTail: boolean }[]
+  bound: {
+    /** The member's mint. */
+    tokenAddress: string
+    /** Its member index (kept by a re-bind). */
+    memberIndex: number
+    /** The hand-linked lanes this bind counted. */
+    lanesCounted: number
+    /** Its slot was created (64 bytes of rent, the signer). */
+    newTail: boolean
+  }[]
   /** The lanes the bind stops (rules 1, 2 and the later pages' rule 4). */
   stoppedLanes: PoolGroupLaneKey[]
 }
@@ -1894,10 +1910,15 @@ export type DetachPoolGroupMemberLanesParams = PoolGroupWriteParams & {
 export type DetachPoolGroupMemberLanesResult = {
   /** Per lane: who took the rent (from `LaneDetached` when signed), how much, and whether it released a counted lane. */
   detached: {
+    /** The lane's mint. */
     tokenAddress: string
+    /** The lane's chain. */
     remoteChainSelector: bigint
+    /** Who took the closed accounts' rent: the token owner's wallet, or the group's rent owner if that wallet became executable. */
     refundedTo: string
+    /** The closed accounts' lamports, as read before the write. */
     lamports: number
+    /** The lane was counted in the mint's slot, and the count is released. */
     countReleased: boolean
   }[]
 }

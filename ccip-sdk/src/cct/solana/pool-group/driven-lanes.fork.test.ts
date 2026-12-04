@@ -38,7 +38,7 @@ import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
-import { forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
+import { forkTo2h, has2hBinary, trimForkStateToRent } from './__tests__/fork-2h.ts'
 import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
@@ -115,6 +115,8 @@ describe(
           STATE_OWNER_OFFSET,
           owner.publicKey,
         )
+      // TODO(T): remove with the fix round's binary (the c8169a8 multi-member join refund defect)
+      for (const mint of [D, E]) await trimForkStateToRent(started.connection, new PublicKey(mint))
     })
     after(() => stopFork(fork))
 
@@ -477,17 +479,18 @@ describe(
         getChain,
         wallet: wallet(),
       })
-      // 2h group 4 G11: the token owner cannot unlink a lane its group holds paused (the chain is
-      // paused both ways here): the program refuses in the simulation, before the SDK's
-      // confirmDropped and NO_REMOTE_POOL judgements (S9b adds the pre-flight and moves this
-      // coverage onto an unpaused chain)
+      // 2h group 3 G11: the token owner cannot unlink a lane its group holds paused (the chain is
+      // paused both ways here): the SDK's pre-flight names the pause before any simulation (S9b);
+      // the confirmDropped and NO_REMOTE_POOL coverage runs on the unpaused chain below
       await assert.rejects(
         cct.generateUnsignedUnlinkPoolGroupLanes({
           ...c,
           tokenAddresses: [D],
           payer: owner.publicKey.toBase58(),
         }),
-        (e: unknown) => isParam('simulation')(e) && /LanePausedByGroup/.test(String(e)),
+        (e: unknown) =>
+          isParam('tokenAddresses[0]')(e) &&
+          /LanePausedByGroup.*chain's pause|chain's pause.*LanePausedByGroup/.test(String(e)),
       )
     })
 
@@ -562,6 +565,36 @@ describe(
         getChain,
         wallet: wallet(),
       })
+      // on the unpaused chain (S9a review exit item): unlinked, D's lane trusts only its own pools
+      // (none), so the group's are dropped (A21), and the unlinked lane trusts no pool at all
+      const chainRecord = await cct.getPoolGroupChain(c)
+      const dropped = chainRecord.policy.connection.remotePools.map((p) => p.address)
+      await assert.rejects(
+        cct.generateUnsignedUnlinkPoolGroupLanes({
+          ...c,
+          tokenAddresses: [D],
+          payer: owner.publicKey.toBase58(),
+        }),
+        isParam('confirmDropped'),
+      )
+      await assert.rejects(
+        cct.unlinkPoolGroupLanes({
+          ...c,
+          tokenAddresses: [D],
+          confirmDropped: [{ lane: lane(D), remotePools: dropped }],
+          getChain,
+          wallet: wallet(),
+        }),
+        (e: unknown) => {
+          const findings: unknown = e instanceof CCTParamsInvalidError ? e.context.findings : []
+          return (
+            isParam('guards')(e) &&
+            Array.isArray(findings) &&
+            findings.length > 0 &&
+            findings.every((f: unknown) => Reflect.get(Object(f), 'check') === 'NO_REMOTE_POOL')
+          )
+        },
+      )
       await cct.unlinkPoolGroupLanes({ ...c, tokenAddresses: [E], getChain, wallet: wallet() })
       let l = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane(E) })
       assert.equal(l.poolGroupAddress, null)
