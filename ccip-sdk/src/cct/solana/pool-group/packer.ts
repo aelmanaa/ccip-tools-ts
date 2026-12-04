@@ -158,8 +158,9 @@ type Limits = {
  * Reads lookup tables and drops the entries extended in the current slot, which a transaction of
  * that slot cannot load.
  * @throws {@link CCTParamsInvalidError} if a table does not exist or is deactivated
+ * @internal
  */
-async function readLookupTables(
+export async function readLookupTables(
   operation: string,
   connection: Connection,
   addresses: readonly string[],

@@ -7,7 +7,11 @@
  * @packageDocumentation
  */
 
-import type { PublicKey, TransactionInstruction } from '@solana/web3.js'
+import {
+  type PublicKey,
+  type TransactionInstruction,
+  AddressLookupTableAccount,
+} from '@solana/web3.js'
 
 import { CCIPWalletInvalidError } from '../../../errors/index.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
@@ -34,6 +38,7 @@ import {
   executePoolGroupTransactions,
   hasComputeBudget,
   packPoolGroupTransactions,
+  readLookupTables,
 } from './packer.ts'
 import { requireParity2h } from './program.ts'
 import { poolGroupTransactionsHash } from './snapshot.ts'
@@ -122,9 +127,12 @@ export type PoolGroupWritePlan<X extends object> = {
   /**
    * Runs on the judgement before packing (`null` when the plan skips the lane guard): it may refuse
    * the write (throw), and the fields it returns are merged into `extra` (a make-fail write lists the
-   * lanes it leaves failing closed, checked against what the caller acknowledged).
+   * lanes it leaves failing closed, checked against what the caller acknowledged). It may be async
+   * (the engine write's optional provider send simulations).
    */
-  review?: (judgement: PoolGroupJudgement | null) => Partial<X> | undefined
+  review?: (
+    judgement: PoolGroupJudgement | null,
+  ) => Partial<X> | undefined | Promise<Partial<X> | undefined>
   /** A measured upper bound of items per transaction. */
   maxItemsPerTransaction?: number
   /**
@@ -411,6 +419,13 @@ export abstract class PoolGroupWriteOperation<
     outcomes?: PoolGroupWritePlan<X>['outcomes']
   }> {
     if (!this.writesTo2g) await requireParity2h(chain, parsed.program, this.name)
+    // the caller's lookup tables compile the judged simulation too (S9e: a whole-set writer above
+    // 24 records does not fit a transaction without its record table)
+    const judgeTables = await readLookupTables(
+      this.name,
+      chain.connection,
+      parsed.budget?.lookupTableAddresses ?? [],
+    )
     let current = parsed
     const left: MultiTokenPoolLaneFinding[] = []
     let plan: PoolGroupWritePlan<X>
@@ -433,6 +448,7 @@ export abstract class PoolGroupWriteOperation<
                 ...plan.judge,
                 ...parsed.guardOptions,
                 ...(parsed.liveCheck && { liveCheck: parsed.liveCheck }),
+                ...(judgeTables.length && { lookupTables: judgeTables }),
               },
               judgedGroups(
                 plan,
@@ -467,7 +483,7 @@ export abstract class PoolGroupWriteOperation<
         }
       }
     }
-    const extra = { ...plan.extra, ...plan.review?.(judgement) }
+    const extra = { ...plan.extra, ...(await plan.review?.(judgement)) }
     const leftOut = uniqueLanes(
       left.map((f) => ({
         tokenAddress: f.tokenAddress,
@@ -662,6 +678,14 @@ export abstract class PoolGroupWriteOperation<
       confirmCCVChanges: Reflect.get(options, 'confirmCCVChanges'),
     })
     const parsed = this.fromInstructions(ref, instructions, guardOptions, snapshot.expected)
+    const proposalTables = transactions.flatMap((t): AddressLookupTableAccount[] => {
+      const tables: unknown = Reflect.get(t, 'lookupTables')
+      return Array.isArray(tables)
+        ? tables.filter(
+            (x): x is AddressLookupTableAccount => x instanceof AddressLookupTableAccount,
+          )
+        : []
+    })
     let plan: PoolGroupWritePlan<X>
     let judgement: PoolGroupJudgement | null
     try {
@@ -678,6 +702,8 @@ export abstract class PoolGroupWriteOperation<
               ...guardOptions,
               ...(liveCheck && { liveCheck }),
               reportFindings: true,
+              // a proposal's own lookup tables (a Squads transaction carries them)
+              ...(proposalTables.length && { lookupTables: proposalTables }),
             },
             judgedGroups(
               plan,
