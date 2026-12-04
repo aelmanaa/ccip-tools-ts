@@ -42,7 +42,12 @@ import {
   has2hBinary,
   upgradeForkTo2h,
 } from './__tests__/fork-2h.ts'
-import { allowStandInOffRamp, poolStateOf, receiveOutcome } from './__tests__/receive-outcome.ts'
+import {
+  allowStandInOffRamp,
+  poolStateOf,
+  receiveOutcome,
+  sendOutcome,
+} from './__tests__/receive-outcome.ts'
 import { decodePoolGroupIdlAccount } from './accounts.ts'
 import { isUnread } from './lane.ts'
 import { readPoolGroupLaneStates } from './operations/lane.ts'
@@ -323,6 +328,56 @@ describe(
           (e: unknown) =>
             e instanceof CCTParamsInvalidError && e.context.param === 'acknowledge.stoppedLanes',
         )
+        // S9d review minor 7: the controls: before the cutover the program accepts a receive and a
+        // send on each lane the cutover stops (so the refusals below are the cutover's doing)
+        const probe = async (l: (typeof stoppedLanes)[number]) => {
+          const conn = fork.connection!
+          const mintKey = new PublicKey(l.tokenAddress)
+          const pool = await poolStateOf(conn, POOL_GROUPS_PROGRAM, mintKey)
+          await allowStandInOffRamp(conn, pool.router, l.remoteChainSelector)
+          const [st] = await readPoolGroupLaneStates(chain, POOL_GROUPS_PROGRAM, [
+            { mint: mintKey, selector: l.remoteChainSelector },
+          ])
+          assert.ok(st && !isUnread(st), `${l.tokenAddress} reads`)
+          const remote = st.chainConfig.base.remote
+          const receive = await receiveOutcome(
+            conn,
+            POOL_GROUPS_PROGRAM,
+            {
+              mint: mintKey,
+              selector: l.remoteChainSelector,
+              sourcePool: decodeRemoteAddress(
+                Buffer.from(remote.poolAddresses[0]?.address ?? Buffer.alloc(20)),
+                l.remoteChainSelector,
+              ),
+              sourcePoolBytes: remote.poolAddresses[0]?.address.length ?? 20,
+              format: 'long',
+            },
+            {
+              remoteToken: Buffer.from(remote.tokenAddress.address),
+              remoteDecimals: remote.decimals,
+            },
+            key.publicKey,
+          )
+          const send = await sendOutcome(
+            chain,
+            pool.router,
+            mintKey,
+            l.remoteChainSelector,
+            key.publicKey,
+          )
+          return { receive, send }
+        }
+        for (const l of stoppedLanes) {
+          const before = await probe(l)
+          console.log(`control before the cutover, ${l.tokenAddress}:`, before)
+          assert.notEqual(before.receive, 'LaneMintNotMember')
+          assert.equal(
+            before.send,
+            'ok',
+            `${l.tokenAddress}: the send is accepted before the cutover`,
+          )
+        }
         const cut = await cct.setPoolGroupParityCutover({
           ...ref(g),
           cutover: true,
@@ -400,6 +455,12 @@ describe(
             key.publicKey,
           )
           assert.equal(outcome, 'LaneMintNotMember', `${id(l)}: the program refuses the receive`)
+          // S9d review minor 7: the program refuses the send too (rule 6)
+          assert.equal(
+            (await probe(l)).send,
+            'LaneMintNotMember',
+            `${id(l)}: the program refuses the send`,
+          )
         }
       }
     })

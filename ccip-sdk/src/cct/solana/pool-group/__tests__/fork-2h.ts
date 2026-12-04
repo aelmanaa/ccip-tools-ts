@@ -578,7 +578,13 @@ export async function bindForkGroupDecimals(
  * fixture groups and bind their decimals (uniform targets bind right after the records, 2h
  * §2.7.2). A funded payer is made here.
  */
-export async function forkTo2h(chain: SolanaChain): Promise<{
+export async function forkTo2h(
+  chain: SolanaChain,
+  opts: {
+    /** Bind every member (default); `false` leaves the 2g members unbound (S9d review fixture). */
+    bindMembers?: boolean
+  } = {},
+): Promise<{
   upgrade: ForkUpgrade | null
   groups: ForkGroupMigration[]
   bindings: ForkGroupBinding[]
@@ -605,6 +611,7 @@ export async function forkTo2h(chain: SolanaChain): Promise<{
     // 2h group 3: the fee tokens listed (G6), then every member bound (the cutover's
     // `MembersNotBound`, rule 4 on linked lanes)
     feeTokens.push(await setForkGroupFeeTokens(chain, group, payer))
+    if (opts.bindMembers === false) continue
     const members = await bindForkGroupMembers(chain, group, payer)
     if (members.registry)
       assert.ok(

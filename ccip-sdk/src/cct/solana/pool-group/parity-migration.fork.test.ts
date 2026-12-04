@@ -802,6 +802,25 @@ describe(
           )
       }
       assert.equal(lanes.find((l) => l.tokenAddress === L[1])!.typeSource?.rateLimit.kind, 'inline')
+      // S9d review minor 6 (Q6): the binding's inline move wrote L1's FTF pair from the record's
+      // FTF config (enabled above, at the record's capacity and rate) into its override
+      {
+        const address = deriveTokenPoolChainConfigOverridePda(
+          POOL_GROUPS_PROGRAM,
+          SEPOLIA,
+          new PublicKey(L[1]!),
+        )
+        const o = decodePoolGroupIdlAccount(
+          'chainConfigOverride',
+          (await fork.connection!.getAccountInfo(address))!.data,
+          address.toBase58(),
+        )
+        for (const b of [o.base.inboundRateLimit, o.base.outboundRateLimit]) {
+          assert.equal(b.cfg.enabled, true, "L1's FTF bucket is enabled as the record's")
+          assert.equal(b.cfg.capacity.toString(), rl.capacity.toString())
+          assert.equal(b.cfg.rate.toString(), rl.rate.toString())
+        }
+      }
       const named = await cct.getPoolGroupPolicy({ ...ref(E), policyId: policies.rateLimit! })
       assert.equal(named.rateLimitDecimals, 9, 'the uniform named target bound before the lanes')
       assert.equal((await cct.getPoolGroup(ref(O))).parity.rateLimitDecimals, 9)
@@ -829,7 +848,7 @@ describe(
       // S9c: the live lanes of mints that are not bound members stop at the cutover (rule 6), listed
       // exactly (S9d's planner resolves them)
       const stops = await cutoverAcks()
-      const cut = await drive({
+      const cutParams = {
         cutover: true,
         confirmIrreversible: true,
         resolve: resolve(),
@@ -841,26 +860,30 @@ describe(
             [E.toBase58()]: { ...stops[E.toBase58()], revisionZeroLanes: acked },
           },
         },
-      })
+      }
+      // S9d review M4: acknowledge.cutover resolves the rule-6 lanes but never skips their waits:
+      // the remote side is read through getChain (their Sepolia counterparts are not registered,
+      // so read as stopped), and the cutover waits for each lane's inbound drain until attested
+      const stopLanes = Object.values(stops).flatMap((x) => x.stoppedLanes)
+      assert.equal(stopLanes.length, 3)
+      const waiting = await drive(cutParams)
+      assert.ok(!waiting.names.includes('setPoolGroupParityCutover'), waiting.names.join(','))
+      for (const l of stopLanes)
+        assert.match(
+          waiting.blockedBy?.reason ?? '',
+          new RegExp(
+            `inbound messages of ${l.tokenAddress} from ${SEPOLIA} may still be in flight`,
+          ),
+        )
+      for (const g of [E, O]) assert.equal((await readGroup(g)()).parity.parityCutover, false)
+      const cut = await drive({ ...cutParams, confirmInFlightDrained: stopLanes })
       assert.equal(cut.blockedBy, undefined, cut.blockedBy?.reason ?? '')
       assert.equal(cut.names.filter((n) => n === 'setPoolGroupParityCutover').length, 2)
       assert.ok(!cut.names.includes('clearPoolGroupRecordLegacyPools'), cut.names.join(','))
       for (const g of [E, O]) await pollFork(readGroup(g), (y) => y.parity.parityCutover)
       fresh()
       const plan = await cct.getPoolGroupParityMigrationPlan({
-        ...params({
-          cutover: true,
-          confirmIrreversible: true,
-          resolve: resolve(),
-          bindingDecimals: { [E.toBase58()]: { group: 9 } },
-          acknowledge: {
-            failClosedLanes: [lane(1)],
-            cutover: {
-              ...stops,
-              [E.toBase58()]: { ...stops[E.toBase58()], revisionZeroLanes: acked },
-            },
-          },
-        }),
+        ...params({ ...cutParams, confirmInFlightDrained: stopLanes }),
         payer,
       })
       assert.equal(plan.blockedBy, undefined, plan.blockedBy?.reason ?? '')

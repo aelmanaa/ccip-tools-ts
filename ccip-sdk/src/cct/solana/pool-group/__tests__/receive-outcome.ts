@@ -25,8 +25,10 @@ import {
 } from '@solana/web3.js'
 import { AbiCoder, getBytes, toBeHex, zeroPadValue } from 'ethers'
 
+import { CCIPSourcePoolRevertError } from '../../../../errors/index.ts'
 import { surfnetRequest } from '../../../../solana/__tests__/surfpool.ts'
 import { sighash } from '../../../../solana/coder.ts'
+import type { SolanaChain } from '../../../../solana/index.ts'
 import { getTokenAdminRegistryConfig } from '../../../../solana/token-admin-registry.ts'
 import { deriveTokenPoolChainConfigOverridePda } from '../../../../solana/token-pool.ts'
 import { anchorLogError } from '../../../../solana/utils.ts'
@@ -283,4 +285,35 @@ export async function receiveOutcome(
       payer,
     ),
   )
+}
+
+/**
+ * The outcome of one outbound transfer of 1 unit on a lane (S9d review minor 7), simulated as the
+ * Router calls the pool (core's `simulateLockOrBurn`, its mint and Router signer stood in for):
+ * `ok`, or the pool's error name when the pool itself refuses it, else `error: <message>`.
+ */
+export async function sendOutcome(
+  chain: SolanaChain,
+  router: PublicKey,
+  mint: PublicKey,
+  selector: bigint,
+  sender: PublicKey,
+): Promise<string> {
+  try {
+    await chain.simulateLockOrBurn({
+      onRamp: router.toBase58(),
+      destChainSelector: selector,
+      token: mint.toBase58(),
+      amount: 1n,
+      originalSender: sender.toBase58(),
+      receiver: `0x${'11'.repeat(20)}`,
+    })
+    return 'ok'
+  } catch (err) {
+    if (err instanceof CCIPSourcePoolRevertError) {
+      const name: unknown = err.context.error
+      return typeof name === 'string' ? name : err.message
+    }
+    return `error: ${err instanceof Error ? err.message : String(err)}`
+  }
 }

@@ -166,6 +166,10 @@ describe(
       const names: PoolGroupParityMigrationStepName[] = []
       let rounds = 0
       let tableInVaultTx = false
+      // S9d review M4: the acknowledgement resolves the lane, the cutover still waits for its
+      // drain; the attestation is passed once the plan waits for it
+      let drained = false
+      let waited = false
       let last
       for (let wave = 0; wave < 40; wave++) {
         fresh()
@@ -178,6 +182,7 @@ describe(
           cutover: true,
           confirmIrreversible: true,
           acknowledge: { cutover: { [O.toBase58()]: { stoppedLanes } } },
+          ...(drained && { confirmInFlightDrained: stoppedLanes }),
           landedStepIds: landed,
           ...(runId && { runId }),
           solana: {
@@ -187,6 +192,20 @@ describe(
           },
         })
         runId = last.runId
+        if (
+          !last.ready.length &&
+          !drained &&
+          /may still be in flight/.test(last.blockedBy?.reason ?? '')
+        ) {
+          assert.match(
+            last.blockedBy!.reason,
+            new RegExp(`inbound messages of ${stoppedLanes[0]!.tokenAddress} from ${SEPOLIA}`),
+          )
+          assert.ok(!names.includes('setPoolGroupParityCutover'), 'nothing cut over yet')
+          drained = true
+          waited = true
+          continue
+        }
         if (!last.ready.length) break
         const { batches, otherActorSteps } = toPoolGroupSquadsBatch({
           ready: last.ready.map((r) => ({ id: r.step.id, transactions: r.transactions })),
@@ -228,6 +247,7 @@ describe(
         await new Promise((resolve) => setTimeout(resolve, 1_000))
       }
       assert.equal(last?.blockedBy, undefined, last?.blockedBy?.reason ?? '')
+      assert.ok(waited, 'the cutover waited for the rule-6 lane drain (M4)')
       console.log('squads migration', {
         rounds,
         steps: names.length,
