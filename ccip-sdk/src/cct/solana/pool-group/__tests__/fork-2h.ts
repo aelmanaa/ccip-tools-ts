@@ -128,6 +128,8 @@ export type ForkGroupMigration = {
   lanesRefused: { mint: string; selector: bigint; reason: string }[]
   /** The op's predicted conversions (`convert_lane_2h` ported), to compare with `cases`. */
   predicted: { mint: string; selector: bigint; case: string; copiedPools: number }[]
+  /** `LaneMigrated2h` events the ops' write results carried (S9a `events`), to compare with `cases`. */
+  resultEvents: number
 }
 
 /** The real S8d ops, signed by `payer` (a permissionless crank, or the role holder). */
@@ -157,6 +159,7 @@ export async function migrateForkGroupTo2h(
     cases: [],
     lanesRefused: [],
     predicted: [],
+    resultEvents: 0,
   }
   const read = async () => {
     const info = await connection.getAccountInfo(group)
@@ -199,6 +202,7 @@ export async function migrateForkGroupTo2h(
         case: c.case,
         copiedPools: c.copiedPools.length,
       })
+    out.resultEvents += (r.events ?? []).filter((e) => e.name === 'LaneMigrated2h').length
     for (const l of r.skipped)
       out.lanesRefused.push({ mint: l.tokenAddress, selector, reason: l.reason })
     for (const f of r.findings)

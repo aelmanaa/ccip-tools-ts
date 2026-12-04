@@ -16,7 +16,7 @@ import { Keypair, PublicKey } from '@solana/web3.js'
 import { parseSolanaLogs } from '../../../solana/utils.ts'
 import { CCTDataDecodeError, CCTParamsInvalidError } from '../../errors.ts'
 import { POOL_GROUPS_5C9CFB9_BASE_ERRORS } from './__tests__/errors-5c9cfb9.ts'
-import { GROUP_V3, LANE_REV1, POLICY_V2, STATE } from './__tests__/vectors-2h.ts'
+import { GROUP_V3, LANE_REV1, POLICY_V2, STATE, STATE_BOUND } from './__tests__/vectors-2h.ts'
 import {
   LEGACY_MAX_POOL_GROUP_CHAINS,
   MAX_POOL_GROUP_CHAINS,
@@ -115,6 +115,20 @@ describe('S9a: the 64-byte State slot (StateGroupTail)', () => {
     wrong[std] = wrong[std]! ^ 1
     assert.deepEqual(read(wrong), { layout: 'none' })
     assert.deepEqual(read(STATE), { layout: 'none' })
+  })
+
+  it('a real bound State (fork, bind_group_member on 7MsUX8): the slot after the standard length', () => {
+    assert.equal(STATE_BOUND.length, poolStateStdLen(poolStateAllowListLen(STATE_BOUND)) + 64)
+    assert.deepEqual(read(STATE_BOUND), {
+      layout: 'group64',
+      group: '7MsUX86t1XDNjKdc9HvsLwUXp9QUuQr4Li24jmXm8Uge',
+      pausedOutbound: false,
+      pausedInbound: false,
+      member: true,
+      left: false,
+      memberIndex: 2,
+      linkedLaneCount: 0,
+    })
   })
 
   it('a bool byte above 1 in any of the four flags reads as no tail (Borsh decode fails)', () => {

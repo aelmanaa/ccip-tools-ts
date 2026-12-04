@@ -44,6 +44,7 @@ import {
   FORK_FIXTURE_GROUPS,
   POOL_GROUPS_PROGRAM,
   bindForkGroupDecimals,
+  bindForkGroupMembers,
   has2hBinary,
   migrateForkGroupTo2h,
   upgradeForkTo2h,
@@ -211,6 +212,8 @@ describe(
         for (const p of m.predicted)
           assert.equal(events.get(key(p)), `${p.case}/${p.copiedPools}`, `case of ${key(p)}`)
         assert.equal(m.predicted.length, m.cases.length)
+        // S9a: the write results carry the same events (read back from the landed transactions)
+        assert.equal(m.resultEvents, m.cases.length, `${m.group}: events in the write results`)
       }
       for (const group of FORK_FIXTURE_GROUPS) {
         const decoded = await pollFork(
@@ -484,6 +487,68 @@ describe(
       }
       if (process.env.DUMP_2H_VECTORS)
         writeFileSync(`${process.env.DUMP_2H_VECTORS}.s8b.json`, JSON.stringify(vectors, null, 1))
+    })
+
+    it('S9a: binds the fixture members (bind_group_member); the reads show the registry, the membership and the counted lanes', async () => {
+      const vectors: Record<string, string> = {}
+      // the fixture groups have no member on Devnet: three Devnet groups with pre-2h members
+      // (group-driven and hand-linked) are migrated (group, records, lanes) and bound too
+      const withMembers = [
+        '7MsUX86t1XDNjKdc9HvsLwUXp9QUuQr4Li24jmXm8Uge',
+        '8vAdkKLVbYvrfpNF7bZYAHGuBs3T4GwBrT36cK8u7raH',
+        '2vT87rBXGGNfWgWTvLNT8HthcPQ1FcEaKqNu2nBMmU6B',
+      ].map((a) => new PublicKey(a))
+      for (const group of withMembers) await migrateForkGroupTo2h(chain, group, payer)
+      let boundTotal = 0
+      for (const group of [...FORK_FIXTURE_GROUPS, ...withMembers]) {
+        const bound = await bindForkGroupMembers(chain, group, payer)
+        boundTotal += bound.bound.length
+        console.log(
+          `${group.toBase58()}: bound ${bound.bound.map((b) => `${b.mint} (+${b.lanesCounted} lanes)`).join(', ') || 'none'}; registry ${JSON.stringify(bound.registry)}`,
+        )
+        const g = await cct.getPoolGroup(ref(group))
+        assert.equal(g.chainCount, g.remoteChainSelectors.length)
+        assert.equal(g.chainCapacity, 24) // 24-chain room until a 25th chain
+        assert.ok(g.features.includes('parity2h'), 'parity2h answers on bind_group_member')
+        const { registry, poolGroupMembers } = await cct.getPoolGroupMembers(ref(group))
+        assert.deepEqual(registry, g.registry)
+        if (registry) {
+          assert.equal(registry.version, 1) // no fee tokens listed yet
+          assert.deepEqual(registry.feeTokens, [])
+          assert.equal(registry.boundMemberCount, registry.memberCount)
+        }
+        const lanes = await cct.getPoolGroupLanes({ ...ref(group), kind: 'linked' })
+        for (const m of poolGroupMembers) {
+          assert.ok(m.membership?.bound, `${m.tokenAddress} is bound`)
+          assert.equal(m.membership.memberIndex, m.memberIndex)
+          assert.equal(m.membership.stateLayout, 'tail64')
+          const own = lanes.filter((l) => l.tokenAddress === m.tokenAddress)
+          assert.equal(m.membership.linkedLaneCount, own.length, 'every hand-linked lane counted')
+          for (const l of own) {
+            assert.equal(l.memberCounted, true)
+            assert.equal(l.membership?.member, true)
+            assert.equal(l.membership.group, group.toBase58())
+          }
+          const t = await cct.getPoolGroupTokenMembership({
+            poolProgramAddress: PROGRAM,
+            tokenAddress: m.tokenAddress,
+          })
+          assert.equal(t.stateLayout, 'tail64')
+          assert.equal(t.membership?.group, group.toBase58())
+          assert.equal(t.membership.member, true)
+          assert.equal(t.membership.left, false)
+          assert.equal(t.heldUntilCutoverOf, null)
+          const state = deriveTokenPoolConfigPda(POOL_GROUPS_PROGRAM, new PublicKey(m.tokenAddress))
+          vectors[`state-bound:${m.tokenAddress}`] = hex(
+            (await chain.connection.getAccountInfo(state))!.data,
+          )
+        }
+        // a second run binds nothing (every member bound, every lane counted)
+        assert.deepEqual((await bindForkGroupMembers(chain, group, payer)).bound, [])
+      }
+      assert.ok(boundTotal > 0, 'at least one pre-2h member was bound')
+      if (process.env.DUMP_2H_VECTORS)
+        writeFileSync(`${process.env.DUMP_2H_VECTORS}.s9a.json`, JSON.stringify(vectors, null, 1))
     })
   },
 )
