@@ -252,8 +252,11 @@ Besides the blocks of [the plan model](./mttp-plan-model), a Solana plan can be 
 | `pauseLaneOutbound` | owner or `PAUSER_ROLE` | Pauses the lane outbound. |
 | `awaitRemoteOutboundStop` | none | Waits until the remote side no longer sends toward this chain. |
 | `awaitDrain` | none | Waits until you confirm inbound messages drained. |
-| `unlinkPoolGroupLanes`, `raiseOwnFee` | pool owner | Linked lanes only. |
-| `dropChainsAndCloseLanes` | `CONNECTION_ROLE`, or the pool owner | Drops the chains from the member and closes the lanes. |
+| `unpauseLaneForUnlink` | owner or `UNPAUSER_ROLE` | Squads only: lifts the group's lane pause in its own proposal, right before the unlink. Run the two back to back: the lane is open between them. |
+| `createExitLookupTable` | `solana.lookupTablePayer` | A bound member whose exit does not fit one transaction: a lookup table of its accounts, created first. |
+| `unlinkPoolGroupLanes`, `raiseOwnFee` | pool owner | Linked lanes only. With a wallet, the unlink lifts the group's lane pause in its own transaction, which the group's pauser (owner or `UNPAUSER_ROLE`) and the pool owner both sign: build it with `generateUnsignedRemoveMultiTokenPoolToken` when they are different keys. |
+| `dropAndUnlink` | pool owner | A bound member: unlinks its hand-linked lanes, drops its chains and closes its driven lanes in one transaction. When it takes more account locks than a transaction holds, the plan is blocked (`exitTooLarge`): remove the token with `solana.mode: 'deregister'`, or leave in chain batches with `solana.remoteChainSelectors`. |
+| `dropChainsAndCloseLanes` | `CONNECTION_ROLE`, or the pool owner | Drops the chains from the member and closes the lanes. With `solana.mode: 'deregister'`, the drop closes the driven lanes in the same transaction, after their waits. |
 | `closePoolGroupMembers` | the pool owner, or `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` | The token leaves; its fees in the token itself move to the fee recipient. |
 
 The two `await` steps never build a transaction. They hold the plan in `blockedBy` until their condition holds:
