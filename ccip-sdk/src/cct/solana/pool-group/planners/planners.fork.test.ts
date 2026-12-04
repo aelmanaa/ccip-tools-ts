@@ -24,7 +24,11 @@ import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
 import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
-import { createMint } from '@solana/spl-token'
+import {
+  ASSOCIATED_TOKEN_PROGRAM_ID,
+  createMint,
+  getAssociatedTokenAddressSync,
+} from '@solana/spl-token'
 import {
   Keypair,
   LAMPORTS_PER_SOL,
@@ -49,6 +53,8 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { has2hBinary } from '../__tests__/fork-2h.ts'
+import { poolGroupPdas } from '../accounts.ts'
+import { listedFeeVault } from '../operations/fee-tokens.ts'
 import { withPoolGroupDurableNonce } from '../packer.ts'
 import { allRoles, patchGroupData, roleTable, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
@@ -476,6 +482,10 @@ describe(
       const lane = { tokenAddress: D, remoteChainSelector: SEPOLIA }
       const unreachable: ChainGetter = (selector) =>
         Promise.reject(new CCTParamsInvalidError('test', 'getChain', `unreachable ${selector}`))
+      // S9b: G2 lists fee tokens (the shared 2h setup), so D's leave takes 4 more accounts per
+      // listed token: inside a Squads vault transaction it fits only with a lookup table holding
+      // them (S9d's removal planner makes it; here the test does)
+      const leaveTable = await leaveLookupTable(cct, creator, G2, D)
       const removed = await waves('remove 1 token (Squads)', () =>
         cct.generateUnsignedRemoveMultiTokenPoolToken({
           ...g,
@@ -485,7 +495,7 @@ describe(
           runId,
           landedStepIds: landed,
           solana: {
-            budget,
+            budget: { ...budget, lookupTableAddresses: [leaveTable] },
             confirmRemoteOutboundStopped: [lane],
             confirmInFlightDrained: [lane],
           },
@@ -815,3 +825,48 @@ describe(
     })
   },
 )
+
+/**
+ * A lookup table holding a member's leave accounts (S9b): the group, its registry, the event
+ * authority and program, the mint's pool accounts (`createLookupTable` adds them), and per fee mint
+ * (the mint and each listed token) the mint, its token program, the member's vault and the fee
+ * recipient's token account. Created by `payer` (a plain wallet: a table is slot-bound).
+ */
+async function leaveLookupTable(
+  cct: SolanaTokenManager,
+  payer: Keypair,
+  group: string,
+  mint: string,
+): Promise<string> {
+  const program = new PublicKey(PROGRAM)
+  const { registry, admin } = await cct.getPoolGroup({
+    poolProgramAddress: PROGRAM,
+    poolGroupAddress: group,
+  })
+  const recipient = new PublicKey(admin.feeRecipient!)
+  const conn = cct.chain.connection
+  const fees = [mint, ...(registry?.feeTokens ?? [])].map((m) => new PublicKey(m))
+  const owners = await Promise.all(fees.map(async (m) => (await conn.getAccountInfo(m))!.owner))
+  const addresses = [
+    new PublicKey(group),
+    poolGroupPdas.groupRegistry(program, new PublicKey(group)),
+    poolGroupPdas.groupMember(program, new PublicKey(mint)),
+    PublicKey.findProgramAddressSync([Buffer.from('__event_authority')], program)[0],
+    program,
+    ASSOCIATED_TOKEN_PROGRAM_ID,
+    recipient,
+    ...fees.flatMap((m, i) => [
+      m,
+      owners[i]!,
+      listedFeeVault(program, new PublicKey(mint), m, owners[i]!),
+      getAssociatedTokenAddressSync(m, recipient, true, owners[i]!),
+    ]),
+  ]
+  const { lookupTableAddress } = await cct.createLookupTable({
+    tokenAddress: mint,
+    poolProgramAddress: PROGRAM,
+    additionalAddresses: [...new Set(addresses.map((a) => a.toBase58()))],
+    wallet: new AnchorWallet(payer),
+  })
+  return lookupTableAddress
+}

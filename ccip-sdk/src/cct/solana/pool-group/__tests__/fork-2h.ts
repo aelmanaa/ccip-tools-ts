@@ -434,31 +434,32 @@ export async function setForkGroupFeeTokens(
  * `UnbalancedInstruction` when an earlier member's `State` holds more lamports than rent: the tail
  * write refunds the excess to the signer after the instruction's System CPI. On Surfpool every
  * `State` does. This trims the mint's `State` to exactly the rent of its current length
- * (`surfnet_setAccount`, data unchanged), so the tail write takes the top-up branch. Never in the
+ * (`surfnet_setAccount`), so the tail write takes the top-up branch. `patch` edits the data in the
+ * same write (a test's owner rewrite), so no second write can restore stale bytes. Never in the
  * SDK: the program fix covers it.
  */
 export async function trimForkStateToRent(
   connection: Connection,
   mint: PublicKey,
   program: PublicKey = POOL_GROUPS_PROGRAM,
+  patch?: (data: Buffer) => void,
 ): Promise<void> {
   const address = deriveTokenPoolConfigPda(program, mint)
   const info = await connection.getAccountInfo(address)
   assert.ok(info, `the pool State of ${mint.toBase58()} exists`)
   const rent = await connection.getMinimumBalanceForRentExemption(info.data.length)
-  if (info.lamports <= rent) return
+  const data = Buffer.from(info.data)
+  patch?.(data)
+  if (info.lamports <= rent && data.equals(info.data)) return
+  const lamports = Math.min(info.lamports, rent)
+  // one write: a separate read-modify-write right after another can read the account stale
   await surfnetRequest(connection, 'surfnet_setAccount', [
     address.toBase58(),
-    {
-      data: info.data.toString('hex'),
-      lamports: rent,
-      owner: info.owner.toBase58(),
-      executable: false,
-    },
+    { data: data.toString('hex'), lamports, owner: info.owner.toBase58(), executable: false },
   ])
   await pollFork(
     () => connection.getAccountInfo(address),
-    (i) => i?.lamports === rent,
+    (i) => i?.lamports === lamports && i.data.equals(data),
   )
 }
 

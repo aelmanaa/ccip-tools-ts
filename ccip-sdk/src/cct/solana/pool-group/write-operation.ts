@@ -108,6 +108,11 @@ export type PoolGroupWritePlan<X extends object> = {
   judgeEach?: boolean
   /** Only these instructions are judged (the others provably change no lane, e.g. a new record). */
   judgeFilter?: (ix: TransactionInstruction) => boolean
+  /**
+   * The instruction groups to judge, when items do not stand alone: an account creation split into
+   * an earlier transaction (`fittedItems` `splitPrelude`) is judged with the item that needs it.
+   */
+  judgeGroups?: TransactionInstruction[][]
   /** Op-specific result fields. */
   extra: X
   /** Follow-ups, from the judgement (`null` when the plan skips the lane guard). */
@@ -189,6 +194,7 @@ function judgedGroups(
   items: readonly (readonly TransactionInstruction[])[],
 ): TransactionInstruction[][] {
   const keep = plan.judgeFilter ?? (() => true)
+  if (plan.judgeGroups) return plan.judgeGroups.map((g) => g.filter(keep)).filter((g) => g.length)
   const groups = plan.judgeEach ? items.map((ixs) => ixs.filter(keep)) : [items.flat().filter(keep)]
   return groups.filter((g) => g.length)
 }

@@ -18,7 +18,13 @@ import {
   getAssociatedTokenAddressSync,
   getExtensionTypes,
 } from '@solana/spl-token'
-import { type AccountInfo, Keypair, PublicKey, SystemProgram } from '@solana/web3.js'
+import {
+  type AccountInfo,
+  Keypair,
+  PublicKey,
+  SystemProgram,
+  TransactionInstruction,
+} from '@solana/web3.js'
 
 import { CCIPTransactionNotFoundError } from '../../../errors/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
@@ -57,6 +63,7 @@ import {
 } from './operations/membership.ts'
 import { existingRegistry, registryView } from './operations/token-membership.ts'
 import { type MintFacts, planTokenPause } from './operations/token-pause.ts'
+import { fittedItems } from './operations/write-common.ts'
 import { roleTable } from './roles.test.helpers.ts'
 import { POOL_GROUP_ROLES } from './types.ts'
 
@@ -733,5 +740,46 @@ describe('S9b: S9a review fixes', () => {
     assert.equal(providerDroppedFinding(0x81, false, 0x01, 'x'), null)
     assert.equal(providerDroppedFinding(0x01, true, 0x01, 'x'), null)
     assert.equal(providerDroppedFinding(0x81, true, null, 'x'), null)
+  })
+})
+
+describe('S9b: a prelude that does not fit with its entry goes first, on its own', () => {
+  it('fittedItems splitPrelude: the split preludes are their own items, before the entries', async () => {
+    const ix = (n: number) =>
+      new TransactionInstruction({ programId: key(n), keys: [], data: Buffer.alloc(0) })
+    // one instruction per transaction: an entry with its prelude never fits, alone it does
+    const checks = {
+      fits: async (items: { instructions: unknown[] }[]) =>
+        items.flatMap((i) => i.instructions).length <= 1,
+      tooHeavy: async () => false,
+    }
+    const items = await fittedItems(
+      'op',
+      {} as never,
+      { payer: key(1) } as never,
+      [1, 2],
+      async () => ix(9),
+      {
+        describe: (e) => `entry ${e}`,
+        tokenAddressesOf: (chunk) => chunk.map(String),
+        preludeOf: (chunk) => chunk.map((e) => ix(20 + e)),
+        splitPrelude: () => true,
+        simulate: false,
+        checks,
+      },
+    )
+    assert.deepEqual(
+      items.map((i) => i.instructions.map((x) => x.programId.toBase58())),
+      [[key(21).toBase58()], [key(22).toBase58()], [key(9).toBase58()], [key(9).toBase58()]],
+    )
+    await assert.rejects(
+      fittedItems('op', {} as never, { payer: key(1) } as never, [1], async () => ix(9), {
+        describe: (e) => `entry ${e}`,
+        preludeOf: (chunk) => chunk.map((e) => ix(20 + e)),
+        simulate: false,
+        checks,
+      }),
+      isParam('budget', /does not fit a transaction alone/),
+    )
   })
 })

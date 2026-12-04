@@ -238,6 +238,7 @@ export async function fittedItems<E>(
     checks: injected,
     preludeOf,
     postludeOf,
+    splitPrelude,
   }: {
     /** The signers' roles of every item. */
     signerRoles?: PoolGroupPackItem['signerRoles']
@@ -259,18 +260,30 @@ export async function fittedItems<E>(
      * inline bucket writes of an assignment that moves RATE_LIMIT inline): counted when fitted.
      */
     postludeOf?: (chunk: E[]) => Promise<TransactionInstruction[]>
+    /**
+     * Entries whose prelude may go in a transaction of its own, before, when the entry does not
+     * fit one transaction with it (idempotent account creations, e.g. a leave's recipient token
+     * accounts under Squads): the prelude items come first.
+     */
+    splitPrelude?: (entry: E) => boolean
   },
 ): Promise<PoolGroupPackItem[]> {
   if (!entries.length) return []
-  const itemOf = async (chunk: E[]): Promise<PoolGroupPackItem> => ({
-    tokenAddresses: tokenAddressesOf(chunk),
-    instructions: [
-      ...(preludeOf?.(chunk) ?? []),
-      await build(chunk),
-      ...((await postludeOf?.(chunk)) ?? []),
-    ],
-    ...(signerRoles && { signerRoles }),
-  })
+  const split = new Set<E>()
+  const itemOf = async (chunk: E[]): Promise<PoolGroupPackItem> => {
+    const earlier = chunk.filter((e) => split.has(e))
+    return {
+      tokenAddresses: tokenAddressesOf(chunk),
+      instructions: [
+        ...(preludeOf?.(chunk.filter((e) => !split.has(e))) ?? []),
+        await build(chunk),
+        ...((await postludeOf?.(chunk)) ?? []),
+      ],
+      ...(signerRoles && { signerRoles }),
+      // a split prelude landed in an earlier transaction: simulated before this item
+      ...(earlier.length && preludeOf && { simulateAfter: preludeOf(earlier) }),
+    }
+  }
   const checks =
     injected ??
     (await oneTransactionChecks({
@@ -288,17 +301,47 @@ export async function fittedItems<E>(
       current.push(entry)
       continue
     }
-    if (!current.length)
+    if (!current.length) {
+      if (preludeOf && splitPrelude?.(entry) && preludeOf([entry]).length) {
+        split.add(entry)
+        if (await checks.fits([await itemOf([entry])])) {
+          current.push(entry)
+          continue
+        }
+      }
       throw new CCTParamsInvalidError(
         operation,
         'budget',
         `${describe(entry)} does not fit a transaction alone`,
       )
+    }
     chunks.push(current)
     current = [entry]
+    // the new chunk's first entry: if it fits only without its prelude, the prelude goes first
+    if (
+      preludeOf &&
+      splitPrelude?.(entry) &&
+      !(await checks.fits([await itemOf(current)])) &&
+      preludeOf([entry]).length
+    )
+      split.add(entry)
   }
   if (current.length) chunks.push(current)
   const items: PoolGroupPackItem[] = []
+  // split preludes: their own transactions, first (greedy by fit; each one alone fits by construction)
+  let pending: E[] = []
+  const preludeItem = (list: E[]): PoolGroupPackItem => ({
+    tokenAddresses: tokenAddressesOf(list),
+    instructions: preludeOf!(list),
+  })
+  for (const entry of entries.filter((e) => split.has(e))) {
+    if (pending.length && !(await checks.fits([preludeItem([...pending, entry])]))) {
+      items.push(preludeItem(pending))
+      pending = []
+    }
+    pending.push(entry)
+  }
+  if (pending.length) items.push(preludeItem(pending))
   const heavy = async (item: PoolGroupPackItem): Promise<boolean> => {
     try {
       return await checks.tooHeavy([item])
@@ -330,7 +373,8 @@ export async function fittedItems<E>(
   }
   const sized = async (chunk: E[]): Promise<void> => {
     const item = await itemOf(chunk)
-    if (!simulate || !(await heavy(item))) {
+    // a split prelude lands in an earlier transaction: this one cannot be simulated alone
+    if (!simulate || chunk.some((e) => split.has(e)) || !(await heavy(item))) {
       items.push(item)
       return
     }

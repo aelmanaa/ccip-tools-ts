@@ -120,6 +120,11 @@ export type PoolGroupPackItem = {
   cpis?: number
   /** PDAs the item creates: `create_pda_account` takes 1 CPI, or 3 when the PDA is pre-funded. */
   createdPdas?: PublicKey[]
+  /**
+   * Instructions an earlier transaction of the write runs first (a split prelude: an account
+   * creation the item needs): prepended when the item is simulated for its compute, never sent with it.
+   */
+  simulateAfter?: TransactionInstruction[]
 }
 
 /** Input of {@link packPoolGroupTransactions}. @internal */
@@ -496,7 +501,7 @@ async function sizeBySimulation(
   // simulation runs at price 0: the raised 1.4M limit is never charged
   const instructions = [
     ...prefix(limits, MAX_COMPUTE_UNIT_LIMIT, 0, input.durableNonces?.[0]),
-    ...items.flatMap((i) => i.instructions),
+    ...items.flatMap((i) => [...(i.simulateAfter ?? []), ...i.instructions]),
   ]
   try {
     const result = await simulateTransaction(input.chain, {

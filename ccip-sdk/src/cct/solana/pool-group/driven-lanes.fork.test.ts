@@ -32,12 +32,10 @@ import {
   isSurfpoolAvailable,
   startFork,
   stopFork,
-  surfnetRequest,
 } from '../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
-import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import { forkTo2h, has2hBinary, trimForkStateToRent } from './__tests__/fork-2h.ts'
 import { allRoles, setGroupRolesOnFork } from './roles.test.helpers.ts'
 
@@ -69,24 +67,6 @@ describe(
     const g = { poolProgramAddress: PROGRAM, poolGroupAddress: G2 }
     const lane = (tokenAddress: string) => ({ tokenAddress, remoteChainSelector: SEPOLIA })
 
-    /** Rewrites 32 bytes of an account on the fork. */
-    async function rewrite(address: string, offset: number, key: PublicKey) {
-      const connection = fork.connection!
-      const info = await connection.getAccountInfo(new PublicKey(address))
-      assert.ok(info, `${address} exists`)
-      const data = Buffer.from(info.data)
-      key.toBuffer().copy(data, offset)
-      await surfnetRequest(connection, 'surfnet_setAccount', [
-        address,
-        {
-          data: data.toString('hex'),
-          lamports: info.lamports,
-          owner: info.owner.toBase58(),
-          executable: false,
-        },
-      ])
-    }
-
     before(async () => {
       const started = await startFork({ upstreamUrl: rpcEndpoint('RPC_SOLANA_DEVNET'), port: PORT })
       Object.assign(fork, started)
@@ -109,14 +89,15 @@ describe(
         allRoles(owner.publicKey),
         owner.publicKey,
       )
+      // the owner rewrite and (TODO(T): the trim, removed with the fix round's binary: the c8169a8
+      // multi-member join refund defect) in one write
       for (const mint of [D, E])
-        await rewrite(
-          deriveTokenPoolConfigPda(new PublicKey(PROGRAM), new PublicKey(mint)).toBase58(),
-          STATE_OWNER_OFFSET,
-          owner.publicKey,
+        await trimForkStateToRent(
+          started.connection,
+          new PublicKey(mint),
+          new PublicKey(PROGRAM),
+          (d) => owner.publicKey.toBuffer().copy(d, STATE_OWNER_OFFSET),
         )
-      // TODO(T): remove with the fix round's binary (the c8169a8 multi-member join refund defect)
-      for (const mint of [D, E]) await trimForkStateToRent(started.connection, new PublicKey(mint))
     })
     after(() => stopFork(fork))
 

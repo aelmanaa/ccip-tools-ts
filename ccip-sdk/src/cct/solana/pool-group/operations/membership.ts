@@ -43,6 +43,7 @@ import {
 import { decodeParity, decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
+import type { PoolGroupPackItem } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { passesGate, requireGate, roleBit } from '../roles.ts'
@@ -488,25 +489,41 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         ...(prelude.size && {
           preludeOf: (chunk: typeof lanes) =>
             chunk.flatMap((l) => prelude.get(l.mint.toBase58()) ?? []),
+          // a fee vault's creation may go first on its own; `withdrawFirst` stays in the join's
+          // transaction (nothing can dust the vault in between)
+          splitPrelude: (l: (typeof lanes)[number]) =>
+            !withdrawn.some((w) => w.tokenAddress === l.mint.toBase58()),
         }),
       },
     )
     const rule4 = stops.filter((st) => st.rule === 4)
     return {
       group: ref.group,
-      items: items.map((item, i) => ({
-        ...item,
-        createdPdas: [
-          ...(i === 0 && !registryInfo ? [registryAddress] : []),
-          ...item.tokenAddresses.map((m) =>
-            poolGroupPdas.groupMember(ref.program, new PublicKey(m)),
-          ),
-        ],
-      })),
+      items: items.map((item) => {
+        // a split prelude (a fee vault's creation alone) creates no pool-group PDA
+        const joins = item.instructions.some((ix) => ix.programId.equals(ref.program))
+        const first = items.find((i) =>
+          i.instructions.some((ix) => ix.programId.equals(ref.program)),
+        )
+        return {
+          ...item,
+          createdPdas: joins
+            ? [
+                ...(item === first && !registryInfo ? [registryAddress] : []),
+                ...item.tokenAddresses.map((m) =>
+                  poolGroupPdas.groupMember(ref.program, new PublicKey(m)),
+                ),
+              ]
+            : [],
+        }
+      }),
       judge: { failsClosedSeverity: 'error' },
       // the items do not fit one simulated transaction together; a join changes no lane, so each
       // is judged on its own (found at 10 members on the fork)
       judgeEach: items.length > 1,
+      ...(withSplit(items, ref.program) && {
+        judgeGroups: judgedWithPreludes(items, ref.program),
+      }),
       expected: {
         'group.owner': group.owner.toBase58(),
         'group.openMembership': group.openMembership,
@@ -575,6 +592,33 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       stoppedAcknowledged: unsealLanes(sealed, 'acknowledgeStoppedLanes'),
     }
   }
+}
+
+/** Whether `fittedItems` split a prelude into an item of its own (an item without a pool-program instruction). */
+const withSplit = (items: readonly PoolGroupPackItem[], program: PublicKey) =>
+  items.some((i) => !i.instructions.some((ix) => ix.programId.equals(program)))
+
+/**
+ * The judge groups of items with split preludes: each pool-program item with the split
+ * preludes before it (account creations its simulation needs), so no item is judged without them.
+ */
+function judgedWithPreludes(
+  items: readonly PoolGroupPackItem[],
+  program: PublicKey,
+): TransactionInstruction[][] {
+  return items
+    .filter((i) => i.instructions.some((ix) => ix.programId.equals(program)))
+    .map((i) => {
+      const mints = new Set(i.tokenAddresses)
+      const own = items
+        .filter(
+          (p) =>
+            !p.instructions.some((ix) => ix.programId.equals(program)) &&
+            p.tokenAddresses.some((m) => mints.has(m)),
+        )
+        .flatMap((p) => p.instructions)
+      return [...own, ...i.instructions]
+    })
 }
 
 /** Parses an optional boolean flag (defaults to `false`). */
@@ -1437,8 +1481,11 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
       {
         signerRoles: { [authority.toBase58()]: admin ? 'pool-group-role' : 'pool-owner' },
         tokenAddressesOf: (chunk) => chunk.map((e) => e.mint.toBase58()),
-        describe: (e) => `the member ${e.mint.toBase58()}`,
-        ...(withPrelude && { simulate: false, preludeOf: creations }),
+        describe: (e) =>
+          `the member ${e.mint.toBase58()}${listed.length ? ` (8 + 4 accounts per each of the ${listed.length} listed fee token(s); pass budget.lookupTableAddresses with a table holding the group, its registry, the fee mints, their token programs, the member's vaults and the fee recipient's token accounts)` : ''}`,
+        // the recipient's accounts (idempotent) go first on their own when a member does not fit
+        // one transaction with them (Squads)
+        ...(withPrelude && { simulate: false, preludeOf: creations, splitPrelude: () => true }),
       },
     )
     const sweeps = swept.map((sw, i) => ({
@@ -1471,6 +1518,9 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
       // each item fits one transaction; all together do not (10 members overflow a packet, live
       // P7-S1): judge each as its own simulated transaction, as the other batched member ops do
       judgeEach: true,
+      ...(withSplit(items, ref.program) && {
+        judgeGroups: judgedWithPreludes(items, ref.program),
+      }),
       findings,
       expected: {
         'members.laneCount': members.map((m) => [m.mint, m.laneCount]),

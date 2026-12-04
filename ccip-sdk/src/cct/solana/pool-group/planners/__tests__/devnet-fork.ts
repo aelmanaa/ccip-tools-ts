@@ -6,20 +6,13 @@
  * @packageDocumentation
  */
 
-import assert from 'node:assert/strict'
-
 import { PublicKey } from '@solana/web3.js'
 
 import { rpcEndpoint } from '../../../../../../../scripts/test-endpoints.ts'
 import { networkInfo } from '../../../../../networks.ts'
-import {
-  type SurfpoolInstance,
-  startFork,
-  surfnetRequest,
-} from '../../../../../solana/__tests__/surfpool.ts'
+import { type SurfpoolInstance, startFork } from '../../../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../../../solana/index.ts'
 import type { SolanaTokenManager } from '../../../index.ts'
-import { deriveTokenPoolConfigPda } from '../../../programs/token-pool.ts'
 import { forkTo2h, trimForkStateToRent } from '../../__tests__/fork-2h.ts'
 import { allRoles, setGroupRolesOnFork } from '../../roles.test.helpers.ts'
 import type { SolanaMultiTokenPoolRemoteChainConfig } from '../types.ts'
@@ -48,31 +41,18 @@ export async function forkFixture(port: number, owner: PublicKey) {
   })
   // S8a: the fork runs the 2h program, the fixture groups migrated (the shared 2h setup)
   await forkTo2h(chain)
-  const rewrite = async (address: string, offset: number) => {
-    const info = await started.connection.getAccountInfo(new PublicKey(address))
-    assert.ok(info, `${address} exists`)
-    const data = Buffer.from(info.data)
-    owner.toBuffer().copy(data, offset)
-    await surfnetRequest(started.connection, 'surfnet_setAccount', [
-      address,
-      {
-        data: data.toString('hex'),
-        lamports: info.lamports,
-        owner: info.owner.toBase58(),
-        executable: false,
-      },
-    ])
-  }
   // 2g: the owner holds no configuration role until granted; the planner's actor holds every role
   if (!owner.equals(PublicKey.default))
     await setGroupRolesOnFork(started.connection, new PublicKey(G2), allRoles(owner), owner)
+  // the owner rewrite and (TODO(T): the trim, removed with the fix round's binary: the c8169a8
+  // multi-member join refund defect) in one write
   for (const mint of [D, E])
-    await rewrite(
-      deriveTokenPoolConfigPda(new PublicKey(PROGRAM), new PublicKey(mint)).toBase58(),
-      STATE_OWNER_OFFSET,
+    await trimForkStateToRent(
+      started.connection,
+      new PublicKey(mint),
+      new PublicKey(PROGRAM),
+      (d) => owner.toBuffer().copy(d, STATE_OWNER_OFFSET),
     )
-  // TODO(T): remove with the fix round's binary (the c8169a8 multi-member join refund defect)
-  for (const mint of [D, E]) await trimForkStateToRent(started.connection, new PublicKey(mint))
   return { fork, chain }
 }
 
