@@ -37,7 +37,7 @@ import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'
 import { SolanaTokenManager } from '../index.ts'
-import { forkTo2h, has2hBinary, trimForkStateToRent } from './__tests__/fork-2h.ts'
+import { forkTo2h, has2hBinary, patchForkState, stateRentExcess } from './__tests__/fork-2h.ts'
 import { allowStandInOffRamp, poolStateOf, receiveOutcome } from './__tests__/receive-outcome.ts'
 import { isUnread } from './lane.ts'
 import { readPoolGroupLaneStates } from './operations/lane.ts'
@@ -93,14 +93,14 @@ describe(
         allRoles(owner.publicKey),
         owner.publicKey,
       )
-      // the owner rewrite and (TODO(T): the trim, removed with the fix round's binary: the c8169a8
-      // multi-member join refund defect) in one write
+      // the owner rewrite (data only: since S9e no State is trimmed to rent, binary T writes the
+      // group tail top-up only)
       for (const mint of [D, E])
-        await trimForkStateToRent(
+        await patchForkState(
           started.connection,
           new PublicKey(mint),
-          new PublicKey(PROGRAM),
           (d) => owner.publicKey.toBuffer().copy(d, STATE_OWNER_OFFSET),
+          new PublicKey(PROGRAM),
         )
     })
     after(() => stopFork(fork))
@@ -128,6 +128,14 @@ describe(
       assert.ok(unsigned.snapshot)
       assert.ok(!('registry.nextMemberIndex' in unsigned.snapshot.expected))
       const before = await cct.getPoolGroupMembers(g)
+      // S9e (binary T, no trim): both States hold more than the rent of their length with the 64 B
+      // tail, the case c8169a8 refunded beside the GroupMember's System CPI (UnbalancedInstruction)
+      const funded = await Promise.all(
+        [D, E].map((m) =>
+          stateRentExcess(fork.connection!, new PublicKey(m), 64, new PublicKey(PROGRAM)),
+        ),
+      )
+      for (const f of funded) assert.ok(f.excess > 0, `an over-funded State (${f.excess})`)
       const r = await cct.joinPoolGroup({
         ...g,
         poolGroupMembers: [
@@ -136,6 +144,17 @@ describe(
         ],
         wallet: wallet(),
       })
+      // one join instruction for both members; the tail writes kept every lamport (top-up only)
+      assert.equal(r.transactions.length, 1)
+      const after = await Promise.all(
+        [D, E].map((m) =>
+          stateRentExcess(fork.connection!, new PublicKey(m), 0, new PublicKey(PROGRAM)),
+        ),
+      )
+      assert.deepEqual(
+        after.map((a) => a.lamports),
+        funded.map((f) => f.lamports),
+      )
       // the chain record is off: nothing is admitted, nothing goes live
       assert.deepEqual(r.goingLive, [])
       assert.equal(r.poolGroupTrust?.owner, owner.publicKey.toBase58())

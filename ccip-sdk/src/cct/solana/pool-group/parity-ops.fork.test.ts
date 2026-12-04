@@ -30,7 +30,7 @@ import { SolanaChain } from '../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
-import { FORK_FIXTURE_GROUPS, forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
+import { FORK_FIXTURE_GROUPS, forkTo2h, has2hBinary, stateRentExcess } from './__tests__/fork-2h.ts'
 import { decodePoolGroupIdlAccount } from './accounts.ts'
 import { setGroupRolesOnFork } from './roles.test.helpers.ts'
 
@@ -122,6 +122,55 @@ describe(
         assert.equal(r.tokenPause, null)
         if (r.rateLimitDecimals !== null) assert.equal(r.rateLimitDecimals, r.tokenDecimals)
         assert.equal(r.failsClosed.inbound, null, r.failsClosed.inbound?.reason ?? 'none')
+      }
+    })
+
+    it('S9e: a two-pair token pause on over-funded Devnet States lands in one instruction (top-up only)', async () => {
+      const mints = [...new Set(bdisLanes.map((l) => l.tokenAddress))].slice(0, 2)
+      assert.equal(mints.length, 2, "BDiS's lanes hold two mints")
+      // a mint without a slot gets one (64 B): the resize
+      const slotted = await Promise.all(
+        mints.map(
+          async (m) =>
+            (
+              await cct.getPoolGroupTokenMembership({
+                poolProgramAddress: PROGRAM,
+                tokenAddress: m,
+              })
+            ).membership !== null,
+        ),
+      )
+      const grows = slotted.map((x) => (x ? 0 : 64))
+      const funded = await Promise.all(
+        mints.map((m, i) => stateRentExcess(fork.connection!, new PublicKey(m), grows[i])),
+      )
+      // the case the c8169a8 build refunded (and failed beside a top-up, UnbalancedInstruction)
+      for (const f of funded) assert.ok(f.excess > 0, `an over-funded State (${f.excess})`)
+      const r = await cct.setPoolGroupTokenPause({
+        ...ref(BDIS),
+        tokenAddresses: mints,
+        pausedInbound: true,
+        wallet: wallet(pauser),
+      })
+      assert.equal(r.transactions.length, 1, 'both pairs in one transaction')
+      const paused = await Promise.all(
+        mints.map((m) => stateRentExcess(fork.connection!, new PublicKey(m))),
+      )
+      for (const [i, p] of paused.entries()) {
+        assert.equal(p.length, funded[i]!.length + grows[i]!, 'the 64 B slot was written')
+        assert.equal(p.lamports, funded[i]!.lamports, 'no lamport refunded')
+      }
+      // lifted again (judged going live), so the cases below start from no pause
+      await cct.setPoolGroupTokenPause({
+        ...ref(BDIS),
+        tokenAddresses: mints,
+        pausedInbound: false,
+        getChain,
+        wallet: wallet(pauser),
+      })
+      for (const lane of bdisLanes.filter((l) => mints.includes(l.tokenAddress))) {
+        const read = await cct.getPoolGroupLane({ poolProgramAddress: PROGRAM, ...lane })
+        assert.deepEqual(read.tokenPause, { group: BDIS, outbound: false, inbound: false })
       }
     })
 

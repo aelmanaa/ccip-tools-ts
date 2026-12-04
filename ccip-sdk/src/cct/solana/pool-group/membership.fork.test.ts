@@ -13,8 +13,8 @@
  * the old group cuts over, then accepted with the proof); and the shared setup's fee tokens and
  * binds (the bind op counted the fixture's hand-linked lanes; a re-bind finds nothing to do).
  *
- * TODO(T): the pool `State`s are trimmed to exact rent before the joins (the c8169a8 refund defect,
- * `trimForkStateToRent`); removed with the fix round's binary.
+ * Since S9e (binary `T`) no `State` is trimmed to rent: the join of a fork-created `State` tops it
+ * up to the rent of the 64 B tail and never refunds (asserted on A).
  *
  * Run: `with-private-rpcs.sh node --test src/cct/solana/pool-group/membership.fork.test.ts` from
  * `ccip-sdk` (needs `surfpool`).
@@ -47,7 +47,7 @@ import {
   POOL_GROUPS_PROGRAM,
   forkTo2h,
   has2hBinary,
-  trimForkStateToRent,
+  stateRentExcess,
 } from './__tests__/fork-2h.ts'
 import { POOL_GROUP_ROLES } from './types.ts'
 
@@ -174,8 +174,6 @@ describe(
           remoteChains: [],
           wallet: ownerWallet(),
         })
-        // TODO(T): remove with the fix round's binary (the c8169a8 join refund defect)
-        await trimForkStateToRent(started.connection, new PublicKey(tokenAddress))
         mints.push(tokenAddress)
       }
       ;[A, B] = mints as [string, string]
@@ -270,7 +268,17 @@ describe(
         cct.generateUnsignedJoinPoolGroup({ ...join, payer: tokenOwner.publicKey.toBase58() }),
         isParam('withdrawFirst', /FeeVaultNotEmpty/),
       )
+      const funded = await stateRentExcess(conn(), new PublicKey(A), 64)
       const r = await cct.joinPoolGroup({ ...join, withdrawFirst: true, wallet: ownerWallet() })
+      // S9e (binary T): the tail write tops the State up to the rent of its new length when short,
+      // and never refunds an excess
+      const joined = await stateRentExcess(conn(), new PublicKey(A))
+      assert.equal(joined.length, funded.length + 64)
+      assert.ok(joined.excess >= 0, 'rent-exempt at the new length')
+      assert.equal(
+        joined.lamports,
+        funded.excess >= 0 ? funded.lamports : funded.lamports - funded.excess,
+      )
       assert.deepEqual(r.withdrawn, [
         { tokenAddress: A, feeTokenMint: F1.toBase58(), amount: 500n },
       ])

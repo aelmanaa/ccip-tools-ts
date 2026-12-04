@@ -1,6 +1,6 @@
 /**
  * The shared 2h setup of the pool-group fork suites (S8 §5.2, M6; S9 §5.2): upgrade the Devnet
- * pool-groups program in place ON THE FORK to the 2h binary (groups 1-4, c8169a8 since S9a), then
+ * pool-groups program in place ON THE FORK to the 2h binary (groups 1-4, the final `T` = 7b2843b since S9e), then
  * migrate the fixture groups with the program's permissionless instructions through the S8d ops,
  * bind their decimals, and bind their members (2h group 3: raw `bind_group_member` until S9b ships
  * the op). After the real Devnet upgrade the probe finds `parity2h` and the upgrade does nothing.
@@ -20,8 +20,9 @@
  * - S9b: the fixture groups list the router's enabled billing tokens (`setPoolGroupFeeTokens`,
  *   FEE_COLLECTOR_ROLE through the same cheatcode) and their members are bound with
  *   `bindPoolGroupMembers` (CONFIG_ROLE through the same cheatcode), each for the run only;
- * - TODO(T): {@link trimForkStateToRent} trims a `State` to exact rent before a multi-member join
- *   (the c8169a8 refund defect); removed with the fix round's binary.
+ * - since S9e no `State` is trimmed to rent (binary `T` writes the group tail top-up only):
+ *   {@link patchForkState} rewrites data only, {@link stateRentExcess} reads the excess the suites
+ *   assert on.
  */
 
 import assert from 'node:assert/strict'
@@ -53,24 +54,25 @@ import { type PoolGroupRole, POOL_GROUP_ROLES } from '../types.ts'
 export const POOL_GROUPS_PROGRAM = new PublicKey('22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7')
 
 /**
- * The 2h binary (S9a interim, groups 1-4 before the group 4 review-fix round): chainlink-ccip-solana
- * c8169a8 built with the Devnet program id (the one source hunk every Devnet build applies:
- * `declare_id!` in `burnmint-token-pool/src/lib.rs`), with Solana 3.1.14's `cargo-build-sbf`. The
- * same build without the hunk reproduces the program's `c8169a8-local` artifact byte for byte (sha256
- * `ef18d66c…e8cc5302ef6`; the exact commands are in the artifact's `.BUILD.md`). The local build
- * itself cannot run at the Devnet address: Anchor refuses it (`DeclaredProgramIdMismatch`), and the
- * id is also inlined in code and in compile-time PDAs, so it cannot be patched. S9e moves the pin to
- * the fix round's final tip.
+ * The 2h binary `T` (S9e): chainlink-ccip-solana-2h `7b2843b` (groups 1-4 with the group 4 review-fix
+ * round; the branch tip differs in tests only) built with the Devnet program id (the one source hunk
+ * every Devnet build applies: `declare_id!` in `burnmint-token-pool/src/lib.rs`), with Solana
+ * 3.1.14's `cargo-build-sbf`. The same build without the hunk reproduces the program's
+ * `7b2843b-local` artifact byte for byte (sha256 `94b22f6c…f8248647fe`; the exact commands are in the
+ * artifact's `.BUILD.md`). It is the build of the live Devnet upgrade, so the fork and Devnet run the
+ * same bytes. The local build itself cannot run at the Devnet address: Anchor refuses it
+ * (`DeclaredProgramIdMismatch`), and the id is also inlined in code and in compile-time PDAs, so it
+ * cannot be patched. S9a-S9d ran the interim `c8169a8` build.
  */
 export const POOL_GROUPS_2H_SO =
   process.env.POOL_GROUPS_2H_SO ??
   join(
     homedir(),
-    'projects/docs-cct-foundry-notes/solana-groups/artifacts/burnmint_token_pool-devnet-c8169a8-s9.so',
+    'projects/docs-cct-foundry-notes/solana-groups/artifacts/burnmint_token_pool-devnet-7b2843b-final.so',
   )
-/** Its pinned sha256 (2,519,184 bytes). */
+/** Its pinned sha256 (2,526,264 bytes). */
 export const POOL_GROUPS_2H_SHA256 =
-  'd2ff2feb95164760ef5cfadddb26897dc39e9a893fed1a1971a65a7fb0a46985'
+  '493fc3c4dc06fcd5eb2b92cd910072c9c62915966fcc2d7d5749b64cdaa42d76'
 
 /**
  * Whether the 2h binary is present (the suites skip without it).
@@ -435,38 +437,56 @@ export async function setForkGroupFeeTokens(
 }
 
 /**
- * TEST-ONLY CHEATCODE. TODO(T): remove once the fix round's binary `T` (top-up-only tail writes) is
- * pinned. On c8169a8, a multi-member `join_group` (and a multi-pair `set_token_pause`) fails with
- * `UnbalancedInstruction` when an earlier member's `State` holds more lamports than rent: the tail
- * write refunds the excess to the signer after the instruction's System CPI. On Surfpool every
- * `State` does. This trims the mint's `State` to exactly the rent of its current length
- * (`surfnet_setAccount`), so the tail write takes the top-up branch. `patch` edits the data in the
- * same write (a test's owner rewrite), so no second write can restore stale bytes. Never in the
- * SDK: the program fix covers it.
+ * TEST-ONLY CHEATCODE: rewrites a mint's pool `State` data on the fork in one `surfnet_setAccount`
+ * (a test's owner rewrite), its lamports unchanged. Until S9e this also trimmed the `State` to exact
+ * rent (the c8169a8 refund defect); binary `T` writes the tail top-up only, so an over-funded
+ * `State` (every Devnet `State` on Surfpool) is left as it is, and {@link stateRentExcess} lets the
+ * suites assert that their joins and pauses ran on one.
  */
-export async function trimForkStateToRent(
+export async function patchForkState(
   connection: Connection,
   mint: PublicKey,
+  patch: (data: Buffer) => void,
   program: PublicKey = POOL_GROUPS_PROGRAM,
-  patch?: (data: Buffer) => void,
 ): Promise<void> {
   const address = deriveTokenPoolConfigPda(program, mint)
   const info = await connection.getAccountInfo(address)
   assert.ok(info, `the pool State of ${mint.toBase58()} exists`)
-  const rent = await connection.getMinimumBalanceForRentExemption(info.data.length)
   const data = Buffer.from(info.data)
-  patch?.(data)
-  if (info.lamports <= rent && data.equals(info.data)) return
-  const lamports = Math.min(info.lamports, rent)
+  patch(data)
+  if (data.equals(info.data)) return
   // one write: a separate read-modify-write right after another can read the account stale
   await surfnetRequest(connection, 'surfnet_setAccount', [
     address.toBase58(),
-    { data: data.toString('hex'), lamports, owner: info.owner.toBase58(), executable: false },
+    {
+      data: data.toString('hex'),
+      lamports: info.lamports,
+      owner: info.owner.toBase58(),
+      executable: false,
+    },
   ])
   await pollFork(
     () => connection.getAccountInfo(address),
-    (i) => i?.lamports === lamports && i.data.equals(data),
+    (i) => i?.data.equals(data) === true,
   )
+}
+
+/**
+ * A pool `State`'s lamports and their excess over the rent of a length (its current one, or
+ * `extraBytes` more: the 64 B group tail a first join or token pause adds). A positive excess is
+ * the case the c8169a8 build refunded (and failed `UnbalancedInstruction` beside a System CPI);
+ * binary `T` keeps every lamport.
+ */
+export async function stateRentExcess(
+  connection: Connection,
+  mint: PublicKey,
+  extraBytes = 0,
+  program: PublicKey = POOL_GROUPS_PROGRAM,
+): Promise<{ lamports: number; length: number; excess: number }> {
+  const info = await connection.getAccountInfo(deriveTokenPoolConfigPda(program, mint))
+  assert.ok(info, `the pool State of ${mint.toBase58()} exists`)
+  const rent = await connection.getMinimumBalanceForRentExemption(info.data.length + extraBytes)
+  return { lamports: info.lamports, length: info.data.length, excess: info.lamports - rent }
 }
 
 /** What {@link bindForkGroupDecimals} did to one group. */

@@ -17,7 +17,7 @@ import {
 } from '../../../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../../../solana/index.ts'
 import type { SolanaTokenManager } from '../../../index.ts'
-import { forkTo2h, trimForkStateToRent } from '../../__tests__/fork-2h.ts'
+import { forkTo2h, patchForkState } from '../../__tests__/fork-2h.ts'
 import { allRoles, setGroupRolesOnFork } from '../../roles.test.helpers.ts'
 import type { SolanaMultiTokenPoolRemoteChainConfig } from '../types.ts'
 
@@ -59,11 +59,14 @@ async function prepareFork(connection: SolanaChain['connection'], owner: PublicK
   // 2g: the owner holds no configuration role until granted; the planner's actor holds every role
   if (!owner.equals(PublicKey.default))
     await setGroupRolesOnFork(connection, new PublicKey(G2), allRoles(owner), owner)
-  // the owner rewrite and (TODO(T): the trim, removed with the fix round's binary: the c8169a8
-  // multi-member join refund defect) in one write
+  // the owner rewrite (data only: since S9e no State is trimmed to rent, binary T writes the group
+  // tail top-up only)
   for (const mint of [D, E])
-    await trimForkStateToRent(connection, new PublicKey(mint), new PublicKey(PROGRAM), (d) =>
-      owner.toBuffer().copy(d, STATE_OWNER_OFFSET),
+    await patchForkState(
+      connection,
+      new PublicKey(mint),
+      (d) => owner.toBuffer().copy(d, STATE_OWNER_OFFSET),
+      new PublicKey(PROGRAM),
     )
   return chain
 }

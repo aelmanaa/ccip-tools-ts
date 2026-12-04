@@ -43,7 +43,6 @@ import {
   pollFork,
   startFork,
   stopFork,
-  surfnetRequest,
 } from '../../../solana/__tests__/surfpool.ts'
 import { SolanaChain } from '../../../solana/index.ts'
 import {
@@ -53,12 +52,7 @@ import {
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { deriveTokenPoolChainConfigPda } from '../programs/token-pool.ts'
-import {
-  POOL_GROUPS_PROGRAM,
-  forkTo2h,
-  has2hBinary,
-  trimForkStateToRent,
-} from './__tests__/fork-2h.ts'
+import { POOL_GROUPS_PROGRAM, forkTo2h, has2hBinary, patchForkState } from './__tests__/fork-2h.ts'
 import { type S7Manager, hasS7Build, loadS7 } from './__tests__/s7-frozen.ts'
 import { decodePoolGroupIdlAccount } from './accounts.ts'
 import { D, G2, STATE_OWNER_OFFSET, TKD } from './planners/__tests__/devnet-fork.ts'
@@ -72,30 +66,11 @@ const g = { poolProgramAddress: program, poolGroupAddress: G2 }
 const sepoliaLane = { tokenAddress: D, remoteChainSelector: SEPOLIA }
 const fujiLane = { tokenAddress: D, remoteChainSelector: FUJI }
 
-/**
- * TEST-ONLY CHEATCODE. TODO(T): the c8169a8 refund defect (as `trimForkStateToRent`): in one
- * `migrate_lanes`, the Devnet lanes' resizes refund their excess lamports directly, and a later
- * lane whose resize tops up through a System CPI then fails the batch `UnbalancedInstruction`. The
- * lane accounts the fork's 2g writes created hold exact rent (they would top up), so they are given
- * a margin: their resize refunds too.
- */
-async function fundAboveRent(connection: Connection, address: PublicKey): Promise<void> {
+/** An account's lamports above the rent of its length (0: a resize that grows it tops up). */
+async function rentExcess(connection: Connection, address: PublicKey): Promise<number | null> {
   const info = await connection.getAccountInfo(address)
-  if (!info) return
-  const lamports = await connection.getMinimumBalanceForRentExemption(info.data.length + 1024)
-  await surfnetRequest(connection, 'surfnet_setAccount', [
-    address.toBase58(),
-    {
-      data: info.data.toString('hex'),
-      lamports,
-      owner: info.owner.toBase58(),
-      executable: false,
-    },
-  ])
-  await pollFork(
-    () => connection.getAccountInfo(address),
-    (i) => i?.lamports === lamports,
-  )
+  if (!info) return null
+  return info.lamports - (await connection.getMinimumBalanceForRentExemption(info.data.length))
 }
 
 describe(
@@ -158,7 +133,7 @@ describe(
           allRoles(key.publicKey),
           key.publicKey,
         )
-        await trimForkStateToRent(started.connection, new PublicKey(D), POOL_GROUPS_PROGRAM, (d) =>
+        await patchForkState(started.connection, new PublicKey(D), (d) =>
           key.publicKey.toBuffer().copy(d, STATE_OWNER_OFFSET),
         )
         const w7 = (op: string, params: Record<string, unknown>) =>
@@ -185,8 +160,7 @@ describe(
               tokenAddress: D,
               remoteTokenAddress: TKD,
               remoteTokenDecimals: 18,
-              // no own pools: the lane trusts its CONNECTION record's (no copy to shrink at the
-              // 2h lane migration, the c8169a8 refund defect)
+              // no own pools: the lane trusts its CONNECTION record's
               remotePoolAddresses: [],
             },
           ],
@@ -223,19 +197,35 @@ describe(
           remoteChainSelectorsToRemove: [],
           wallet: new AnchorWallet(key),
         })
-        // TODO(T) (the c8169a8 refund defect, as the fixture's trim): D's State trimmed to rent
-        // again after the 2g writes, so the 2h tail writes take the top-up branch
-        await trimForkStateToRent(started.connection, new PublicKey(D), POOL_GROUPS_PROGRAM)
-        // and the accounts of D's lane the 2g writes created (migrate_lanes resizes them)
-        for (const address of [
+        // S9e (binary T, no trim, no over-funding): the accounts of D's lane the 2g writes created
+        // hold exact rent, so their 2h migrate_lanes resize tops up through a System CPI, in the
+        // same instruction as Devnet lanes whose resizes return lamports (the c8169a8 refund
+        // defect failed that batch UnbalancedInstruction)
+        const dLane = [
           deriveTokenPoolChainConfigPda(POOL_GROUPS_PROGRAM, SEPOLIA, new PublicKey(D)),
           deriveTokenPoolChainConfigV2Pda(POOL_GROUPS_PROGRAM, SEPOLIA, new PublicKey(D)),
           deriveTokenPoolChainConfigOverridePda(POOL_GROUPS_PROGRAM, SEPOLIA, new PublicKey(D)),
-        ])
-          await fundAboveRent(started.connection, address)
+        ]
+        const excess = await Promise.all(dLane.map((a) => rentExcess(started.connection, a)))
+        assert.ok(
+          excess.some((x) => x === 0),
+          `a 2g-created lane account holds exact rent: ${excess.join(',')}`,
+        )
         // the shared 2h setup, the members left unbound; then the pauser's roles
         fresh()
-        await forkTo2h(chain, { bindMembers: false })
+        const setup = await forkTo2h(chain, { bindMembers: false })
+        // D's lane converted in a migrate_lanes transaction that converted Devnet lanes too
+        const cases = setup.groups.flatMap((x) => x.cases)
+        const dCase = cases.find((c) => c.mint === D && c.selector === SEPOLIA)
+        assert.ok(dCase, "D's 2g-created lane migrated")
+        assert.ok(
+          cases.some((c) => c.signature === dCase.signature && c.mint !== D),
+          'the same transaction converted other (Devnet) lanes',
+        )
+        for (const a of dLane) {
+          const x = await rentExcess(started.connection, a)
+          if (x !== null) assert.ok(x >= 0, 'rent-exempt after the resize')
+        }
         await setGroupRolesOnFork(
           started.connection,
           new PublicKey(G2),
