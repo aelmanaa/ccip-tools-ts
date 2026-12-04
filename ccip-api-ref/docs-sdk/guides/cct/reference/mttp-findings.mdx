@@ -95,6 +95,21 @@ Each finding names its `check` code, its `severity`, the lane (`tokenAddress`, `
 | `RAMP_NOT_V2` | A direction of the lane goes live (in the lane check, is live; in a Router swap, stays live on the new Router) while a serving pool's Router routes the chain through a ramp below 2.0: its OnRamp outbound, or, inbound, no 2.0 OffRamp among those it lists (earlier OffRamps kept for older messages may stay). A pre-v2 ramp prices and verifies the lane without this PCM's fee and CCV records. A warning when the Router has no ramp for the chain in that direction: every transfer reverts until it has one. | Open the lane once the Router routes the chain through 2.0 ramps. For a Router swap, pick a Router with 2.0 ramps for every live lane, or close those lanes first. |
 | `CCVS_NOT_SYNCED`, `LANE_NOT_ADMITTED`, `ACCOUNT_LOCKS_EXCEEDED` | Solana pool-group lane states. | See the Solana guides. |
 
+### Solana pool groups on program 2h
+
+A lane in a Solana pool group on the 2h pool program fails closed in more states than before: the program refuses every transfer of the lane (or, for `FTF_BUCKET_MISSING`, its faster-than-finality transfers) rather than falling back to a default. The lane check reports each such state with the program error the transfer would get in the `reason`, and the send pre-flight refuses with it (see [Sending through a pool group](../mttp-solana-sending#what-the-send-pre-flight-checks)). A lane that fails closed only once migrated is listed by `getPoolGroupParityStatus` instead; see [Migrate pool groups to the 2h program](../mttp-solana-migration-2h).
+
+| Code | Meaning | How to clear it |
+| --- | --- | --- |
+| `LANE_NOT_MIGRATED` | A linked lane is still at its pre-2h layout (revision 0) after its group's parity cutover (`LaneNotMigrated`): every transfer reverts. Before the cutover such a lane keeps working, but writes that need revision 1 (assignments, pool-data format, inline remote pools and hooks) refuse it. | Run `migratePoolGroupLanes` (permissionless) for the chain. |
+| `DECIMALS_UNBOUND` | The lane takes RATE_LIMIT from a record that has no decimals binding (`RateLimitDecimalsUnbound`). Before the cutover the transfer passes; after it, it reverts. A write on a group whose RATE_LIMIT target is unbound while lanes reference it carries a warning of this code whose reason starts with `RATE_LIMIT_UNBOUND`: onboarding into that target is refused until it is bound. | Bind the target with `bindPoolGroupRateLimitDecimals`. |
+| `DECIMALS_MISMATCH` | The lane takes RATE_LIMIT from a record bound to other decimals than its mint's (`InvalidRateLimitPolicyDecimals`): every transfer reverts, before or after the cutover. | Take RATE_LIMIT inline for this token, or use a named RATE_LIMIT policy bound to its decimals. |
+| `FEE_NOT_ENABLED` | The fee the lane resolves is missing or disabled (`LaneFeeNotFound`): every send and fee quote reverts. | Enable the fee on the lane's FEE source. |
+| `FTF_BUCKET_MISSING` | The lane's RATE_LIMIT record limits faster-than-finality transfers, and the lane has no group-governed FTF override (`FtfRateLimitBucketMissing`): faster-than-finality transfers revert in that direction; full finality is unaffected. | Run `initPoolGroupLaneFtfBuckets`, then `resetPoolGroupLaneBuckets`; or disable the record's FTF limit. |
+| `REMOTE_POOL_RECORD_EMPTY` | The lane takes its trusted remote pools from a record that holds none (`RemotePoolRecordNotFound`): every transfer reverts. | Give the record remote pools (in the long format), or move RemotePool inline. |
+
+Three existing codes also report 2h fail-closed states on Solana: `DEST_GAS_OVERHEAD_TOO_LOW` for a lane whose destination gas overhead is 0 (`DestOverheadNotFound`), `TRANSFER_FEE_ABOVE_CAP` for a basis-point fee of 10,000 or more (`InvalidTokenTransferFeeBps`), and `DEST_BYTES_OVERHEAD_TOO_LOW` for fewer than 32 destination bytes.
+
 ## Stack findings
 
 `getMultiTokenPoolStack` audits a whole stack; the stack deployment planner returns the same audit in `stackFindings`. The codes are listed in [EVM stack](../mttp-evm-stack#reading-a-stack-back).

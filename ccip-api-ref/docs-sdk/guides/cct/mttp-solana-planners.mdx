@@ -1,21 +1,23 @@
 ---
 id: mttp-solana-planners
 title: 'Planners on Solana'
-description: 'Onboard tokens into a Solana pool group, enable a remote chain for its members, and remove a token: the Solana steps, options, blocks and attestations of the MTTP planners.'
+description: 'Onboard tokens into a Solana pool group, enable a remote chain for its members, remove a token, bind rate-limit decimals and migrate a group to the 2h program: the Solana steps, options, blocks and attestations of the MTTP planners.'
 sidebar_label: Planners
 ---
 
 # Planners on Solana
 
-Three planners run the multi-step flows of a pool group:
+Five planners run the multi-step flows of a pool group:
 
 | Planner | Does |
 | --- | --- |
 | `enableMultiTokenPoolChain` | Adds a remote chain to the group, writes its chain record, and opens driven lanes for all members or a list of them. |
 | `onboardMultiTokenPoolTokens` | Takes N mints from no pool to members of the group with live lanes. It can create the group. |
 | `removeMultiTokenPoolToken` | Drops a token's lanes on some chains, or takes it out of the group, after its lanes drained. |
+| `bindPoolGroupRateLimitDecimals` | Binds the group's RATE_LIMIT records, or a named RATE_LIMIT policy, to one decimals value (pool program 2h). |
+| `migratePoolGroupToParity` | Moves the groups of a program from the 2g layouts to 2h, and with `cutover` passes the one-way parity cutover. |
 
-Each has a plan form (`getMultiTokenPool…Plan`), an unsigned form (`generateUnsigned…`) and a signed form, and they share the plan model of the EVM planners: steps, `runId`, `landedStepIds`, `pendingStepHashes`, `blockedBy` and `findings`. [The plan model](./mttp-plan-model) explains them, with resume and the troubleshooting of common blocks. This page covers what is specific to Solana; [Pool groups on Solana](./mttp-solana-pool-groups#how-the-solana-api-differs-from-evm) lists how the parameters and transaction shapes differ from EVM.
+The first three are shared with EVM. Each planner has a plan form (`getMultiTokenPool…Plan`), an unsigned form (`generateUnsigned…`) and a signed form, and they share the plan model of the EVM planners: steps, `runId`, `landedStepIds`, `pendingStepHashes`, `blockedBy` and `findings`. [The plan model](./mttp-plan-model) explains them, with resume and the troubleshooting of common blocks. This page covers what is specific to Solana; [Pool groups on Solana](./mttp-solana-pool-groups#how-the-solana-api-differs-from-evm) lists how the parameters and transaction shapes differ from EVM.
 
 ## Setup
 
@@ -93,8 +95,8 @@ for (const step of plan.steps) console.log(step.name, step.summary, step.signer.
 
 The steps, in order (each runs only when the state needs it):
 
-1. `addPoolGroupChain`: the chain record, when the group has none for the chain.
-2. `setPoolGroupChainPolicy`: one write per class, CONNECTION, FEE and RATE_LIMIT.
+1. `addPoolGroupChain`: the chain record, when the group has none for the chain. A new chain record starts with no remote pools and full finality only.
+2. `setPoolGroupChainPolicy`: one write per policy type: DestOverhead, Fee, RateLimit, RemotePool, and Connection when you pass `solana.allowedFinality`. RemotePool is always written, in the long format unless `remoteChain.poolDataFormat` is `'legacy'`: Connection and RemotePool have no group default, so each chain record holds its own. A long-format record needs an enabled fee whose `destBytesOverhead` covers the long pool data (192 bytes, 224 with a factory UID); the planner refuses less before any step lands.
 3. `initPoolGroupPolicyChainRecord`, `editPoolGroupPolicyChainRecord`: the named policy's record, with `policy`.
 4. `appendToChainRecordLookupTable`.
 5. `addMemberRemoteTokens`: the `remoteTokens` you pass, for admitted members.
@@ -161,6 +163,7 @@ Pass `solana.create`. A new group's owner holds no role. When you pass no `initi
 ```typescript
 const create = {
   maxBpsFee: 100,
+  rateLimitDecimals: 9, // the mints' decimals; omitted, inferred when they all agree
   initialRoles: {
     CONFIG_ROLE: [owner.publicKey.toBase58()], // listed, or the creator holds no role
     UNPAUSER_ROLE: [unpauser.publicKey.toBase58()],
@@ -180,6 +183,8 @@ const firstPlan = await sol.getMultiTokenPoolTokenOnboardingPlan({
 })
 console.log(firstPlan.steps.map((s) => s.name))
 ```
+
+On the 2h pool program a group's RATE_LIMIT records count in one decimals value, bound when the group is created (`rateLimitDecimals`). The planner infers it when every mint has the same decimals, and refuses mixed decimals with the mints named: a mint with other decimals takes its rate limits inline, or from a named policy bound to its decimals.
 
 A join needs the group to have a fee recipient, and the planner does not set one: until a `FEE_COLLECTOR_ROLE` holder sets it with `setPoolGroupFeeRecipient`, the plan is blocked before the joins.
 
@@ -232,6 +237,10 @@ Besides the blocks of [the plan model](./mttp-plan-model), a Solana plan can be 
 | A closed group with no approver | Grant `TOKEN_MANAGER_ROLE` or `CONFIG_ROLE`, or open membership. |
 | A pool lookup table under Squads | Create the table outside the vault; see [Wallets and multisig on Solana](./mttp-solana-wallets-multisig#lookup-tables-and-cranks). |
 | `awaitRemoteOutboundStop`, `awaitDrain` | A removal waits for the remote side; see below. |
+| `rateLimitDecimalsUnbound` | The group was created before program 2h and its RATE_LIMIT decimals are not bound: joins and lane creations refuse it. Run [`bindPoolGroupRateLimitDecimals`](#bind-rate-limit-decimals), or [migrate the group](#migrate-a-group-to-the-2h-format). |
+| `rateLimitDecimalsMismatch` | A mint's decimals differ from the group's binding. Onboard it into a group bound to its decimals, or give it RATE_LIMIT inline. |
+| `rateLimitBindingSession` | A binding session is open on the group; it freezes joins and lane creations. Finish or cancel it. |
+| `programUpgrade` | The pool program is still 2g: the 2h migration and the binding wait for its upgrade. |
 
 ## Remove a token
 
@@ -287,6 +296,77 @@ await sol.removePoolGroupChain({
 })
 ```
 
+## Bind rate-limit decimals
+
+On the 2h pool program, a rate limit a lane takes from a record (the group's chain record, or a named policy's) counts in that record's decimals: the group, and each named policy carrying RATE_LIMIT, is bound to one decimals value. A lane may take RATE_LIMIT from a record only when its mint has the same decimals; with other decimals every transfer of the lane reverts (`InvalidRateLimitPolicyDecimals`). A group created under 2h is bound at creation. A group or named RATE_LIMIT policy created before 2h is unbound: its lanes keep working until the group's parity cutover, but onboarding into it is refused (`RateLimitDecimalsUnbound`) until it is bound.
+
+`bindPoolGroupRateLimitDecimals` binds one target, the group's records (no `policyId`) or a named policy (`policyId`), with the program's proof session:
+
+| Step | Signer | Does |
+| --- | --- | --- |
+| `cancelBindingSession` | `RATE_LIMIT_ROLE` or the owner | With `cancelOpenSession` only: cancels another open session first. |
+| `moveStrandedLanesInline` | the token gate (`CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or `RATE_LIMIT_ROLE`) | Moves each lane whose mint has other decimals to inline RATE_LIMIT, with its current limits written inline. |
+| `beginBinding` | `RATE_LIMIT_ROLE` | Opens the session with the decimals. |
+| `recheckLaneSet` | none | Reads the target's lanes again and compares them with the set the session was planned on. |
+| `proveLanes` | anyone (`solana.crankPayer`) | Counts each lane of the target, per chain, 10 lanes per transaction. |
+| `finishBinding` | `RATE_LIMIT_ROLE`; the owner to repair a lane count | Binds the target once every lane counted. |
+
+```typescript
+const rateLimitAdmin = wallet('rate-limit.json') // RATE_LIMIT_ROLE
+const binding = {
+  poolProgramAddress,
+  poolGroupId,
+  // policyId: 2, // a named RATE_LIMIT policy instead of the group's records
+  getChain,
+  actors,
+}
+const bindPlan = await sol.getPoolGroupRateLimitDecimalsBindingPlan({
+  ...binding,
+  payer: rateLimitAdmin.publicKey.toBase58(),
+})
+for (const step of bindPlan.steps) console.log(step.name, step.summary)
+const bound = await sol.bindPoolGroupRateLimitDecimals({ ...binding, wallet: rateLimitAdmin })
+console.log(bound.steps.map((s) => s.name), bound.blockedBy?.reason)
+```
+
+The decimals are the single value of every lane drawing RATE_LIMIT from the target, or `decimals` when you pass it. A target whose lanes have mixed decimals needs `decimals`; so does one no lane draws from. The planner never guesses.
+
+**Mixed decimals: fix first.** By default the lanes whose mint has other decimals move to inline RATE_LIMIT before the session begins, so no lane is left on a record bound to other decimals. Each moved lane gets inline buckets with the record's limits, scaled to its mint's decimals; a lane whose stored bucket would be disabled under an enabled record limit gets an extra bucket write. The move is an assignment, which needs lanes at revision 1: on a group that is not migrated yet, the plan is blocked with "migrate the lanes first".
+
+**`force` strands them instead.** `force: { strandedLanes, confirmFailClosed: true }` binds with those lanes left on the record. Binding with stranded lanes makes them fail every transfer as soon as the finish lands, before any cutover. Prefer moving them to inline RATE_LIMIT first. `strandedLanes` must list exactly the lanes the binding strands; the finish lists them in `failsClosed`.
+
+**The session.** While it is open, it freezes the group's links, lane creations, joins, materializations and the assignments touching the target; the onboarding planner reports `blockedBy` `rateLimitBindingSession`. Its begin step's id records the session it opens and the lane set it was planned on. After the begin lands, `recheckLaneSet` compares that set with the target's lanes now: a lane linked, unlinked or reassigned in between throws `CCTStateChangedError` with `context.next` `'cancelBindingSession'`. Plan again with `cancelOpenSession: true`. The proof waves are re-read before each wave, so a lane someone else counted is left out.
+
+**Lane counts.** Each record stores how many lanes draw from it. When the planner finds more lanes than a record stores, the owner repairs the count at the finish (the plan routes that step to the owner, with a warning). When it finds fewer, the finish cannot pass: check that the enumeration found every lane (pass `lanes` when the RPC refuses `getProgramAccounts`), and if the lanes really do not exist, cancel the session and report the count.
+
+The signed form tracks the begin step itself. With the unsigned form or a Squads vault, pass the landed begin step's id in `landedStepIds`, with the same `runId`, on every later call: without it the planner compares the lane set only with a fresh read, and `cancelOpenSession` would treat your own session as someone else's.
+
+## Migrate a group to the 2h format
+
+A group created under the 2g pool program keeps working after the program is upgraded to 2h, but its accounts must move to their 2h layouts, and the group then passes a one-way parity cutover. `migratePoolGroupToParity` plans that for every group of the program, or for `poolGroupAddresses`, and `getPoolGroupParityStatus` returns its pre-flight lists on their own:
+
+```typescript
+const parityPlan = await sol.getPoolGroupParityMigrationPlan({
+  poolProgramAddress,
+  getChain,
+  actors,
+  payer: config.publicKey.toBase58(),
+})
+for (const step of parityPlan.steps) console.log(step.name, step.summary)
+console.log(parityPlan.blockedBy?.reason) // on 2g: programUpgrade, with the fixes to make first
+```
+
+In short:
+
+- **Run the pre-flight on 2g.** The lanes that would fail closed once migrated (a fee missing, disabled or without gas, a 10,000 bps fee), the lanes whose fee record no longer covers the long pool data they will send, and the lanes on a record with no remote pools carry `beforeUpgrade: true`. Fix them before the upgrade, with the SDK version you used on 2g: this SDK writes 2h only.
+- **Run the first steps in the upgrade session.** The group and record migrations, the bindings of uniform targets, the FTF repair and the bucket refill, and the fail-closed check run right after the deploy. Most steps are permissionless, so anyone may run them in another order; the planner's order is the safe one, and each step re-reads the state.
+- **Acknowledge what may fail closed.** A lane that would fail closed once migrated is left at revision 0 and blocks the cutover, unless `acknowledge.failClosedLanes` lists it. The cutover is refused while a lane is at revision 0 or a target with lanes is unbound, unless `acknowledge.cutover` lists exactly those.
+- **Mixed decimals.** A target whose lanes have mixed decimals is bound after the lanes, at the value most of them have, or at `bindingDecimals`.
+- **The record lookup table.** Under Squads, or with many chain records, the first step creates a lookup table of the group's records, signed by `solana.lookupTablePayer` outside the vault. An unsigned caller passes its `created.recordLookupTable` in `solana.budget.lookupTableAddresses` on every later call.
+- **The cutover.** With `cutover: true` and `confirmIrreversible: true`, the owner's cutover lands once the post-check passes, followed by the legacy clear. It cannot be undone.
+
+A group whose owner is a browser wallet (Phantom, for example) runs the permissionless and role steps from any key, and its owner steps come back in `blockedBy.actor` (signed form) or in `otherActorSteps` (Squads batches): build those with `generateUnsignedMigratePoolGroupToParity` and the owner as `payer`, and sign them in the wallet. [Migrate pool groups to the 2h program](./mttp-solana-migration-2h) is the full runbook.
+
 ## What it costs
 
 On a public testnet, onboarding 3 new mints into a group with 2 remote chains took 36 transactions: 24 for the per-token setup the Router needs (8 per mint), 4 for the joins and lane creation, and 8 to enable the 2 chains. The same 3 mints as standard pools need 36 too: the same 24, plus 12 lane configs. Each further mint costs about 9 transactions in a group, against 8 + 2R as a standard pool with R remote chains, so the gap grows with the number of mints and chains. A fee, rate-limit, pause or remote-pool change takes 1 write for the whole group.
@@ -297,3 +377,4 @@ On a public testnet, onboarding 3 new mints into a group with 2 remote chains to
 - [Wallets and multisig on Solana](./mttp-solana-wallets-multisig)
 - [Roles on Solana](./mttp-solana-roles)
 - [Pool groups on Solana](./mttp-solana-pool-groups)
+- [Migrate pool groups to the 2h program](./mttp-solana-migration-2h)

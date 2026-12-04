@@ -166,6 +166,43 @@ Thrown by the token managers in `@chainlink/ccip-sdk/cct/*` and exported from th
 | `CCTDataDecodeError` | `CCT_DATA_DECODE_FAILED` | No | Account data cannot be decoded | Check the account belongs to a compatible program |
 | `CCTStateChangedError` | `CCT_STATE_CHANGED` | No | The on-chain state a write was built against moved since it was built (raised by writes that verify a snapshot of the state they read) | Re-read and rebuild; reject any pending proposal built from the old state |
 
+### Solana pool-group program errors
+
+The pool-group operations of `@chainlink/ccip-sdk/cct/solana` check most program rules before they build a transaction, and refuse with the class in the table below. When the program itself refuses (in the write's simulation, or on chain), the SDK names the program error and adds what to do: `context.programError` holds the error name and `context.recovery` the fix, on `CCTParamsInvalidError` (a failed simulation, `context.param` `'simulation'`) and on `CCTTxFailedError` (a transaction that failed after it was sent). A code the SDK's copy of the program interface does not list is reported as `Custom(n)`: the program is newer than the SDK.
+
+These are the errors the pool program gained with its 2h version (codes 6112 to 6137). [Migrate pool groups to the 2h program](./cct/mttp-solana-migration-2h) explains the migration steps several of them refer to.
+
+| Program error | Code | Raised before sending as | Recovery |
+|-------|------|-------------|----------|
+| `InvalidRateLimitPolicyDecimals` | 6112 | `CCTParamsInvalidError`; `CCIPLaneConfigIncompleteError` on send; lane check `DECIMALS_MISMATCH` | Take RATE_LIMIT inline for this token, or use a policy bound to its mint's decimals |
+| `RateLimitDecimalsUnbound` | 6113 | `CCTParamsInvalidError`; `CCIPLaneConfigIncompleteError` on send; lane check `DECIMALS_UNBOUND` | Bind the decimals with `bindPoolGroupRateLimitDecimals` |
+| `RateLimitDecimalsAlreadySet` | 6114 | `CCTParamsInvalidError` | The target is bound already; rebinding is not supported |
+| `RateLimitDecimalsRequired` | 6115 | `CCTParamsInvalidError` | Pass `rateLimitDecimals` with `rateLimit`, and only then |
+| `RateLimitBindingInProgress` | 6116 | `CCTParamsInvalidError`; planners `blockedBy` (`rateLimitBindingSession`) | Finish or cancel the open binding session |
+| `RateLimitBindingIncomplete` | 6117 | `CCTStateChangedError` | Prove the remaining lanes, or cancel the session |
+| `LaneAlreadyProved` | 6118 | none: the binding planner leaves proved lanes out | None needed |
+| `NoDefaultForPolicyType` | 6119 | `CCTParamsInvalidError` | Write CONNECTION and REMOTE_POOL per chain record; they have no default |
+| `PolicySectionRetired` | 6120 | `CCTParamsInvalidError` (the SDK never encodes a retired section) | An older SDK talking to a 2h program: upgrade the SDK |
+| `RemotePoolRecordNotFound` | 6121 | `CCIPLaneConfigIncompleteError` on send; lane check `REMOTE_POOL_RECORD_EMPTY` | Give the lane's RemotePool record pools (long format), or move RemotePool inline |
+| `RecordHasLegacyPools` | 6122 | `CCTParamsInvalidError` | Only removals before the parity cutover; after it, `clearPoolGroupRecordLegacyPools` |
+| `LegacyRemotePoolRecord` | 6123 | `CCTParamsInvalidError` | Set the lane's pool-data format first (`setPoolGroupLanePoolData`) |
+| `ParityCutoverNotSet` | 6124 | `CCTParamsInvalidError` | Run the parity cutover first |
+| `TokenPaused` | 6125 | `CCIPTokenTransferPausedError` on send; lane check `LANE_PAUSED` | Clear the token pause with `setPoolGroupTokenPause` (owner or `UNPAUSER_ROLE`) |
+| `TokenPauseNoRelationship` | 6126 | `CCTParamsInvalidError` | Pass `tokenOwner` (the token owner co-signs), or join or link the token first |
+| `InvalidStateLayout` | 6127 | `CCTDataDecodeError` | The token pool's `State` has slack bytes; the SDK cannot fix it: report it to the pool owner |
+| `LaneNotMigrated` | 6128 | `CCTParamsInvalidError`; `CCIPLaneConfigIncompleteError` on send; lane check `LANE_NOT_MIGRATED` | Run `migratePoolGroupLanes` (permissionless) for the chain |
+| `RecordNotMigrated` | 6129 | `CCTParamsInvalidError` | Run `migratePoolGroupRecords` (permissionless) for the group or the policy |
+| `TooManyLaneRemotePools` | 6130 | `CCTParamsInvalidError` | A linked lane has at most 32 own remote pools |
+| `MigrationNeedsRecordPools` | 6131 | `CCTParamsInvalidError`; the migration leaves the lane at revision 0 | Give the lane's CONNECTION record pools in the long format, or relink the lane inline |
+| `TokenPauseHeldByOtherGroup` | 6132 | `CCTParamsInvalidError` | Another group holds this token's pause: its token owner co-signs |
+| `FtfRateLimitBucketMissing` | 6133 | `CCIPFinalityNotAllowedError` on an FTF send; lane check `FTF_BUCKET_MISSING` | Run `initPoolGroupLaneFtfBuckets`, then `resetPoolGroupLaneBuckets` |
+| `LaneFeeNotFound` | 6134 | `CCIPLaneConfigIncompleteError` on send; lane check `FEE_NOT_ENABLED` | Enable the fee on the lane's FEE source |
+| `DestOverheadNotFound` | 6135 | `CCIPLaneConfigIncompleteError` on send; lane check `DEST_GAS_OVERHEAD_TOO_LOW` | Set a destination gas overhead on the lane's DestOverhead source |
+| `InvalidTokenTransferFeeDestGasOverhead` | 6136 | `CCTParamsInvalidError` | The destination gas overhead must be non-zero when bytes are set |
+| `LegacyPoolDataOnPolicyRecord` | 6137 | `CCTParamsInvalidError` | Records gain pools in the long format only |
+
+Two errors from before 2h carry a recovery too: `GroupNotMigrated` (run `migratePoolGroup`, permissionless), and Anchor's `AccountDidNotDeserialize` (3003) when the account that fails is the `group`: the group is at version 1 or 2 and the instruction needs version 3, so run `migratePoolGroup`.
+
 ## Transient Error Codes
 
 These error codes have `isTransient: true` and may succeed on retry:

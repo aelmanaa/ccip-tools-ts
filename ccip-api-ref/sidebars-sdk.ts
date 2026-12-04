@@ -77,6 +77,7 @@ const sidebars: SidebarsConfig = {
                     'guides/cct/mttp-solana-roles',
                     'guides/cct/mttp-solana-wallets-multisig',
                     'guides/cct/mttp-solana-sending',
+                    'guides/cct/mttp-solana-migration-2h',
                   ],
                 },
                 {
