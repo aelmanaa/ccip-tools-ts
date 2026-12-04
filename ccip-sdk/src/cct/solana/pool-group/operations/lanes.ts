@@ -572,6 +572,8 @@ type ParsedUnlink = ParsedGroupWrite & {
   lanes: LaneMints
   /** The pauser lifting the lanes' own group pause in the same transaction (S9d B1). */
   liftBy?: PublicKey
+  /** The token leaves (the removal's pause flow): lanes left not serving are warnings (S9d B1). */
+  leaving: boolean
 }
 
 /** The named policy records a lane references on its chain (the unlink's derivation, reused by detach). @internal */
@@ -606,6 +608,7 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
       selector: validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector),
       lanes: { mints },
       ...(liftBy && { liftBy }),
+      leaving: params.leaving === true,
     }
   }
 
@@ -745,7 +748,9 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
       // a bound member's lane the unlink leaves failing closed (rule 1) is the owner's act: the
       // judge reports it as the warning below, never a refusal
       judge: {
-        failsClosedSeverity: 'error',
+        // a leaving token's lane (after its in-flight waits) may be left not serving: reported
+        failsClosedSeverity: parsed.leaving ? 'warning' : 'error',
+        ...(parsed.leaving && { goingLiveSeverity: 'warning' as const }),
         membership: {
           acknowledged: boundLanes.map((m) => ({ tokenAddress: m, remoteChainSelector: selector })),
         },
@@ -755,6 +760,7 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
         [`lanes.${selector}.linked`]: mints.map((m) => [m.toBase58(), true]),
         [`lanes.${selector}.records`]: lanes.map((l) => [l.mint.toBase58(), l.refs]),
         ...(lifts.size && { [`lanes.${selector}.pauseLiftedBy`]: parsed.liftBy!.toBase58() }),
+        ...(parsed.leaving && { [`lanes.${selector}.leaving`]: true }),
       },
       // a bound member's unlinked lane fails closed (rule 1): the owner's own act, a warning
       findings: boundLanes.map((mint) => ({
@@ -774,6 +780,7 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
   ): ParsedUnlink {
     const ixs = decodeOne(this.name, instructions, ['unlinkLanes'], false)
     const first = ixs[0]!
@@ -781,10 +788,13 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
       const records = Number(bigField(field(d.data, 'params', 'recordCount')) ?? 0)
       return everyLane([d], 6 + records, UNLINK_LANE_ACCOUNTS)
     })
+    const selector = bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n
     return {
       ...proposalBase(ref, first.ix.keys[2]!.pubkey, guardOptions),
-      selector: bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n,
+      selector,
       lanes: { states },
+      // the leave's reporting as sealed (a Squads leave re-checks with it)
+      leaving: sealed[`lanes.${selector}.leaving`] === true,
     }
   }
 }

@@ -121,6 +121,8 @@ describe('S9d review B1: the unbound leave lifts the lane pause in the unlink tr
     const unlink = x.specs.find((s) => s.step.name === 'unlinkPoolGroupLanes')!
     assert.equal(unlink.step.operation, 'unlinkPoolGroupLanes')
     assert.equal(unlink.step.inputs.liftLanePauseBy, pauser)
+    // after the waits, a lane left not serving on its own fields is reported, never refused
+    assert.equal(unlink.step.inputs.leaving, true)
     assert.equal(unlink.step.signer.kind, 'pool-owner')
     assert.ok(unlink.step.dependsOn.some((d) => d.includes('/awaitDrain/')))
     assert.match(unlink.step.summary, new RegExp(`pauser ${pauser} and the token owner ${PAYER}`))

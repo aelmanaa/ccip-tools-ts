@@ -1646,6 +1646,13 @@ export type UnlinkPoolGroupLanesParams = PoolGroupWriteParams & {
    * signers, and it is judged on the post-state of both instructions. Not with `'squads-v4'`.
    */
   liftLanePauseBy?: string
+  /**
+   * The token leaves the pool group (`removeMultiTokenPoolToken`'s pause flow, after each lane's
+   * remote stop and inbound drain): a lane the unlink leaves failing closed, or not serving on its
+   * own fields, is reported as a warning, never refused (nothing is in flight; its owner configures
+   * it standalone, or leaves it stopped).
+   */
+  leaving?: boolean
 }
 
 /** One lane to create in a pool group by hand. */

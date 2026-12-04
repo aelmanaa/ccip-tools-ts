@@ -955,6 +955,9 @@ export function pauseFlowSpecs(
             tokenAddresses: chunk,
             ...(dropped.length && { confirmDropped: dropped }),
             ...(together && { liftLanePauseBy: pauserAddress }),
+            // after the waits: a lane left not serving on its own fields is reported (raiseOwnFee
+            // follows for the fee; its pools are its owner's)
+            leaving: true,
           },
         )
         if (together) {
