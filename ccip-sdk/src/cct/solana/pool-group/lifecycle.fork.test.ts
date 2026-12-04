@@ -495,6 +495,9 @@ describe(
           'revokePoolGroupRole',
           'revokePoolGroupRole',
           'revokePoolGroupRole',
+          // S8d: then the 2h steps (a group with no chain has no lane migration)
+          'migratePoolGroupRecords',
+          'bindPoolGroupRateLimitDecimals',
         ],
       )
       await assert.rejects(
