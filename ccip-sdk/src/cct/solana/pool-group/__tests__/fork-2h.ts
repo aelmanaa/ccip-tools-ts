@@ -1,8 +1,7 @@
 /**
  * The shared 2h setup of the pool-group fork suites (S8 §5.2, M6): upgrade the Devnet pool-groups
  * program in place ON THE FORK to the 2h binary (5c9cfb9), then migrate the fixture groups with the
- * program's permissionless instructions (`migrate_group`, `migrate_records`, `migrate_lanes`),
- * raw, until the S8d ops exist. After the real Devnet upgrade the probe finds `parity2h` and the
+ * program's permissionless instructions through the S8d ops. After the real Devnet upgrade the probe finds `parity2h` and the
  * upgrade does nothing.
  *
  * The binary is not in the repository: `POOL_GROUPS_2H_SO` names it (default: the artifact in
@@ -10,18 +9,13 @@
  * it is missing, unless fork tests are requested (`FORK_TESTS=1` or `POOL_GROUPS_2H_SO` set): then
  * {@link has2hBinary} throws, so a missing binary fails loudly.
  *
- * How these stand-ins differ from what the S8d ops must do (review S8a minor 5):
- * - `migrate_lanes` passes the named records each lane's slots hold, one lane per call; S8d passes
- *   exactly the records a batch uses (type sources and the old CONNECTION / FEE sources), batched by
- *   measured CU and heap;
- * - the binding enumerates lanes with the group's own GPA and takes every linked lane of the group;
- *   S8d ports `target_refs` (named targets, trust slots) with the Rust vectors;
- * - `Prove` goes one chain per call with no wave sizing and no re-read of
- *   `rate_limit_proof_session`; S8d re-reads before each wave and on resume, with disjoint waves;
- * - the decimals default to 9 when a group has no lane drawing RATE_LIMIT from it; S8d binds only
- *   when asked (or warns), never with a guessed value;
- * - RATE_LIMIT_ROLE comes from a role-table cheatcode (`surfnet_setAccount`) for the session; S8d
- *   uses the real role holder as the binding actor.
+ * Since S8d the migration and the binding run through the real ops (`migratePoolGroup`,
+ * `migratePoolGroupRecords`, `migratePoolGroupLanes`, `bindPoolGroupRateLimitDecimals`). Two
+ * test-only differences remain:
+ * - RATE_LIMIT_ROLE comes from a role-table cheatcode (`surfnet_setAccount`) for the binding run:
+ *   the fork has no key of a real role holder;
+ * - a group no lane draws RATE_LIMIT from is bound at 9 decimals, passed explicitly (the planner
+ *   never guesses: it blocks without `decimals`).
  */
 
 import assert from 'node:assert/strict'
@@ -29,18 +23,8 @@ import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
-import { BN } from '@coral-xyz/anchor'
-import {
-  type AccountMeta,
-  type Connection,
-  type TransactionInstruction,
-  Keypair,
-  LAMPORTS_PER_SOL,
-  PublicKey,
-  SystemProgram,
-  Transaction,
-  sendAndConfirmTransaction,
-} from '@solana/web3.js'
+import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
+import { Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
 
 import {
   type ForkUpgrade,
@@ -48,21 +32,10 @@ import {
   upgradeForkProgram,
 } from '../../../../solana/__tests__/surfpool.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
-import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
-import {
-  deriveTokenPoolChainConfigPda,
-  deriveTokenPoolConfigPda,
-} from '../../programs/token-pool.ts'
-import {
-  decodePoolGroupChainConfigV2,
-  decodePoolGroupIdlAccount,
-  poolGroupPdas,
-  poolStateDecimals,
-} from '../accounts.ts'
+import { SolanaTokenManager } from '../../index.ts'
+import { decodePoolGroupIdlAccount, poolGroupPdas } from '../accounts.ts'
 import { decodePoolGroupEvents } from '../events.ts'
-import { listPoolGroupLaneRequests } from '../operations/get-pool-group-lane.ts'
-import { eventAccounts } from '../operations/write-common.ts'
-import { createPoolGroupProgram, getPoolGroupProgramFeatures } from '../program.ts'
+import { getPoolGroupProgramFeatures } from '../program.ts'
 import { setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { decodeRoleTable } from '../roles.ts'
 import { type PoolGroupRole, POOL_GROUP_ROLES } from '../types.ts'
@@ -127,38 +100,6 @@ export async function upgradeForkTo2h(
   })
 }
 
-/**
- * One transaction, the payer signing: its signature, or the refusal. A fork that has not yet
- * served the blockhash it handed out (`Blockhash not found`, `block height exceeded`) is no program
- * answer: the send is retried, at most three times.
- */
-async function trySend(
-  connection: Connection,
-  payer: Keypair,
-  ix: TransactionInstruction,
-): Promise<{ signature: string } | { refused: string }> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return {
-        signature: await sendAndConfirmTransaction(connection, new Transaction().add(ix), [payer], {
-          commitment: 'confirmed',
-        }),
-      }
-    } catch (err) {
-      const refused = err instanceof Error ? err.message : String(err)
-      if (attempt < 3 && /Blockhash not found|block height exceeded/i.test(refused)) {
-        await new Promise((resolve) => setTimeout(resolve, 1_000))
-        continue
-      }
-      return { refused }
-    }
-  }
-}
-
-/** The refusal of a send, or `null` when it landed. */
-const refusalOf = (r: { signature: string } | { refused: string }) =>
-  'refused' in r ? r.refused : null
-
 /** What {@link migrateForkGroupTo2h} did to one group. */
 export type ForkGroupMigration = {
   group: string
@@ -167,15 +108,20 @@ export type ForkGroupMigration = {
   lanesMigrated: number
   /** Each converted lane's case and copied pool count (`LaneMigrated2h`). */
   cases: { mint: string; selector: bigint; case: string; copiedPools: number; signature: string }[]
-  /** Lanes `migrate_lanes` refused (each with the refusal), left at revision 0. */
+  /** Lanes `migratePoolGroupLanes` left at revision 0 (each with why). */
   lanesRefused: { mint: string; selector: bigint; reason: string }[]
+  /** The op's predicted conversions (`convert_lane_2h` ported), to compare with `cases`. */
+  predicted: { mint: string; selector: bigint; case: string; copiedPools: number }[]
 }
 
+/** The real S8d ops, signed by `payer` (a permissionless crank, or the role holder). */
+const managerOf = (chain: SolanaChain) => SolanaTokenManager.fromChain(chain)
+
 /**
- * Migrates one group to the 2h layouts with the permissionless instructions, raw: `migrate_group`
- * (v1/v2 → v3), `migrate_records` for the group's chain records and each named policy with its
- * records, then `migrate_lanes` one linked revision-0 lane at a time with the records its slots
- * name. A lane the program refuses stays at revision 0 and is reported.
+ * Migrates one group to the 2h layouts with the S8d ops, signed by `payer` (permissionless):
+ * `migratePoolGroup` (v1/v2 → v3), `migratePoolGroupRecords` (the group and every named policy),
+ * then `migratePoolGroupLanes` per chain. A lane the op leaves at revision 0 is reported. The
+ * landed `LaneMigrated2h` events give each lane's case.
  */
 export async function migrateForkGroupTo2h(
   chain: SolanaChain,
@@ -184,9 +130,9 @@ export async function migrateForkGroupTo2h(
   program: PublicKey = POOL_GROUPS_PROGRAM,
 ): Promise<ForkGroupMigration> {
   const { connection } = chain
-  const client = createPoolGroupProgram(chain, program, payer.publicKey)
-  const events = eventAccounts(program)
-  const meta = (pubkey: PublicKey, isWritable = true) => ({ pubkey, isSigner: false, isWritable })
+  const cct = managerOf(chain)
+  const wallet = new AnchorWallet(payer)
+  const ref = { poolProgramAddress: program.toBase58(), poolGroupAddress: group.toBase58() }
   const out: ForkGroupMigration = {
     group: group.toBase58(),
     groupMigrated: false,
@@ -194,6 +140,7 @@ export async function migrateForkGroupTo2h(
     lanesMigrated: 0,
     cases: [],
     lanesRefused: [],
+    predicted: [],
   }
   const read = async () => {
     const info = await connection.getAccountInfo(group)
@@ -202,116 +149,87 @@ export async function migrateForkGroupTo2h(
   }
   let decoded = await read()
   if (decoded.version < 3) {
-    const refused = refusalOf(
-      await trySend(
-        connection,
-        payer,
-        await client.methods
-          .migrateGroup()
-          .accountsStrict({
-            group,
-            payer: payer.publicKey,
-            systemProgram: SystemProgram.programId,
-            ...events,
-          })
-          .instruction(),
-      ),
-    )
-    if (refused) assert.fail(`migrate_group ${group.toBase58()}: ${refused}`)
+    await retried(() => cct.migratePoolGroup({ ...ref, wallet }))
     out.groupMigrated = true
     decoded = await pollFork(read, (g) => g.version === 3)
   }
-  const selectors = decoded.chainSelectors.map((s) => BigInt(s.toString()))
-  const records = async (policyId: number | null, remaining: PublicKey[]) => {
-    const refused = refusalOf(
-      await trySend(
-        connection,
-        payer,
-        await client.methods
-          .migrateRecords({ policyId })
-          .accountsStrict({ group, ...events })
-          .remainingAccounts(remaining.map((k) => meta(k)))
-          .instruction(),
-      ),
+  const records = await retried(() => cct.migratePoolGroupRecords({ ...ref, wallet }))
+  out.records = records.migrated.reduce(
+    (n, m) => n + m.remoteChainSelectors.length + (m.policy ? 1 : 0),
+    0,
+  )
+  // reads trail confirmations: wait until every chain record reads version 2
+  for (const s of decoded.chainSelectors)
+    await pollFork(
+      async () =>
+        decodePoolGroupIdlAccount(
+          'groupChainPolicy',
+          (await connection.getAccountInfo(
+            poolGroupPdas.groupChain(program, group, BigInt(s.toString())),
+          ))!.data,
+          'gcp',
+        ),
+      (r) => r.version === 2,
     )
-    if (refused) assert.fail(`migrate_records ${group.toBase58()} ${policyId}: ${refused}`)
-    out.records += remaining.length
-  }
-  if (selectors.length)
-    await records(
-      null,
-      selectors.map((s) => poolGroupPdas.groupChain(program, group, s)),
+  for (const s of decoded.chainSelectors) {
+    const selector = BigInt(s.toString())
+    const r = await retried(() =>
+      cct.migratePoolGroupLanes({ ...ref, remoteChainSelector: selector, wallet }),
     )
-  for (let id = 0; id < decoded.nextPolicyId; id++) {
-    const policy = poolGroupPdas.policy(program, group, id)
-    const info = await connection.getAccountInfo(policy)
-    if (!info) continue
-    const p = decodePoolGroupIdlAccount('policy', info.data, policy.toBase58())
-    await records(id, [
-      policy,
-      ...p.chainSelectors.map((s) =>
-        poolGroupPdas.policyChain(program, policy, BigInt(s.toString())),
-      ),
-    ])
-  }
-  const lanes = await listPoolGroupLaneRequests('fork', chain, { program, group }, { fix: 'none' })
-  for (const lane of lanes) {
-    const v2 = deriveTokenPoolChainConfigV2Pda(program, lane.selector, lane.mint)
-    const info = await connection.getAccountInfo(v2)
-    if (!info) continue
-    const ext = decodePoolGroupChainConfigV2(info.data, v2.toBase58()).ext
-    if (!ext || ext.extRevision >= 1) continue
-    const named = ext.policySlots.flatMap((p) =>
-      p ? [poolGroupPdas.policyChain(program, new PublicKey(p), lane.selector)] : [],
-    )
-    const sent = await trySend(
-      connection,
-      payer,
-      await client.methods
-        .migrateLanes({
-          remoteChainSelector: new BN(lane.selector.toString()),
-          recordCount: named.length,
-        })
-        .accountsStrict({
-          group,
-          groupChainPolicy: poolGroupPdas.groupChain(program, group, lane.selector),
-          payer: payer.publicKey,
-          systemProgram: SystemProgram.programId,
-          ...events,
-        })
-        .remainingAccounts([
-          ...named.map((k) => meta(k)),
-          meta(deriveTokenPoolChainConfigPda(program, lane.selector, lane.mint)),
-          meta(v2),
-        ])
-        .instruction(),
-    )
-    if ('refused' in sent) {
-      out.lanesRefused.push({
-        mint: lane.mint.toBase58(),
-        selector: lane.selector,
-        reason: sent.refused,
+    for (const c of r.conversions)
+      out.predicted.push({
+        mint: c.tokenAddress,
+        selector,
+        case: c.case,
+        copiedPools: c.copiedPools.length,
       })
-      continue
-    }
+    for (const l of r.skipped)
+      out.lanesRefused.push({ mint: l.tokenAddress, selector, reason: l.reason })
+    for (const f of r.findings)
+      if (f.tokenAddress && !out.lanesRefused.some((l) => l.mint === f.tokenAddress))
+        out.lanesRefused.push({ mint: f.tokenAddress, selector, reason: f.reason })
     // what the program converted, from its LaneMigrated2h events
-    const tx = await pollFork(
-      () => chain.getTransaction(sent.signature).catch(() => null),
-      (t) => t !== null,
-    )
-    for (const e of tx ? decodePoolGroupEvents(tx, program) : [])
-      if (e.name === 'LaneMigrated2h') {
-        out.lanesMigrated++
-        out.cases.push({
-          mint: e.data.mint.toBase58(),
-          selector: BigInt(e.data.remoteChainSelector.toString()),
-          case: Object.keys(e.data.case)[0] ?? '?',
-          copiedPools: e.data.copiedPools.length,
-          signature: sent.signature,
-        })
-      }
+    for (const { hash } of r.transactions) {
+      const tx = await pollFork(
+        () => chain.getTransaction(hash).catch(() => null),
+        (t) => t !== null,
+      )
+      for (const e of tx ? decodePoolGroupEvents(tx, program) : [])
+        if (e.name === 'LaneMigrated2h') {
+          out.lanesMigrated++
+          out.cases.push({
+            mint: e.data.mint.toBase58(),
+            selector: BigInt(e.data.remoteChainSelector.toString()),
+            case: Object.keys(e.data.case)[0] ?? '?',
+            copiedPools: e.data.copiedPools.length,
+            signature: hash,
+          })
+        }
+    }
   }
   return out
+}
+
+/**
+ * Runs a signed op, retrying a fork that has not served its blockhash yet (`Blockhash not found`,
+ * `block height exceeded`): no program answer. At most three attempts.
+ */
+async function retried<T>(run: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await run()
+    } catch (err) {
+      const text =
+        err instanceof Error
+          ? `${err.message} ${JSON.stringify(Reflect.get(err, 'context') ?? {}, (_k, v: unknown) => (typeof v === 'bigint' ? v.toString() : v))}`
+          : String(err)
+      if (attempt < 3 && /Blockhash not found|block height exceeded/i.test(text)) {
+        await new Promise((resolve) => setTimeout(resolve, 1_000))
+        continue
+      }
+      throw err
+    }
+  }
 }
 
 /** What {@link bindForkGroupDecimals} did to one group. */
@@ -322,20 +240,24 @@ export type ForkGroupBinding = {
   reason?: string
   /** Lanes proved, per chain. */
   proved: number
+  /** The binding plan's step names, as landed. */
+  steps: string[]
 }
 
 /**
- * Binds a migrated group's default RATE_LIMIT decimals (G2) with the raw binding steps, as the
- * migration does for a uniform target right after the records (2h §2.7.2 step 5b): `Begin` (no
- * force) at the decimals every lane drawing RATE_LIMIT from the default uses, `Prove` per chain with
- * every linked lane, `Finish`. A test key holds RATE_LIMIT_ROLE for the session only (the role
- * table is restored). A group whose lanes disagree, or that is bound already, is left as it is.
+ * Binds a migrated group's default RATE_LIMIT decimals (G2) with the binding planner
+ * (`bindPoolGroupRateLimitDecimals`), as the migration does for a uniform target right after the
+ * records (2h §2.7.2 step 5b). A test key holds RATE_LIMIT_ROLE for the run only (the role table is
+ * restored): the fork has no real role holder's key. `decimals` is passed only for a group no lane
+ * draws RATE_LIMIT from (the planner never guesses). A group whose lanes disagree, or that is
+ * bound already, is left as it is.
  */
 export async function bindForkGroupDecimals(
   chain: SolanaChain,
   group: PublicKey,
   payer: Keypair,
   program: PublicKey = POOL_GROUPS_PROGRAM,
+  decimalsIfNoLane = 9,
 ): Promise<ForkGroupBinding> {
   const { connection } = chain
   const read = async () =>
@@ -345,28 +267,28 @@ export async function bindForkGroupDecimals(
       group.toBase58(),
     )
   const decoded = await read()
-  const out: ForkGroupBinding = { group: group.toBase58(), decimals: null, proved: 0 }
+  const out: ForkGroupBinding = { group: group.toBase58(), decimals: null, proved: 0, steps: [] }
   if (decoded.parity.rateLimitDecimalsSet) {
     out.decimals = decoded.parity.rateLimitDecimals
     out.reason = 'bound already'
     return out
   }
-  const lanes = await listPoolGroupLaneRequests('fork', chain, { program, group }, { fix: 'none' })
-  const byChain = new Map<bigint, { state: PublicKey; v2: PublicKey }[]>()
-  const decimals = new Set<number>()
-  for (const lane of lanes) {
-    const state = deriveTokenPoolConfigPda(program, lane.mint)
-    const v2 = deriveTokenPoolChainConfigV2Pda(program, lane.selector, lane.mint)
-    const ext = decodePoolGroupChainConfigV2(Buffer.from(lane.v2!.data), v2.toBase58()).ext
-    if (ext?.typeSource.rateLimit.kind === 'default')
-      decimals.add(poolStateDecimals((await connection.getAccountInfo(state))!.data))
-    byChain.set(lane.selector, [...(byChain.get(lane.selector) ?? []), { state, v2 }])
+  const cct = managerOf(chain)
+  const ref = { poolProgramAddress: program.toBase58(), poolGroupAddress: group.toBase58() }
+  const plan = await cct.getPoolGroupRateLimitDecimalsBindingPlan({
+    ...ref,
+    payer: payer.publicKey.toBase58(),
+  })
+  let decimals: number | undefined
+  if (plan.blockedBy) {
+    if (/mixed decimals/.test(plan.blockedBy.reason)) {
+      out.reason = plan.blockedBy.reason
+      return out
+    }
+    if (!/no lane draws RATE_LIMIT/.test(plan.blockedBy.reason))
+      assert.fail(`${group.toBase58()}: the binding plan is blocked: ${plan.blockedBy.reason}`)
+    decimals = decimalsIfNoLane
   }
-  if (decimals.size > 1) {
-    out.reason = `mixed decimals ${[...decimals].join(', ')}: needs the fix-first path`
-    return out
-  }
-  const bound = [...decimals][0] ?? 9
   const roles = decodeRoleTable(decoded)
   const holders = (role: PoolGroupRole) => roles[role].map((h) => new PublicKey(h))
   const restore = Object.fromEntries(POOL_GROUP_ROLES.map((r) => [r, holders(r)]))
@@ -377,51 +299,34 @@ export async function bindForkGroupDecimals(
   await pollFork(read, (g) =>
     g.roles.sets.some((set) => set.holders.some((h) => h.equals(payer.publicKey))),
   )
-  const client = createPoolGroupProgram(chain, program, payer.publicKey)
-  const events = eventAccounts(program)
-  const meta = (pubkey: PublicKey, isWritable = true) => ({ pubkey, isSigner: false, isWritable })
-  const step = async (
-    params: Parameters<typeof client.methods.setRateLimitDecimals>[0]['step'],
-    remaining: AccountMeta[],
-  ) => {
-    const sent = await trySend(
-      connection,
-      payer,
-      await client.methods
-        .setRateLimitDecimals({ policyId: null, step: params })
-        .accountsStrict({ group, authority: payer.publicKey, ...events })
-        .remainingAccounts(remaining)
-        .instruction(),
-    )
-    if ('refused' in sent)
-      assert.fail(`set_rate_limit_decimals ${group.toBase58()}: ${sent.refused}`)
-  }
   let finished = false
   try {
-    await step({ begin: { decimals: bound, force: false } }, [])
-    for (const [selector, pairs] of byChain) {
-      await step({ prove: { remoteChainSelector: new BN(selector.toString()) } }, [
-        meta(poolGroupPdas.groupChain(program, group, selector)),
-        ...pairs.flatMap((p) => [meta(p.state, false), meta(p.v2)]),
-      ])
-      out.proved += pairs.length
-    }
-    await step(
-      { finish: { acceptProved: false } },
-      decoded.chainSelectors.map((s) =>
-        meta(poolGroupPdas.groupChain(program, group, BigInt(s.toString()))),
-      ),
+    const run = await retried(() =>
+      cct.bindPoolGroupRateLimitDecimals({
+        ...ref,
+        ...(decimals !== undefined && { decimals }),
+        wallet: new AnchorWallet(payer),
+      }),
     )
+    out.steps = run.steps.map((s) => s.name)
+    out.proved = run.steps
+      .filter((s) => s.name === 'proveLanes')
+      .reduce((n, s) => n + s.progress, 0)
+    if (run.blockedBy) assert.fail(`${group.toBase58()}: binding stopped: ${run.blockedBy.reason}`)
     finished = true
   } catch (err) {
-    // leave no open session behind (it would freeze the group for every later suite): Cancel
-    // (RATE_LIMIT_ROLE, held for the session), then rethrow the failure
-    await step({ cancel: {} }, []).catch(() => undefined)
+    // leave no open session behind (it would freeze the group for every later suite)
+    await cct
+      .setPoolGroupRateLimitDecimals({
+        ...ref,
+        step: { kind: 'cancel' },
+        wallet: new AnchorWallet(payer),
+      })
+      .catch(() => undefined)
     throw err
   } finally {
     // the restore rewrites the whole account from a read: wait until the read shows the bound
-    // group, or it would write the group back as it was before Finish (reads trail confirmations;
-    // a read from before Begin also shows no open session)
+    // group, or it would write the group back as it was before Finish
     if (finished) await pollFork(read, (g) => g.parity.rateLimitDecimalsSet, 20_000)
     await setGroupRolesOnFork(connection, group, restore)
   }
@@ -432,7 +337,7 @@ export async function bindForkGroupDecimals(
       !g.roles.sets.some((set) => set.holders.some((h) => h.equals(payer.publicKey))),
   )
   assert.ok(after.parity.rateLimitDecimalsSet, `${group.toBase58()} is bound after Finish`)
-  out.decimals = bound
+  out.decimals = after.parity.rateLimitDecimals
   return out
 }
 

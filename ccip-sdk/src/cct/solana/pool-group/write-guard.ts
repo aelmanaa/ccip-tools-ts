@@ -295,6 +295,13 @@ export type JudgePoolGroupWriteInput = PoolGroupGuardOptions & {
   /** Report error findings instead of refusing (the snapshot check). */
   reportFindings?: boolean
   /**
+   * `'failsClosed'`: a write that keeps every lane's behaviour by construction (a layout
+   * migration) runs only the lane rules of the simulated post-state (fails closed, dropped trust),
+   * never the lane check of lanes it changes (their remote side is not what the write is about).
+   * Defaults to `'all'`.
+   */
+  laneCheck?: 'all' | 'failsClosed'
+  /**
    * Which lanes the lane rules judge (the write is always simulated): `'all'` (default) every lane
    * it changes; `'loosened'` (a RATE_LIMIT write) only the lanes whose effective rate limits it
    * loosens (a bucket disabled, more capacity or rate), so clamping a broken lane is never refused;
@@ -981,9 +988,11 @@ export async function judgePoolGroupWrite(
     )
   if (ccvChanges.length) inputs.push({ ccvChanges })
   const lanesToCheck =
-    (input.goingLiveSeverity ?? 'error') === 'error'
-      ? checkedLanes
-      : checkedLanes.filter((l) => l.mode === 'changed')
+    input.laneCheck === 'failsClosed'
+      ? []
+      : (input.goingLiveSeverity ?? 'error') === 'error'
+        ? checkedLanes
+        : checkedLanes.filter((l) => l.mode === 'changed')
   if (lanesToCheck.length) {
     const found = await checkLanesAfter(input, lanesToCheck, {
       overlay: changed,

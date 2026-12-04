@@ -98,6 +98,7 @@ export type PoolGroupWritePlan<X extends object> = {
     | 'checkLane'
     | 'lanes'
     | 'drainConfirmed'
+    | 'laneCheck'
   > | null
   /**
    * Judge each item as its own simulated transaction (batched lane ops whose items touch disjoint

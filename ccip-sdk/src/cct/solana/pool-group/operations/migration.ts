@@ -621,6 +621,9 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
       judge: {
         failsClosedSeverity: acknowledged ? 'warning' : 'error',
         lanes: entries.map((e) => ({ mint: e.mint, selector })),
+        // the conversion keeps every receive outcome and the send format (§3.5): only the 2h lane
+        // rules of the converted lane are judged, not its remote side
+        laneCheck: 'failsClosed',
       },
       judgeEach: true,
       ...(!acknowledged && {
@@ -1092,7 +1095,11 @@ export class SetPoolGroupParityCutover extends PoolGroupWriteOperation<
         },
       ],
       // the acknowledged lanes fail closed by intent; any other lane failing closed refuses it
-      judge: { failsClosedSeverity: acknowledged ? 'warning' : 'error', lanes: requests },
+      judge: {
+        failsClosedSeverity: acknowledged ? 'warning' : 'error',
+        lanes: requests,
+        laneCheck: 'failsClosed',
+      },
       findings: found.warnings,
       expected: {
         ...expected,

@@ -191,7 +191,7 @@ describe(
     })
 
     const migrations: ForkGroupMigration[] = []
-    it('migrates the fixture groups with the permissionless instructions', async () => {
+    it('migrates the fixture groups with the S8d ops (permissionless); the predicted cases match the events', async () => {
       for (const group of FORK_FIXTURE_GROUPS)
         migrations.push(await migrateForkGroupTo2h(chain, group, payer))
       console.log(
@@ -204,6 +204,14 @@ describe(
           )
           .join('\n'),
       )
+      // the op's convert_lane_2h port predicts what the program does (LaneMigrated2h)
+      for (const m of migrations) {
+        const key = (c: { mint: string; selector: bigint }) => `${c.mint}:${c.selector}`
+        const events = new Map(m.cases.map((c) => [key(c), `${c.case}/${c.copiedPools}`]))
+        for (const p of m.predicted)
+          assert.equal(events.get(key(p)), `${p.case}/${p.copiedPools}`, `case of ${key(p)}`)
+        assert.equal(m.predicted.length, m.cases.length)
+      }
       for (const group of FORK_FIXTURE_GROUPS) {
         const decoded = await pollFork(
           async () =>

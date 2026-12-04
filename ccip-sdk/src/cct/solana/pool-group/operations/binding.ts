@@ -536,7 +536,10 @@ export class SetPoolGroupRateLimitDecimals extends PoolGroupWriteOperation<
           group: ref.group,
           items: await one(metas),
           // binding is a make-fail write for the stranded lanes only (A22/A23)
-          judge: { failsClosedSeverity: stranded > 0 ? 'warning' : 'error' },
+          judge: {
+            failsClosedSeverity: stranded > 0 ? 'warning' : 'error',
+            laneCheck: 'failsClosed',
+          },
           expected,
           extra,
           review: (judgement) => {
