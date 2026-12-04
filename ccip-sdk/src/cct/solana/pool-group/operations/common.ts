@@ -135,7 +135,7 @@ export async function readPoolGroup(
       `the pool group is owned by ${decoded.owner.toBase58()}, not ${expectedOwner.toBase58()}`,
     )
   const now = orThrow(clockUnixTimestamp(clock), SYSVAR_CLOCK_PUBKEY.toBase58())
-  return { group: decoded, now, extras }
+  return { group: decoded, now, extras, account }
 }
 
 /**

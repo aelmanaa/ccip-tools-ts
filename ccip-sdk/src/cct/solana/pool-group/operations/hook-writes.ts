@@ -29,7 +29,7 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { parseOptionalPublicKey, parsePublicKey } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
-import { decodeHookConfig } from '../decode.ts'
+import { ENGINE_PROVIDES_POOL_DATA, decodeHookConfig } from '../decode.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { isGroupOwner, policyRole, requireGate } from '../roles.ts'
 import type { PoolGroupPolicyEngine } from '../types.ts'
@@ -899,10 +899,22 @@ export function parseEngine(
     throw new CCTParamsInvalidError(operation, 'engine.onSend', 'must be a boolean')
   if (typeof onReceive !== 'boolean')
     throw new CCTParamsInvalidError(operation, 'engine.onReceive', 'must be a boolean')
+  const provides = e('providesPoolData') ?? false
+  if (typeof provides !== 'boolean')
+    throw new CCTParamsInvalidError(operation, 'engine.providesPoolData', 'must be a boolean')
+  // `validate_engine_config` (groups/hooks.rs at c8169a8): a provider is called both ways
+  if (provides && !(onSend && onReceive))
+    throw new CCTParamsInvalidError(
+      operation,
+      'engine.providesPoolData',
+      'a pool-data provider must be called on send and on receive (ProviderNeedsBothDirections)',
+    )
   return {
     program: engineProgram,
     staticAccounts,
-    writableStatics: indices.reduce((m: number, i: number) => m | (1 << i), 0),
+    writableStatics:
+      indices.reduce((m: number, i: number) => m | (1 << i), 0) |
+      (provides ? ENGINE_PROVIDES_POOL_DATA : 0),
     onSend,
     onReceive,
   }

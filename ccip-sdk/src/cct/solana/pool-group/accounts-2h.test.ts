@@ -13,7 +13,7 @@ import { BorshAccountsCoder } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
 import { sizedCoder } from '../../../solana/coder.ts'
-import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-c8169a8/BURN_MINT_TOKEN_POOL.ts'
 import { parseSolanaLogs } from '../../../solana/utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
 import {
@@ -390,10 +390,11 @@ describe('S8a: lane tails', () => {
   })
 })
 
-describe('S8a: the State pause tail', () => {
+describe('S8a/S9a: the State group tail', () => {
   const std = poolStateStdLen(poolStateAllowListLen(STATE))
+  // a 64-byte `StateGroupTail` (S9a): marker, group, the four bools, member_index, count, reserved
   const tail = (marker: Buffer, outbound = 1, inbound = 0) =>
-    Buffer.concat([marker, key32(7), Buffer.of(outbound, inbound), Buffer.alloc(6)])
+    Buffer.concat([marker, key32(7), Buffer.of(outbound, inbound, 0, 0), Buffer.alloc(20)])
   const key32 = (n: number) => Buffer.alloc(32, n)
   const read = (data: Buffer) => readStateGroupTail(data, poolStateAllowListLen(data))
 
@@ -402,15 +403,19 @@ describe('S8a: the State pause tail', () => {
     assert.deepEqual(STATE_GROUP_PAUSE_MARKER, digest.subarray(0, 8))
   })
 
-  it('none at the standard length (a real State); 48 B with the marker; slack; a wrong marker', () => {
+  it('none at the standard length (a real State); 64 B with the marker; slack; a wrong marker', () => {
     assert.equal(STATE.length, std)
     assert.deepEqual(read(STATE), { layout: 'none' })
     const paused = Buffer.concat([STATE, tail(STATE_GROUP_PAUSE_MARKER)])
     assert.deepEqual(read(paused), {
-      layout: 'pause48',
+      layout: 'group64',
       group: new PublicKey(key32(7)).toBase58(),
       pausedOutbound: true,
       pausedInbound: false,
+      member: false,
+      left: false,
+      memberIndex: 0,
+      linkedLaneCount: 0,
     })
     assert.deepEqual(read(Buffer.concat([STATE, Buffer.alloc(47)])), {
       layout: 'invalid',
@@ -439,7 +444,10 @@ describe('S8a: events', () => {
   })
 
   it('decodes an emit! log event (Program data:) through core parseSolanaLogs', () => {
-    assert.deepEqual([...POOL_GROUP_LOG_EVENTS], ['LaneRateLimitConsumed', 'LaneReleaseSaturated'])
+    assert.deepEqual(
+      [...POOL_GROUP_LOG_EVENTS],
+      ['LaneRateLimitConsumed', 'LaneReleaseSaturated', 'MemberLaneCountSaturated'],
+    )
     const tag = createHash('sha256').update('event:LaneRateLimitConsumed').digest().subarray(0, 8)
     const mint = Buffer.alloc(32, 9)
     const chain = Buffer.alloc(8)
@@ -540,11 +548,11 @@ describe('S8b: real 2h accounts captured on the fork (review S8a minor 11)', () 
     )
   })
 
-  it('a State with the 48 B pause tail: the group and both directions paused', () => {
+  it('a State with the 48 B group 1-2 pause tail (captured on 5c9cfb9) is invalid on c8169a8', () => {
+    // no deployment ever held one; the program reads it as no tail and its writers refuse it
+    // (`InvalidStateLayout`), so the SDK reports it, never a pause (S9 §1.3)
     const tail = readStateGroupTail(STATE_PAUSED, poolStateAllowListLen(STATE_PAUSED))
-    assert.ok(tail.layout === 'pause48', tail.layout)
-    assert.equal(tail.pausedOutbound, true)
-    assert.equal(tail.pausedInbound, true)
+    assert.deepEqual(tail, { layout: 'invalid', extraBytes: 48 })
     assert.equal(STATE_PAUSED.length, STATE.length + 48)
     // one byte short of the tail, or a State shorter than its standard length: invalid, never a
     // negative extra count

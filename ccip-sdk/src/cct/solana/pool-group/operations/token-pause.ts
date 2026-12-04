@@ -275,7 +275,7 @@ export function tokenPauseMintFacts(
     state: stateAddress,
     owner: pool.state.owner,
     held:
-      tail.layout === 'pause48'
+      tail.layout === 'group64'
         ? { group: tail.group, flags: [tail.pausedOutbound, tail.pausedInbound] }
         : null,
     proof: isMember ? poolGroupPdas.groupMember(ref.program, mint) : laneProof,

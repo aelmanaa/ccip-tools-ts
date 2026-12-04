@@ -1,7 +1,7 @@
 /**
- * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2h groups 1-2: EVM-parity policy types and transfer path).
+ * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2h groups 1-4: EVM-parity policy types and transfer path, membership and fee custody, pool-data providers and 48-chain caps).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@5c9cfb9 (branch solana-groups-2h),
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@c8169a8 (branch solana-groups-2h),
  * contracts/target/idl/burnmint_token_pool.json (Devnet program
  * 22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7; pass it as the pool program address).
  *
@@ -151,6 +151,32 @@ export type BurnmintTokenPoolGroups = {
         { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'params'; type: { defined: 'AssignLanePoliciesParams' } }]
+    },
+    {
+      name: 'bindGroupMember'
+      docs: [
+        'Increment 2h group 3 (G6): binds a member in its `State` tail and counts its hand-linked',
+        'lanes (remaining accounts). The token owner, `CONFIG` or `TOKEN_MANAGER`; re-callable.',
+      ]
+      accounts: [
+        { name: 'group'; isMut: false; isSigner: false },
+        { name: 'groupMember'; isMut: false; isSigner: false },
+        { name: 'state'; isMut: true; isSigner: false },
+        { name: 'groupRegistry'; isMut: true; isSigner: false },
+        {
+          name: 'authority'
+          isMut: true
+          isSigner: true
+          docs: [
+            'The token owner (`State.config.owner`), `CONFIG` or `TOKEN_MANAGER` (checked by the',
+            'handler). Pays the rent of a new tail.',
+          ]
+        },
+        { name: 'systemProgram'; isMut: false; isSigner: false },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: []
     },
     {
       name: 'cancelGroupOwnershipTransfer'
@@ -419,6 +445,30 @@ export type BurnmintTokenPoolGroups = {
         { name: 'ReleaseOrMint'; type: { defined: 'ReleaseOrMintInV1' } },
       ]
       returns: { defined: 'DeriveAccountsResponse' }
+    },
+    {
+      name: 'detachMemberLanes'
+      docs: [
+        'Increment 2h group 3 (G11): `CONFIG`, `TOKEN_MANAGER` or `CONNECTION` closes hand-linked',
+        'lanes of the group on one chain.',
+      ]
+      accounts: [
+        { name: 'group'; isMut: false; isSigner: false },
+        { name: 'groupChainPolicy'; isMut: true; isSigner: false },
+        {
+          name: 'authority'
+          isMut: false
+          isSigner: true
+          docs: ['`CONFIG`, `TOKEN_MANAGER` or `CONNECTION` (checked by the handler).']
+        },
+        { name: 'systemProgram'; isMut: false; isSigner: false },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [
+        { name: 'remoteChainSelector'; type: 'u64' },
+        { name: 'params'; type: { defined: 'DetachMemberLanesParams' } },
+      ]
     },
     {
       name: 'editChainConfigV2'
@@ -1387,6 +1437,27 @@ export type BurnmintTokenPoolGroups = {
         { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'feeRecipient'; type: 'publicKey' }]
+    },
+    {
+      name: 'setGroupFeeTokens'
+      docs: [
+        "Increment 2h group 3 (G6): the group's fee tokens, swept at every leave besides the mint",
+        '(`FEE_COLLECTOR`, at most 4 safe mints, passed as remaining accounts in list order).',
+      ]
+      accounts: [
+        { name: 'group'; isMut: false; isSigner: false },
+        { name: 'groupRegistry'; isMut: true; isSigner: false },
+        {
+          name: 'authority'
+          isMut: true
+          isSigner: true
+          docs: ["`FEE_COLLECTOR` (checked by the handler); pays the registry's growth."]
+        },
+        { name: 'systemProgram'; isMut: false; isSigner: false },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'feeTokens'; type: { vec: 'publicKey' } }]
     },
     {
       name: 'setGroupPause'
@@ -2902,6 +2973,22 @@ export type BurnmintTokenPoolGroups = {
       }
     },
     {
+      name: 'DetachMemberLanesParams'
+      type: {
+        kind: 'struct'
+        fields: [
+          {
+            name: 'recordCount'
+            docs: [
+              'The leading remaining accounts are the named policy chain records (writable) the lanes',
+              "reference; the group owner's wallet (the fallback receiver) follows them, then the lanes.",
+            ]
+            type: 'u8'
+          },
+        ]
+      }
+    },
+    {
       name: 'EditPolicyChainRecordParams'
       type: {
         kind: 'struct'
@@ -4207,8 +4294,9 @@ export type BurnmintTokenPoolGroups = {
           {
             name: 'writableStatics'
             docs: [
-              'Bit i: `static_accounts[i]` is passed writable, and must be owned by `program` (the',
-              "engine's own state, so stateful policies such as volume limits are possible).",
+              'Bit i (i < 4): `static_accounts[i]` is passed writable, and must be owned by `program` (the',
+              "engine's own state, so stateful policies such as volume limits are possible). Bit 7:",
+              '[`ENGINE_PROVIDES_POOL_DATA`].',
             ]
             type: 'u8'
           },
@@ -5328,6 +5416,32 @@ export const IDL: BurnmintTokenPoolGroups = {
       args: [{ name: 'params', type: { defined: 'AssignLanePoliciesParams' } }],
     },
     {
+      name: 'bindGroupMember',
+      docs: [
+        'Increment 2h group 3 (G6): binds a member in its `State` tail and counts its hand-linked',
+        'lanes (remaining accounts). The token owner, `CONFIG` or `TOKEN_MANAGER`; re-callable.',
+      ],
+      accounts: [
+        { name: 'group', isMut: false, isSigner: false },
+        { name: 'groupMember', isMut: false, isSigner: false },
+        { name: 'state', isMut: true, isSigner: false },
+        { name: 'groupRegistry', isMut: true, isSigner: false },
+        {
+          name: 'authority',
+          isMut: true,
+          isSigner: true,
+          docs: [
+            'The token owner (`State.config.owner`), `CONFIG` or `TOKEN_MANAGER` (checked by the',
+            'handler). Pays the rent of a new tail.',
+          ],
+        },
+        { name: 'systemProgram', isMut: false, isSigner: false },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [],
+    },
+    {
       name: 'cancelGroupOwnershipTransfer',
       docs: [
         'Cancels a pending group ownership transfer or renounce (OpenZeppelin',
@@ -5600,6 +5714,30 @@ export const IDL: BurnmintTokenPoolGroups = {
         { name: 'ReleaseOrMint', type: { defined: 'ReleaseOrMintInV1' } },
       ],
       returns: { defined: 'DeriveAccountsResponse' },
+    },
+    {
+      name: 'detachMemberLanes',
+      docs: [
+        'Increment 2h group 3 (G11): `CONFIG`, `TOKEN_MANAGER` or `CONNECTION` closes hand-linked',
+        'lanes of the group on one chain.',
+      ],
+      accounts: [
+        { name: 'group', isMut: false, isSigner: false },
+        { name: 'groupChainPolicy', isMut: true, isSigner: false },
+        {
+          name: 'authority',
+          isMut: false,
+          isSigner: true,
+          docs: ['`CONFIG`, `TOKEN_MANAGER` or `CONNECTION` (checked by the handler).'],
+        },
+        { name: 'systemProgram', isMut: false, isSigner: false },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [
+        { name: 'remoteChainSelector', type: 'u64' },
+        { name: 'params', type: { defined: 'DetachMemberLanesParams' } },
+      ],
     },
     {
       name: 'editChainConfigV2',
@@ -6574,6 +6712,27 @@ export const IDL: BurnmintTokenPoolGroups = {
         { name: 'program', isMut: false, isSigner: false },
       ],
       args: [{ name: 'feeRecipient', type: 'publicKey' }],
+    },
+    {
+      name: 'setGroupFeeTokens',
+      docs: [
+        "Increment 2h group 3 (G6): the group's fee tokens, swept at every leave besides the mint",
+        '(`FEE_COLLECTOR`, at most 4 safe mints, passed as remaining accounts in list order).',
+      ],
+      accounts: [
+        { name: 'group', isMut: false, isSigner: false },
+        { name: 'groupRegistry', isMut: true, isSigner: false },
+        {
+          name: 'authority',
+          isMut: true,
+          isSigner: true,
+          docs: ["`FEE_COLLECTOR` (checked by the handler); pays the registry's growth."],
+        },
+        { name: 'systemProgram', isMut: false, isSigner: false },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'feeTokens', type: { vec: 'publicKey' } }],
     },
     {
       name: 'setGroupPause',
@@ -8104,6 +8263,22 @@ export const IDL: BurnmintTokenPoolGroups = {
       },
     },
     {
+      name: 'DetachMemberLanesParams',
+      type: {
+        kind: 'struct',
+        fields: [
+          {
+            name: 'recordCount',
+            docs: [
+              'The leading remaining accounts are the named policy chain records (writable) the lanes',
+              "reference; the group owner's wallet (the fallback receiver) follows them, then the lanes.",
+            ],
+            type: 'u8',
+          },
+        ],
+      },
+    },
+    {
       name: 'EditPolicyChainRecordParams',
       type: {
         kind: 'struct',
@@ -9420,8 +9595,9 @@ export const IDL: BurnmintTokenPoolGroups = {
           {
             name: 'writableStatics',
             docs: [
-              'Bit i: `static_accounts[i]` is passed writable, and must be owned by `program` (the',
-              "engine's own state, so stateful policies such as volume limits are possible).",
+              'Bit i (i < 4): `static_accounts[i]` is passed writable, and must be owned by `program` (the',
+              "engine's own state, so stateful policies such as volume limits are possible). Bit 7:",
+              '[`ENGINE_PROVIDES_POOL_DATA`].',
             ],
             type: 'u8',
           },

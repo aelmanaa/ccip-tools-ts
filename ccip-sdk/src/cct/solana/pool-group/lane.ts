@@ -43,6 +43,7 @@ import {
   type PoolGroupClassSourceByte,
   type PoolGroupLaneExt,
   type PoolGroupLaneMarker,
+  type PoolGroupStateSlot,
   POOL_GROUP_MAX_ACCOUNT_VERSION,
   chainConfigStandardLen,
   decodePoolGroupChainConfigV2,
@@ -54,6 +55,7 @@ import {
   poolStateAllowListLen,
   poolStateDecimals,
   readStateGroupTail,
+  stateTailPause,
 } from './accounts.ts'
 import { decodeFeeConfig } from './decode.ts'
 
@@ -122,10 +124,12 @@ export type PoolGroupLaneState = {
   now?: bigint
   /**
    * The mint's pool `State` as transfers read it, read with the records of a linked lane: its
-   * decimals (`State.config.decimals`, the G2 check) and its token pause tail (`pause_tail`, G9),
-   * `null` when it carries none. Absent when it was not read or cannot be read.
+   * decimals (`State.config.decimals`, the G2 check), its token pause tail (`pause_tail`, G9),
+   * `null` when it carries none, and the whole 64-byte group slot (`StateGroupTail`: the bound
+   * membership the seven membership rules read), `null` without one. Absent when it was not read or
+   * cannot be read.
    */
-  token?: { decimals: number; pause: PoolGroupTokenPause | null }
+  token?: { decimals: number; pause: PoolGroupTokenPause | null; slot: PoolGroupStateSlot | null }
   /**
    * The lane's FTF override (`ChainConfigOverride`), read with the records of a linked lane: none,
    * a standard one, or one the group governs (`OVERRIDE_GROUP_RATE_LIMITED`). Absent when not read.
@@ -138,7 +142,7 @@ export type PoolGroupLaneState = {
   ftfOverrideTokens?: { inbound: bigint; outbound: bigint }
 }
 
-/** A mint's token pause in one group (2h `StatePauseTail`). @internal */
+/** A mint's token pause in one group (2h `StateGroupTail` flags). @internal */
 export type PoolGroupTokenPause = { group: string; outbound: boolean; inbound: boolean }
 
 function owned(
@@ -401,8 +405,8 @@ export function attachPoolGroupLaneToken(
     } catch {
       tail = null // too short to hold its allow list: the decimals read below decides
     }
-    // bytes no known tail explains (group 3 writes a 64-byte one): the token pause cannot be read,
-    // so the lane is unreadable, never "not paused" (review S8c m4)
+    // bytes no known tail explains (a 48-byte group 1-2 tail, slack): the token pause and the
+    // membership cannot be read, so the lane is unreadable, never "not paused" (review S8c m4)
     if (tail?.layout === 'invalid')
       return unknown(
         `the pool State of ${state.mint.toBase58()} carries ${tail.extraBytes} bytes past its standard length that no known tail explains, so its token pause cannot be read`,
@@ -411,10 +415,8 @@ export function attachPoolGroupLaneToken(
       if (tail)
         state.token = {
           decimals: poolStateDecimals(info.data),
-          pause:
-            tail.layout === 'pause48'
-              ? { group: tail.group, outbound: tail.pausedOutbound, inbound: tail.pausedInbound }
-              : null,
+          pause: stateTailPause(tail),
+          slot: tail.layout === 'group64' ? tail : null,
         }
     } catch {
       // too short to hold its decimals: left unset

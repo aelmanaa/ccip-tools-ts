@@ -1,10 +1,12 @@
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { SolanaQuery } from '../../query.ts'
+import { poolGroupChainCapacity, poolGroupPdas } from '../accounts.ts'
 import { decodeParity, decodeSections, keyOrNull, toBigInt } from '../decode.ts'
 import { getPoolGroupProgramFeatures } from '../program.ts'
 import { decodeAdminRules, decodeLegacyRoles, decodeRoleTable, isMigrated } from '../roles.ts'
 import type { GetPoolGroupParams, GetPoolGroupResult } from '../types.ts'
 import { type ParsedPoolGroupRef, parsePoolGroupRef, readPoolGroup } from './common.ts'
+import { registryView } from './token-membership.ts'
 
 /** Decodes a pool group's `Group` account. */
 export class GetPoolGroup extends SolanaQuery<
@@ -21,10 +23,17 @@ export class GetPoolGroup extends SolanaQuery<
 
   /**
    * Decodes the `Group` at the cluster clock (a superset of `observe_group`, with the delay and
-   * default SECURITY in force) and probes the program's features.
+   * default SECURITY in force), its registry in the same paged read, and probes the program's
+   * features.
    */
   protected async read(chain: SolanaChain, ref: ParsedPoolGroupRef): Promise<GetPoolGroupResult> {
-    const { group, now } = await readPoolGroup(this.name, chain, ref)
+    const registryAddress = poolGroupPdas.groupRegistry(ref.program, ref.group)
+    const {
+      group,
+      now,
+      account,
+      extras: [registryAccount],
+    } = await readPoolGroup(this.name, chain, ref, [registryAddress])
     const pendingAt = toBigInt(group.pendingMinCcvActivationDelayAt)
     // as `min_ccv_activation_delay_at`: a pending (lower) delay whose time has come is in force
     const applied = pendingAt !== 0n && now >= pendingAt
@@ -52,6 +61,11 @@ export class GetPoolGroup extends SolanaQuery<
       securityGeneration: group.securityGeneration,
       hookLookupTable: keyOrNull(group.hookLookupTable),
       remoteChainSelectors: group.chainSelectors.map(toBigInt),
+      chainCount: group.chainSelectors.length,
+      // versions 1 and 2 are never grown (`migrate_group` writes version 3 at 24-chain room)
+      chainCapacity:
+        group.version === 3 ? poolGroupChainCapacity('group', account.data.length) : 24,
+      registry: registryView(registryAccount, registryAddress, ref.program),
       features: await getPoolGroupProgramFeatures(chain, ref.program, { groupExists: true }),
     }
   }

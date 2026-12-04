@@ -10,7 +10,7 @@ import type { IdlTypes } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
 import type { LaneRecordType, TokenTransferFeeConfig } from '../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-c8169a8/BURN_MINT_TOKEN_POOL.ts'
 import { decodeTokenPoolFinality } from '../../../solana/token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'
@@ -90,10 +90,19 @@ export function decodeHookConfig(hook: Types['HookConfig']): PoolGroupHookConfig
           ),
           onSend: engine.onSend,
           onReceive: engine.onReceive,
+          // bit 7 is no static (`PolicyEngineConfig::static_writable` masks it)
+          providesPoolData: (engine.writableStatics & ENGINE_PROVIDES_POOL_DATA) !== 0,
         }
       : null,
   }
 }
+
+/**
+ * `ENGINE_PROVIDES_POOL_DATA` (`btp/groups.rs` at `c8169a8`): `PolicyEngineConfig.writable_statics`
+ * bit 7, the engine provides the additional pool data on send (G12).
+ * @internal
+ */
+export const ENGINE_PROVIDES_POOL_DATA = 1 << 7
 
 /**
  * IDL `PolicySections` → {@link PoolGroupSections}, at the cluster time `now`: SECURITY reports the

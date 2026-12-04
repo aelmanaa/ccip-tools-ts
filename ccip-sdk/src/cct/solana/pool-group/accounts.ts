@@ -1,6 +1,6 @@
 /**
  * Decoders and PDA derivations for the accounts of the Solana pool-groups program (the
- * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-5c9cfb9`, stage 2h).
+ * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-c8169a8`, stage 2h).
  *
  * The IDL accounts decode with the vendored IDL coder. `GroupMember`, `GroupRegistry`, the
  * `ChainConfigV2` tail and the `State` pause tail are not IDL accounts and are decoded by hand, with
@@ -24,7 +24,7 @@ import { sizedCoder } from '../../../solana/coder.ts'
 import {
   type BurnmintTokenPoolGroups,
   IDL as POOL_GROUPS_BURN_MINT_IDL,
-} from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
+} from '../../../solana/idl/pool-groups-c8169a8/BURN_MINT_TOKEN_POOL.ts'
 import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-group-hook.ts'
 import { toLeArray } from '../../../utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
@@ -48,7 +48,12 @@ export const GROUP_CHAIN_POLICY_FIXED_LEN = 2074
 const GROUP_MEMBER_DISCRIMINATOR = BorshAccountsCoder.accountDiscriminator('GroupMember')
 const GROUP_REGISTRY_DISCRIMINATOR = BorshAccountsCoder.accountDiscriminator('GroupRegistry')
 const CHAIN_CONFIG_V2_DISCRIMINATOR = BorshAccountsCoder.accountDiscriminator('ChainConfigV2')
-const GROUP_REGISTRY_LEN = 8 + 1 + 1 + 32 + 4 + 4 + 32
+/** `GROUP_REGISTRY_V1_LEN` (`bm/state.rs`): every registry `join_group` creates. */
+const GROUP_REGISTRY_V1_LEN = 8 + 1 + 1 + 32 + 4 + 4 + 4 + 28
+/** `GROUP_REGISTRY_V2_LEN`: version 1 plus `fee_token_count` and `fee_tokens[4]` (`set_group_fee_tokens`). */
+const GROUP_REGISTRY_V2_LEN = GROUP_REGISTRY_V1_LEN + 1 + 4 * 32
+/** `MAX_GROUP_FEE_TOKENS` (`bm/state.rs`): fee tokens a group lists besides each member's own mint. @internal */
+export const MAX_POOL_GROUP_FEE_TOKENS = 4
 const CHAIN_CONFIG_V2_STANDARD = 1
 const CHAIN_CONFIG_V2_WITH_EXT = 2
 
@@ -89,6 +94,12 @@ export type PoolGroupLaneExt = {
   rateLimitProofSession: number
   /** `materialize_group_lanes` created the lane's FTF override, paid by the lane's payer. */
   ftfOverridePaidByLane: boolean
+  /**
+   * This hand-linked lane is counted in its mint's `State` tail `linkedLaneCount` (2h group 3
+   * `member_counted`: set by `link_lanes`, `init_group_lanes` and `bind_group_member`, cleared by
+   * `unlink_lanes`). A bound member's uncounted hand-linked lane fails closed (`MemberLaneNotCounted`).
+   */
+  memberCounted: boolean
   /** Revision 1: the hooks of the lane's inline SECURITY (the trailer's `inline_hook`); `null` for none. */
   inlineHook: PoolGroupHookConfig | null
   /** The `Group` account, or `null` for a lane with only its own pool-data settings. */
@@ -141,12 +152,23 @@ export type PoolGroupMemberAccount = {
   lanePayers: { remoteChainSelector: bigint; payer: string }[]
 }
 
-/** A decoded `GroupRegistry`. @internal */
+/** A decoded `GroupRegistry` (version 1, 82 bytes; or version 2, 211 bytes with the fee tokens). @internal */
 export type PoolGroupRegistryAccount = {
-  version: number
+  version: 1 | 2
   poolGroupAddress: string
   nextMemberIndex: number
   memberCount: number
+  /**
+   * Members whose `State` tail is bound to the group (`join_group` on 2h, `bind_group_member`);
+   * `set_parity_cutover` needs it to equal `memberCount`. 0 on every registry written before 2h
+   * group 3 (the bytes were `reserved`).
+   */
+  boundMemberCount: number
+  /**
+   * The group's listed fee tokens in list order (`GroupRegistryFeeTokens::list`: the first
+   * `min(fee_token_count, 4)` entries); empty on version 1.
+   */
+  feeTokens: string[]
 }
 
 /** IDL-decoded `GroupChainPolicy`. @internal */
@@ -233,8 +255,8 @@ const LANE_EXT_REVISION_2H = 1
 /**
  * Reads the fixed tail fields 2h carved from 2g's `reserved[27]` (`ChainConfigV2Ext`), in order:
  * `ext_revision`, `type_source_ext[2]`, `trusted_pools_source`, `own_pool_legacy`,
- * `rate_limit_proof_session`, `own_pool_copied`, `ftf_override_paid_by_lane`, then `reserved[10]`
- * (a later carve, group 3's `member_counted`, takes from it).
+ * `rate_limit_proof_session`, `own_pool_copied`, `ftf_override_paid_by_lane`, group 3's
+ * `member_counted`, then `reserved[9]` (`btp/groups.rs:1551-1604` at `c8169a8`).
  */
 function laneTailCarved(c: Cursor) {
   const extRevision = c.u8()
@@ -245,6 +267,8 @@ function laneTailCarved(c: Cursor) {
   const ownPoolCopied = c.u32()
   const ftf = c.u8()
   if (ftf > 1) c.fail(`invalid bool ${ftf} (ftf_override_paid_by_lane)`)
+  const counted = c.u8()
+  if (counted > 1) c.fail(`invalid bool ${counted} (member_counted)`)
   c.bytes(LANE_TAIL_RESERVED)
   return {
     extRevision,
@@ -254,11 +278,12 @@ function laneTailCarved(c: Cursor) {
     rateLimitProofSession,
     ownPoolCopied,
     ftfOverridePaidByLane: ftf === 1,
+    memberCounted: counted === 1,
   }
 }
 
-/** `ChainConfigV2Ext.reserved` after the 2h carve. */
-const LANE_TAIL_RESERVED = 10
+/** `ChainConfigV2Ext.reserved` after the group 3 carve (`member_counted`). */
+const LANE_TAIL_RESERVED = 9
 
 /** A Borsh `HookConfig` (the lane trailer's `inline_hook`), as the IDL decodes it. */
 function hookConfigOf(c: Cursor) {
@@ -457,6 +482,7 @@ export function decodePoolGroupChainConfigV2(
       ownPoolCopied: carved.ownPoolCopied,
       rateLimitProofSession: carved.rateLimitProofSession,
       ftfOverridePaidByLane: carved.ftfOverridePaidByLane,
+      memberCounted: carved.memberCounted,
       inlineHook: inlineHook ? decodeHookConfig(inlineHook) : null,
     },
   }
@@ -502,27 +528,38 @@ export function decodePoolGroupMember(data: Buffer, account: string): PoolGroupM
 }
 
 /**
- * Decodes a `GroupRegistry` (82 bytes).
+ * Decodes a `GroupRegistry` at the length of its version, as `GroupRegistry::load` takes it
+ * (`bm/state.rs` at `c8169a8`): version 1 at 82 bytes, version 2 at 211 bytes (the fee tokens after
+ * the version-1 bytes). Any other version or length is refused.
  *
  * @param data - Raw account data.
  * @param account - Its address, for errors.
  * @returns The registry.
- * @throws {@link CCTDataDecodeError} on a wrong discriminator or length
+ * @throws {@link CCTDataDecodeError} on a wrong discriminator, an unknown version, or a length other
+ *   than its version's
  * @internal
  */
 export function decodePoolGroupRegistry(data: Buffer, account: string): PoolGroupRegistryAccount {
   const c = new Cursor(data, account, 0)
-  if (data.length !== GROUP_REGISTRY_LEN)
-    c.fail(`length ${data.length}, expected ${GROUP_REGISTRY_LEN}`)
   if (!c.bytes(8).equals(GROUP_REGISTRY_DISCRIMINATOR)) c.fail('not a GroupRegistry account')
-  const version = c.u8()
+  const raw = c.u8()
+  const version = raw === 1 ? 1 : raw === 2 ? 2 : c.fail(`unknown GroupRegistry version ${raw}`)
+  const expected = version === 1 ? GROUP_REGISTRY_V1_LEN : GROUP_REGISTRY_V2_LEN
+  if (data.length !== expected)
+    c.fail(`length ${data.length}, expected ${expected} for version ${version}`)
   c.u8() // bump
-  return {
-    version,
-    poolGroupAddress: c.pubkey(),
-    nextMemberIndex: c.u32(),
-    memberCount: c.u32(),
+  const poolGroupAddress = c.pubkey()
+  const nextMemberIndex = c.u32()
+  const memberCount = c.u32()
+  const boundMemberCount = c.u32()
+  c.bytes(28) // reserved
+  let feeTokens: string[] = []
+  if (version === 2) {
+    const count = Math.min(c.u8(), MAX_POOL_GROUP_FEE_TOKENS)
+    feeTokens = Array.from({ length: MAX_POOL_GROUP_FEE_TOKENS }, c.pubkey).slice(0, count)
   }
+  c.end()
+  return { version, poolGroupAddress, nextMemberIndex, memberCount, boundMemberCount, feeTokens }
 }
 
 type GroupField =
@@ -904,19 +941,35 @@ export function poolStateAllowListLen(data: Buffer): number {
 }
 
 /**
- * What follows a mint's `State` past its standard length (2h §4.4): nothing; the 48-byte token pause
- * tail of one group (`StatePauseTail`); or bytes no tail explains (`invalid`: slack, which
- * `set_token_pause` refuses with `InvalidStateLayout`, and transfers read as no pause).
+ * What follows a mint's `State` past its standard length (2h §4.4, grown by group 3): nothing; the
+ * 64-byte group slot of one group (`StateGroupTail`: its token pause and the mint's bound
+ * membership); or bytes no tail explains (`invalid`: slack, which every tail writer refuses with
+ * `InvalidStateLayout`, and transfers read as no tail). A 48-byte tail (the group 1-2 layout, never
+ * deployed) is `invalid`.
  * @internal
  */
 export type PoolGroupStateTail =
   | { layout: 'none' }
-  | { layout: 'pause48'; group: string; pausedOutbound: boolean; pausedInbound: boolean }
+  | {
+      layout: 'group64'
+      /** The group that holds the slot. */
+      group: string
+      pausedOutbound: boolean
+      pausedInbound: boolean
+      /** The mint is a bound member of `group` (invariant M). */
+      member: boolean
+      /** The mint left `group` under 2h: its lanes still linked to `group` fail closed (rule 3). */
+      left: boolean
+      /** Its `GroupMember.member_index` while `member`. */
+      memberIndex: number
+      /** Its counted hand-linked lanes in `group` (`memberCounted` lanes). */
+      linkedLaneCount: number
+    }
   | { layout: 'invalid'; extraBytes: number }
 
 /**
- * The tail rows, keyed by (extra length, marker): group 3 adds its 64-byte `StateGroupTail` as a
- * row. A row whose marker or flags do not match reads as no tail, as the program's `read` does.
+ * The tail rows, keyed by (extra length, marker). A row whose marker or bool bytes do not decode
+ * reads as no tail, as the program's `StateGroupTail::read` does (a Borsh bool above 1 fails it).
  */
 const STATE_TAIL_ROWS: readonly {
   extra: number
@@ -924,24 +977,36 @@ const STATE_TAIL_ROWS: readonly {
   decode: (tail: Buffer) => PoolGroupStateTail | null
 }[] = [
   {
-    extra: 48,
+    extra: 64,
     marker: STATE_GROUP_PAUSE_MARKER,
-    // marker[8], group, paused_outbound, paused_inbound, reserved[6] (`StatePauseTail`)
+    // `StateGroupTail` (`btp/groups.rs:2344-2360` at `c8169a8`): marker[8] @0, group @8,
+    // paused_outbound @40, paused_inbound @41, member @42, left @43, member_index u32 @44,
+    // linked_lane_count u32 @48, reserved[12] @52
     decode: (tail) => {
-      const [outbound, inbound] = [tail.readUInt8(40), tail.readUInt8(41)]
-      if (outbound > 1 || inbound > 1) return null
+      const flags = [40, 41, 42, 43].map((at) => tail.readUInt8(at))
+      if (flags.some((b) => b > 1)) return null
+      const [outbound, inbound, member, left] = flags.map((b) => b === 1) as [
+        boolean,
+        boolean,
+        boolean,
+        boolean,
+      ]
       return {
-        layout: 'pause48',
+        layout: 'group64',
         group: new PublicKey(tail.subarray(8, 40)).toBase58(),
-        pausedOutbound: outbound === 1,
-        pausedInbound: inbound === 1,
+        pausedOutbound: outbound,
+        pausedInbound: inbound,
+        member,
+        left,
+        memberIndex: tail.readUInt32LE(44),
+        linkedLaneCount: tail.readUInt32LE(48),
       }
     },
   },
 ]
 
 /**
- * Reads the group tail of a mint's `State` account (2h `StatePauseTail::read`, `pause_layout`): by
+ * Reads the group tail of a mint's `State` account (2h `StateGroupTail::read`, `pause_layout`): by
  * the bytes past {@link poolStateStdLen} and the row's marker. Anchor's `State` decode ignores
  * trailing bytes, so the core pool reads are unchanged.
  *
@@ -963,14 +1028,67 @@ export function readStateGroupTail(data: Buffer, allowListLen: number): PoolGrou
   return row.decode(tail) ?? { layout: 'none' }
 }
 
-/** `MAX_GROUP_CHAINS` (base-token-pool `groups.rs:40`): chains per pool group, records per policy. @internal */
-export const MAX_POOL_GROUP_CHAINS = 24
+/** A `group64` State tail: the slot one group holds on a mint. @internal */
+export type PoolGroupStateSlot = Extract<PoolGroupStateTail, { layout: 'group64' }>
+
+/**
+ * The token pause a State tail carries, as the lane reads and the token-pause op use it: the slot's
+ * group and flags, or `null` without a tail. A slot made by a join or a bind carries both flags clear.
+ * @internal
+ */
+export function stateTailPause(
+  tail: PoolGroupStateTail,
+): { group: string; outbound: boolean; inbound: boolean } | null {
+  return tail.layout === 'group64'
+    ? { group: tail.group, outbound: tail.pausedOutbound, inbound: tail.pausedInbound }
+    : null
+}
+
+/** `MAX_GROUP_CHAINS` (`btp/groups.rs:52` at `c8169a8`): chains per pool group, records per policy. @internal */
+export const MAX_POOL_GROUP_CHAINS = 48
+
+/**
+ * `LEGACY_MAX_GROUP_CHAINS`: the chain bound every `Group` and `Policy` is allocated for until a 25th
+ * chain grows it once to the length of {@link MAX_POOL_GROUP_CHAINS} (2h group 4, G19).
+ * @internal
+ */
+export const LEGACY_MAX_POOL_GROUP_CHAINS = 24
+
+/** `Group::INIT_SPACE` + discriminator at {@link MAX_POOL_GROUP_CHAINS} (a version-3 group). */
+const GROUP_V3_FULL_LEN = 4422
+/** `Policy::INIT_SPACE` + discriminator at {@link MAX_POOL_GROUP_CHAINS} (a version-2 policy). */
+const POLICY_V2_FULL_LEN = 2452
+
+/**
+ * `Group::account_len_for_chains` / `Policy::account_len_for_chains` (`bm/state.rs:474-478`,
+ * `:1005-1007`): the length a version-3 `Group` or version-2 `Policy` needs to hold `chains` chains
+ * (8 bytes per chain selector below {@link MAX_POOL_GROUP_CHAINS}). A group or policy created on 2h
+ * has the length for 24 chains (`Group` 4,230 B, `Policy` 2,260 B); the 25th chain grows it to the
+ * full length (4,422 B, 2,452 B).
+ * @internal
+ */
+export function poolGroupAccountLenForChains(kind: 'group' | 'policy', chains: number): number {
+  const full = kind === 'group' ? GROUP_V3_FULL_LEN : POLICY_V2_FULL_LEN
+  return full - 8 * (MAX_POOL_GROUP_CHAINS - chains)
+}
+
+/**
+ * How many chains a version-3 `Group` or version-2 `Policy` account of `dataLength` bytes holds
+ * without growing: 48 once grown, else 24 (an older or shorter account reads as 24).
+ * @internal
+ */
+export function poolGroupChainCapacity(kind: 'group' | 'policy', dataLength: number): 24 | 48 {
+  return dataLength >= poolGroupAccountLenForChains(kind, MAX_POOL_GROUP_CHAINS)
+    ? MAX_POOL_GROUP_CHAINS
+    : LEGACY_MAX_POOL_GROUP_CHAINS
+}
 
 /**
  * What a record lookup table of a pool group should hold (S8 §2.6 item 4) for its whole-set writers
  * (the binding's `Finish`, the bucket default writes, the cutover, the CCV defaults, `migrate_records`,
  * `clear_record_legacy_pools`): the group, every group chain record, the named policies and their
- * chain records, the event authority and the program. Pure: the caller passes the selectors.
+ * chain records, the group registry (the cutover's last account, 2h group 3), the event authority
+ * and the program. Pure: the caller passes the selectors.
  * @internal
  */
 export function poolGroupRecordTableAddresses(
@@ -986,6 +1104,7 @@ export function poolGroupRecordTableAddresses(
       const policy = poolGroupPdas.policy(program, group, p.policyId)
       return [policy, ...p.selectors.map((s) => poolGroupPdas.policyChain(program, policy, s))]
     }),
+    poolGroupPdas.groupRegistry(program, group),
     PublicKey.findProgramAddressSync([Buffer.from('__event_authority')], program)[0],
     program,
   ]

@@ -104,7 +104,8 @@ const info = (data: Buffer, owner = PROGRAM): AccountInfo<Buffer> => ({
 
 /** A `State` with a 48-byte token pause tail of `group`. */
 function pausedState(group: PublicKey, outbound: boolean, inbound: boolean): Buffer {
-  const tail = Buffer.alloc(48)
+  // the 64-byte group slot (S9a; group 1-2's 48 bytes read as invalid on c8169a8)
+  const tail = Buffer.alloc(64)
   STATE_GROUP_PAUSE_MARKER.copy(tail, 0)
   group.toBuffer().copy(tail, 8)
   tail[40] = outbound ? 1 : 0

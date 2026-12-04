@@ -10,7 +10,7 @@ import {
 } from '@solana/web3.js'
 
 import type { LaneRecordType } from '../../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-c8169a8/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
   deriveTokenPoolChainConfigOverridePda,
@@ -37,6 +37,7 @@ import {
   poolStateAllowListLen,
   poolStateDecimals,
   readStateGroupTail,
+  stateTailPause,
 } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
 import {
@@ -72,6 +73,7 @@ import {
   orThrow,
   simulationRefused,
 } from './common.ts'
+import { tokenSlotOf } from './token-membership.ts'
 
 const deriveV2 = (state: PoolGroupLaneState): PublicKey =>
   deriveTokenPoolChainConfigV2Pda(state.program, state.selector, state.mint)
@@ -185,7 +187,7 @@ function lane2hFields(
     state.program,
   )
   const tail = readStateGroupTail(stateData, poolStateAllowListLen(stateData))
-  // an unexplained tail (group 3's 64 bytes): the token pause is unknown, never "none" (S8c m4)
+  // an unexplained tail (48 bytes, slack): the token pause is unknown, never "none" (S8c m4)
   if (tail.layout === 'invalid')
     throw new CCTDataDecodeError(where, {
       context: {
@@ -224,10 +226,9 @@ function lane2hFields(
       copiedByMigration: !!ext && bit(ext.ownPoolCopied, i),
     })),
     inlineHook: ext?.inlineHook ?? null,
-    tokenPause:
-      tail.layout === 'pause48'
-        ? { group: tail.group, outbound: tail.pausedOutbound, inbound: tail.pausedInbound }
-        : null,
+    membership: tokenSlotOf(tail).slot,
+    memberCounted: !!ext?.memberCounted,
+    tokenPause: stateTailPause(tail),
     tokenDecimals: poolStateDecimals(stateData),
     rateLimitDecimals: laneRateLimitBinding(state) ?? null,
     parityCutover: !!state.groupChain?.record.parityCutover,

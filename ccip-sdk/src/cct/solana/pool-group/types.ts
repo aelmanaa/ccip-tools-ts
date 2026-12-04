@@ -21,8 +21,10 @@ import type { RateLimitConfig } from '../../rate-limit.ts'
  * policies), `hooks` (allowlists, blocklists and policy engines), `drivenLanes` (group-driven lanes),
  * `drivenLanesV2Layout` (the current `close_group_lanes` layout), `roles` (the EVM-parity role
  * table: `grant_role`, `migrate_group`, the admin delay and the fee recipient) and `parity2h` (the
- * six EVM policy types, the decimals binding, the token pause and the parity cutover:
- * `set_parity_cutover`). The SDK writes only to a program with `parity2h`, except the pause ops.
+ * six EVM policy types, the decimals binding, the token pause and the parity cutover, with group 3's
+ * membership and fee custody and group 4's pool-data providers and 48-chain caps: probed with
+ * `bind_group_member`, so a group 1-2 build reads as not 2h). The SDK writes only to a program with
+ * `parity2h`, except the pause ops.
  */
 export const POOL_GROUP_FEATURES = [
   'groups',
@@ -133,6 +135,14 @@ export type PoolGroupPolicyEngine = {
   onSend: boolean
   /** Called on receive. */
   onReceive: boolean
+  /**
+   * The engine provides the additional pool data on send (2h group 4, G12: `writable_statics` bit 7,
+   * `ENGINE_PROVIDES_POOL_DATA`, EVM `IAdditionalPoolDataProvider`): its `check_transfer` return data
+   * becomes the long format's additional data (at most 512 bytes). Needs `onSend` and `onReceive`
+   * (`ProviderNeedsBothDirections`). Reads always set it; on a write, omitted means `false`, so a read
+   * engine written back keeps it.
+   */
+  providesPoolData?: boolean
 }
 /** A decoded hook config. */
 export type PoolGroupHookConfig = {
@@ -318,6 +328,16 @@ export type GetPoolGroupResult = {
   hookLookupTable: string | null
   /** Chains with a chain record. */
   remoteChainSelectors: bigint[]
+  /** The number of chains (`remoteChainSelectors.length`); at most 48. */
+  chainCount: number
+  /**
+   * The chains the account holds without growing: 24 for a group created with 24-chain room (every
+   * version-1 or -2 group, and a version-3 group until its 25th chain), 48 once grown. The 25th
+   * `addPoolGroupChain` grows it by 192 bytes, its signer paying the rent.
+   */
+  chainCapacity: 24 | 48
+  /** The group's registry (members, bound members, listed fee tokens); `null` before the first join or fee list. */
+  registry: PoolGroupRegistry | null
   /** The program's pool-group features. */
   features: PoolGroupFeature[]
 }
@@ -495,10 +515,97 @@ export type PoolGroupRegistry = {
   address: string
   /** Its group. */
   poolGroupAddress: string
+  /**
+   * The account layout: 1 (82 bytes, every registry a join creates) or 2 (211 bytes: the group
+   * listed fee tokens with `set_group_fee_tokens`).
+   */
+  version: 1 | 2
   /** The next member index. */
   nextMemberIndex: number
   /** Current members. */
   memberCount: number
+  /**
+   * Members whose mint is bound to the group (a 2h join, or `bind_group_member`). The parity
+   * cutover needs it to equal `memberCount` (`MembersNotBound`).
+   */
+  boundMemberCount: number
+  /**
+   * The fee tokens the group lists besides each member's own mint, in list order (at most 4): a
+   * member's removal sweeps its fee vault of each to the group's fee recipient. Empty on version 1.
+   */
+  feeTokens: string[]
+}
+
+/**
+ * A mint's group slot: the 64-byte tail of its pool `State` (2h `StateGroupTail`), which holds its
+ * token pause in one group and its bound membership of that group. One slot per mint, program-wide.
+ */
+export type PoolGroupTokenSlot = {
+  /** The group that holds the slot. */
+  group: string
+  /** The mint is a bound member of `group`: its lanes in other groups, and its standalone lanes, are stopped. */
+  member: boolean
+  /**
+   * The mint left `group` under 2h: its lanes still linked there are stopped, and the slot keeps the
+   * mint out of every other group of this program until `group` cuts over.
+   */
+  left: boolean
+  /** Its member index in `group` while `member` (0 otherwise). */
+  memberIndex: number
+  /** Its hand-linked lanes in `group` counted for the membership (`memberCounted` lanes). */
+  linkedLaneCount: number
+  /** The token pause `group` holds on the mint (lanes linked to another group ignore it). */
+  tokenPause: {
+    /** Outbound paused. */
+    outbound: boolean
+    /** Inbound paused. */
+    inbound: boolean
+  }
+}
+
+/**
+ * The layout of a mint's pool `State`: the standard length (no slot), the standard length plus the
+ * 64-byte slot, or a length no layout explains (`invalid`: every slot writer refuses it with
+ * `InvalidStateLayout`, and transfers read it as no slot; a 48-byte group 1-2 tail is `invalid`).
+ */
+export type PoolGroupStateLayout = 'standard' | 'tail64' | 'invalid'
+
+/** A member's bound membership, from its mint's slot. */
+export type PoolGroupMemberMembership = {
+  /** The mint's slot binds it to this group (a 2h join, or `bindPoolGroupMembers`). */
+  bound: boolean
+  /** Its member index as the slot records it while bound; `null` when not bound. */
+  memberIndex: number | null
+  /** Its counted hand-linked lanes in this group (0 when not bound). */
+  linkedLaneCount: number
+  /** The layout of the mint's pool `State`. */
+  stateLayout: PoolGroupStateLayout
+  /** The slot the `State` carries (another group's, when the mint is held there); `null` for none. */
+  slot: PoolGroupTokenSlot | null
+}
+
+/** Params of `getPoolGroupTokenMembership`. */
+export type GetPoolGroupTokenMembershipParams = PoolGroupProgramRef & {
+  /** The mint. */
+  tokenAddress: string
+}
+
+/** Result of `getPoolGroupTokenMembership`: which group a mint can use in this pool program. */
+export type GetPoolGroupTokenMembershipResult = {
+  /** The mint. */
+  tokenAddress: string
+  /** The pool program read. */
+  poolProgramAddress: string
+  /** The layout of the mint's pool `State`. */
+  stateLayout: PoolGroupStateLayout
+  /** The mint's group slot; `null` without one (no group holds it). */
+  membership: PoolGroupTokenSlot | null
+  /**
+   * The group the mint left whose parity cutover releases the slot; `null` when the slot is free or
+   * that group cut over already. Until then the mint cannot join, or be bound in, another group of
+   * this program.
+   */
+  heldUntilCutoverOf: string | null
 }
 
 /** Lane kind from the `ChainConfig` marker and the `ChainConfigV2` tail. */
@@ -588,7 +695,17 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
   }[]
   /** Revision 1: the hooks of the lane's inline SECURITY; `null` for none. */
   inlineHook: PoolGroupHookConfig | null
-  /** The token pause the mint's pool `State` carries (2h `StatePauseTail`), whatever group holds it; `null` for none. */
+  /**
+   * The mint's group slot (its pool `State` tail), whatever group holds it; `null` for none. The
+   * seven membership rules read it (a bound member's lanes outside its group stop).
+   */
+  membership: PoolGroupTokenSlot | null
+  /**
+   * The lane is hand-linked and counted in its mint's slot (`member_counted`); a bound member's
+   * uncounted hand-linked lane fails closed (`MemberLaneNotCounted`) until `bindPoolGroupMembers`.
+   */
+  memberCounted: boolean
+  /** The token pause the mint's pool `State` carries (2h `StateGroupTail`), whatever group holds it; `null` for none. */
   tokenPause: {
     /** The group that holds it (lanes linked to another group ignore it). */
     group: string
@@ -719,8 +836,11 @@ export type GetPoolGroupMembersParams = PoolGroupRef & {
 export type GetPoolGroupMembersResult = {
   /** The registry, or `null` before the first join. */
   registry: PoolGroupRegistry | null
-  /** The members. */
-  poolGroupMembers: PoolGroupMember[]
+  /** The members, each with its bound membership read from its mint's pool `State`. */
+  poolGroupMembers: (PoolGroupMember & {
+    /** Its bound membership; `null` when its mint has no readable pool `State` under the program. */
+    membership: PoolGroupMemberMembership | null
+  })[]
 }
 /** Params of `getPoolGroupLane`. */
 export type GetPoolGroupLaneParams = PoolGroupProgramRef & PoolGroupLaneKey

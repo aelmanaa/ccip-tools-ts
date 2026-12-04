@@ -23,6 +23,7 @@ import type { RateLimitConfig } from '../../rate-limit.ts'
 import type { SolanaExecuteParams, SolanaGenerateParams } from '../operation.ts'
 import type { SolanaDurableNonce } from '../serialize.ts'
 import type { TokenPoolCCVConfig } from '../token-pool/operations/chain-config-v2.ts'
+import type { PoolGroupEvent } from './events.ts'
 import type {
   PoolGroupLaneKey,
   PoolGroupLaneMode,
@@ -226,6 +227,13 @@ export type PoolGroupExecuteResult = Omit<
     /** The mints it covered. */
     tokenAddresses: string[]
   }[]
+  /**
+   * The pool-group events the landed transactions emitted, in transaction then log order (self-CPI
+   * and log events). An accounting anomaly among them (`LaneReleaseSaturated`,
+   * `MemberLaneCountSaturated`) is also a warning in `findings`. Set by every single-op signed
+   * write; planners report their steps' results.
+   */
+  events?: PoolGroupEvent[]
 }
 
 /**

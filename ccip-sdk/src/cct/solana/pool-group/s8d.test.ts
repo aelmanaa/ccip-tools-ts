@@ -17,6 +17,7 @@ import { SolanaTokenManager } from '../index.ts'
 import {
   type PoolGroupClassSourceByte,
   type PoolGroupLaneExt,
+  poolGroupPdas,
   poolGroupRecordTableAddresses,
 } from './accounts.ts'
 import { GROUP, PROGRAM, SEPOLIA, chainWith, hex } from './fixtures.test.helpers.ts'
@@ -97,6 +98,7 @@ function ext(
     ownPoolCopied: 0,
     rateLimitProofSession: 0,
     ftfOverridePaidByLane: false,
+    memberCounted: false,
     inlineHook: null,
     poolGroupAddress: GROUP.toBase58(),
     classSource: { connection: inline, fee: inline, rateLimit: inline, security: inline },
@@ -388,14 +390,15 @@ describe('S8d §2.6: the compute floor of whole-set writers and the record table
     assert.equal(computeLimitFor([ix('migrate_lanes')], 205_000), Math.ceil(205_000 * 1.1))
     assert.equal(computeLimitFor([ix('set_rate_limit_decimals')], 1_390_000), 1_400_000)
   })
-  it('poolGroupRecordTableAddresses: group, chain records, policies and records, event authority, program', () => {
+  it('poolGroupRecordTableAddresses: group, chain records, policies and records, registry (S9a), event authority, program', () => {
     const keys = poolGroupRecordTableAddresses(
       PROGRAM,
       GROUP,
       [1n, 2n],
       [{ policyId: 0, selectors: [1n] }],
     )
-    assert.equal(keys.length, 1 + 2 + 2 + 1 + 1)
+    assert.equal(keys.length, 1 + 2 + 2 + 1 + 1 + 1)
+    assert.ok(keys.at(-3)!.equals(poolGroupPdas.groupRegistry(PROGRAM, GROUP)))
     assert.ok(keys[0]!.equals(GROUP))
     assert.ok(keys.at(-1)!.equals(PROGRAM))
   })

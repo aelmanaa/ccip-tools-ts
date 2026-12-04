@@ -93,7 +93,7 @@ describe('pool-group account decoders', () => {
     )
   })
 
-  it('decodes a GroupRegistry of exactly 82 bytes', () => {
+  it('decodes a version-1 GroupRegistry of exactly 82 bytes (version 2 in s9a.test.ts)', () => {
     const group = key()
     const data = Buffer.concat([
       Buffer.from('c746ff66717a8902', 'hex'),
@@ -108,6 +108,8 @@ describe('pool-group account decoders', () => {
       poolGroupAddress: group.toBase58(),
       nextMemberIndex: 10,
       memberCount: 3,
+      boundMemberCount: 0,
+      feeTokens: [],
     })
     assert.throws(() => decodePoolGroupRegistry(data.subarray(0, 81), 'r'), CCTDataDecodeError)
   })

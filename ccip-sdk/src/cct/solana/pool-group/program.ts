@@ -14,8 +14,8 @@ import { type TransactionInstruction, Keypair, PublicKey, SystemProgram } from '
 import { memoize } from 'micro-memoize'
 
 import { newProgram } from '../../../solana/coder.ts'
-import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-5c9cfb9/BASE_TOKEN_POOL.ts'
-import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-c8169a8/BASE_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-c8169a8/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import {
   SIMULATION_PAYER,
@@ -128,11 +128,18 @@ async function probeInstruction(
         .accountsStrict(lanes)
         .instruction()
     case 'parity2h':
+      // `bind_group_member` (2h group 3, S9 Q1): only the final 2h program is ever deployed, so a
+      // group 1-2 build (5c9cfb9, with `set_parity_cutover` but no membership) reads as "not 2h",
+      // which is right: the SDK's writes would fail on it
       return program.methods
-        .setParityCutover()
+        .bindGroupMember()
         .accountsStrict({
           group,
+          groupMember: Keypair.generate().publicKey,
+          state: Keypair.generate().publicKey,
+          groupRegistry: Keypair.generate().publicKey,
           authority: SIMULATION_PAYER,
+          systemProgram: SystemProgram.programId,
           eventAuthority,
           program: poolProgram,
         })

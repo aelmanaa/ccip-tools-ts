@@ -52,6 +52,7 @@ import {
   GetPoolGroupPolicy,
   GetPoolGroupPolicyChainRecord,
   GetPoolGroupRequiredCCVs,
+  GetPoolGroupTokenMembership,
   GetTokenPoolGlobalConfig,
   HasPoolGroupListEntry,
 } from './pool-group/operations/index.ts'
@@ -115,6 +116,8 @@ import type {
   GetPoolGroupRequiredCCVsParams,
   GetPoolGroupRequiredCCVsResult,
   GetPoolGroupResult,
+  GetPoolGroupTokenMembershipParams,
+  GetPoolGroupTokenMembershipResult,
   GetTokenPoolGlobalConfigParams,
   GetTokenPoolGlobalConfigResult,
   HasPoolGroupListEntryParams,
@@ -666,6 +669,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   readonly #getPoolGroupPolicy = new GetPoolGroupPolicy()
   readonly #getPoolGroupPolicyChainRecord = new GetPoolGroupPolicyChainRecord()
   readonly #getPoolGroupMembers = new GetPoolGroupMembers()
+  readonly #getPoolGroupTokenMembership = new GetPoolGroupTokenMembership()
   readonly #getPoolGroupLane = new GetPoolGroupLane()
   readonly #getPoolGroupLanes = new GetPoolGroupLanes()
   readonly #getPoolGroupHooks = new GetPoolGroupHooks()
@@ -3673,6 +3677,29 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    */
   getPoolGroupMembers(opts: GetPoolGroupMembersParams): Promise<GetPoolGroupMembersResult> {
     return this.#getPoolGroupMembers.query(this.chain, opts)
+  }
+
+  /**
+   * Reads a mint's group slot, program-wide (2h group 3): the group that holds it, whether the mint
+   * is a bound member or left that group, its token pause there, and the group whose parity cutover
+   * releases a left slot. Answers "which group can this mint use?": a mint is a bound member of at
+   * most one group per pool program.
+   * @remarks Read-only: one account (the mint's pool `State`), plus the left group's `Group` when
+   *   the slot names a group the mint left.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or the mint has no
+   *   readable pool `State` under the program
+   * @example
+   * ```ts
+   * const { membership, heldUntilCutoverOf } = await cct.getPoolGroupTokenMembership({
+   *   tokenAddress: mint,
+   *   poolProgramAddress,
+   * })
+   * ```
+   */
+  getPoolGroupTokenMembership(
+    opts: GetPoolGroupTokenMembershipParams,
+  ): Promise<GetPoolGroupTokenMembershipResult> {
+    return this.#getPoolGroupTokenMembership.query(this.chain, opts)
   }
 
   /**

@@ -53,6 +53,7 @@ function ext(over: Partial<PoolGroupLaneExt> = {}): PoolGroupLaneExt {
     ownPoolCopied: 0,
     rateLimitProofSession: 0,
     ftfOverridePaidByLane: false,
+    memberCounted: false,
     inlineHook: null,
     poolGroupAddress: GROUP.toBase58(),
     classSource: { connection: inline, fee: inline, rateLimit: inline, security: inline },

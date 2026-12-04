@@ -27,6 +27,7 @@ import {
 } from '../operation.ts'
 import type { SolanaDurableNonce } from '../serialize.ts'
 import { parsePublicKey } from '../validate.ts'
+import { landedPoolGroupEvents } from './events.ts'
 import type { ParsedPoolGroupRef } from './operations/common.ts'
 import {
   type PoolGroupPackItem,
@@ -573,7 +574,18 @@ export abstract class PoolGroupWriteOperation<
         return parts.result
       },
     })
-    return { ...result, ...extra! }
+    // the landed transactions' events, and the accounting anomalies among them (S9 §2.11)
+    const landed = await landedPoolGroupEvents(
+      chain,
+      parsed.program,
+      result.transactions.map((t) => t.hash),
+    )
+    return {
+      ...result,
+      ...extra!,
+      events: landed.events,
+      findings: [...result.findings, ...landed.findings],
+    }
   }
 
   /**

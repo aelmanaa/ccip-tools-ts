@@ -9,15 +9,20 @@
  */
 
 import { type IdlEvents, BorshEventCoder } from '@coral-xyz/anchor'
-import type { PublicKey } from '@solana/web3.js'
+import { type PublicKey, PublicKey as Key } from '@solana/web3.js'
 
-import type { BaseTokenPoolGroups } from '../../../solana/idl/pool-groups-5c9cfb9/BASE_TOKEN_POOL.ts'
-import type { SolanaTransaction } from '../../../solana/index.ts'
+import type { BaseTokenPoolGroups } from '../../../solana/idl/pool-groups-c8169a8/BASE_TOKEN_POOL.ts'
+import type { SolanaChain, SolanaTransaction } from '../../../solana/index.ts'
+import type { MultiTokenPoolLaneFinding } from '../../multi-token-pool.ts'
 import { POOL_GROUPS_PROGRAM_IDL } from './program.ts'
 
 type Events = IdlEvents<BaseTokenPoolGroups>
 
-/** One decoded pool-group event, by name (the IDL's events). @internal */
+/**
+ * One event the pool-groups program emitted in a landed transaction, by name, with its fields as the
+ * vendored IDL decodes them (keys as `PublicKey`, integers as `BN`). Write results carry them in log
+ * order (`events`).
+ */
 export type PoolGroupEvent = {
   [K in keyof Events]: {
     /** The event name. */
@@ -37,7 +42,11 @@ type PoolGroupEventBody = PoolGroupEvent extends infer E
   : never
 
 /** The events a transaction that worked emits as log lines (`emit!`), not as self-CPIs. */
-export const POOL_GROUP_LOG_EVENTS = ['LaneRateLimitConsumed', 'LaneReleaseSaturated'] as const
+export const POOL_GROUP_LOG_EVENTS = [
+  'LaneRateLimitConsumed',
+  'LaneReleaseSaturated',
+  'MemberLaneCountSaturated',
+] as const
 
 const eventCoder = new BorshEventCoder(POOL_GROUPS_PROGRAM_IDL)
 
@@ -73,4 +82,77 @@ export function decodePoolGroupEvents(
     if (event && isPoolGroupEvent(event)) out.push({ ...event, index: log.index })
   }
   return out
+}
+
+/**
+ * The warning a landed accounting anomaly gives (S9 §2.11): `LaneReleaseSaturated` (a lane total
+ * released below zero, clamped) and `MemberLaneCountSaturated` (a member's counted-lane total
+ * released below zero, clamped). Both are `emit!` log events; the write landed, so they are
+ * warnings, never errors. `null` for every other event.
+ * @internal
+ */
+export function poolGroupEventWarning(event: PoolGroupEvent): MultiTokenPoolLaneFinding | null {
+  const key = (k: unknown) => (k instanceof Key ? k.toBase58() : String(k))
+  if (event.name === 'LaneReleaseSaturated') {
+    const d = event.data
+    const target = d.policy ? `named policy ${key(d.policy)}` : `pool group ${key(d.group)}`
+    return {
+      check: 'LANE_UNREADABLE',
+      severity: 'warning',
+      tokenAddress: '',
+      remoteChainSelector: BigInt(d.remoteChainSelector.toString()),
+      reason: `LaneReleaseSaturated: the chain record of ${target} released a lane demand (${d.demand.toString()}) above its lane total (${d.laneTotal.toString()}), so the total was clamped at zero; its lane accounting drifted: recount it (getPoolGroupParityStatus laneTotalDrift) and report it`,
+    }
+  }
+  if (event.name === 'MemberLaneCountSaturated') {
+    const d = event.data
+    return {
+      check: 'LANE_UNREADABLE',
+      severity: 'warning',
+      tokenAddress: key(d.mint),
+      remoteChainSelector: 0n,
+      reason: `MemberLaneCountSaturated: the counted hand-linked lanes of ${key(d.mint)} in pool group ${key(d.group)} were released below zero and clamped; its membership accounting drifted: report it`,
+    }
+  }
+  return null
+}
+
+/**
+ * The pool-group events of landed transactions, read back with core `getTransaction` (S9 §2.11),
+ * and the warnings they carry ({@link poolGroupEventWarning}). A transaction whose record cannot be
+ * read gives a warning naming it, never an error: the write landed.
+ * @param chain - The chain.
+ * @param program - The pool-groups program.
+ * @param hashes - The landed transaction signatures, in order.
+ * @returns The events in transaction then log order, and the warnings.
+ * @internal
+ */
+export async function landedPoolGroupEvents(
+  chain: Pick<SolanaChain, 'getTransaction'>,
+  program: PublicKey,
+  hashes: readonly string[],
+): Promise<{ events: PoolGroupEvent[]; findings: MultiTokenPoolLaneFinding[] }> {
+  const events: PoolGroupEvent[] = []
+  const findings: MultiTokenPoolLaneFinding[] = []
+  for (const hash of hashes) {
+    let tx
+    try {
+      tx = await chain.getTransaction(hash)
+    } catch (cause) {
+      findings.push({
+        check: 'LANE_UNREADABLE',
+        severity: 'warning',
+        tokenAddress: '',
+        remoteChainSelector: 0n,
+        reason: `the events of the landed transaction ${hash} could not be read (${cause instanceof Error ? cause.message : String(cause)}): read it with getTransaction to see them`,
+      })
+      continue
+    }
+    for (const event of decodePoolGroupEvents(tx, program)) {
+      events.push(event)
+      const warning = poolGroupEventWarning(event)
+      if (warning) findings.push(warning)
+    }
+  }
+  return { events, findings }
 }

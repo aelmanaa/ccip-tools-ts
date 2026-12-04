@@ -1,19 +1,21 @@
-import type { PublicKey } from '@solana/web3.js'
+import { PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
+import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
+import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { SolanaQuery } from '../../query.ts'
-import { decodePoolGroupMember, decodePoolGroupRegistry, poolGroupPdas } from '../accounts.ts'
+import { decodePoolGroupMember, poolGroupPdas } from '../accounts.ts'
 import type { GetPoolGroupMembersParams, GetPoolGroupMembersResult } from '../types.ts'
 import {
   type ParsedPoolGroupRef,
-  decodeOwnedData,
   listPoolGroupMembers,
   parsePoolGroupRef,
   parseTokenAddresses,
   readPoolGroup,
 } from './common.ts'
 import { toPoolGroupMember } from './members.ts'
+import { memberMembershipOf, registryView } from './token-membership.ts'
 
 type Parsed = ParsedPoolGroupRef & { mints?: PublicKey[] }
 
@@ -34,7 +36,8 @@ export class GetPoolGroupMembers extends SolanaQuery<
 
   /**
    * Reads the registry and the members: with `tokenAddresses`, their `GroupMember` PDAs (a mint of
-   * another group, or of none, is refused); otherwise `getProgramAccounts`.
+   * another group, or of none, is refused); otherwise `getProgramAccounts`. Then each member's pool
+   * `State` in one paged read, for its bound membership (2h group 3).
    */
   protected async read(chain: SolanaChain, ref: Parsed): Promise<GetPoolGroupMembersResult> {
     const registryAddress = poolGroupPdas.groupRegistry(ref.program, ref.group)
@@ -43,15 +46,7 @@ export class GetPoolGroupMembers extends SolanaQuery<
       extras: [registryAccount, ...memberAccounts],
     } = await readPoolGroup(this.name, chain, ref, [registryAddress, ...memberAddresses])
     // absent before the first join; any other owner is not the program's registry
-    const registry = registryAccount
-      ? {
-          address: registryAddress.toBase58(),
-          ...decodePoolGroupRegistry(
-            decodeOwnedData(registryAccount, registryAddress, ref.program),
-            registryAddress.toBase58(),
-          ),
-        }
-      : null
+    const registry = registryView(registryAccount, registryAddress, ref.program)
     let members
     if (ref.mints) {
       members = memberAccounts.map((account, i) => {
@@ -68,15 +63,20 @@ export class GetPoolGroupMembers extends SolanaQuery<
         return { address, member }
       })
     } else members = await listPoolGroupMembers(this.name, chain, ref.program, ref.group)
+    const states = await getMultipleAccountsInfoPaged(
+      chain.connection,
+      members.map(({ member }) =>
+        deriveTokenPoolConfigPda(ref.program, new PublicKey(member.mint)),
+      ),
+    )
+    const group = ref.group.toBase58()
     return {
-      registry: registry && {
-        address: registry.address,
-        poolGroupAddress: registry.poolGroupAddress,
-        nextMemberIndex: registry.nextMemberIndex,
-        memberCount: registry.memberCount,
-      },
+      registry,
       poolGroupMembers: members
-        .map(({ address, member }) => toPoolGroupMember(address.toBase58(), member))
+        .map(({ address, member }, i) => ({
+          ...toPoolGroupMember(address.toBase58(), member),
+          membership: memberMembershipOf(states[i], ref.program, group),
+        }))
         .sort((a, b) => a.memberIndex - b.memberIndex),
     }
   }

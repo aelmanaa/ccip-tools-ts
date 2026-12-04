@@ -1,8 +1,8 @@
 /**
- * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2h groups 1-2: EVM-parity policy types and transfer path): the shared
+ * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2h groups 1-4: EVM-parity policy types and transfer path, membership and fee custody, pool-data providers and 48-chain caps): the shared
  * types, events and errors of the pool-groups burn-mint program. Has no instructions.
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@5c9cfb9 (branch solana-groups-2h),
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@c8169a8 (branch solana-groups-2h),
  * contracts/target/idl/base_token_pool.json.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
@@ -161,9 +161,18 @@ export type BaseTokenPoolGroups = {
             type: 'bool'
           },
           {
+            name: 'memberCounted'
+            docs: [
+              'Increment 2h group 3 (G6, M3), carved from `reserved`: this hand-linked lane is counted in',
+              "its mint's `StateGroupTail.linked_lane_count` (set by `link_lanes`, `init_group_lanes` and",
+              "`bind_group_member`; cleared by `unlink_lanes`). A bound member's uncounted lane fails closed.",
+            ]
+            type: 'bool'
+          },
+          {
             name: 'reserved'
             docs: ['Room for later fixed-size fields without moving the variable-size ones below.']
-            type: { array: ['u8', 10] }
+            type: { array: ['u8', 9] }
           },
           {
             name: 'uid'
@@ -262,6 +271,20 @@ export type BaseTokenPoolGroups = {
           { name: 'finalityBpsFee'; type: 'u16' },
           { name: 'fastFinalityBpsFee'; type: 'u16' },
           { name: 'isEnabled'; type: 'bool' },
+        ]
+      }
+    },
+    {
+      name: 'FeeUnsweptReason'
+      docs: ['Why a leave left a fee balance in the vault (`MemberFeesUnswept.reason`).']
+      type: {
+        kind: 'enum'
+        variants: [
+          { name: 'VaultFrozen' },
+          { name: 'RecipientFrozen' },
+          { name: 'RecipientRequiresMemo' },
+          { name: 'MintPaused' },
+          { name: 'MintTransferHook' },
         ]
       }
     },
@@ -413,8 +436,9 @@ export type BaseTokenPoolGroups = {
           {
             name: 'writableStatics'
             docs: [
-              'Bit i: `static_accounts[i]` is passed writable, and must be owned by `program` (the',
-              "engine's own state, so stateful policies such as volume limits are possible).",
+              'Bit i (i < 4): `static_accounts[i]` is passed writable, and must be owned by `program` (the',
+              "engine's own state, so stateful policies such as volume limits are possible). Bit 7:",
+              '[`ENGINE_PROVIDES_POOL_DATA`].',
             ]
             type: 'u8'
           },
@@ -695,6 +719,13 @@ export type BaseTokenPoolGroups = {
       ]
     },
     {
+      name: 'GroupFeeTokensSet'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'feeTokens'; type: { vec: 'publicKey' }; index: false },
+      ]
+    },
+    {
       name: 'GroupLaneClosed'
       fields: [
         { name: 'group'; type: 'publicKey'; index: false },
@@ -710,6 +741,15 @@ export type BaseTokenPoolGroups = {
           type: 'publicKey'
           index: false
         },
+        {
+          name: 'byGroupRole'
+          docs: [
+            'Increment 2h (G11): a `CONFIG`, `TOKEN_MANAGER` or `CONNECTION` holder closed a lane the',
+            "group still admits (EVM removal of the token's records).",
+          ]
+          type: 'bool'
+          index: false
+        },
       ]
     },
     {
@@ -722,6 +762,15 @@ export type BaseTokenPoolGroups = {
         { name: 'remoteToken'; type: { defined: 'RemoteAddress' }; index: false },
         { name: 'remoteDecimals'; type: 'u8'; index: false },
         { name: 'payer'; type: 'publicKey'; index: false },
+      ]
+    },
+    {
+      name: 'GroupMemberBound'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'mint'; type: 'publicKey'; index: false },
+        { name: 'memberIndex'; type: 'u32'; index: false },
+        { name: 'lanesCounted'; type: 'u32'; index: false },
       ]
     },
     {
@@ -932,6 +981,16 @@ export type BaseTokenPoolGroups = {
           type: { option: 'publicKey' }
           index: false
         },
+      ]
+    },
+    {
+      name: 'LaneDetached'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'mint'; type: 'publicKey'; index: false },
+        { name: 'remoteChainSelector'; type: 'u64'; index: false },
+        { name: 'authority'; type: 'publicKey'; index: false },
+        { name: 'refundedTo'; type: 'publicKey'; index: false },
       ]
     },
     {
@@ -1192,6 +1251,16 @@ export type BaseTokenPoolGroups = {
       ]
     },
     {
+      name: 'MemberFeesUnswept'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'mint'; type: 'publicKey'; index: false },
+        { name: 'feeTokenMint'; type: 'publicKey'; index: false },
+        { name: 'amount'; type: 'u64'; index: false },
+        { name: 'reason'; type: { defined: 'FeeUnsweptReason' }; index: false },
+      ]
+    },
+    {
       name: 'MemberFeesWithdrawn'
       fields: [
         { name: 'group'; type: 'publicKey'; index: false },
@@ -1200,6 +1269,13 @@ export type BaseTokenPoolGroups = {
         { name: 'amount'; type: 'u64'; index: false },
         { name: 'recipient'; type: 'publicKey'; index: false },
         { name: 'feeCollector'; type: 'publicKey'; index: false },
+      ]
+    },
+    {
+      name: 'MemberLaneCountSaturated'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'mint'; type: 'publicKey'; index: false },
       ]
     },
     {
@@ -1949,6 +2025,93 @@ export type BaseTokenPoolGroups = {
       name: 'LegacyPoolDataOnPolicyRecord'
       msg: 'A policy record sends the long pool data format: legacy pool data is an inline lane setting'
     },
+    {
+      code: 6138
+      name: 'MintNotGroupMember'
+      msg: 'The mint is not a bound member of this group (join_group or bind_group_member)'
+    },
+    {
+      code: 6139
+      name: 'GroupMemberHasLinkedLanes'
+      msg: 'The member still has counted hand-linked lanes: unlink or detach them first'
+    },
+    {
+      code: 6140
+      name: 'MemberLaneNotLinked'
+      msg: 'A bound group member has no lane outside its group'
+    },
+    {
+      code: 6141
+      name: 'LaneMintNotMember'
+      msg: "The lane's mint is not a bound member of the lane's group"
+    },
+    {
+      code: 6142
+      name: 'MemberLaneNotCounted'
+      msg: "The member's hand-linked lane is not counted (bind_group_member)"
+    },
+    {
+      code: 6143
+      name: 'MintIsMemberOfOtherGroup'
+      msg: 'The mint is a bound member of another group'
+    },
+    {
+      code: 6144
+      name: 'FeeTokenVaultMissing'
+      msg: 'Every fee token the group lists must be passed, in list order'
+    },
+    { code: 6145; name: 'TooManyGroupFeeTokens'; msg: 'A group lists at most 4 fee tokens' },
+    {
+      code: 6146
+      name: 'InvalidFeeToken'
+      msg: 'The fee token must be an SPL Token mint, or a Token-2022 mint without TransferHook, Pausable, NonTransferable, DefaultAccountState or PermanentDelegate'
+    },
+    {
+      code: 6147
+      name: 'MemberPausedByGroup'
+      msg: 'The group pauses this member: its token owner cannot leave'
+    },
+    {
+      code: 6148
+      name: 'MembersNotBound'
+      msg: 'Every member of the group must be bound before the cutover (bind_group_member)'
+    },
+    {
+      code: 6149
+      name: 'LanePausedByGroup'
+      msg: 'The group pauses this lane: its token owner cannot move it out'
+    },
+    { code: 6150; name: 'SubsetTokenNotFound'; msg: "The token is not in the chain's subset" },
+    {
+      code: 6151
+      name: 'MemberFeesFrozen'
+      msg: 'A member fee account is frozen or its mint paused: only a group admin can remove the member'
+    },
+    {
+      code: 6152
+      name: 'ProviderNeedsBothDirections'
+      msg: 'A policy engine that provides pool data must run on send and on receive'
+    },
+    {
+      code: 6153
+      name: 'EnginePoolDataInvalid'
+      msg: "The policy engine's return data does not come from the engine"
+    },
+    {
+      code: 6154
+      name: 'EnginePoolDataTooLong'
+      msg: "The policy engine's pool data exceeds 512 bytes"
+    },
+    {
+      code: 6155
+      name: 'AdditionalPoolDataConflict'
+      msg: 'The lane has a UID and a policy engine that provides pool data: use one'
+    },
+    {
+      code: 6156
+      name: 'ProviderRequiresLongPoolData'
+      msg: 'A policy engine that provides pool data needs the long pool data format'
+    },
   ]
 }
 
@@ -2104,9 +2267,18 @@ export const IDL: BaseTokenPoolGroups = {
             type: 'bool',
           },
           {
+            name: 'memberCounted',
+            docs: [
+              'Increment 2h group 3 (G6, M3), carved from `reserved`: this hand-linked lane is counted in',
+              "its mint's `StateGroupTail.linked_lane_count` (set by `link_lanes`, `init_group_lanes` and",
+              "`bind_group_member`; cleared by `unlink_lanes`). A bound member's uncounted lane fails closed.",
+            ],
+            type: 'bool',
+          },
+          {
             name: 'reserved',
             docs: ['Room for later fixed-size fields without moving the variable-size ones below.'],
-            type: { array: ['u8', 10] },
+            type: { array: ['u8', 9] },
           },
           {
             name: 'uid',
@@ -2205,6 +2377,20 @@ export const IDL: BaseTokenPoolGroups = {
           { name: 'finalityBpsFee', type: 'u16' },
           { name: 'fastFinalityBpsFee', type: 'u16' },
           { name: 'isEnabled', type: 'bool' },
+        ],
+      },
+    },
+    {
+      name: 'FeeUnsweptReason',
+      docs: ['Why a leave left a fee balance in the vault (`MemberFeesUnswept.reason`).'],
+      type: {
+        kind: 'enum',
+        variants: [
+          { name: 'VaultFrozen' },
+          { name: 'RecipientFrozen' },
+          { name: 'RecipientRequiresMemo' },
+          { name: 'MintPaused' },
+          { name: 'MintTransferHook' },
         ],
       },
     },
@@ -2359,8 +2545,9 @@ export const IDL: BaseTokenPoolGroups = {
           {
             name: 'writableStatics',
             docs: [
-              'Bit i: `static_accounts[i]` is passed writable, and must be owned by `program` (the',
-              "engine's own state, so stateful policies such as volume limits are possible).",
+              'Bit i (i < 4): `static_accounts[i]` is passed writable, and must be owned by `program` (the',
+              "engine's own state, so stateful policies such as volume limits are possible). Bit 7:",
+              '[`ENGINE_PROVIDES_POOL_DATA`].',
             ],
             type: 'u8',
           },
@@ -2644,6 +2831,13 @@ export const IDL: BaseTokenPoolGroups = {
       ],
     },
     {
+      name: 'GroupFeeTokensSet',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'feeTokens', type: { vec: 'publicKey' }, index: false },
+      ],
+    },
+    {
       name: 'GroupLaneClosed',
       fields: [
         { name: 'group', type: 'publicKey', index: false },
@@ -2659,6 +2853,15 @@ export const IDL: BaseTokenPoolGroups = {
           type: 'publicKey',
           index: false,
         },
+        {
+          name: 'byGroupRole',
+          docs: [
+            'Increment 2h (G11): a `CONFIG`, `TOKEN_MANAGER` or `CONNECTION` holder closed a lane the',
+            "group still admits (EVM removal of the token's records).",
+          ],
+          type: 'bool',
+          index: false,
+        },
       ],
     },
     {
@@ -2671,6 +2874,15 @@ export const IDL: BaseTokenPoolGroups = {
         { name: 'remoteToken', type: { defined: 'RemoteAddress' }, index: false },
         { name: 'remoteDecimals', type: 'u8', index: false },
         { name: 'payer', type: 'publicKey', index: false },
+      ],
+    },
+    {
+      name: 'GroupMemberBound',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'mint', type: 'publicKey', index: false },
+        { name: 'memberIndex', type: 'u32', index: false },
+        { name: 'lanesCounted', type: 'u32', index: false },
       ],
     },
     {
@@ -2881,6 +3093,16 @@ export const IDL: BaseTokenPoolGroups = {
           type: { option: 'publicKey' },
           index: false,
         },
+      ],
+    },
+    {
+      name: 'LaneDetached',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'mint', type: 'publicKey', index: false },
+        { name: 'remoteChainSelector', type: 'u64', index: false },
+        { name: 'authority', type: 'publicKey', index: false },
+        { name: 'refundedTo', type: 'publicKey', index: false },
       ],
     },
     {
@@ -3141,6 +3363,16 @@ export const IDL: BaseTokenPoolGroups = {
       ],
     },
     {
+      name: 'MemberFeesUnswept',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'mint', type: 'publicKey', index: false },
+        { name: 'feeTokenMint', type: 'publicKey', index: false },
+        { name: 'amount', type: 'u64', index: false },
+        { name: 'reason', type: { defined: 'FeeUnsweptReason' }, index: false },
+      ],
+    },
+    {
       name: 'MemberFeesWithdrawn',
       fields: [
         { name: 'group', type: 'publicKey', index: false },
@@ -3149,6 +3381,13 @@ export const IDL: BaseTokenPoolGroups = {
         { name: 'amount', type: 'u64', index: false },
         { name: 'recipient', type: 'publicKey', index: false },
         { name: 'feeCollector', type: 'publicKey', index: false },
+      ],
+    },
+    {
+      name: 'MemberLaneCountSaturated',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'mint', type: 'publicKey', index: false },
       ],
     },
     {
@@ -3897,6 +4136,93 @@ export const IDL: BaseTokenPoolGroups = {
       code: 6137,
       name: 'LegacyPoolDataOnPolicyRecord',
       msg: 'A policy record sends the long pool data format: legacy pool data is an inline lane setting',
+    },
+    {
+      code: 6138,
+      name: 'MintNotGroupMember',
+      msg: 'The mint is not a bound member of this group (join_group or bind_group_member)',
+    },
+    {
+      code: 6139,
+      name: 'GroupMemberHasLinkedLanes',
+      msg: 'The member still has counted hand-linked lanes: unlink or detach them first',
+    },
+    {
+      code: 6140,
+      name: 'MemberLaneNotLinked',
+      msg: 'A bound group member has no lane outside its group',
+    },
+    {
+      code: 6141,
+      name: 'LaneMintNotMember',
+      msg: "The lane's mint is not a bound member of the lane's group",
+    },
+    {
+      code: 6142,
+      name: 'MemberLaneNotCounted',
+      msg: "The member's hand-linked lane is not counted (bind_group_member)",
+    },
+    {
+      code: 6143,
+      name: 'MintIsMemberOfOtherGroup',
+      msg: 'The mint is a bound member of another group',
+    },
+    {
+      code: 6144,
+      name: 'FeeTokenVaultMissing',
+      msg: 'Every fee token the group lists must be passed, in list order',
+    },
+    { code: 6145, name: 'TooManyGroupFeeTokens', msg: 'A group lists at most 4 fee tokens' },
+    {
+      code: 6146,
+      name: 'InvalidFeeToken',
+      msg: 'The fee token must be an SPL Token mint, or a Token-2022 mint without TransferHook, Pausable, NonTransferable, DefaultAccountState or PermanentDelegate',
+    },
+    {
+      code: 6147,
+      name: 'MemberPausedByGroup',
+      msg: 'The group pauses this member: its token owner cannot leave',
+    },
+    {
+      code: 6148,
+      name: 'MembersNotBound',
+      msg: 'Every member of the group must be bound before the cutover (bind_group_member)',
+    },
+    {
+      code: 6149,
+      name: 'LanePausedByGroup',
+      msg: 'The group pauses this lane: its token owner cannot move it out',
+    },
+    { code: 6150, name: 'SubsetTokenNotFound', msg: "The token is not in the chain's subset" },
+    {
+      code: 6151,
+      name: 'MemberFeesFrozen',
+      msg: 'A member fee account is frozen or its mint paused: only a group admin can remove the member',
+    },
+    {
+      code: 6152,
+      name: 'ProviderNeedsBothDirections',
+      msg: 'A policy engine that provides pool data must run on send and on receive',
+    },
+    {
+      code: 6153,
+      name: 'EnginePoolDataInvalid',
+      msg: "The policy engine's return data does not come from the engine",
+    },
+    {
+      code: 6154,
+      name: 'EnginePoolDataTooLong',
+      msg: "The policy engine's pool data exceeds 512 bytes",
+    },
+    {
+      code: 6155,
+      name: 'AdditionalPoolDataConflict',
+      msg: 'The lane has a UID and a policy engine that provides pool data: use one',
+    },
+    {
+      code: 6156,
+      name: 'ProviderRequiresLongPoolData',
+      msg: 'A policy engine that provides pool data needs the long pool data format',
     },
   ],
 }

@@ -54,6 +54,7 @@ import {
   poolGroupPdas,
   poolGroupRecordView,
 } from '../accounts.ts'
+import { ENGINE_PROVIDES_POOL_DATA } from '../decode.ts'
 import { isPoolGroupsProgram } from '../lane-gate.ts'
 import { type PoolGroupLaneState, OVERRIDE_GROUP_RATE_LIMITED, isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
@@ -1062,7 +1063,9 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
           ? {
               program: new PublicKey(oldHook.program),
               staticAccounts: oldHook.staticAccounts.map((k) => new PublicKey(k)),
-              writableStatics: oldHook.writableStatics.reduce((m, i) => m | (1 << i), 0),
+              writableStatics:
+                oldHook.writableStatics.reduce((m, i) => m | (1 << i), 0) |
+                (oldHook.providesPoolData ? ENGINE_PROVIDES_POOL_DATA : 0),
               onSend: oldHook.onSend,
               onReceive: oldHook.onReceive,
             }

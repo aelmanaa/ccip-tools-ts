@@ -17,7 +17,7 @@ import type { IdlTypes } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
 import type { LaneRecordType } from '../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-c8169a8/BURN_MINT_TOKEN_POOL.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import type { MultiTokenPoolStepSigner } from '../../multi-token-pool.ts'
 import { type GroupAccount, poolGroupsCoder } from './accounts.ts'

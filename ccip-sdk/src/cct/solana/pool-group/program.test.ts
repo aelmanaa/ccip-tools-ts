@@ -15,7 +15,7 @@ const PROBES = {
   drivenLanes: sighash('global', 'materialize_group_lanes'),
   drivenLanesV2Layout: sighash('global', 'close_group_lanes'),
   roles: sighash('global', 'observe_group_role'),
-  parity2h: sighash('global', 'set_parity_cutover'),
+  parity2h: sighash('global', 'bind_group_member'),
 }
 type Feature = keyof typeof PROBES
 
@@ -112,7 +112,7 @@ describe('getPoolGroupProgramFeatures', () => {
     ])
   })
 
-  it('every probe builds with the 5c9cfb9 IDL (m11)', async () => {
+  it('every probe builds with the c8169a8 IDL (m11); parity2h probes bind_group_member (S9 Q1)', async () => {
     const { chain, calls } = chainAnswering({})
     await getPoolGroupProgramFeatures(chain, Keypair.generate().publicKey)
     assert.deepEqual(calls.sort(), (Object.keys(PROBES) as Feature[]).sort())

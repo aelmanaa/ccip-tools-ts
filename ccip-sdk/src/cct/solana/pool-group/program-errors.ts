@@ -56,6 +56,42 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
     DestOverheadNotFound: "set a destination gas overhead on the lane's DestOverhead source",
     InvalidTokenTransferFeeDestGasOverhead:
       'the destination gas overhead must be non-zero when bytes are set',
+    // 2h group 3 (membership and fee custody), codes 6138-6151
+    MintNotGroupMember:
+      'join the token (joinPoolGroup), or bind a member that joined before 2h group 3 (bindPoolGroupMembers), before linking its lanes',
+    GroupMemberHasLinkedLanes:
+      "unlink the member's hand-linked lanes (the token owner), or detach them (detachPoolGroupMemberLanes, CONFIG, TOKEN_MANAGER or CONNECTION), then remove it",
+    MemberLaneNotLinked:
+      "a bound member's standalone lane is stopped: link it to the member's group, close it, or leave the group",
+    LaneMintNotMember:
+      "the lane's group is not the token's bound group (the token is a member of another group, left this one, carries another member index, or the group cut over): unlink or detach the lane, or join and bind the token",
+    MemberLaneNotCounted: 'count the lane with bindPoolGroupMembers',
+    MintIsMemberOfOtherGroup:
+      "the token is bound in another group, or its slot is held by a group it left that has not cut over: leave that group, or cut that group over and pass its Group as the token's proof",
+    FeeTokenVaultMissing:
+      "pass, per listed fee token and in list order, the fee mint and the member's fee vault (and on a removal the fee mint's token program and the recipient's token account)",
+    TooManyGroupFeeTokens: 'a group lists at most 4 fee tokens',
+    InvalidFeeToken:
+      'a fee token must be an initialized SPL Token mint, or a Token-2022 mint without MintCloseAuthority, DefaultAccountState, NonTransferable, PermanentDelegate, TransferHook or Pausable',
+    MemberPausedByGroup:
+      'the group (or its token pause on this token) is paused: the group lifts the pause, or a group admin removes the member',
+    MembersNotBound: 'bind every member first (bindPoolGroupMembers), or remove the unbound ones',
+    LanePausedByGroup:
+      "the lane's group, chain or lane pause, or the group's token pause, holds it: the group lifts the pause, or a CONFIG, TOKEN_MANAGER or CONNECTION holder detaches or closes the lane",
+    SubsetTokenNotFound:
+      "after the cutover the chain's subset does not admit this member: admit it, or move CONNECTION inline",
+    MemberFeesFrozen:
+      "a fee vault, recipient or the member's own mint is frozen, paused or hooked: thaw or unpause it, or a group admin removes the member (the amount then stays the token owner's)",
+    // 2h group 4 (pool-data providers), codes 6152-6156
+    ProviderNeedsBothDirections:
+      'a pool-data provider engine must be called on send and on receive (onSend and onReceive)',
+    EnginePoolDataInvalid:
+      "the provider's return data must come from the engine program itself: fix the engine",
+    EnginePoolDataTooLong: 'a provider returns at most 512 bytes of pool data: fix the engine',
+    AdditionalPoolDataConflict:
+      "the lane has a UID and its SECURITY engine provides pool data: clear the lane's UID, or turn the provider off",
+    ProviderRequiresLongPoolData:
+      "the lane sends legacy pool data and its SECURITY engine provides pool data: set the lane's format to 'long' (setPoolGroupLanePoolData)",
   }
 
 /** Anchor's `AccountDidNotDeserialize`. */

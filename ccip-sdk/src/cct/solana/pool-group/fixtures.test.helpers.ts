@@ -410,7 +410,7 @@ const PROBE_TAGS = [
   'materialize_group_lanes',
   'close_group_lanes',
   'observe_group_role',
-  'set_parity_cutover',
+  'bind_group_member', // `parity2h` since S9a (Q1)
 ].map((n) => sighash('global', n))
 
 /**
@@ -426,7 +426,7 @@ function probeAnswer(accounts: Accounts, tx: VersionedTransaction, features: 'al
   const at = PROBE_TAGS.findIndex((t) => t.equals(tag))
   const first = tx.message.staticAccountKeys[ix.accountKeyIndexes[0] ?? -1]
   if (at < 0 || !first || accounts.has(first.toBase58())) return undefined
-  // a 2g program (61671e4) answers set_parity_cutover with InstructionFallbackNotFound
+  // a 2g program (61671e4) answers the parity2h probe with InstructionFallbackNotFound
   const code = features === '2g' && at === PROBE_TAGS.length - 1 ? 101 : 3012
   return {
     context: { slot: 100 },
