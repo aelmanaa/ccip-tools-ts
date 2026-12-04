@@ -68,6 +68,7 @@ import {
   type PlannerContext,
   type StepSpec,
   keys,
+  laneKeyOf,
   runScopedId,
   specOf,
   stepId,
@@ -80,6 +81,7 @@ import {
   assignmentHolds,
   chainLanesStep,
   checkStep,
+  feeTokensToWrite,
   groupSigner,
   laneCheckOptions,
   laneOf,
@@ -89,6 +91,7 @@ import {
   memberRemoteTokensGate,
   membershipApproverOf,
   membershipStepSigner,
+  noFeeTokensFinding,
   opBase,
   opStep,
   orderSections,
@@ -100,6 +103,7 @@ import {
   sectionHolds,
   securityCopiedFindings,
 } from './flow-common.ts'
+import { inFlightWaits } from './in-flight.ts'
 import type {
   GenerateOnboardMultiTokenPoolTokensParams,
   PoolGroupOnboardingCreate,
@@ -158,6 +162,10 @@ export type ParsedOnboarding = {
   feeTokens: string[] | 'billing'
   /** Lanes the joins may stop (rules 1, 2: the tokens' standalone and other-group lanes), exact per join. */
   acknowledgeStoppedLanes: PoolGroupLaneKey[]
+  /** Lanes a join stops whose remote stop the caller attests (S9d minor 4). */
+  remoteStopped: Set<string>
+  /** Lanes a join stops whose inbound drain the caller attests. */
+  drained: Set<string>
 }
 
 /**
@@ -327,6 +335,18 @@ export function parseOnboarding(params: GenerateOnboardMultiTokenPoolTokensParam
         NAME,
         'solana.acknowledgeStoppedLanes',
         solana.acknowledgeStoppedLanes,
+      ),
+      remoteStopped: new Set(
+        parseLaneKeys(
+          NAME,
+          'solana.confirmRemoteOutboundStopped',
+          solana.confirmRemoteOutboundStopped,
+        ).map(laneKeyOf),
+      ),
+      drained: new Set(
+        parseLaneKeys(NAME, 'solana.confirmInFlightDrained', solana.confirmInFlightDrained).map(
+          laneKeyOf,
+        ),
       ),
       ...(create && { create }),
       ...(poolGroupId !== undefined && params.poolGroupAddress === undefined && { poolGroupId }),
@@ -1010,6 +1030,22 @@ export function expandOnboardingFrom(
         const id = stepId(ctx, 'joinPoolGroup', key)
         for (const t of chunk) joinIdOf.set(t.mint, id)
         const joinSigner = membershipStepSigner(ctx, owner, approver)
+        // S9d minor 4: the stops of this chunk's mints the caller acknowledged (the op's list is
+        // exact), each after its remote stop and inbound drain (the in-flight runbook)
+        const stopped = parsed.acknowledgeStoppedLanes.filter((l) =>
+          chunk.some((t) => t.mint === l.tokenAddress),
+        )
+        const waitIds = stopped.map((l) => {
+          const w = inFlightWaits<Name>(ctx, l, {
+            attested: parsed.remoteStopped.has(laneKeyOf(l)),
+            drained: parsed.drained.has(laneKeyOf(l)),
+            confirmRemoteParam: 'solana.confirmRemoteOutboundStopped',
+            confirmDrainParam: 'solana.confirmInFlightDrained',
+            what: 'the join',
+          })
+          specs.push(...w.specs)
+          return w.drainId
+        })
         // a live chain is listed later, in the transaction that creates its lane paused (M6)
         const members: PoolGroupMemberEntry[] = chunk.map((t) => {
           const live = new Set(liveOf(t).map((r) => r.selector))
@@ -1025,8 +1061,8 @@ export function expandOnboardingFrom(
               id,
               name: 'joinPoolGroup',
               operation: 'joinPoolGroup',
-              dependsOn: chunk.flatMap((t) => afterToken(t.mint)),
-              summary: `${chunk.length} token(s) join the pool group`,
+              dependsOn: [...chunk.flatMap((t) => afterToken(t.mint)), ...waitIds],
+              summary: `${chunk.length} token(s) join the pool group${stopped.length ? `; stops ${stopped.length} lane(s) (rules 1, 2)` : ''}`,
               writeSet: chunk.map((t) => keys.member(t.mint)),
               guardReads: [
                 ...new Set(chunk.flatMap((t) => t.remotes.map((r) => keys.chain(g, r.selector)))),
@@ -1039,13 +1075,7 @@ export function expandOnboardingFrom(
               ...opBase(ctx),
               poolGroupMembers: members,
               ...(approver && { groupApprover: approver }),
-              // S9d: the stops of this chunk's mints the caller acknowledged (the op's list is exact)
-              ...(() => {
-                const mine = parsed.acknowledgeStoppedLanes.filter((l) =>
-                  chunk.some((t) => t.mint === l.tokenAddress),
-                )
-                return mine.length ? { acknowledgeStoppedLanes: mine } : {}
-              })(),
+              ...(stopped.length && { acknowledgeStoppedLanes: stopped }),
             },
             { authority: joinSigner.authority },
           ),
@@ -1349,7 +1379,13 @@ export function expandOnboardingFrom(
   // members' fees in them (default the router's enabled billing tokens; FEE_COLLECTOR_ROLE)
   const joins = specs.filter((sp) => ['joinPoolGroup', 'initPoolGroupLanes'].includes(sp.step.name))
   const v3 = state.group ? state.group.version >= 3 : !!parsed.create
-  if (parity2h && v3 && joins.length && !state.group?.registry?.feeTokens.length) {
+  // S9d M3: a version-2 registry holds its list already (an empty one is a value)
+  const writeFees = feeTokensToWrite(state.group?.registry, parsed.feeTokens, false)
+  if (parity2h && v3 && joins.length && !writeFees && !state.group?.registry?.feeTokens.length)
+    findings.push(noFeeTokensFinding(g.toBase58()))
+  if (parity2h && v3 && joins.length && writeFees) {
+    if (Array.isArray(parsed.feeTokens) && !parsed.feeTokens.length)
+      findings.push(noFeeTokensFinding(g.toBase58()))
     const id = stepId(ctx, 'setPoolGroupFeeTokens')
     specs.push(
       opStep(

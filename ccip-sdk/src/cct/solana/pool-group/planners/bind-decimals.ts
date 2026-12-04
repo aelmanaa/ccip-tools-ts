@@ -771,11 +771,28 @@ async function strandedMoves(
       typeSource: source,
       limits: [],
     }
+    // S9d minor 6: an override that does not decode would leave its FTF pair unwritten
+    const refusal = ftfOverrideRefusal(s, laneId(stranded[i]!))
+    if (refusal) throw new CCTParamsInvalidError(NAME, 'lanes', refusal)
     entry.tokenAddresses.push(s.mint.toBase58())
     entry.limits.push(...strandedInlineLimits(s, decimals, scale))
     out.set(key, entry)
   }
   return [...out.values()]
+}
+
+/**
+ * Why a stranded lane cannot move inline (S9d minor 6): the move writes its FTF pair into the lane's
+ * override, and an override that exists but does not decode would be skipped silently (its stored
+ * configs unknown). `undefined` when the override reads or is absent. Pure.
+ * @internal
+ */
+export function ftfOverrideRefusal(
+  state: Pick<PoolGroupLaneState, 'ftfOverrideUnreadable'>,
+  lane: string,
+): string | undefined {
+  if (state.ftfOverrideUnreadable === undefined) return undefined
+  return `the FTF override (ChainConfigOverride) of ${lane} does not decode (${state.ftfOverrideUnreadable}), so moving its RATE_LIMIT inline cannot write its fast-finality buckets: report the account to the program team; the lane cannot move inline until it reads`
 }
 
 /**

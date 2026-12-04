@@ -975,7 +975,7 @@ export function expandEnablementFrom(
   if (growth) {
     const total = (growth.group ?? 0) + (growth.policy ?? 0)
     findings.push({
-      check: 'ACCOUNT_LOCKS_EXCEEDED',
+      check: 'GROWTH_RENT',
       severity: 'warning',
       tokenAddress: '',
       remoteChainSelector: C,

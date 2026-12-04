@@ -149,6 +149,8 @@ export type PoolGroupLaneState = {
   ftfOverrideTokens?: { inbound: bigint; outbound: bigint }
   /** The override's stored FTF bucket configs (inbound, outbound, IDL), when it decodes (S9 §3.3). */
   ftfOverrideConfig?: { inbound: RateLimitConfig; outbound: RateLimitConfig }
+  /** The override exists but does not decode (S9d minor 6): why. Its FTF buckets are unknown. */
+  ftfOverrideUnreadable?: string
 }
 
 /** A mint's token pause in one group (2h `StateGroupTail` flags). @internal */
@@ -462,8 +464,10 @@ export function attachPoolGroupLaneToken(
         inbound: decodeRateLimitConfig(o.base.inboundRateLimit.cfg),
         outbound: decodeRateLimitConfig(o.base.outboundRateLimit.cfg),
       }
-    } catch {
-      // an override that does not decode: left unset
+    } catch (err) {
+      // an override that does not decode: its configs unset, and the reason kept (a write that
+      // would rewrite its FTF pair refuses it, S9d minor 6)
+      state.ftfOverrideUnreadable = err instanceof Error ? err.message : String(err)
     }
   return state
 }

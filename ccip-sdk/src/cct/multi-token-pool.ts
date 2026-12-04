@@ -436,6 +436,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'OWN_POOLS_OVERFLOW',
   'MEMBER_LANE_STOPPED',
   'STATE_LAYOUT_INVALID',
+  'GROWTH_RENT',
 ] as const
 
 /** One lane check code. */

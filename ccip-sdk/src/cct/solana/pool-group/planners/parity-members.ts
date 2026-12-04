@@ -24,8 +24,8 @@ import { laneId, readPoolStates } from '../operations/write-common.ts'
 import { roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import { type PlannerContext, type StepSpec, keys, laneKeyOf, specOf, stepId } from './context.ts'
-import { groupSigner, opBase, opStep } from './flow-common.ts'
-import { inFlightWaits } from './remove-token.ts'
+import { feeTokensToWrite, groupSigner, noFeeTokensFinding, opBase, opStep } from './flow-common.ts'
+import { inFlightWaits } from './in-flight.ts'
 import type { PoolGroupParityMigrationStepName, PoolGroupParityStatus } from './types.ts'
 
 type Name = PoolGroupParityMigrationStepName
@@ -128,13 +128,14 @@ export async function membershipSteps(
   const ids: string[] = []
 
   // ── 4b: the fee tokens (only when the registry lists none, or a given list differs) ──
+  // S9d M3: a version-2 registry holds a list (an empty one is a value): rewritten only when a
+  // given list differs, else the step would be planned again after it landed
   const registry = status.registries.find((r) => r.poolGroupAddress === G)
   const listed = registry?.feeTokens ?? []
-  const differs =
-    parsed.feeTokensGiven &&
-    Array.isArray(parsed.feeTokens) &&
-    [...parsed.feeTokens].sort().join() !== [...listed].sort().join()
-  if (!listed.length || differs) {
+  const write = feeTokensToWrite(registry, parsed.feeTokens, parsed.feeTokensGiven)
+  if (write ? Array.isArray(parsed.feeTokens) && !parsed.feeTokens.length : !listed.length)
+    findings.push(noFeeTokensFinding(G))
+  if (write) {
     const id = stepId(ctx, 'setPoolGroupFeeTokens')
     ids.push(id)
     specs.push(
@@ -199,10 +200,17 @@ export async function membershipSteps(
         reason: `the lane's mint is not a bound member of ${G} (${l.class === 'nonMember' ? 'b: never joined, or left' : 'c: a member of another group'}): the cutover stops it (rule 6) unless it is detached (resolve.detach) or acknowledged (resolve.acknowledgeStop); the cutover is refused until then`,
       })
 
-  /** The waits before a step that stops `lanes`, unless acknowledged; returns their drain ids. */
+  /**
+   * The waits before a step that stops `lanes`, unless listed in `acknowledgeStoppedLanes` (then a
+   * warning names the skip); returns their drain ids.
+   */
   const waitsFor = (lanes: readonly PoolGroupLaneKey[], what: string): string[] =>
     lanes
-      .filter((l) => !parsed.acknowledgeStoppedLanes.has(laneKeyOf(l)))
+      .filter((l) => {
+        if (!parsed.acknowledgeStoppedLanes.has(laneKeyOf(l))) return true
+        findings.push(waitsSkipped(l, what))
+        return false
+      })
       .map((l) => {
         const w = inFlightWaits<Name>(ctx, l, {
           attested: parsed.remoteStopped.has(laneKeyOf(l)),
@@ -337,6 +345,21 @@ export async function membershipSteps(
   return { specs, findings, ids }
 }
 
+/**
+ * The warning of a lane whose in-flight waits are skipped (`acknowledgeStoppedLanes`, S9d M4): the
+ * step stops it without waiting for its remote stop and inbound drain.
+ * @internal
+ */
+export function waitsSkipped(l: PoolGroupLaneKey, what: string): MultiTokenPoolLaneFinding {
+  return {
+    check: 'MEMBER_LANE_STOPPED',
+    severity: 'warning',
+    tokenAddress: l.tokenAddress,
+    remoteChainSelector: l.remoteChainSelector,
+    reason: `${what} stops the lane without its in-flight waits (listed in acknowledgeStoppedLanes): messages still in flight on it fail on arrival and are re-executed manually once it works again (reexecuteStoppedInbound)`,
+  }
+}
+
 /** A lane a migration step stops, acknowledged: its transfers revert from then on. */
 function stoppedFinding(l: PoolGroupLaneKey, why: string): MultiTokenPoolLaneFinding {
   return {
@@ -375,9 +398,15 @@ export function cutoverMembership(
   const problems = cutoverProblems(parsed, status, G, cutoverAcks)
   const waits: StepSpec<Name>[] = []
   const waitIds: string[] = []
+  const skipped: MultiTokenPoolLaneFinding[] = []
   for (const l of stops) {
     const k = laneKeyOf(l)
-    if (parsed.acknowledgeStoppedLanes.has(k) || cutoverAcks.has(k)) continue
+    // S9d M4: `acknowledge.cutover.<g>.stoppedLanes` resolves the lane (5a) and lets the cutover
+    // stop it; only `acknowledgeStoppedLanes` skips its waits, with a warning
+    if (parsed.acknowledgeStoppedLanes.has(k)) {
+      skipped.push(waitsSkipped(l, `the cutover of ${G}`))
+      continue
+    }
     const w = inFlightWaits<Name>(ctx, l, {
       attested: parsed.remoteStopped.has(k),
       drained: parsed.drained.has(k),
@@ -393,7 +422,10 @@ export function cutoverMembership(
     waits,
     waitIds,
     problems,
-    findings: stops.map((l) => stoppedFinding(l, `the cutover of ${G} stops it (rules 6, 7)`)),
+    findings: [
+      ...stops.map((l) => stoppedFinding(l, `the cutover of ${G} stops it (rules 6, 7)`)),
+      ...skipped,
+    ],
   }
 }
 
