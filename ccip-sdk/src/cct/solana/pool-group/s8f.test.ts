@@ -219,12 +219,15 @@ describe('S8f: the migration expansion over a mocked status', () => {
       [a, b].sort((x, y) => x.localeCompare(y)),
     )
 
-    // the chain's drawing lanes changed since (a lane added): the seal no longer decodes, so
-    // nothing is refilled automatically, with a warning naming what to do
+    // the chain's drawing lanes changed since (a lane added before them in the order, so the
+    // bitmap shifts): the seal no longer decodes, so nothing is refilled automatically, with a
+    // warning naming what to do (a lane added after them leaves the seal decodable, and exact)
+    let earliest = mint()
+    while (drawingOrder.some((x) => earliest.localeCompare(x) >= 0)) earliest = mint()
     const moved = await expand(
       statusOf({
         decimalsPerTarget: [
-          { ...drawing, lanes: [...drawing.lanes, { ...key(mint()), decimals: 9 }] },
+          { ...drawing, lanes: [...drawing.lanes, { ...key(earliest), decimals: 9 }] },
         ],
         ftfRefill: [{ ...key(a), poolGroupAddress: G }],
       }),
