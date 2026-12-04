@@ -160,8 +160,10 @@ describe(
               tokenAddress: D,
               remoteTokenAddress: TKD,
               remoteTokenDecimals: 18,
-              // no own pools: the lane trusts its CONNECTION record's
-              remotePoolAddresses: [],
+              // an own pool, as a real lane has (S9e review: the empty list was a 2g-era
+              // workaround; binary T migrates the lane either way). D's accounts still only grow
+              // in migrate_lanes (asserted below); the batch's shrinking side is its Devnet lanes
+              remotePoolAddresses: [`0x${'cc'.repeat(20)}`],
             },
           ],
           classSource: {
@@ -207,6 +209,9 @@ describe(
           deriveTokenPoolChainConfigOverridePda(POOL_GROUPS_PROGRAM, SEPOLIA, new PublicKey(D)),
         ]
         const excess = await Promise.all(dLane.map((a) => rentExcess(started.connection, a)))
+        const lengthOf = async (a: PublicKey) =>
+          (await started.connection.getAccountInfo(a))?.data.length ?? null
+        const lengthsBefore = await Promise.all(dLane.map(lengthOf))
         assert.ok(
           excess.some((x) => x === 0),
           `a 2g-created lane account holds exact rent: ${excess.join(',')}`,
@@ -218,9 +223,49 @@ describe(
         const cases = setup.groups.flatMap((x) => x.cases)
         const dCase = cases.find((c) => c.mint === D && c.selector === SEPOLIA)
         assert.ok(dCase, "D's 2g-created lane migrated")
+        // D's lane: the 2h layout grows its ChainConfigV2 (topped up from exact rent); nothing shrinks
+        const lengthsAfter = await Promise.all(dLane.map(lengthOf))
+        lengthsBefore.forEach((n, i) => {
+          if (n !== null && lengthsAfter[i] !== null)
+            assert.ok(lengthsAfter[i]! >= n, `D's lane account ${i}: ${n} -> ${lengthsAfter[i]}`)
+        })
+        assert.ok(lengthsAfter[1]! > lengthsBefore[1]!, "D's ChainConfigV2 grows")
+        const others = cases.filter((c) => c.signature === dCase.signature && c.mint !== D)
+        assert.ok(others.length, 'the same transaction converted other (Devnet) lanes')
+        // S9e review m3: and those Devnet lanes were over-funded going in (lamports before the
+        // batch above the rent of their migrated length), so the batch mixed a top-up with lanes
+        // whose resizes return lamports
+        const migrate = await started.connection.getTransaction(dCase.signature, {
+          commitment: 'confirmed',
+          maxSupportedTransactionVersion: 0,
+        })
+        assert.ok(migrate?.meta, 'the migrate_lanes transaction is readable')
+        const keys = migrate.transaction.message
+          .getAccountKeys({ accountKeysFromLookups: migrate.meta.loadedAddresses })
+          .keySegments()
+          .flat()
+        const overFunded: number[] = []
+        for (const c of others)
+          for (const a of [
+            deriveTokenPoolChainConfigPda(POOL_GROUPS_PROGRAM, c.selector, new PublicKey(c.mint)),
+            deriveTokenPoolChainConfigV2Pda(POOL_GROUPS_PROGRAM, c.selector, new PublicKey(c.mint)),
+            deriveTokenPoolChainConfigOverridePda(
+              POOL_GROUPS_PROGRAM,
+              c.selector,
+              new PublicKey(c.mint),
+            ),
+          ]) {
+            const i = keys.findIndex((k) => k.equals(a))
+            const info = await started.connection.getAccountInfo(a)
+            if (i < 0 || !info) continue
+            const rent = await started.connection.getMinimumBalanceForRentExemption(
+              info.data.length,
+            )
+            overFunded.push(migrate.meta.preBalances[i]! - rent)
+          }
         assert.ok(
-          cases.some((c) => c.signature === dCase.signature && c.mint !== D),
-          'the same transaction converted other (Devnet) lanes',
+          overFunded.some((x) => x > 0),
+          `a Devnet lane of the batch was over-funded: ${overFunded.join(',')}`,
         )
         for (const a of dLane) {
           const x = await rentExcess(started.connection, a)

@@ -269,16 +269,17 @@ describe(
         isParam('withdrawFirst', /FeeVaultNotEmpty/),
       )
       const funded = await stateRentExcess(conn(), new PublicKey(A), 64)
+      // S9e review m3: the fixture's State is short of the new length's rent, so this pins the
+      // top-up (not the never-refund branch)
+      assert.ok(funded.excess < 0, `the State is short at the new length: ${funded.excess}`)
       const r = await cct.joinPoolGroup({ ...join, withdrawFirst: true, wallet: ownerWallet() })
       // S9e (binary T): the tail write tops the State up to the rent of its new length when short,
       // and never refunds an excess
       const joined = await stateRentExcess(conn(), new PublicKey(A))
       assert.equal(joined.length, funded.length + 64)
       assert.ok(joined.excess >= 0, 'rent-exempt at the new length')
-      assert.equal(
-        joined.lamports,
-        funded.excess >= 0 ? funded.lamports : funded.lamports - funded.excess,
-      )
+      assert.equal(joined.lamports, funded.lamports - funded.excess)
+      assert.equal(joined.excess, 0, 'topped up to exactly the rent')
       assert.deepEqual(r.withdrawn, [
         { tokenAddress: A, feeTokenMint: F1.toBase58(), amount: 500n },
       ])

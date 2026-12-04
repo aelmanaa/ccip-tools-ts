@@ -376,7 +376,12 @@ describe(
           confirmRemoteOutboundStopped: [lane],
           payer: stranger.publicKey.toBase58(),
         }),
-        (e: unknown) => e instanceof CCTParamsInvalidError,
+        // as a role: the stranger holds none (S9e review m3: the reason, not just the type)
+        (e: unknown) =>
+          e instanceof CCTParamsInvalidError &&
+          e.message.includes(`${stranger.publicKey.toBase58()} may not sign`) &&
+          /close_group_lanes as a group role/.test(e.message) &&
+          /CONNECTION_ROLE/.test(e.message),
       )
       // ... and by the program: the role's own close, signed by the stranger instead
       const roleClose = await cct.generateUnsignedClosePoolGroupLanes({
