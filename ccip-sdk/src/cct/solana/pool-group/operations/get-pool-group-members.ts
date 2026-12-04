@@ -1,9 +1,7 @@
-import { PublicKey } from '@solana/web3.js'
+import type { PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
-import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
-import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { SolanaQuery } from '../../query.ts'
 import { decodePoolGroupMember, poolGroupPdas } from '../accounts.ts'
 import type { GetPoolGroupMembersParams, GetPoolGroupMembersResult } from '../types.ts'
@@ -15,7 +13,7 @@ import {
   readPoolGroup,
 } from './common.ts'
 import { toPoolGroupMember } from './members.ts'
-import { memberMembershipOf, registryView } from './token-membership.ts'
+import { readMemberMemberships, registryView } from './token-membership.ts'
 
 type Parsed = ParsedPoolGroupRef & { mints?: PublicKey[] }
 
@@ -63,19 +61,18 @@ export class GetPoolGroupMembers extends SolanaQuery<
         return { address, member }
       })
     } else members = await listPoolGroupMembers(this.name, chain, ref.program, ref.group)
-    const states = await getMultipleAccountsInfoPaged(
-      chain.connection,
-      members.map(({ member }) =>
-        deriveTokenPoolConfigPda(ref.program, new PublicKey(member.mint)),
-      ),
+    const memberships = await readMemberMemberships(
+      chain,
+      ref.program,
+      ref.group,
+      members.map(({ member }) => member.mint),
     )
-    const group = ref.group.toBase58()
     return {
       registry,
       poolGroupMembers: members
         .map(({ address, member }, i) => ({
           ...toPoolGroupMember(address.toBase58(), member),
-          membership: memberMembershipOf(states[i], ref.program, group),
+          membership: memberships[i] ?? null,
         }))
         .sort((a, b) => a.memberIndex - b.memberIndex),
     }

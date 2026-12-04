@@ -10,11 +10,13 @@ import type { UnsignedSolanaTx } from '../../../solana/types.ts'
 import type {
   MultiTokenPoolDirection,
   MultiTokenPoolGrantableRole,
+  MultiTokenPoolLaneFinding,
   MultiTokenPoolRole,
   MultiTokenPoolSnapshot,
   PoolDataFormat,
 } from '../../multi-token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
+import type { PoolGroupEvent } from './events.ts'
 
 /**
  * Pool-group features a pool program may have, probed per instruction: `groups` (pool groups and
@@ -526,7 +528,8 @@ export type PoolGroupRegistry = {
   memberCount: number
   /**
    * Members whose mint is bound to the group (a 2h join, or `bind_group_member`). The parity
-   * cutover needs it to equal `memberCount` (`MembersNotBound`).
+   * cutover needs it at least `memberCount` (`MembersNotBound`, compared with `>=`: a leave
+   * decrements it saturating, so a drift never blocks).
    */
   boundMemberCount: number
   /**
@@ -567,6 +570,7 @@ export type PoolGroupTokenSlot = {
  * The layout of a mint's pool `State`: the standard length (no slot), the standard length plus the
  * 64-byte slot, or a length no layout explains (`invalid`: every slot writer refuses it with
  * `InvalidStateLayout`, and transfers read it as no slot; a 48-byte group 1-2 tail is `invalid`).
+ * The internal decoder's names for the same three cases are `none`, `group64` and `invalid`.
  */
 export type PoolGroupStateLayout = 'standard' | 'tail64' | 'invalid'
 
@@ -606,6 +610,25 @@ export type GetPoolGroupTokenMembershipResult = {
    * this program.
    */
   heldUntilCutoverOf: string | null
+}
+
+/** Params of `getPoolGroupTransactionEvents`. */
+export type GetPoolGroupTransactionEventsParams = PoolGroupProgramRef & {
+  /** The landed transaction's signature (e.g. a Squads vault execution). */
+  signature: string
+}
+
+/** Result of `getPoolGroupTransactionEvents`. */
+export type GetPoolGroupTransactionEventsResult = {
+  /** The signature read. */
+  signature: string
+  /** The program's events in log order (self-CPI and log events), decoded with the vendored IDL. */
+  events: PoolGroupEvent[]
+  /**
+   * Warnings: the accounting anomalies among the events (`LaneReleaseSaturated`,
+   * `MemberLaneCountSaturated`), or the transaction could not be read (`EVENTS_UNREAD`).
+   */
+  findings: MultiTokenPoolLaneFinding[]
 }
 
 /** Lane kind from the `ChainConfig` marker and the `ChainConfigV2` tail. */
@@ -697,7 +720,10 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
   inlineHook: PoolGroupHookConfig | null
   /**
    * The mint's group slot (its pool `State` tail), whatever group holds it; `null` for none. The
-   * seven membership rules read it (a bound member's lanes outside its group stop).
+   * seven membership rules read it (a bound member's lanes outside its group stop). Note: on a lane
+   * or token read, `membership` is the raw slot ({@link PoolGroupTokenSlot}); on a member read
+   * (`getPoolGroupMembers`) it is the member's membership of the group read
+   * ({@link PoolGroupMemberMembership}), which carries the slot too.
    */
   membership: PoolGroupTokenSlot | null
   /**

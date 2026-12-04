@@ -13,6 +13,7 @@ import { type PublicKey, PublicKey as Key } from '@solana/web3.js'
 
 import type { BaseTokenPoolGroups } from '../../../solana/idl/pool-groups-c8169a8/BASE_TOKEN_POOL.ts'
 import type { SolanaChain, SolanaTransaction } from '../../../solana/index.ts'
+import { withRetry } from '../../../utils.ts'
 import type { MultiTokenPoolLaneFinding } from '../../multi-token-pool.ts'
 import { POOL_GROUPS_PROGRAM_IDL } from './program.ts'
 
@@ -117,10 +118,15 @@ export function poolGroupEventWarning(event: PoolGroupEvent): MultiTokenPoolLane
   return null
 }
 
+/** Transactions read back at once (`getTransaction`), as the write guard's lane checks chunk. */
+const EVENT_READ_CONCURRENCY = 4
+
 /**
  * The pool-group events of landed transactions, read back with core `getTransaction` (S9 §2.11),
- * and the warnings they carry ({@link poolGroupEventWarning}). A transaction whose record cannot be
- * read gives a warning naming it, never an error: the write landed.
+ * and the warnings they carry ({@link poolGroupEventWarning}). A record the RPC does not serve yet
+ * (`null` right after confirmation) is retried briefly (`withRetry`, 3 attempts); a transaction
+ * whose record still cannot be read gives a warning naming it (`EVENTS_UNREAD`), never an error: the
+ * write landed. At most 4 reads run at once.
  * @param chain - The chain.
  * @param program - The pool-groups program.
  * @param hashes - The landed transaction signatures, in order.
@@ -128,31 +134,56 @@ export function poolGroupEventWarning(event: PoolGroupEvent): MultiTokenPoolLane
  * @internal
  */
 export async function landedPoolGroupEvents(
-  chain: Pick<SolanaChain, 'getTransaction'>,
+  chain: Pick<SolanaChain, 'getTransaction'> & Partial<Pick<SolanaChain, 'logger'>>,
   program: PublicKey,
   hashes: readonly string[],
+  retry: { maxAttempts?: number; initialDelayMs?: number } = {},
 ): Promise<{ events: PoolGroupEvent[]; findings: MultiTokenPoolLaneFinding[] }> {
+  const read = async (hash: string) => {
+    try {
+      const tx = await withRetry(() => chain.getTransaction(hash), {
+        maxAttempts: retry.maxAttempts ?? 3,
+        initialDelayMs: retry.initialDelayMs ?? 500,
+        maxDelayMs: 2_000,
+        respectRetryAfterHint: false,
+        logger: chain.logger ?? { debug: () => {}, warn: () => {} },
+      })
+      return { ok: true as const, tx }
+    } catch (cause) {
+      return { ok: false as const, cause }
+    }
+  }
+  const reads: Awaited<ReturnType<typeof read>>[] = []
+  for (let i = 0; i < hashes.length; i += EVENT_READ_CONCURRENCY)
+    reads.push(...(await Promise.all(hashes.slice(i, i + EVENT_READ_CONCURRENCY).map(read))))
   const events: PoolGroupEvent[] = []
   const findings: MultiTokenPoolLaneFinding[] = []
-  for (const hash of hashes) {
-    let tx
-    try {
-      tx = await chain.getTransaction(hash)
-    } catch (cause) {
-      findings.push({
-        check: 'LANE_UNREADABLE',
-        severity: 'warning',
-        tokenAddress: '',
-        remoteChainSelector: 0n,
-        reason: `the events of the landed transaction ${hash} could not be read (${cause instanceof Error ? cause.message : String(cause)}): read it with getTransaction to see them`,
-      })
-      continue
+  reads.forEach((r, i) => {
+    if (!r.ok) {
+      findings.push(eventsUnreadFinding(hashes[i]!, r.cause))
+      return
     }
-    for (const event of decodePoolGroupEvents(tx, program)) {
+    for (const event of decodePoolGroupEvents(r.tx, program)) {
       events.push(event)
       const warning = poolGroupEventWarning(event)
       if (warning) findings.push(warning)
     }
-  }
+  })
   return { events, findings }
+}
+
+/**
+ * The warning for a landed transaction whose events cannot be read. Its check id is
+ * `LANE_UNREADABLE` with the reason prefixed `EVENTS_UNREAD:` until the shared lane-check ids gain
+ * `EVENTS_UNREAD` (routed with the Q12 diff).
+ * @internal
+ */
+export function eventsUnreadFinding(hash: string, cause: unknown): MultiTokenPoolLaneFinding {
+  return {
+    check: 'LANE_UNREADABLE',
+    severity: 'warning',
+    tokenAddress: '',
+    remoteChainSelector: 0n,
+    reason: `EVENTS_UNREAD: the events of the landed transaction ${hash} could not be read (${cause instanceof Error ? cause.message : String(cause)}): read them with getPoolGroupTransactionEvents`,
+  }
 }

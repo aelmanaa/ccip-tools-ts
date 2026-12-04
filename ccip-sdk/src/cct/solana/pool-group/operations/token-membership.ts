@@ -98,17 +98,34 @@ export function memberMembershipOf(
 }
 
 /**
+ * A registry PDA's account when it holds a registry: `null` when absent, or when another program
+ * owns it with no data (lamports sent to the address before the registry exists), as the program
+ * reads it (`migrate_2h.rs:526`: an uninitialized registry is no member; `join_group` creates over
+ * a pre-funded PDA). Anything else is returned for the decoder to check.
+ * @internal
+ */
+export function existingRegistry(
+  account: AccountInfo<Buffer> | null | undefined,
+  program: PublicKey,
+): AccountInfo<Buffer> | null {
+  if (!account) return null
+  if (!account.owner.equals(program) && account.data.length === 0) return null
+  return account
+}
+
+/**
  * The registry of a group as the reads report it; `null` when the account does not exist (before
- * the first join or fee list).
- * @throws {@link CCTDataDecodeError} if another program owns it, or it does not decode at its
- *   version's length
+ * the first join or fee list), or is only a lamport balance at the PDA ({@link existingRegistry}).
+ * @throws {@link CCTDataDecodeError} if another program owns it with data, or it does not decode
+ *   at its version's length
  * @internal
  */
 export function registryView(
-  account: AccountInfo<Buffer> | null | undefined,
+  maybe: AccountInfo<Buffer> | null | undefined,
   address: PublicKey,
   program: PublicKey,
 ): PoolGroupRegistry | null {
+  const account = existingRegistry(maybe, program)
   if (!account) return null
   const r = decodePoolGroupRegistry(decodeOwnedData(account, address, program), address.toBase58())
   return {
@@ -190,4 +207,22 @@ export class GetPoolGroupTokenMembership extends SolanaQuery<
       heldUntilCutoverOf,
     }
   }
+}
+
+/**
+ * Each member's bound membership in `group`, from its mint's pool `State`, in one paged read (S9a
+ * review DRY: the members read and the cutover's `MembersNotBound` list share it).
+ * @internal
+ */
+export async function readMemberMemberships(
+  chain: SolanaChain,
+  program: PublicKey,
+  group: PublicKey,
+  mints: readonly string[],
+): Promise<(PoolGroupMemberMembership | null)[]> {
+  const states = await getMultipleAccountsInfoPaged(
+    chain.connection,
+    mints.map((m) => deriveTokenPoolConfigPda(program, new PublicKey(m))),
+  )
+  return mints.map((_, i) => memberMembershipOf(states[i], program, group.toBase58()))
 }

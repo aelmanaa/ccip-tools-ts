@@ -35,7 +35,7 @@ import {
 } from '../../token-admin-registry/operations/append-to-lookup-table.ts'
 import { CreateLookupTable } from '../../token-admin-registry/operations/create-lookup-table.ts'
 import { parsePublicKey, validateInteger } from '../../validate.ts'
-import { poolGroupRecordTableAddresses } from '../accounts.ts'
+import { poolGroupPdas, poolGroupRecordTableAddresses } from '../accounts.ts'
 import { PROVE_LANES_PER_TRANSACTION } from '../operations/binding.ts'
 import { parsePoolGroupProgram } from '../operations/common.ts'
 import { POOL_GROUP_LIFECYCLE_OPERATIONS } from '../operations/lifecycle.ts'
@@ -1163,6 +1163,26 @@ async function recordTable(
       reason: `the record lookup table ${existing} of ${G} exists already and this plan uses it: pass it in solana.budget.lookupTableAddresses on every call`,
     })
     return undefined
+  }
+  // S9a review: a table made before 2h group 3 holds every key but the registry (the cutover's
+  // last account); it is not extended here: a new table is created, and the old one named
+  const registry = poolGroupPdas.groupRegistry(ctx.ref.program, ctx.ref.group)
+  const withoutRegistry = keys.filter((k) => !k.equals(registry))
+  for (const authority of new Set(
+    [ctx.lookupTablePayer, ctx.payer, ctx.actor, ctx.crankPayer].filter(
+      (a): a is string => a !== undefined,
+    ),
+  )) {
+    const older = await findRecordTable(ctx, authority, withoutRegistry)
+    if (!older) continue
+    findings.push({
+      check: 'ACCOUNT_LOCKS_EXCEEDED',
+      severity: 'warning',
+      tokenAddress: '',
+      remoteChainSelector: 0n,
+      reason: `the record lookup table ${older} of ${G} lacks the group registry ${registry.toBase58()} (made before 2h group 3): this plan creates a new table; to keep the old one instead, append the registry to it (appendToLookupTable) and pass it in solana.budget.lookupTableAddresses`,
+    })
+    break
   }
   const id = stepId(ctx, 'createPoolGroupRecordTable')
   specs.push(recordTableStep(ctx, runCtx, id, keys))

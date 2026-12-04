@@ -28,10 +28,7 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import { decodeRemoteAddress } from '../../../remote-address.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
-import {
-  deriveTokenPoolChainConfigPda,
-  deriveTokenPoolConfigPda,
-} from '../../programs/token-pool.ts'
+import { deriveTokenPoolChainConfigPda } from '../../programs/token-pool.ts'
 import { validateInteger } from '../../validate.ts'
 import {
   type GroupAccount,
@@ -80,7 +77,7 @@ import {
 import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
 import { type PoolGroupLaneRequest, readPoolGroupLaneStates } from './lane.ts'
 import { bindingSessionOf } from './parity-guards.ts'
-import { memberMembershipOf, registryView } from './token-membership.ts'
+import { readMemberMemberships, registryView } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -1084,14 +1081,14 @@ export class SetPoolGroupParityCutover extends PoolGroupWriteOperation<
     // every lane whose mint is not a bound member
     if (registry && registry.boundMemberCount < registry.memberCount) {
       const members = await listPoolGroupMembers(this.name, chain, ref.program, ref.group)
-      const states = await getMultipleAccountsInfoPaged(
-        chain.connection,
-        members.map(({ member }) =>
-          deriveTokenPoolConfigPda(ref.program, new PublicKey(member.mint)),
-        ),
+      const memberships = await readMemberMemberships(
+        chain,
+        ref.program,
+        ref.group,
+        members.map(({ member }) => member.mint),
       )
       const unbound = members
-        .filter((_, i) => !memberMembershipOf(states[i], ref.program, ref.group.toBase58())?.bound)
+        .filter((_, i) => !memberships[i]?.bound)
         .map(({ member }) => member.mint)
       throw new CCTParamsInvalidError(
         this.name,

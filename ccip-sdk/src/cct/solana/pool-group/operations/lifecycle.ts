@@ -576,24 +576,13 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
     params: SolanaExecuteParams<CreatePoolGroupParams>,
   ): Promise<PoolGroupExecuteResult & CreatePoolGroupResult> {
     const first = await super.execute(chain, params)
-    const transactions = [...first.transactions]
-    let last = first
+    const runs = [first]
     // each resume adds at least one grant or chain
     for (let i = 0; i < MAX_POOL_GROUP_CHAINS + POOL_GROUP_ROLES.length * MAX_ROLE_HOLDERS; i++) {
-      if (!last.followUps?.some((f) => f.operation === this.name)) break
-      last = await super.execute(chain, { ...params, poolGroupId: first.poolGroupId })
-      transactions.push(...last.transactions)
+      if (!runs.at(-1)!.followUps?.some((f) => f.operation === this.name)) break
+      runs.push(await super.execute(chain, { ...params, poolGroupId: first.poolGroupId }))
     }
-    const { followUps: lastFollowUps, ...rest } = last
-    const followUps = lastFollowUps?.filter((f) => f.operation !== this.name) ?? []
-    return {
-      ...rest,
-      poolGroupAddress: first.poolGroupAddress,
-      poolGroupId: first.poolGroupId,
-      resumed: first.resumed,
-      transactions,
-      ...(followUps.length && { followUps }),
-    }
+    return mergeCreateRuns(this.name, runs)
   }
 
   /** The create, grant, settings and chain instructions of a proposal. */
@@ -1738,4 +1727,30 @@ export const POOL_GROUP_LIFECYCLE_OPERATIONS = {
   changePoolGroupAdminDelay: new ChangePoolGroupAdminDelay(),
   rollbackPoolGroupAdminDelay: new RollbackPoolGroupAdminDelay(),
   renouncePoolGroupOwnership: new RenouncePoolGroupOwnership(),
+}
+
+/**
+ * The signed `createPoolGroup` result over its first run and every resume (S9a review major 1):
+ * transactions, events and findings of all runs, in order; the last run's other fields; the
+ * group's address and id from the first.
+ * @internal
+ */
+export function mergeCreateRuns(
+  operation: string,
+  runs: readonly (PoolGroupExecuteResult & CreatePoolGroupResult)[],
+): PoolGroupExecuteResult & CreatePoolGroupResult {
+  const first = runs[0]!
+  const last = runs.at(-1)!
+  const { followUps: lastFollowUps, ...rest } = last
+  const followUps = lastFollowUps?.filter((f) => f.operation !== operation) ?? []
+  return {
+    ...rest,
+    poolGroupAddress: first.poolGroupAddress,
+    poolGroupId: first.poolGroupId,
+    resumed: first.resumed,
+    transactions: runs.flatMap((r) => r.transactions),
+    events: runs.flatMap((r) => r.events ?? []),
+    findings: runs.flatMap((r) => r.findings),
+    ...(followUps.length && { followUps }),
+  }
 }

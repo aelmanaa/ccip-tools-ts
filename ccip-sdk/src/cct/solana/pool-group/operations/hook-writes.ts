@@ -26,6 +26,7 @@ import { getBytes, isHexString } from 'ethers'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
+import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { parseOptionalPublicKey, parsePublicKey } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
@@ -846,6 +847,31 @@ type ParsedEngine = ParsedGroupWrite & {
     onReceive: boolean
   } | null
   skipDetach: boolean
+  /** `engine.providesPoolData` was omitted (a read-then-write that drops it is warned, S9a review). */
+  providerOmitted?: boolean
+}
+
+/**
+ * The warning when a write turns an existing provider off only because `providesPoolData` was
+ * omitted (S9a review minor): the old engine had bit 7, the new one omits the field. Pure.
+ * @internal
+ */
+export function providerDroppedFinding(
+  oldWritableStatics: number | null,
+  omitted: boolean,
+  newWritableStatics: number | null,
+  where: string,
+): MultiTokenPoolLaneFinding | null {
+  if (!omitted || oldWritableStatics === null || newWritableStatics === null) return null
+  if ((oldWritableStatics & ENGINE_PROVIDES_POOL_DATA) === 0) return null
+  if ((newWritableStatics & ENGINE_PROVIDES_POOL_DATA) !== 0) return null
+  return {
+    check: 'LANE_UNREADABLE',
+    severity: 'warning',
+    tokenAddress: '',
+    remoteChainSelector: 0n,
+    reason: `PROVIDER_DROPPED: the policy engine of ${where} provides pool data today, and the write omits engine.providesPoolData, so the provider is turned off: the lanes' sends stop carrying the engine's pool data. Pass providesPoolData: true to keep it`,
+  }
 }
 
 /**
@@ -956,6 +982,10 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
       target: parseTarget(this.name, params),
       engine: parseEngine(this.name, base.program, params.engine),
       skipDetach: params.skipDetach ?? false,
+      providerOmitted:
+        typeof params.engine === 'object' &&
+        params.engine !== null &&
+        params.engine.providesPoolData === undefined,
     }
   }
 
@@ -1033,11 +1063,18 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
       .remainingAccounts([...t.metas, ...byKey.values()])
       .instruction()
+    const dropped = providerDroppedFinding(
+      old?.writableStatics ?? null,
+      !!parsed.providerOmitted,
+      engine?.writableStatics ?? null,
+      targetName(target),
+    )
     return {
       group: ref.group,
       items: [single(ix, 'pool-group-owner', authority)],
       judge: { failsClosedSeverity: 'error' },
       expected,
+      ...(dropped && { findings: [dropped] }),
       extra: {},
     }
   }
