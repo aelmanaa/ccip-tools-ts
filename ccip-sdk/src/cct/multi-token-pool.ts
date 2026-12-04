@@ -372,6 +372,10 @@ export type MultiTokenPoolLane = {
  *   detach or cutover), acknowledged by the caller: its transfers revert from then on.
  * - `STATE_LAYOUT_INVALID`: a mint's pool `State` has bytes no 2h layout explains: every group-tail
  *   path refuses it (`InvalidStateLayout`).
+ * - `GROWTH_RENT`: enabling the 25th chain grows the pool group (and a named policy) to the 48-chain
+ *   length once, 192 bytes each, with the rent topped up from the step's signer (the Squads vault
+ *   under Squads); a warning with the amount. Whole-set writers above 24 records then need the
+ *   group's record lookup table.
  */
 export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TOKEN_NOT_REGISTERED',
