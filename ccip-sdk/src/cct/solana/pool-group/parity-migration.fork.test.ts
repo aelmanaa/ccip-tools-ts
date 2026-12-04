@@ -875,10 +875,10 @@ describe(
       }
       await fixFee(1)
       const stops = await cutoverAcks()
-      // S9c: after the cutover, L0's mint (never a member) fails rule 6 whatever its fee: its
-      // conversion brings no new failure, so it is acknowledged only while L0 is a bound member
+      // S9c: after the cutover, L0's mint (never a member) fails rule 6 whatever its fee; the
+      // planner still lists it for G5 (judged alone), and the acknowledgement stands
       const l0Bound = await boundIn(L[0]!, E)
-      const failClosedLanes = l0Bound ? [lane(0)] : []
+      const failClosedLanes = [lane(0)]
       const migrated = await drive({
         cutover: true,
         confirmIrreversible: true,

@@ -558,6 +558,9 @@ describe('S9c: the judge learns the membership stop lists and the provider lanes
     )
     assert.match(r.findings[0]!.reason, /\(acknowledged\)/)
     assert.deepEqual(r.stoppedLanes, [{ ...key, code: 'MemberLaneNotCounted', rule: 4 }])
+    // every lane a membership rule fails after the write (new or not): migratePoolGroupLanes
+    // accepts an acknowledged G5 lane that fails closed anyway
+    assert.deepEqual(r.membershipFailing, [key])
   })
   it('exact (the cutover): every stopped live lane listed, nothing else', async () => {
     await assert.rejects(

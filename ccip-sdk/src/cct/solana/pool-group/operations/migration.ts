@@ -704,7 +704,12 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
       review: (judgement) => {
         if (!acknowledged || !judgement) return undefined
         const failing = [...new Set(judgement.failingClosed.map(laneId))].sort()
-        const given = [...new Set(acknowledged.map(laneId))].sort()
+        // S9c: a listed lane a membership rule fails anyway (rule 6 after the cutover) hides its G5
+        // failure: listing it is accepted, never required
+        const anyway = new Set((judgement.membershipFailing ?? []).map(laneId))
+        const given = [...new Set(acknowledged.map(laneId))]
+          .filter((id) => failing.includes(id) || !anyway.has(id))
+          .sort()
         if (failing.length !== given.length || failing.some((id, i) => id !== given[i]))
           throw new CCTParamsInvalidError(
             this.name,

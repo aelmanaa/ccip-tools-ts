@@ -374,6 +374,11 @@ export type PoolGroupJudgement = {
   slot: bigint
   /** `bestEffort`: why the lanes could not be listed or read, so none was judged. */
   unlisted?: string
+  /**
+   * Lanes a membership rule fails after the write, new or not (S9c): an acknowledgement of a lane
+   * that fails closed anyway (`migratePoolGroupLanes`) is not refused as "not failing".
+   */
+  membershipFailing?: PoolGroupLaneKey[]
   /** Lanes open before the write that a membership rule stops after it (S9c), with the rule. */
   stoppedLanes?: (PoolGroupLaneKey & { code: string; rule: number })[]
   /**
@@ -872,6 +877,7 @@ export async function judgePoolGroupWrite(
   const stopsAcknowledged = new Set((input.membership?.acknowledged ?? []).map(laneKey))
   const stoppedLanes: NonNullable<PoolGroupJudgement['stoppedLanes']> = []
   const providerOn: PoolGroupLaneKey[] = []
+  const membershipFailing: PoolGroupLaneKey[] = []
   // lanes open after the write, for the shared remote-token rule below
   const openAfter: { key: PoolGroupLaneKey; state: PoolGroupLaneState; live: boolean }[] = []
   requests.forEach(({ mint, selector }, i) => {
@@ -959,6 +965,7 @@ export async function judgePoolGroupWrite(
       dropped.push(
         ...droppedRemotePools([{ lane: key, before: before0.pools, after: after1.pools }]),
       )
+    if (v1?.failsClosed?.some((f) => isMembershipCode(f.code))) membershipFailing.push(key)
     // a code (with its directions) the lane did not fail with before the write
     const failsNow = (v1?.failsClosed ?? []).filter(
       (f) =>
@@ -1152,6 +1159,7 @@ export async function judgePoolGroupWrite(
     slot,
     ...(stoppedLanes.length > 0 && { stoppedLanes }),
     ...(providerOn.length > 0 && { providerOn }),
+    ...(membershipFailing.length > 0 && { membershipFailing }),
   }
 }
 

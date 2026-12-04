@@ -241,6 +241,9 @@ async function judgeGroups(
     ...(parts.some((p) => p.providerOn) && {
       providerOn: unique(parts.flatMap((p) => p.providerOn ?? [])),
     }),
+    ...(parts.some((p) => p.membershipFailing) && {
+      membershipFailing: unique(parts.flatMap((p) => p.membershipFailing ?? [])),
+    }),
   }
 }
 
