@@ -101,8 +101,8 @@ function idlStep(step: ParsedStep) {
   }
 }
 
-/** Parses a binding step. */
-function parseStep(operation: string, raw: unknown): ParsedStep {
+/** Parses a binding step. @internal */
+export function parseStep(operation: string, raw: unknown): ParsedStep {
   const kind: unknown = Reflect.get(Object(raw), 'kind')
   const get = (k: string): unknown => Reflect.get(Object(raw), k)
   switch (kind) {
