@@ -478,7 +478,7 @@ function chunk(
       throw new CCTParamsInvalidError(
         input.operation,
         'budget',
-        `item ${i} (${item.tokenAddresses.join(', ') || 'no mint'}) does not fit a transaction alone: ${alone}`,
+        `item ${i} (${item.tokenAddresses.join(', ') || 'no mint'}) does not fit a transaction alone: ${alone}${recordTableHint(item.instructions)}`,
       )
     chunks.push(current)
     current = [item]
@@ -610,6 +610,20 @@ const WHOLE_SET_WRITERS = new Set(
   ].map((name) => sha256(toUtf8Bytes(`global:${name}`)).slice(2, 18)),
 )
 
+/** Whether an instruction list holds a whole-set writer. */
+const hasWholeSetWriter = (body: readonly TransactionInstruction[]) =>
+  body.some((ix) => WHOLE_SET_WRITERS.has(Buffer.from(ix.data.subarray(0, 8)).toString('hex')))
+
+/**
+ * The fix a whole-set writer that does not fit names (S8 §2.6 item 4): the record lookup table.
+ * Empty for any other write. @internal
+ */
+export function recordTableHint(body: readonly TransactionInstruction[]): string {
+  return hasWholeSetWriter(body)
+    ? '. This write passes every chain record of the group: put them in a lookup table (createLookupTable, then appendToLookupTable with the group, its chain records, the named policies and their records, the event authority and the program) and pass budget.lookupTableAddresses'
+    : ''
+}
+
 /**
  * The compute limit of a transaction simulated at `unitsConsumed`: 1.1 × the simulated CU, and for a
  * whole-set writer at least 50,000 CU above it (the records it parses can grow between the
@@ -620,9 +634,7 @@ export function computeLimitFor(
   body: readonly TransactionInstruction[],
   unitsConsumed: number,
 ): number {
-  const wholeSet = body.some((ix) =>
-    WHOLE_SET_WRITERS.has(Buffer.from(ix.data.subarray(0, 8)).toString('hex')),
-  )
+  const wholeSet = hasWholeSetWriter(body)
   const base = Math.ceil(unitsConsumed * 1.1)
   return Math.min(MAX_COMPUTE_UNIT_LIMIT, wholeSet ? Math.max(base, unitsConsumed + 50_000) : base)
 }
@@ -671,11 +683,13 @@ export async function packPoolGroupTransactions(
     const nonBudget = body.filter(
       (ix) => !ix.programId.equals(ComputeBudgetProgram.programId),
     ).length
-    if (budget.walletMayAddComputeBudget && unitsConsumed > 200_000 * nonBudget)
+    // the limit the transaction needs (with the whole-set margin), not the simulated CU (review
+    // S8d minor 7)
+    if (budget.walletMayAddComputeBudget && limit > 200_000 * nonBudget)
       throw new CCTParamsInvalidError(
         input.operation,
         'budget.walletMayAddComputeBudget',
-        `transaction ${i} simulates at ${unitsConsumed} CU, above the 200,000 per instruction a wallet that adds its own compute budget may leave: place the SDK's limit (omit walletMayAddComputeBudget)`,
+        `transaction ${i} needs a ${limit} CU limit (simulated at ${unitsConsumed} CU), above the 200,000 per instruction a wallet that adds its own compute budget may leave: place the SDK's limit (omit walletMayAddComputeBudget)`,
       )
     const instructions = limits.squads ? body : [...prefix(limits, limit, price, nonce), ...body]
     // the exact transaction, with its own nonce, limit and price: it must still fit
@@ -684,13 +698,7 @@ export async function packPoolGroupTransactions(
       throw new CCTParamsInvalidError(
         input.operation,
         'budget',
-        `transaction ${i} does not fit once its nonce and compute budget are placed: ${over}${
-          body.some((ix) =>
-            WHOLE_SET_WRITERS.has(Buffer.from(ix.data.subarray(0, 8)).toString('hex')),
-          )
-            ? '. This write passes every chain record of the group: put them in a lookup table (createLookupTable, then appendToLookupTable with the group, its chain records, the named policies and their records, the event authority and the program) and pass budget.lookupTableAddresses'
-            : ''
-        }`,
+        `transaction ${i} does not fit once its nonce and compute budget are placed: ${over}${recordTableHint(body)}`,
       )
     const outerLimit = Math.min(MAX_COMPUTE_UNIT_LIMIT, limit + squadsExecuteOverhead(body))
     transactions.push({

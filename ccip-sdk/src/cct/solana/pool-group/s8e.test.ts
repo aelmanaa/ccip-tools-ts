@@ -1,0 +1,394 @@
+/**
+ * S8e units: the review fixes of S8d (M-C inline limits on fix-first, M-D the record-table hint, minors
+ * 1-4, 7) and the S8c m5/m6 units, with the parity status and migration planner's pure halves.
+ */
+import assert from 'node:assert/strict'
+import { describe, it } from 'node:test'
+
+import { BN } from '@coral-xyz/anchor'
+import {
+  type Connection,
+  type PublicKey,
+  type VersionedTransaction,
+  Keypair,
+  SolanaJSONRPCError,
+  TransactionInstruction,
+} from '@solana/web3.js'
+import { sha256, toUtf8Bytes } from 'ethers'
+
+import '../../../index.ts'
+import { CCTParamsInvalidError } from '../../errors.ts'
+import type { PoolGroupClassSourceByte, PoolGroupLaneExt } from './accounts.ts'
+import { GROUP, PROGRAM, SEPOLIA, hex } from './fixtures.test.helpers.ts'
+import type { PoolGroupLaneState } from './lane.ts'
+import { overheadDriftReason, predictLaneConversion } from './operations/migration.ts'
+import { flaggedRecordRemovals } from './operations/parity-guards.ts'
+import { takenPausedMints } from './operations/token-pause.ts'
+import { sealedLaneKeys } from './operations/write-common.ts'
+import { packPoolGroupTransactions, recordTableHint } from './packer.ts'
+import { bindingMembers, scaleAmount, strandedInlineLimits } from './planners/bind-decimals.ts'
+
+const silent = { debug() {}, info() {}, warn() {}, error() {} }
+const PAYER = Keypair.generate().publicKey
+const inline: PoolGroupClassSourceByte = { kind: 'inline' }
+const dflt: PoolGroupClassSourceByte = { kind: 'default' }
+
+function ext(over: Partial<PoolGroupLaneExt> = {}): PoolGroupLaneExt {
+  return {
+    extRevision: 1,
+    typeSource: {
+      connection: inline,
+      remotePool: inline,
+      rateLimit: inline,
+      fee: inline,
+      destOverhead: inline,
+      security: inline,
+    },
+    trustedPoolsSource: null,
+    ownPoolLegacy: 0,
+    ownPoolCopied: 0,
+    rateLimitProofSession: 0,
+    ftfOverridePaidByLane: false,
+    inlineHook: null,
+    poolGroupAddress: GROUP.toBase58(),
+    classSource: { connection: inline, fee: inline, rateLimit: inline, security: inline },
+    policySlots: [null, null, null, null],
+    pausedOutbound: false,
+    pausedInbound: false,
+    poolDataFormat: 'long',
+    ccvEpoch: 0n,
+    groupDriven: false,
+    memberIndex: 0,
+    uid: null,
+    ccvPending: null,
+    ...over,
+  }
+}
+
+const cfg = (enabled: boolean, capacity: bigint, rate: bigint) => ({
+  enabled,
+  capacity: new BN(capacity.toString()),
+  rate: new BN(rate.toString()),
+})
+const feeCfg = (isEnabled: boolean, destBytesOverhead: number) => ({
+  destGasOverhead: 200_000,
+  destBytesOverhead,
+  finalityFee: 0,
+  fastFinalityFee: 0,
+  finalityBpsFee: 10,
+  fastFinalityBpsFee: 10,
+  isEnabled,
+})
+
+/** A linked lane whose RATE_LIMIT and DestOverhead come from the group record. */
+function laneState(input: {
+  ext: PoolGroupLaneExt
+  decimals?: number
+  record?: { outbound: ReturnType<typeof cfg>; inbound: ReturnType<typeof cfg> }
+  inlineOut?: ReturnType<typeof cfg>
+  inlineIn?: ReturnType<typeof cfg>
+  fee?: ReturnType<typeof feeCfg>
+}): PoolGroupLaneState {
+  const off = cfg(false, 0n, 0n)
+  const record = {
+    policy: {
+      connection: { remotePools: [], poolDataFormat: { long: {} } },
+      fee: { tokenTransferFeeConfig: input.fee ?? feeCfg(true, 192) },
+      rateLimit: {
+        outbound: input.record?.outbound ?? off,
+        inbound: input.record?.inbound ?? off,
+        ftfOutbound: off,
+        ftfInbound: off,
+      },
+    },
+  }
+  return {
+    program: PROGRAM,
+    mint: Keypair.generate().publicKey,
+    selector: SEPOLIA,
+    ext: input.ext,
+    named: new Map(),
+    token: { decimals: input.decimals ?? 9, pause: null },
+    groupChain: { record },
+    chainConfig: {
+      base: {
+        outboundRateLimit: { cfg: input.inlineOut ?? off },
+        inboundRateLimit: { cfg: input.inlineIn ?? off },
+        remote: { poolAddresses: [] },
+      },
+    },
+  } as unknown as PoolGroupLaneState
+}
+
+describe('S8e review M-C: fix-first shows and keeps the moved lanes limits', () => {
+  it('scaleAmount moves an amount between decimals (floor)', () => {
+    assert.equal(scaleAmount(1_000_000_000n, 9, 6), 1_000_000n)
+    assert.equal(scaleAmount(1_000_000n, 6, 9), 1_000_000_000n)
+    assert.equal(scaleAmount(1_999n, 9, 6), 1n)
+    assert.equal(scaleAmount(5n, 9, 9), 5n)
+  })
+  it('a disabled stored bucket under an enabled record limit is written (scaled); an equal one kept; another warned', () => {
+    const state = laneState({
+      ext: ext({ typeSource: { ...ext().typeSource, rateLimit: dflt } }),
+      decimals: 6,
+      record: {
+        outbound: cfg(true, 1_000_000_000_000n, 1_000_000_000n),
+        inbound: cfg(true, 2_000_000_000_000n, 2_000_000_000n),
+      },
+      inlineIn: cfg(true, 2_000_000_000n, 2_000_000n),
+    })
+    const [out, inb] = strandedInlineLimits(state, 9)
+    assert.equal(out!.action, 'write')
+    assert.deepEqual(out!.scaled, { enabled: true, capacity: 1_000_000_000n, rate: 1_000_000n })
+    assert.equal(inb!.action, 'keep')
+    const other = strandedInlineLimits(
+      laneState({
+        ext: ext({ typeSource: { ...ext().typeSource, rateLimit: dflt } }),
+        decimals: 6,
+        record: { outbound: cfg(true, 10n, 1n), inbound: cfg(false, 0n, 0n) },
+        inlineOut: cfg(true, 99n, 9n),
+      }),
+      6,
+    )
+    assert.deepEqual(
+      other.map((l) => l.action),
+      ['warn', 'keep'],
+    )
+  })
+  it('a lane with RATE_LIMIT inline already has nothing to move', () => {
+    assert.deepEqual(strandedInlineLimits(laneState({ ext: ext() }), 9), [])
+  })
+})
+
+describe('S8e review minor 4: a lane whose mint decimals cannot be read is never counted', () => {
+  it('bindingMembers refuses it instead of a -1 decimals', () => {
+    const s = laneState({ ext: ext() })
+    delete s.token
+    assert.throws(
+      () => bindingMembers([s], GROUP.toBase58(), null),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && /decimals .* are unknown/.test(e.message),
+    )
+  })
+})
+
+describe('S8e review minor 1: the R5 overhead drift (validate_pool_data_fee on the new demand)', () => {
+  const rev0 = (over: Partial<PoolGroupLaneExt> = {}) =>
+    ext({
+      extRevision: 0,
+      typeSource: { ...ext().typeSource, connection: dflt, remotePool: dflt, destOverhead: dflt },
+      ...over,
+    })
+  const own = [Buffer.from(hex(`0x${'11'.repeat(20)}`))]
+  const long = { poolDataFormat: { long: {} }, remotePools: [] }
+  const legacy = { poolDataFormat: { legacy32: {} }, remotePools: [] }
+  const caseTwo = predictLaneConversion(own, { remotePools: [] })
+  it('a case (ii) lane converting to long data on a record with 32 destination bytes drifts', () => {
+    assert.ok('case' in caseTwo && caseTwo.case === 'recordWithCopiedPools')
+    const drift = overheadDriftReason(
+      laneState({ ext: rev0(), fee: feeCfg(true, 32) }),
+      caseTwo,
+      long as never,
+    )
+    assert.match(drift ?? '', /32 destination bytes, below 192.*R5/)
+    assert.match(
+      overheadDriftReason(
+        laneState({ ext: rev0(), fee: feeCfg(false, 192) }),
+        caseTwo,
+        long as never,
+      ) ?? '',
+      /fee is disabled/,
+    )
+  })
+  it('covered, legacy, UID, inline DestOverhead or another case: no drift', () => {
+    assert.equal(overheadDriftReason(laneState({ ext: rev0() }), caseTwo, long as never), null)
+    assert.equal(
+      overheadDriftReason(
+        laneState({ ext: rev0(), fee: feeCfg(true, 32) }),
+        caseTwo,
+        legacy as never,
+      ),
+      null,
+    )
+    assert.equal(
+      overheadDriftReason(
+        laneState({ ext: rev0({ uid: `0x${'00'.repeat(32)}` }), fee: feeCfg(true, 32) }),
+        caseTwo,
+        long as never,
+      ),
+      null,
+    )
+    assert.equal(
+      overheadDriftReason(
+        laneState({
+          ext: rev0({ typeSource: { ...rev0().typeSource, destOverhead: inline } }),
+          fee: feeCfg(true, 32),
+        }),
+        caseTwo,
+        long as never,
+      ),
+      null,
+    )
+    const caseOne = predictLaneConversion(own, null)
+    assert.equal(
+      overheadDriftReason(laneState({ ext: rev0(), fee: feeCfg(true, 32) }), caseOne, null),
+      null,
+    )
+  })
+})
+
+describe('S8e review minor 3: acknowledgement lists sealed for the proposal re-check', () => {
+  it('sealedLaneKeys reads mint:selector ids back; anything else is no lane', () => {
+    const mint = Keypair.generate().publicKey.toBase58()
+    assert.deepEqual(sealedLaneKeys([`${mint}:${SEPOLIA}`]), [
+      { tokenAddress: mint, remoteChainSelector: SEPOLIA },
+    ])
+    assert.deepEqual(sealedLaneKeys(null), [])
+    assert.deepEqual(sealedLaneKeys([1, 'x', `${mint}:abc`]), [])
+  })
+})
+
+// ─── packer (M-D, minor 7) ──────────────────────────────────────────────────────────────────
+
+const ixNamed = (name: string, accounts: number, bytes = 16) =>
+  new TransactionInstruction({
+    programId: PROGRAM,
+    keys: [
+      { pubkey: PAYER, isSigner: true, isWritable: true },
+      ...Array.from({ length: accounts }, () => ({
+        pubkey: Keypair.generate().publicKey,
+        isSigner: false,
+        isWritable: true,
+      })),
+    ],
+    data: Buffer.concat([
+      Buffer.from(sha256(toUtf8Bytes(`global:${name}`)).slice(2, 18), 'hex'),
+      Buffer.alloc(bytes),
+    ]),
+  })
+
+function connection(units: number) {
+  const conn = {
+    simulateTransaction: async (tx: VersionedTransaction) => {
+      const own = tx.message.compiledInstructions.filter((ix) =>
+        tx.message.staticAccountKeys[ix.programIdIndex]!.equals(PROGRAM),
+      ).length
+      return {
+        context: { slot: 1 },
+        value: { err: null, logs: [], unitsConsumed: own * units, returnData: null },
+      }
+    },
+    getRecentPrioritizationFees: async () => [],
+    getSlot: async () => 100,
+    getAddressLookupTable: async () => ({ context: { slot: 1 }, value: null }),
+    getMultipleAccountsInfo: async (keys: PublicKey[]) => keys.map(() => null),
+  }
+  return { connection: conn as unknown as Connection, logger: silent }
+}
+
+describe('S8e review M-D and minor 7: whole-set writers in the packer', () => {
+  it('a 24-record cutover in Squads mode does not fit alone and names the record lookup table', async () => {
+    // group, 24 chain records, authority, event authority, program
+    const item = { tokenAddresses: [], instructions: [ixNamed('set_parity_cutover', 27)] }
+    await assert.rejects(
+      packPoolGroupTransactions({
+        operation: 'test',
+        chain: connection(10_000),
+        payer: PAYER,
+        items: [item],
+        budget: { executor: 'squads-v4' },
+      }),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        /does not fit a transaction alone/.test(e.message) &&
+        /lookup table/.test(e.message),
+    )
+  })
+  it('the hint is for whole-set writers only', () => {
+    assert.match(recordTableHint([ixNamed('migrate_records', 1)]), /lookup table/)
+    assert.equal(recordTableHint([ixNamed('migrate_lanes', 1)]), '')
+  })
+  it('walletMayAddComputeBudget compares the required limit (sim + 50k), not the simulated CU', async () => {
+    const pack = (units: number) =>
+      packPoolGroupTransactions({
+        operation: 'test',
+        chain: connection(units),
+        payer: PAYER,
+        items: [{ tokenAddresses: [], instructions: [ixNamed('set_parity_cutover', 3)] }],
+        budget: { walletMayAddComputeBudget: true },
+      })
+    // 160k simulated: the limit is 210k, above the 200k a wallet may leave
+    await assert.rejects(pack(160_000), /needs a 210000 CU limit \(simulated at 160000 CU\)/)
+    const ok = await pack(140_000)
+    assert.equal(ok.transactions[0]!.computeUnitLimit, 190_000)
+  })
+})
+
+// ─── S8c m5, m6 ─────────────────────────────────────────────────────────────────────────────
+
+describe('S8c m5: a co-signed take of another group’s paused slot is found', () => {
+  const owner = Keypair.generate().publicKey
+  const other = Keypair.generate().publicKey.toBase58()
+  const ours = GROUP.toBase58()
+  const facts = (held: { group: string; flags: [boolean, boolean] } | null, o = owner) => ({
+    owner: o,
+    held,
+  })
+  it('only a co-signed mint whose slot another group holds paused', () => {
+    const takes = [
+      facts({ group: other, flags: [true, false] }),
+      facts({ group: other, flags: [false, false] }),
+      facts({ group: ours, flags: [true, true] }),
+      facts(null),
+      facts({ group: other, flags: [false, true] }, Keypair.generate().publicKey),
+    ]
+    assert.deepEqual(takenPausedMints(takes, [owner], ours), [takes[0]])
+    assert.deepEqual(takenPausedMints(takes, [], ours), [])
+  })
+})
+
+describe('S8c m6: a RemotePool record write that removes any pool looks for converted copies', () => {
+  const pool = (n: number) => ({
+    address: { address: hex(`0x${n.toString(16).padStart(40, '0')}`) },
+    allowLegacyPoolData: false,
+  })
+  const stored = { connection: { remotePools: [pool(1), pool(2)] } }
+  let listed = 0
+  const chain = {
+    logger: silent,
+    connection: {
+      getProgramAccounts: async () => {
+        listed++
+        throw new SolanaJSONRPCError({ code: -32010, message: 'refused' }, 'refused')
+      },
+    },
+  }
+  it('no removal: nothing read', async () => {
+    const r = await flaggedRecordRemovals(
+      'test',
+      chain as never,
+      PROGRAM,
+      GROUP,
+      SEPOLIA,
+      stored as never,
+      {
+        remotePool: [{ remotePools: [pool(1).address, pool(2).address] }],
+      } as never,
+    )
+    assert.deepEqual(r.findings, [])
+    assert.equal(listed, 0)
+  })
+  it('a removal of an unflagged pool still lists the lanes (the flag may be cleared already)', async () => {
+    const r = await flaggedRecordRemovals(
+      'test',
+      chain as never,
+      PROGRAM,
+      GROUP,
+      SEPOLIA,
+      stored as never,
+      { remotePool: [{ remotePools: [pool(1).address] }] } as never,
+    )
+    assert.equal(listed, 1)
+    assert.equal(r.findings[0]?.check, 'REMOTE_LANE_MISMATCH')
+  })
+})

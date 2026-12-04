@@ -1904,6 +1904,7 @@ export abstract class Chain<F extends ChainFamily = ChainFamily> {
    * @throws {@link CCIPInsufficientBalanceError} if a LockRelease pool (or its lockbox) lacks liquidity
    * @throws {@link CCIPTokenTransferPausedError} if a pause stops the token's inbound transfers
    * @throws {@link CCIPLaneConfigIncompleteError} if the token's lane lacks a config record that a receive requires
+   * @throws {@link CCIPFinalityNotAllowedError} if the message asks for a faster-than-finality execution the token's lane refuses
    * @returns true if all token transfers are supported and within the rate limit
    * @internal
    */

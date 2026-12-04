@@ -16,7 +16,11 @@ import {
   deriveTokenPoolChainConfigOverridePda,
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../../solana/token-pool.ts'
-import { getMultipleAccountsInfoPaged, simulateTransaction } from '../../../../solana/utils.ts'
+import {
+  SIMULATION_PAYER,
+  getMultipleAccountsInfoPaged,
+  simulateTransaction,
+} from '../../../../solana/utils.ts'
 import {
   CCTDataDecodeError,
   CCTOperationUnsupportedError,
@@ -353,19 +357,27 @@ export async function observeLane(
     })
     .remainingAccounts(remaining)
   try {
-    if (!post) return await observationOfStage(chain, state.program, await view.view())
-    // after the write: the write's instructions, then the view, in one simulation; the return
-    // data is the last instruction's (the view)
+    // the view alone, or after the write (the write's instructions, then the view, in one
+    // simulation); the return data is the last instruction's (the view). Decoded from its prefix
+    // over padding, never by Anchor's exact view decode: a 2g program returns the shorter 2g
+    // observation, whose 2h fields then read zero (S8 §1.4 note 6)
     const result = await simulateTransaction(chain, {
-      payerKey: post.payer,
-      instructions: [...post.instructions, await view.instruction()],
-      ...(post.lookupTables && { addressLookupTableAccounts: post.lookupTables }),
+      payerKey: post?.payer ?? SIMULATION_PAYER,
+      instructions: [...(post?.instructions ?? []), await view.instruction()],
+      ...(post?.lookupTables && { addressLookupTableAccounts: post.lookupTables }),
     })
-    const ret = result.returnData
+    // the return data field, else the last `Program return:` log line (as Anchor's view reads it)
+    const logged = result.logs
+      ?.findLast((l) => l.startsWith('Program return: '))
+      ?.slice('Program return: '.length)
+      .split(' ')
+    const ret =
+      result.returnData ??
+      (logged?.length === 2 ? { programId: logged[0]!, data: [logged[1]!, 'base64'] } : null)
     if (ret?.programId !== state.program.toBase58())
       throw new CCTDataDecodeError(state.program.toBase58(), {
         context: {
-          reason: `observe_lane_group after the write returned ${ret ? `data from ${ret.programId}` : 'no data'}`,
+          reason: `observe_lane_group${post ? ' after the write' : ''} returned ${ret ? `data from ${ret.programId}` : 'no data'}`,
         },
       })
     const raw = Buffer.from(ret.data[0], 'base64')

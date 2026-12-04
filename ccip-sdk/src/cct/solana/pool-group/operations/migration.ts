@@ -43,6 +43,7 @@ import {
   type PoolGroupLaneState,
   isUnread,
   laneFailsClosedFtf,
+  laneSectionsFor,
 } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { isMigrated, isParityGroup, policyRole, requireGate } from '../roles.ts'
@@ -86,6 +87,7 @@ import {
   parseGroupWrite,
   parseLaneKeys,
   proposalBase,
+  sealedLaneKeys,
   signerRole,
 } from './write-common.ts'
 
@@ -378,6 +380,32 @@ export function predictLaneConversion(
   return { case: 'recordWithCopiedPools', copied }
 }
 
+/** `long_pool_data_len(false)` (base-token-pool): the long pool data a lane without a UID sends. */
+const LONG_POOL_DATA_LEN = 192
+
+/**
+ * R5, the overhead drift (`migrate_lanes` re-validation, migrate_2h.rs:258-276): a case-(ii) lane
+ * takes its record's format; when that is `Long` (and the lane has no UID) its new demand
+ * (`PoolDataDemand::fee_inline_long`) lands on the record its DestOverhead comes from, which must
+ * then hold an enabled fee with at least 192 destination bytes (`validate_pool_data_fee_of`, a
+ * record carrying FEE; `require_dest_bytes_overhead`). The reason it fails, or `null`.
+ * @param record - The CONNECTION record the lane converts from (`null` when inline).
+ * @internal
+ */
+export function overheadDriftReason(
+  state: PoolGroupLaneState,
+  predicted: ReturnType<typeof predictLaneConversion>,
+  record: Pick<IdlPolicySections['connection'], 'poolDataFormat'> | null,
+): string | null {
+  if ('refused' in predicted || predicted.case !== 'recordWithCopiedPools' || !record) return null
+  if (!('long' in record.poolDataFormat) || state.ext?.uid) return null
+  const dest = laneSectionsFor(state, 'destOverhead')
+  if (!dest || isUnread(dest)) return null
+  const fee = dest.fee.tokenTransferFeeConfig
+  if (fee.isEnabled && fee.destBytesOverhead >= LONG_POOL_DATA_LEN) return null
+  return `converted it sends long pool data (its CONNECTION record's format), and the record its DestOverhead comes from does not cover it (${fee.isEnabled ? `${fee.destBytesOverhead} destination bytes, below ${LONG_POOL_DATA_LEN}` : 'its fee is disabled'}), so migrate_lanes fails its re-validation (overhead drift, R5): give that record an enabled fee with at least ${LONG_POOL_DATA_LEN} destination bytes, then run migratePoolGroupLanes again`
+}
+
 /** One lane `migrate_lanes` converts: its accounts, records and prediction. */
 type MigrateEntry = {
   mint: PublicKey
@@ -483,16 +511,26 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
     const skipped: MigratePoolGroupLanesResult['skipped'] = []
     const findings: MultiTokenPoolLaneFinding[] = []
     const expected: Record<string, unknown> = {}
+    const skip = (key: PoolGroupLaneKey, reason: string) => {
+      skipped.push({ ...key, reason })
+      findings.push({
+        check: 'LANE_UNREADABLE',
+        severity: 'warning',
+        ...key,
+        reason: `the lane of ${key.tokenAddress} toward ${selector} is left at revision 0: ${reason}`,
+      })
+    }
     requests.forEach((r, i) => {
       const key = keyOf(r)
       const where = `the lane of ${key.tokenAddress} toward ${selector}`
       const s = states[i]
-      if (!s || isUnread(s))
-        throw new CCTParamsInvalidError(
-          this.name,
-          'tokenAddresses',
-          `${where} cannot be read${s ? ` (${s.reason})` : ''}`,
-        )
+      if (!s)
+        throw new CCTParamsInvalidError(this.name, 'tokenAddresses', `${where} does not exist`)
+      // one unreadable lane (an invalid State tail) never blocks the chain (review S8d minor 2)
+      if (isUnread(s)) {
+        skip(key, `it cannot be read (${s.reason}): fix it, then run migratePoolGroupLanes again`)
+        return
+      }
       if (s.ext?.poolGroupAddress !== ref.group.toBase58())
         throw new CCTParamsInvalidError(
           this.name,
@@ -531,17 +569,9 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
         )
       const own = s.chainConfig.base.remote.poolAddresses.map((p) => Buffer.from(p.address))
       const predicted = predictLaneConversion(own, recordSection)
-      const skip = (reason: string) => {
-        skipped.push({ ...key, reason })
-        findings.push({
-          check: 'LANE_UNREADABLE',
-          severity: 'warning',
-          ...key,
-          reason: `${where} is left at revision 0: ${reason}`,
-        })
-      }
       if ('refused' in predicted) {
         skip(
+          key,
           predicted.refused === 'MigrationNeedsRecordPools'
             ? 'it takes CONNECTION and RemotePool from a record with no remote pools, and converted it would fail every transfer (MigrationNeedsRecordPools): give the record its pools in long format, or unlink and relink the lane with RemotePool inline'
             : `it would hold more than ${MAX_LINKED_LANE_OWN_POOLS} own pools (TooManyLaneRemotePools): remove own pools first`,
@@ -558,8 +588,16 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
           : connection.kind === 'policy' && ext.policySlots[connection.slot] === sessionTarget)
       ) {
         skip(
+          key,
           'converted it would trust the target of the open RATE_LIMIT decimals binding session (RateLimitBindingInProgress): finish or cancel the binding first',
         )
+        return
+      }
+      // R5 (review S8d minor 1): the record the converted lane's DestOverhead comes from must cover
+      // the long pool data it now sends, or the batch fails its re-validation
+      const drift = overheadDriftReason(s, predicted, recordSection)
+      if (drift) {
+        skip(key, drift)
         return
       }
       entries.push({
@@ -614,6 +652,10 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
         )),
       )
     const acknowledged = parsed.acknowledged
+    // sealed for the proposal re-check (review S8d minor 3)
+    expected['migrate.acknowledgeFailClosedLanes'] = acknowledged
+      ? [...new Set(acknowledged.map(laneId))].sort()
+      : null
     const conversions = entries.map((e) => e.conversion)
     return {
       group: ref.group,
@@ -674,8 +716,10 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
   ): ParsedMigrateLanes {
     const decoded = decodeOne(this.name, instructions, ['migrateLanes'], false)
+    const acknowledged = sealed['migrate.acknowledgeFailClosedLanes']
     const first = decoded[0]!
     const v2s = decoded.flatMap(({ ix, data }) => {
       const count = Number(field(data, 'params', 'recordCount') ?? 0)
@@ -688,6 +732,7 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
       ...proposalBase(ref, first.ix.keys[2]!.pubkey, guardOptions),
       selector: bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n,
       lanes: { v2s },
+      ...(Array.isArray(acknowledged) && { acknowledged: sealedLaneKeys(acknowledged) }),
       perTransaction: MIGRATE_LANES_PER_TRANSACTION,
     }
   }
@@ -751,7 +796,8 @@ export class InitPoolGroupLaneFtfBuckets extends PoolGroupWriteOperation<
           throw new CCTParamsInvalidError(this.name, 'tokenAddresses', `${where} cannot be read`)
         return
       }
-      const linked = s.ext?.poolGroupAddress === ref.group.toBase58() && !s.ext.groupDriven
+      // linked and group-driven lanes alike (`is_linked`, lanes.rs:240; review S8d M-B)
+      const linked = s.ext?.poolGroupAddress === ref.group.toBase58()
       const fromRecord = !!s.ext && s.ext.classSource.rateLimit.kind !== 'inline'
       if (!linked || !fromRecord) {
         if (explicit)
@@ -1367,11 +1413,24 @@ export function parityMigrationFollowUps(group: {
       reason:
         "the group's RATE_LIMIT records are unbound, which freezes onboarding (links, joins, materializations) until bound: bind them once the records are migrated (uniform targets right away; mixed ones after the lanes)",
     },
-    ...group.chainSelectors.map((remoteChainSelector) => ({
-      operation: 'migratePoolGroupLanes',
-      reason: `convert the linked revision-0 lanes toward ${remoteChainSelector} (permissionless; after initPoolGroupLaneFtfBuckets for lanes with RATE_LIMIT from a record)`,
-      inputs: { remoteChainSelector },
-    })),
+    // per chain, before the lanes: the G1 repair and the refill (review S8d minor 10)
+    ...group.chainSelectors.flatMap((remoteChainSelector) => [
+      {
+        operation: 'initPoolGroupLaneFtfBuckets',
+        reason: `give the lanes toward ${remoteChainSelector} with RATE_LIMIT from a record their group-governed FTF override before migrating them (permissionless): a lane migrated without it refuses faster-than-finality transfers (FtfRateLimitBucketMissing)`,
+        inputs: { remoteChainSelector },
+      },
+      {
+        operation: 'resetPoolGroupLaneBuckets',
+        reason: `refill the repaired lanes toward ${remoteChainSelector} (the new FTF buckets start empty): the lanes initPoolGroupLaneFtfBuckets lists, by RATE_LIMIT source`,
+        inputs: { remoteChainSelector, policyId: 'bySource' },
+      },
+      {
+        operation: 'migratePoolGroupLanes',
+        reason: `convert the linked revision-0 lanes toward ${remoteChainSelector} (permissionless; after the FTF repair and refill above)`,
+        inputs: { remoteChainSelector },
+      },
+    ]),
   ]
 }
 

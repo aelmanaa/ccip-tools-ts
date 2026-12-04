@@ -618,3 +618,19 @@ export const byteArrayField = (v: unknown): number[] =>
 /** An optional signer a proposal passes (the program ID stands for "none"). @internal */
 export const optionalSigner = (key: PublicKey | undefined, program: PublicKey) =>
   key && !key.equals(program) ? key : undefined
+
+/**
+ * Lane keys sealed in a snapshot's `expected` as `mint:selector` ids (an acknowledgement list the
+ * re-check compares with exactly). Anything else reads as no lane.
+ * @internal
+ */
+export function sealedLaneKeys(value: unknown): PoolGroupLaneKey[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((id: unknown) => {
+    if (typeof id !== 'string') return []
+    const [tokenAddress, selector] = id.split(':')
+    return tokenAddress && selector && /^\d+$/.test(selector)
+      ? [{ tokenAddress, remoteChainSelector: BigInt(selector) }]
+      : []
+  })
+}

@@ -752,10 +752,20 @@ export async function poolGroupRemoteBuckets(
     }
     const outboundFailsClosed = reasonOf('outbound')
     const inboundFailsClosed = reasonOf('inbound')
+    // an unreadable rule never reads as 'ok' (review S8d minor 8): a pause still wins, otherwise the
+    // direction is 'incomplete' with the reason, and core refuses it before building anything
+    const statusOf = (d: LaneDirection): LaneStatus =>
+      isUnread(read)
+        ? (lanePauseStatus(state, d) ?? {
+            status: 'incomplete',
+            missing: [],
+            reason: `the lane's fail-closed rules cannot be read (${read.reason}), so whether its transfers pass cannot be judged: check its records and the mint's pool State`,
+          })
+        : poolGroupLaneStatus(state, d, failsClosed)
     out.set(selector, {
       buckets,
-      outboundStatus: poolGroupLaneStatus(state, 'outbound', failsClosed),
-      inboundStatus: poolGroupLaneStatus(state, 'inbound', failsClosed),
+      outboundStatus: statusOf('outbound'),
+      inboundStatus: statusOf('inbound'),
       ...(outboundFailsClosed && { outboundFailsClosed }),
       ...(inboundFailsClosed && { inboundFailsClosed }),
       ...((ftf.outbound || ftf.inbound) && {
@@ -1206,30 +1216,28 @@ const FAILS_CLOSED_FINDINGS: Record<
   },
   PolicySecurityStale: { check: 'CCVS_NOT_SYNCED', recordType: 'security', fix: 'sync the lane' },
   GroupCcvsNotSynced: { check: 'CCVS_NOT_SYNCED', recordType: 'security', fix: 'sync the lane' },
-  // proposed ids LANE_NOT_MIGRATED and DECIMALS_UNBOUND (S8 Q10): the shared tuple does not hold
-  // them yet, so they report through the generic id
   LaneNotMigrated: {
-    check: 'LANE_UNREADABLE',
+    check: 'LANE_NOT_MIGRATED',
     recordType: 'connection',
     fix: 'run migratePoolGroupLanes (permissionless) for the chain',
   },
   RateLimitDecimalsUnbound: {
-    check: 'LANE_UNREADABLE',
+    check: 'DECIMALS_UNBOUND',
     recordType: 'rateLimit',
     fix: 'bind the record with bindPoolGroupRateLimitDecimals',
   },
   InvalidRateLimitPolicyDecimals: {
-    check: 'LANE_UNREADABLE',
+    check: 'DECIMALS_MISMATCH',
     recordType: 'rateLimit',
     fix: 'use RATE_LIMIT inline for this token, or a named RATE_LIMIT policy bound to its decimals',
   },
   RemotePoolRecordNotFound: {
-    check: 'NO_REMOTE_POOL',
+    check: 'REMOTE_POOL_RECORD_EMPTY',
     recordType: 'remotePool',
     fix: "give the record remote pools (in 'long'), or move RemotePool inline",
   },
   LaneFeeNotFound: {
-    check: 'NO_FEE_RECORD',
+    check: 'FEE_NOT_ENABLED',
     recordType: 'fee',
     fix: "enable the fee on the lane's FEE source",
   },
@@ -1259,9 +1267,9 @@ export function laneFailsClosedFinding(code: LaneFailsClosedCode): {
   return FAILS_CLOSED_FINDINGS[code]
 }
 
-/** The FTF finding (`FtfRateLimitBucketMissing`; proposed id FTF_BUCKET_MISSING, S8 Q10). @internal */
+/** The FTF finding (`FtfRateLimitBucketMissing`). @internal */
 export const FTF_FAILS_CLOSED_FINDING = {
-  check: 'LANE_UNREADABLE',
+  check: 'FTF_BUCKET_MISSING',
   recordType: 'rateLimit',
   fix: 'run initPoolGroupLaneFtfBuckets then resetPoolGroupLaneBuckets, or disable the record FTF limit',
 } as const satisfies ReturnType<typeof laneFailsClosedFinding>

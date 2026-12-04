@@ -481,6 +481,12 @@ export type ExecuteRemoveMultiTokenPoolTokenParams = SolanaRemoveMultiTokenPoolT
 /**
  * Parameters of `bindPoolGroupRateLimitDecimals`: binds a RATE_LIMIT target (the group's chain
  * records, or a named policy) to one decimals value with the program's proof session.
+ *
+ * The begin step's id carries the session it opens and the lane set it was planned on. The signed
+ * form tracks it; unsigned and Squads callers must pass the landed begin's id in `landedStepIds`
+ * (with the same `runId`) on every later call: without it the lane set is only compared with a
+ * fresh read, not with the one the session was begun on, and `cancelOpenSession` would treat the
+ * session as someone else's.
  */
 export type SolanaBindPoolGroupRateLimitDecimalsParams = MultiTokenPoolPlanOptions &
   PoolGroupRef & {

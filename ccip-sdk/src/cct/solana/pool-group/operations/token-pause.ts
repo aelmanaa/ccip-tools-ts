@@ -519,14 +519,7 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
     changed: readonly MintFacts[],
     tokenOwners: readonly PublicKey[],
   ): Promise<MultiTokenPoolLaneFinding[]> {
-    const ours = ref.group.toBase58()
-    const taken = changed.filter(
-      (f) =>
-        tokenOwners.some((o) => o.equals(f.owner)) &&
-        f.held &&
-        f.held.group !== ours &&
-        (f.held.flags[0] || f.held.flags[1]),
-    )
+    const taken = takenPausedMints(changed, tokenOwners, ref.group.toBase58())
     const findings: MultiTokenPoolLaneFinding[] = []
     for (const f of taken) {
       const other = new PublicKey(f.held!.group)
@@ -610,3 +603,23 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
 export const POOL_GROUP_TOKEN_PAUSE_OPERATIONS = {
   setPoolGroupTokenPause: new SetPoolGroupTokenPause(),
 } as const
+
+/**
+ * The mints whose co-signed write takes a slot another group holds with a pause in force (review
+ * S8c m5): the token owner co-signs, the slot is held by another group, and that group pauses a
+ * direction. Pure.
+ * @internal
+ */
+export function takenPausedMints<F extends Pick<MintFacts, 'owner' | 'held'>>(
+  changed: readonly F[],
+  tokenOwners: readonly PublicKey[],
+  ourGroup: string,
+): F[] {
+  return changed.filter(
+    (f) =>
+      tokenOwners.some((o) => o.equals(f.owner)) &&
+      !!f.held &&
+      f.held.group !== ourGroup &&
+      (f.held.flags[0] || f.held.flags[1]),
+  )
+}

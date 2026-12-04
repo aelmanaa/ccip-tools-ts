@@ -99,9 +99,18 @@ describe('shared runtime tuples', () => {
   it('lists unique lane checks and signer kinds', () => {
     assert.equal(new Set(MULTI_TOKEN_POOL_LANE_CHECKS).size, MULTI_TOKEN_POOL_LANE_CHECKS.length)
     // appended codes keep the earlier indices: LANE_UNREADABLE (local) after REMOTE_UNREADABLE
-    // (remote), then RAMP_CHANGED (a Router change, E8 review M4)
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-1), 'RAMP_CHANGED')
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-2), 'LANE_UNREADABLE')
+    // (remote), then RAMP_CHANGED (a Router change, E8 review M4), then the six Solana 2h codes
+    // (S8 Q10, routed in S8e)
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-8), [
+      'LANE_UNREADABLE',
+      'RAMP_CHANGED',
+      'LANE_NOT_MIGRATED',
+      'DECIMALS_UNBOUND',
+      'DECIMALS_MISMATCH',
+      'FEE_NOT_ENABLED',
+      'FTF_BUCKET_MISSING',
+      'REMOTE_POOL_RECORD_EMPTY',
+    ])
     assert.ok(
       MULTI_TOKEN_POOL_LANE_CHECKS.indexOf('REMOTE_UNREADABLE') <
         MULTI_TOKEN_POOL_LANE_CHECKS.indexOf('LANE_UNREADABLE'),

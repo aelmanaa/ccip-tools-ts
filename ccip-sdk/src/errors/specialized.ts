@@ -2851,7 +2851,7 @@ export class CCIPLaneConfigIncompleteError extends CCIPError {
     const dest = networkInfo(lane.destChainSelector).name
     super(
       CCIPErrorCode.LANE_CONFIG_INCOMPLETE,
-      `Token ${lane.token} lane from "${source}" to "${dest}" lacks required config record(s): ${missing.join(', ')}`,
+      `Token ${lane.token} lane from "${source}" to "${dest}" ${missing.length ? `lacks required config record(s): ${missing.join(', ')}` : 'fails closed'}${typeof options?.context?.reason === 'string' ? `: ${options.context.reason}` : ''}`,
       {
         ...options,
         isTransient: false,

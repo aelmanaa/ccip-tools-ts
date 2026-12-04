@@ -52,6 +52,7 @@ import {
   parseGroupWrite,
   parseLaneKeys,
   proposalBase,
+  sealedLaneKeys,
   signerRole,
 } from './write-common.ts'
 
@@ -527,6 +528,8 @@ export class SetPoolGroupRateLimitDecimals extends PoolGroupWriteOperation<
             `${this.name}: the owner's repair raises the lane total of the record for ${r.remoteChainSelector} from ${r.total} to ${r.counted} (LaneTotalRepaired)`,
           )
         const given = step.stranded ?? []
+        // sealed for the proposal re-check: the list the review compares with (review S8d minor 3)
+        expected['finish.strandedLanes'] = [...new Set(given.map(laneId))].sort()
         if (stranded > 0 && !step.confirmFailClosed)
           throw new CCTParamsInvalidError(
             this.name,
@@ -574,6 +577,7 @@ export class SetPoolGroupRateLimitDecimals extends PoolGroupWriteOperation<
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
   ): ParsedBinding {
     const decoded = decodeOne(this.name, instructions, ['setRateLimitDecimals'], false)
     const first = decoded[0]!
@@ -609,6 +613,7 @@ export class SetPoolGroupRateLimitDecimals extends PoolGroupWriteOperation<
           kind: 'finish',
           acceptProved: inner('acceptProved') === true,
           confirmFailClosed: true,
+          stranded: sealedLaneKeys(sealed['finish.strandedLanes']),
         }
         break
       default:

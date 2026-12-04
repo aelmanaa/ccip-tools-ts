@@ -2119,7 +2119,15 @@ function warnLowBuckets(
   for (const { name, key, stored } of buckets) {
     const oldCfg = before ? before[key] : stored.cfg
     const newCfg = after ? after[key] : stored.cfg
-    if (!newCfg.enabled) continue
+    if (!newCfg.enabled) {
+      // a source switch onto a disabled config turns that bucket's limit off: a loosening, never
+      // silent (review S8d M-C)
+      if (oldCfg.enabled)
+        chain.logger.warn(
+          `${operation}: after the assignment, ${where}'s ${name} bucket is disabled (${after ? 'the new RATE_LIMIT record' : "the lane's stored inline config"}), where its RATE_LIMIT source limited it to ${oldCfg.capacity.toString()} at ${oldCfg.rate.toString()}/s: transfers that way are no longer rate limited. To keep a limit, write one (setPoolGroupMemberLaneInline, rateLimitBucket)`,
+        )
+      continue
+    }
     const capacity = BigInt(newCfg.capacity.toString())
     // 2h (Q4): a lane moving from inline onto a record's limits joins them with empty buckets
     const held = !before && after ? 0n : heldAfterSwitch(stored, oldCfg, newCfg)

@@ -411,11 +411,14 @@ export async function fanOutRemovalItems(
 }
 
 /**
- * `RATE_LIMIT_UNBOUND` (S8 §3.4): a write on a group without cutover whose chain records are
- * unbound while lanes are linked to it carries this warning with the binding follow-up, so the
- * state is visible long before the cutover (on a pre-2h group it also explains the onboarding
- * freeze, M2). The group target only: named policies are read by the binding planner. Not a
- * pool-group (or not version 3), or bound, or cut over: none.
+ * `RATE_LIMIT_UNBOUND` (S8 §3.4): a write on a group without cutover with an unbound RATE_LIMIT
+ * target (its chain records, or a named policy carrying RATE_LIMIT) that lanes reference carries
+ * this warning with the binding follow-up, so the state is visible long before the cutover (on a
+ * pre-2h group it also explains the onboarding freeze, M2). The lanes are counted from the records
+ * (`member_lane_count`, `lane_ref_count`): a lane referencing a target for another type is counted
+ * too, since telling the RATE_LIMIT ones apart needs every lane read. Costs the group read (cached
+ * from the write's own read) and, only while a target is unbound, one paged read of its records.
+ * Not a pool-group (or not version 3), or cut over, or a session open: none.
  * @internal
  */
 export async function rateLimitUnboundFindings(
@@ -425,7 +428,8 @@ export async function rateLimitUnboundFindings(
 ): Promise<{ findings: MultiTokenPoolLaneFinding[]; followUps: PoolGroupFollowUp[] }> {
   const none = { findings: [], followUps: [] }
   const { getMultipleAccountsInfoPaged } = await import('../../../../solana/utils.ts')
-  const { decodePoolGroupIdlAccount, poolGroupPdas } = await import('../accounts.ts')
+  const { decodePoolGroupIdlAccount, poolGroupPdas, poolGroupRecordView } =
+    await import('../accounts.ts')
   const [info] = await getMultipleAccountsInfoPaged(chain.connection, [group])
   if (!info?.owner.equals(program)) return none
   let decoded
@@ -436,44 +440,81 @@ export async function rateLimitUnboundFindings(
   }
   if (decoded.version < 3) return none
   const parity = decodeParity(decoded.parity)
-  if (parity.parityCutover || parity.rateLimitDecimals !== null || parity.bindingSession)
-    return none
+  if (parity.parityCutover || parity.bindingSession) return none
   const selectors = decoded.chainSelectors.map((s) => BigInt(s.toString()))
-  const records = await getMultipleAccountsInfoPaged(
-    chain.connection,
-    selectors.map((s) => poolGroupPdas.groupChain(program, group, s)),
-  )
-  let lanes = 0
-  records.forEach((r, i) => {
-    if (!r) return
+  const groupUnbound = parity.rateLimitDecimals === null
+  const policies = Array.from({ length: decoded.nextPolicyId }, (_, id) => ({
+    id,
+    address: poolGroupPdas.policy(program, group, id),
+  }))
+  // one paged read: the group's chain records (when unbound) and every policy
+  const first = await getMultipleAccountsInfoPaged(chain.connection, [
+    ...(groupUnbound ? selectors.map((s) => poolGroupPdas.groupChain(program, group, s)) : []),
+    ...policies.map((p) => p.address),
+  ])
+  const decodeOr = <T>(f: () => T): T | null => {
     try {
-      lanes += decodePoolGroupIdlAccount(
-        'groupChainPolicy',
-        r.data,
-        String(selectors[i]),
-      ).memberLaneCount
+      return f()
     } catch {
-      // unreadable: not counted
+      return null // unreadable: not counted
     }
+  }
+  const targets: { target: string; policyId: number | null; lanes: number }[] = []
+  if (groupUnbound) {
+    let lanes = 0
+    selectors.forEach((s, i) => {
+      const r = first[i]
+      if (!r) return
+      lanes +=
+        decodeOr(() => decodePoolGroupIdlAccount('groupChainPolicy', r.data, String(s)))
+          ?.memberLaneCount ?? 0
+    })
+    if (lanes) targets.push({ target: "the pool group's chain records", policyId: null, lanes })
+  }
+  const offset = groupUnbound ? selectors.length : 0
+  const unboundPolicies = policies.flatMap((p, i) => {
+    const r = first[offset + i]
+    const policy = r && decodeOr(() => decodePoolGroupIdlAccount('policy', r.data, String(p.id)))
+    if (!policy) return []
+    const view = poolGroupRecordView(policy)
+    if (!view.recordTypes.includes('rateLimit') || view.rateLimitDecimals !== null) return []
+    return [{ ...p, selectors: policy.chainSelectors.map((s) => BigInt(s.toString())) }]
   })
-  if (!lanes) return none
+  if (unboundPolicies.length) {
+    const records = unboundPolicies.flatMap((p) =>
+      p.selectors.map((s) => poolGroupPdas.policyChain(program, p.address, s)),
+    )
+    const infos = await getMultipleAccountsInfoPaged(chain.connection, records)
+    let at = 0
+    for (const p of unboundPolicies) {
+      let lanes = 0
+      for (const s of p.selectors) {
+        const r = infos[at++]
+        if (!r) continue
+        lanes +=
+          decodeOr(() => decodePoolGroupIdlAccount('policyChainRecord', r.data, String(s)))
+            ?.laneRefCount ?? 0
+      }
+      if (lanes) targets.push({ target: `policy ${p.id}`, policyId: p.id, lanes })
+    }
+  }
+  if (!targets.length) return none
   return {
-    findings: [
-      {
-        check: 'LANE_UNREADABLE',
-        severity: 'warning',
-        tokenAddress: '',
-        remoteChainSelector: 0n,
-        recordType: 'rateLimit',
-        reason: `RATE_LIMIT_UNBOUND: the pool group's chain records have no RATE_LIMIT decimals binding while ${lanes} lane(s) are linked to it: links, lane creations, joins and materializations drawing RATE_LIMIT from it are refused until it is bound, and after the cutover its lanes drawing RATE_LIMIT from it fail closed (RateLimitDecimalsUnbound); bind it with bindPoolGroupRateLimitDecimals`,
+    findings: targets.map((t) => ({
+      check: 'DECIMALS_UNBOUND' as const,
+      severity: 'warning' as const,
+      tokenAddress: '',
+      remoteChainSelector: 0n,
+      recordType: 'rateLimit' as const,
+      reason: `RATE_LIMIT_UNBOUND: ${t.target} carry RATE_LIMIT without a decimals binding while ${t.lanes} lane(s) reference ${t.policyId === null ? 'them' : 'it'}: links, lane creations, joins, materializations and assignments drawing RATE_LIMIT from ${t.policyId === null ? 'them' : 'it'} are refused until bound, and after the cutover the lanes drawing RATE_LIMIT from ${t.policyId === null ? 'them' : 'it'} fail closed (RateLimitDecimalsUnbound); bind with bindPoolGroupRateLimitDecimals`,
+    })),
+    followUps: targets.map((t) => ({
+      operation: 'bindPoolGroupRateLimitDecimals',
+      reason: `bind the RATE_LIMIT decimals of ${t.target} (RATE_LIMIT_UNBOUND)`,
+      inputs: {
+        poolGroupAddress: group.toBase58(),
+        ...(t.policyId !== null && { policyId: t.policyId }),
       },
-    ],
-    followUps: [
-      {
-        operation: 'bindPoolGroupRateLimitDecimals',
-        reason: "bind the pool group's RATE_LIMIT decimals (RATE_LIMIT_UNBOUND)",
-        inputs: { poolGroupAddress: group.toBase58() },
-      },
-    ],
+    })),
   }
 }

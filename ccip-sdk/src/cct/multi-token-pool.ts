@@ -321,6 +321,18 @@ export type MultiTokenPoolLane = {
  *   or a pool-group account), so the check fails closed. `REMOTE_UNREADABLE` is the remote side.
  * - `RAMP_CHANGED`: a Router change swaps a live lane's OnRamp for another one (a ramp version
  *   change): a warning, the lane stays open through the new ramp.
+ * - `LANE_NOT_MIGRATED`: a Solana pool-group lane still at its pre-2h layout after its group's
+ *   cutover (`LaneNotMigrated`): every transfer reverts until it is migrated.
+ * - `DECIMALS_UNBOUND`: the lane takes RATE_LIMIT from a record with no decimals binding
+ *   (`RateLimitDecimalsUnbound`; EVM: a rate-limit policy without `localDecimals`).
+ * - `DECIMALS_MISMATCH`: the lane takes RATE_LIMIT from a record bound to other decimals than the
+ *   token's (`InvalidRateLimitPolicyDecimals`): every transfer reverts.
+ * - `FEE_NOT_ENABLED`: the lane's fee record is missing or disabled where the pool requires one
+ *   (`LaneFeeNotFound`): every send reverts.
+ * - `FTF_BUCKET_MISSING`: faster-than-finality transfers revert for want of the lane's governed FTF
+ *   bucket (`FtfRateLimitBucketMissing`); full finality is unaffected.
+ * - `REMOTE_POOL_RECORD_EMPTY`: the lane takes its remote pools from a record that holds none
+ *   (`RemotePoolRecordNotFound`): every transfer reverts.
  */
 export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TOKEN_NOT_REGISTERED',
@@ -359,6 +371,12 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'UID_MIGRATION_UNCHECKED',
   'LANE_UNREADABLE',
   'RAMP_CHANGED',
+  'LANE_NOT_MIGRATED',
+  'DECIMALS_UNBOUND',
+  'DECIMALS_MISMATCH',
+  'FEE_NOT_ENABLED',
+  'FTF_BUCKET_MISSING',
+  'REMOTE_POOL_RECORD_EMPTY',
 ] as const
 
 /** One lane check code. */
