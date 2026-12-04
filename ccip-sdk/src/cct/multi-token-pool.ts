@@ -361,6 +361,17 @@ export type MultiTokenPoolLane = {
  *   at its leave.
  * - `RECORD_TABLE_STALE`: a lookup table made for the group's records lacks an account the program
  *   now needs (the group registry).
+ * - `V1_LANES_UNCHECKED`: a join or bind of a mint with standalone lanes cannot check its 1.6-only
+ *   lanes toward chains the SDK does not know (they stop too, rule 1).
+ * - `LANE_COUNT_DRIFT`: a lane total or a member's counted-lane total drifted from the lanes (a
+ *   clamped release, `LaneReleaseSaturated` / `MemberLaneCountSaturated`, or a recount).
+ * - `DECIMALS_BOUND`: the RATE_LIMIT target is bound already (nothing to do).
+ * - `OWN_POOLS_OVERFLOW`: a lane would hold more than 32 own pools once converted
+ *   (`TooManyLaneRemotePools`).
+ * - `MEMBER_LANE_STOPPED`: a migration step stops a live lane through the membership rules (bind,
+ *   detach or cutover), acknowledged by the caller: its transfers revert from then on.
+ * - `STATE_LAYOUT_INVALID`: a mint's pool `State` has bytes no 2h layout explains: every group-tail
+ *   path refuses it (`InvalidStateLayout`).
  */
 export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TOKEN_NOT_REGISTERED',
@@ -419,6 +430,12 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'FEE_TOKEN_UNLISTED',
   'FEE_LIST_MOVES_BALANCE',
   'RECORD_TABLE_STALE',
+  'V1_LANES_UNCHECKED',
+  'LANE_COUNT_DRIFT',
+  'DECIMALS_BOUND',
+  'OWN_POOLS_OVERFLOW',
+  'MEMBER_LANE_STOPPED',
+  'STATE_LAYOUT_INVALID',
 ] as const
 
 /** One lane check code. */

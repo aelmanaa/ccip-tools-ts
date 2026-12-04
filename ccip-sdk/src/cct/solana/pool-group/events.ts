@@ -98,7 +98,7 @@ export function poolGroupEventWarning(event: PoolGroupEvent): MultiTokenPoolLane
     const d = event.data
     const target = d.policy ? `named policy ${key(d.policy)}` : `pool group ${key(d.group)}`
     return {
-      check: 'LANE_UNREADABLE',
+      check: 'LANE_COUNT_DRIFT',
       severity: 'warning',
       tokenAddress: '',
       remoteChainSelector: BigInt(d.remoteChainSelector.toString()),
@@ -108,7 +108,7 @@ export function poolGroupEventWarning(event: PoolGroupEvent): MultiTokenPoolLane
   if (event.name === 'MemberLaneCountSaturated') {
     const d = event.data
     return {
-      check: 'LANE_UNREADABLE',
+      check: 'LANE_COUNT_DRIFT',
       severity: 'warning',
       tokenAddress: key(d.mint),
       remoteChainSelector: 0n,

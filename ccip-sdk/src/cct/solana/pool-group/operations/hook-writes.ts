@@ -934,12 +934,21 @@ export function requireEngineSwapFits(
   )
   const locks = keys.size + (squads ? SQUADS_EXECUTE_ACCOUNTS : 0)
   if (locks <= MAX_TX_ACCOUNT_LOCKS) return locks
-  const program =
-    swap.detached && swap.old ? engineSwapAccounts(swap.records, swap.old, swap.next) : null
+  const detaching = swap.detached && !!swap.old
+  const program = detaching ? engineSwapAccounts(swap.records, swap.old!, swap.next) : null
+  const over = `the engine write needs ${locks} account locks${squads ? ' (with the 5 Squads execute accounts)' : ''}, above Solana's 64`
+  // S9c review minor 3: the detach fixes help only when the old engine's detach is in the write
+  if (!detaching)
+    throw new CCTParamsInvalidError(
+      operation,
+      'engine',
+      `${over}, with no old engine detached (${swap.records} record(s) and the new engine's accounts alone): pass fewer of the engine's static accounts, write the engine on fewer records (a named policy instead of the group default), or send it outside Squads`,
+      { context: { locks } },
+    )
   throw new CCTParamsInvalidError(
     operation,
     'skipDetach',
-    `the engine write needs ${locks} account locks${squads ? ' (with the 5 Squads execute accounts)' : ''}, above Solana's 64${program !== null ? ` (the program counts ${program}: 4 + ${swap.records} records + the hook authority + the engines' distinct keys + the compute budget; EngineSwapTooManyAccounts)` : ''}: pass skipDetach: true (the old engine keeps its attach record), set a new config of the same engine instance (no detach), or remove the engine (engine: null) and then set the new one, pausing the affected lanes for the window without an engine`,
+    `${over} (the program counts ${program}: 4 + ${swap.records} records + the hook authority + the engines' distinct keys + the compute budget; EngineSwapTooManyAccounts): pass skipDetach: true (the old engine keeps its attach record), set a new config of the same engine instance (no detach), or remove the engine (engine: null) and then set the new one, pausing the affected lanes for the window without an engine`,
     { context: { locks } },
   )
 }

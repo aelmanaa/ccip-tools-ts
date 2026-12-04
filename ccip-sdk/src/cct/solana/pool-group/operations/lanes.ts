@@ -1010,6 +1010,8 @@ type ParsedPoolData = ParsedPoolGroupWrite & {
  * (`ProviderRequiresLongPoolData`) at send; and one UID per mint (group 4 Q3, the planner check):
  * a UID that differs from another lane's of the same mint is refused unless `allowDistinctUid`.
  * Pure.
+ * @param next - The lane after the write: the format it **sends** (its own only while RemotePool is
+ *   inline, else its record's: `laneFormat` of the post-write lane) and its UID.
  * @param others - The UIDs (`0x` hex) of the mint's other lanes that carry one.
  * @throws {@link CCTParamsInvalidError} otherwise
  * @internal
@@ -1192,11 +1194,16 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
               : [],
           )
         : []
+    // S9c review minor 1: the provider rule judges the format the lane sends after the write (its
+    // own only while RemotePool is inline; a record's otherwise), not the own field alone
+    const sends = laneFormat(s.ext ? { ...s, ext: { ...s.ext, poolDataFormat: parsed.format } } : s)
+    if (isUnread(sends))
+      throw new CCTParamsInvalidError(this.name, 'tokenAddress', `${where}: ${sends.reason}`)
     requireLaneUidRules(
       this.name,
       where,
       provider,
-      { format: parsed.format, uid: uidHex },
+      { format: sends, uid: uidHex },
       others,
       !!parsed.allowDistinctUid,
     )

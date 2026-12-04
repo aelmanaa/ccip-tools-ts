@@ -61,6 +61,7 @@ import {
   requireNotMemberElsewhere,
   requireStateLayout,
   requireStopsAcknowledged,
+  standaloneLaneCount,
   v1LanesUncheckedFinding,
 } from './member-slots.ts'
 import { rentOwnerOf } from './members-common.ts'
@@ -347,7 +348,11 @@ export class BindPoolGroupMembers extends PoolGroupWriteOperation<
           todo.map((p) => ({ mint: p.mint, tail: p.pool.tail })),
           ref.group,
         ),
-        ...todo.filter((p) => !p.bound).map((p) => v1LanesUncheckedFinding(p.mint, 'the bind')),
+        ...todo
+          .filter((p) => !p.bound)
+          .flatMap((p) =>
+            v1LanesUncheckedFinding(p.mint, 'the bind', standaloneLaneCount(p.lanes, p.v1Only)),
+          ),
       ],
       expected: {
         'members.slots': todo.map((p) => [

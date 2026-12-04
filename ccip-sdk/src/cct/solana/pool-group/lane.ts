@@ -34,6 +34,7 @@ import {
 import { convertRateLimiter } from '../../../solana/utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
 import type { MultiTokenPoolLaneCheck, PoolDataFormat } from '../../multi-token-pool.ts'
+import type { RateLimitConfig } from '../../rate-limit.ts'
 import { deriveTokenPoolChainConfigPda, deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import {
   type GroupChainPolicyAccount,
@@ -57,7 +58,7 @@ import {
   readStateGroupTail,
   stateTailPause,
 } from './accounts.ts'
-import { decodeFeeConfig, decodeSections } from './decode.ts'
+import { decodeFeeConfig, decodeRateLimitConfig, decodeSections } from './decode.ts'
 
 /** A fact that could not be read: absent, or not as the program writes it. @internal */
 export type Unread = { status: 'missing' | 'unknown'; reason: string }
@@ -146,6 +147,8 @@ export type PoolGroupLaneState = {
    * override the repair just created holds 0 in both until `resetPoolGroupLaneBuckets` refills it.
    */
   ftfOverrideTokens?: { inbound: bigint; outbound: bigint }
+  /** The override's stored FTF bucket configs (inbound, outbound, IDL), when it decodes (S9 §3.3). */
+  ftfOverrideConfig?: { inbound: RateLimitConfig; outbound: RateLimitConfig }
 }
 
 /** A mint's token pause in one group (2h `StateGroupTail` flags). @internal */
@@ -455,6 +458,10 @@ export function attachPoolGroupLaneToken(
         inbound: BigInt(o.base.inboundRateLimit.tokens.toString()),
         outbound: BigInt(o.base.outboundRateLimit.tokens.toString()),
       }
+      state.ftfOverrideConfig = {
+        inbound: decodeRateLimitConfig(o.base.inboundRateLimit.cfg),
+        outbound: decodeRateLimitConfig(o.base.outboundRateLimit.cfg),
+      }
     } catch {
       // an override that does not decode: left unset
     }
@@ -755,28 +762,34 @@ export async function poolGroupRemoteBuckets(
   const unlinked = lanes.filter(
     ({ selector, chainConfig }) => !isPoolGroupLane(program, mint, selector, chainConfig),
   )
+  /** Rule 1 both ways (`MemberLaneNotLinked`): the lane is unlinked and the mint a bound member. */
+  const rule1 = (selector: bigint, reason: string) => {
+    const fails = {
+      code: 'MemberLaneNotLinked',
+      reason: `${reason}; ${FAILS_CLOSED_FINDINGS.MemberLaneNotLinked.fix}`,
+    }
+    const status: LaneStatus = {
+      status: 'incomplete',
+      missing: ['connection'],
+      code: fails.code,
+      reason: fails.reason,
+    }
+    out.set(selector, {
+      buckets: null,
+      outboundStatus: status,
+      inboundStatus: status,
+      outboundFailsClosed: fails,
+      inboundFailsClosed: fails,
+    })
+  }
   if (unlinked.length) {
     const member = await memberSlotOf(connection, program, mint, state)
     if (member)
-      for (const { selector } of unlinked) {
-        const fails = {
-          code: 'MemberLaneNotLinked',
-          reason: `MemberLaneNotLinked: ${mint.toBase58()} is a bound member of the pool group ${member.group}, and a member has no lane outside its group (rule 1), so this unlinked lane's transfers revert; ${FAILS_CLOSED_FINDINGS.MemberLaneNotLinked.fix}`,
-        }
-        const status: LaneStatus = {
-          status: 'incomplete',
-          missing: ['connection'],
-          code: fails.code,
-          reason: fails.reason,
-        }
-        out.set(selector, {
-          buckets: null,
-          outboundStatus: status,
-          inboundStatus: status,
-          outboundFailsClosed: fails,
-          inboundFailsClosed: fails,
-        })
-      }
+      for (const { selector } of unlinked)
+        rule1(
+          selector,
+          `MemberLaneNotLinked: ${mint.toBase58()} is a bound member of the pool group ${member.group}, and a member has no lane outside its group (rule 1), so this unlinked lane's transfers revert`,
+        )
   }
   // the group lanes, read in parallel (standard lanes cost no read)
   const group = lanes.filter(({ selector, chainConfig }) =>
@@ -787,7 +800,15 @@ export async function poolGroupRemoteBuckets(
   )
   for (const [i, { selector, override }] of group.entries()) {
     const state = states[i]
-    if (!state || isUnread(state) || !state.ext?.poolGroupAddress) continue
+    if (!state || isUnread(state)) continue
+    if (!state.ext?.poolGroupAddress) {
+      // S9c review M1: an unlinked lane that keeps the extended marker (its own pool data or UID:
+      // `unlink_lanes` keeps `..lane.ext`) is decided from its decoded tail; the reader read its
+      // mint's State with it, so the rule costs no further read
+      const f = laneMembershipFailure(state)
+      if (f && !isUnread(f) && f.rule === 1) rule1(selector, f.reason)
+      continue
+    }
     let decoded = null
     if (override) {
       try {

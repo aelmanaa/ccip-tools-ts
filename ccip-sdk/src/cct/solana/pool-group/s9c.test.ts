@@ -10,19 +10,13 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import {
-  type AccountInfo,
-  type Connection,
-  Keypair,
-  PublicKey,
-  TransactionInstruction,
-} from '@solana/web3.js'
+import { type Connection, Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 import bs58 from 'bs58'
 
 import '../../../index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { MULTI_TOKEN_POOL_LANE_CHECKS } from '../../multi-token-pool.ts'
-import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER, STATE_GROUP_PAUSE_MARKER } from './accounts.ts'
+import { LANE_LINKED_MARKER } from './accounts.ts'
 import {
   type Accounts,
   type GroupChainOpts,
@@ -43,7 +37,6 @@ import {
 import {
   type PoolGroupLaneState,
   attachPoolGroupLaneRecords,
-  attachPoolGroupLaneToken,
   decodePoolGroupLaneBase,
   isUnread,
   laneFailsClosed,
@@ -53,6 +46,7 @@ import {
   poolGroupLaneTokenKeys,
   poolGroupRemoteBuckets,
 } from './lane.ts'
+import { info, laneState, slotState } from './membership.test.helpers.ts'
 import { closeLanesOutcome } from './operations/driven-lanes.ts'
 import { registryRent, sweepRecipient, vaultFindingPairs } from './operations/fee-tokens.ts'
 import {
@@ -70,55 +64,6 @@ import { judgePoolGroupWrite, longPoolDataBytes } from './write-guard.ts'
 
 const OTHER = Keypair.generate().publicKey
 const PAYER = Keypair.generate().publicKey
-
-const info = (data: Buffer, owner = PROGRAM): AccountInfo<Buffer> => ({
-  data,
-  owner,
-  lamports: 1,
-  executable: false,
-})
-
-/** A `State` with a 64-byte slot of `group` (`StateGroupTail` offsets, `btp/groups.rs`). */
-function slotState(
-  group: PublicKey,
-  slot: { member?: boolean; left?: boolean; memberIndex?: number; out?: boolean; in?: boolean },
-): Buffer {
-  const tail = Buffer.alloc(64)
-  STATE_GROUP_PAUSE_MARKER.copy(tail, 0)
-  group.toBuffer().copy(tail, 8)
-  tail[40] = slot.out ? 1 : 0
-  tail[41] = slot.in ? 1 : 0
-  tail[42] = slot.member ? 1 : 0
-  tail[43] = slot.left ? 1 : 0
-  tail.writeUInt32LE(slot.memberIndex ?? 0, 44)
-  return Buffer.concat([stateData(), tail])
-}
-
-/** A lane of `MINT` toward Sepolia with its group records and the mint's `State`. */
-function laneState(
-  tail: Tail | null,
-  opts: { gcp?: GroupChainOpts; state?: Buffer; driven?: boolean } = {},
-): PoolGroupLaneState {
-  const cc = tail
-    ? chainConfigData(opts.driven ? LANE_DRIVEN_MARKER : LANE_LINKED_MARKER)
-    : chainConfigData()
-  const v2 = tail ? chainConfigV2Data({ group: GROUP, ...tail }) : null
-  const base = decodePoolGroupLaneBase(PROGRAM, MINT, SEPOLIA, info(cc), v2 && info(v2))
-  assert.ok(base && !isUnread(base), 'the fixture lane decodes')
-  const token = poolGroupLaneTokenKeys(base)
-  const accounts = new Map<string, AccountInfo<Buffer> | null>([
-    [GCP.toBase58(), info(groupChainData(opts.gcp))],
-    [token.state.toBase58(), info(opts.state ?? stateData())],
-    [token.override.toBase58(), null],
-  ])
-  const keys = poolGroupLaneRecordKeys(base)
-  assert.ok(!isUnread(keys))
-  const state = keys ? attachPoolGroupLaneRecords(base, keys, accounts, NOW) : base
-  assert.ok(!isUnread(state))
-  const attached = attachPoolGroupLaneToken(state, accounts)
-  assert.ok(!isUnread(attached), isUnread(attached) ? attached.reason : '')
-  return attached
-}
 
 const rule = (s: PoolGroupLaneState) => {
   const f = laneMembershipFailure(s)
@@ -292,6 +237,55 @@ describe("S9c: rule 1 in core's send pre-flight view (poolGroupRemoteBuckets)", 
     )
     const left = slotState(GROUP, { left: true })
     assert.equal((await poolGroupRemoteBuckets(noRpc, PROGRAM, MINT, unlinked, left)).size, 0)
+  })
+  it('S9c review M1: an unlinked lane that keeps the extended marker (its UID) reports rule 1, from the State the lane read took', async () => {
+    // `unlink_lanes` keeps `..lane.ext` (the UID) and the marker while the lane has a tail
+    const cc = chainConfigData(LANE_LINKED_MARKER)
+    const v2 = chainConfigV2Data({ group: PublicKey.default, uid: Buffer.alloc(32, 7) })
+    const token = poolGroupLaneTokenKeys(
+      decodePoolGroupLaneBase(PROGRAM, MINT, SEPOLIA, info(cc), info(v2)) as PoolGroupLaneState,
+    )
+    const reads: string[][] = []
+    const connection = {
+      getMultipleAccountsInfo: async (keys: PublicKey[]) => {
+        reads.push(keys.map((k) => k.toBase58()))
+        return keys.map((k) =>
+          k.equals(token.state)
+            ? info(slotState(GROUP, { member: true }))
+            : k.toBase58() === reads[0]![0]
+              ? info(cc)
+              : info(v2),
+        )
+      },
+      getAccountInfo: async () => assert.fail('no separate State read'),
+    } as unknown as Connection
+    const r = await poolGroupRemoteBuckets(connection, PROGRAM, MINT, [
+      { selector: SEPOLIA, chainConfig: cc, override: null },
+    ])
+    const view = r.get(SEPOLIA)
+    assert.ok(view, 'the marker lane is not skipped')
+    for (const status of [view.outboundStatus, view.inboundStatus]) {
+      assert.ok(status.status === 'incomplete')
+      assert.equal(status.code, 'MemberLaneNotLinked')
+    }
+    assert.equal(view.inboundFailsClosed?.code, 'MemberLaneNotLinked')
+    // the lane read (ChainConfig + V2), then its mint's State: nothing more
+    assert.equal(reads.length, 2)
+    // no member: the marker lane stays out
+    const none = {
+      getMultipleAccountsInfo: async (keys: PublicKey[]) =>
+        keys.map((k) =>
+          k.equals(token.state) ? info(stateData()) : k.equals(keys[0]!) ? info(cc) : info(v2),
+        ),
+    } as unknown as Connection
+    assert.equal(
+      (
+        await poolGroupRemoteBuckets(none, PROGRAM, MINT, [
+          { selector: SEPOLIA, chainConfig: cc, override: null },
+        ])
+      ).size,
+      0,
+    )
   })
   it('without the State, it is read once (a foreign State: no rule)', async () => {
     let reads = 0

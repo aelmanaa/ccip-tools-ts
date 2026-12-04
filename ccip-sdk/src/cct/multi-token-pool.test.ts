@@ -100,8 +100,9 @@ describe('shared runtime tuples', () => {
     assert.equal(new Set(MULTI_TOKEN_POOL_LANE_CHECKS).size, MULTI_TOKEN_POOL_LANE_CHECKS.length)
     // appended codes keep the earlier indices: LANE_UNREADABLE (local) after REMOTE_UNREADABLE
     // (remote), then RAMP_CHANGED (a Router change, E8 review M4), then the six Solana 2h codes
-    // (S8 Q10, routed in S8e), then the Solana 2h groups 3-4 codes (S9 Q12, routed in S9c)
-    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-22, -14), [
+    // (S8 Q10, routed in S8e), then the Solana 2h groups 3-4 codes (S9 Q12, routed in S9c), then
+    // the S9d codes (the S9c review's routed warnings and the migration's stops)
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-28, -20), [
       'LANE_UNREADABLE',
       'RAMP_CHANGED',
       'LANE_NOT_MIGRATED',
@@ -111,7 +112,7 @@ describe('shared runtime tuples', () => {
       'FTF_BUCKET_MISSING',
       'REMOTE_POOL_RECORD_EMPTY',
     ])
-    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-14), [
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-20, -6), [
       'MEMBER_LANE_UNLINKED',
       'MINT_NOT_MEMBER',
       'MEMBER_LANE_UNCOUNTED',
@@ -126,6 +127,14 @@ describe('shared runtime tuples', () => {
       'FEE_TOKEN_UNLISTED',
       'FEE_LIST_MOVES_BALANCE',
       'RECORD_TABLE_STALE',
+    ])
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-6), [
+      'V1_LANES_UNCHECKED',
+      'LANE_COUNT_DRIFT',
+      'DECIMALS_BOUND',
+      'OWN_POOLS_OVERFLOW',
+      'MEMBER_LANE_STOPPED',
+      'STATE_LAYOUT_INVALID',
     ])
     assert.ok(
       MULTI_TOKEN_POOL_LANE_CHECKS.indexOf('REMOTE_UNREADABLE') <

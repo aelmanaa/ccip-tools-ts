@@ -94,6 +94,7 @@ import {
   requireNotMemberElsewhere,
   requireStateLayout,
   requireStopsAcknowledged,
+  standaloneLaneCount,
   v1LanesUncheckedFinding,
 } from './member-slots.ts'
 import {
@@ -381,25 +382,19 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
     )
     // make-fail (A22/A23): the lanes the join stops at once (rules 1, 2, 4, 5), the 1.6-only
     // standalone lanes included (S9b review M1); the per-member reads at most 2 at a time (m6)
-    const stops = (
-      await mapLimit(
-        entries,
-        2,
-        async (e, i) =>
-          (
-            await mintStops(
-              this.name,
-              chain,
-              ref.program,
-              ref.group,
-              e.mint,
-              pools[i]!.tail,
-              memberIndices[e.mint.toBase58()]!,
-              new Set(),
-            )
-          ).stops,
-      )
-    ).flat()
+    const perMint = await mapLimit(entries, 2, (e, i) =>
+      mintStops(
+        this.name,
+        chain,
+        ref.program,
+        ref.group,
+        e.mint,
+        pools[i]!.tail,
+        memberIndices[e.mint.toBase58()]!,
+        new Set(),
+      ),
+    )
+    const stops = perMint.flatMap((m) => m.stops)
     const stoppedLanes = requireStopsAcknowledged(
       this.name,
       'acknowledgeStoppedLanes',
@@ -562,7 +557,13 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
           pools.map((p, i) => ({ mint: entries[i]!.mint, tail: p.tail })),
           ref.group,
         ),
-        ...entries.map((e) => v1LanesUncheckedFinding(e.mint, 'the join')),
+        ...entries.flatMap((e, i) =>
+          v1LanesUncheckedFinding(
+            e.mint,
+            'the join',
+            standaloneLaneCount(perMint[i]!.lanes, perMint[i]!.v1Only),
+          ),
+        ),
       ],
       expectedEvents: ['GroupMemberJoined'],
       ...(rule4.length && {
@@ -822,6 +823,7 @@ type ParsedSetRemoteTokens = ParsedGroupWrite & {
   confirmDroppedLanes: PoolGroupLaneKey[]
   closeDroppedLanes: boolean
   confirmInFlightDrained: PoolGroupLaneKey[]
+  confirmRemoteOutboundStopped: PoolGroupLaneKey[]
   acknowledged: PoolGroupLaneKey[]
   createLanesPaused: boolean
 }
@@ -903,6 +905,11 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         this.name,
         'confirmInFlightDrained',
         params.confirmInFlightDrained,
+      ),
+      confirmRemoteOutboundStopped: parseLaneKeys(
+        this.name,
+        'confirmRemoteOutboundStopped',
+        params.confirmRemoteOutboundStopped,
       ),
       acknowledged: parseLaneKeys(
         this.name,
@@ -1075,6 +1082,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       this.name,
       toClose.map((d) => ({ key: d.key, state: d.state! })),
       parsed.confirmInFlightDrained,
+      parsed.confirmRemoteOutboundStopped,
     )
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
     const registry = poolGroupPdas.groupRegistry(ref.program, ref.group)
@@ -1216,6 +1224,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         ...sealLanes('acknowledgeLiveAdmission', parsed.acknowledged),
         ...sealLanes('confirmDroppedLanes', parsed.confirmDroppedLanes),
         ...sealLanes('confirmInFlightDrained', parsed.confirmInFlightDrained),
+        ...sealLanes('confirmRemoteOutboundStopped', parsed.confirmRemoteOutboundStopped),
         ...sealLanes('createLanesPaused', createPaused),
       },
       goingLive: admitted,
@@ -1278,6 +1287,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       confirmDroppedLanes: unsealLanes(sealed, 'confirmDroppedLanes'),
       closeDroppedLanes: closes,
       confirmInFlightDrained: unsealLanes(sealed, 'confirmInFlightDrained'),
+      confirmRemoteOutboundStopped: unsealLanes(sealed, 'confirmRemoteOutboundStopped'),
       acknowledged: unsealLanes(sealed, 'acknowledgeLiveAdmission'),
       createLanesPaused,
     }

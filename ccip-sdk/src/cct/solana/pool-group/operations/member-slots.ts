@@ -173,18 +173,37 @@ export async function listMintV1OnlyLanes(
 }
 
 /**
- * The warning a join or a bind carries (S9b review M1): 1.6-only lanes toward chains the SDK does
- * not know are not found, so not on the stop list. @internal
+ * The warning a join or a bind carries (S9b review M1; S9c review minor 2: its own id, only when
+ * relevant): 1.6-only lanes toward chains the SDK does not know are not found, so not on the stop
+ * list. Relevant only for a mint that has standalone lanes in this pool program already (one with a
+ * `ChainConfigV2`, or a 1.6-only one toward a known chain): a pool used standalone may serve chains
+ * this SDK does not know; a mint with none gets no warning.
+ * @param standalone - The mint's standalone lanes found (`ChainConfigV2` lanes without a group, and
+ *   1.6-only lanes).
+ * @internal
  */
-export function v1LanesUncheckedFinding(mint: PublicKey, what: string): MultiTokenPoolLaneFinding {
-  return {
-    check: 'MEMBER_LANE_UNLINKED',
-    severity: 'warning',
-    tokenAddress: mint.toBase58(),
-    remoteChainSelector: 0n,
-    reason: `${what} stops every standalone lane of ${mint.toBase58()} (rule 1, MemberLaneNotLinked). Lanes with a ChainConfigV2 are listed by mint, and 1.6-only lanes (a ChainConfig alone) toward every chain this SDK knows on this network: a 1.6-only lane toward a chain the SDK does not know is not checked`,
-  }
+export function v1LanesUncheckedFinding(
+  mint: PublicKey,
+  what: string,
+  standalone: number,
+): MultiTokenPoolLaneFinding[] {
+  if (!standalone) return []
+  return [
+    {
+      check: 'V1_LANES_UNCHECKED',
+      severity: 'warning',
+      tokenAddress: mint.toBase58(),
+      remoteChainSelector: 0n,
+      reason: `${what} stops every standalone lane of ${mint.toBase58()} (rule 1, MemberLaneNotLinked), and it has ${standalone} already. Lanes with a ChainConfigV2 are listed by mint, and 1.6-only lanes (a ChainConfig alone) toward every chain this SDK knows on this network: a 1.6-only lane toward a chain the SDK does not know is not checked (check the pool's chains yourself)`,
+    },
+  ]
 }
+
+/** The standalone lanes found of a mint: its `ChainConfigV2` lanes without a group, and its 1.6-only ones. @internal */
+export const standaloneLaneCount = (
+  lanes: readonly PoolGroupChainConfigV2[],
+  v1Only: readonly bigint[],
+): number => lanes.filter((l) => !l.ext?.poolGroupAddress).length + v1Only.length
 
 /** A lane a write stops, with the membership rule that stops it. @internal */
 export type StoppedLane = {
@@ -309,7 +328,7 @@ export async function mintStops(
   memberIndex: number,
   counted: ReadonlySet<bigint>,
   lanes?: readonly PoolGroupChainConfigV2[],
-): Promise<{ stops: StoppedLane[]; lanes: PoolGroupChainConfigV2[] }> {
+): Promise<{ stops: StoppedLane[]; lanes: PoolGroupChainConfigV2[]; v1Only: bigint[] }> {
   const listed = lanes ? [...lanes] : await listMintLanes(operation, chain, program, mint)
   const v1Only = await listMintV1OnlyLanes(
     chain,
@@ -329,6 +348,7 @@ export async function mintStops(
   return {
     stops: membershipStops(mint, listed, group, memberIndex, counted, { tail, cutOver, v1Only }),
     lanes: listed,
+    v1Only,
   }
 }
 
