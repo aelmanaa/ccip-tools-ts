@@ -732,7 +732,8 @@ export type SetPoolGroupChainPolicyParams = PoolGroupWriteParams & {
   /** The section to write. */
   section: PoolGroupSectionUpdate
   /** Required when the class still inherits the group default: the write detaches it, so later default writes no longer reach this chain. */
-  detachFromPoolGroupDefault?: boolean /**
+  detachFromPoolGroupDefault?: boolean
+  /**
    * A `remotePool` removal on a record whose pools were flagged for legacy data leaves lanes
    * converted by `migratePoolGroupLanes` trusting the removed pool (their copy): `true` adds each
    * such lane's inline `remotePools` removal to the result (`REMOTE_POOL_ROLE` on each lane; list
@@ -786,7 +787,8 @@ export type EditPoolGroupPolicyChainRecordParams = PoolGroupPolicyChainParams & 
   /** The section to write; the policy must carry its class. */
   section: PoolGroupSectionUpdate
   /** Required when the class still follows the policy default. */
-  detachFromPolicyDefault?: boolean /**
+  detachFromPolicyDefault?: boolean
+  /**
    * A `remotePool` removal on a record whose pools were flagged for legacy data leaves lanes
    * converted by `migratePoolGroupLanes` trusting the removed pool (their copy): `true` adds each
    * such lane's inline `remotePools` removal to the result (`REMOTE_POOL_ROLE` on each lane; list
@@ -2243,7 +2245,12 @@ export type ExecuteInitPoolGroupLaneFtfBucketsResult = PoolGroupExecuteResult &
   InitPoolGroupLaneFtfBucketsResult
 
 /** A RATE_LIMIT target: the group's chain records, or a named policy's. */
-export type PoolGroupRateLimitTarget = 'group' | { policyId: number }
+export type PoolGroupRateLimitTarget =
+  | 'group'
+  | {
+      /** The named policy. */
+      policyId: number
+    }
 
 /**
  * `set_parity_cutover`: the owner's one-way 2h cutover. From then on, on the group's linked lanes,
