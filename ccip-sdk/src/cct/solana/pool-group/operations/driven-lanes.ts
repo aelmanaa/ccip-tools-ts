@@ -46,11 +46,12 @@ import { decodeSections } from '../decode.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import { type PackPoolGroupInput, type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
 import { createPoolGroupProgram } from '../program.ts'
-import { holdsPauseRole, passesGate, policyRole, requireGate } from '../roles.ts'
+import { holdsPauseRole, passesGate, policyRole, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey, PoolGroupLaneMode } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
 import type {
   ClosePoolGroupLanesParams,
+  ClosePoolGroupLanesResult,
   MaterializePoolGroupLanesParams,
   PoolGroupGuardOptions,
   SetPoolGroupChainLanesParams,
@@ -85,6 +86,7 @@ import {
   pausedLanesOf,
 } from './paused-lanes.ts'
 import { requirePauseGate } from './pauses.ts'
+import { existingRegistry } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -214,9 +216,10 @@ async function readChainRecord(
       `the pool group has no chain record for ${selector}: add it with addPoolGroupChain`,
     )
   const record = decodeOwned('groupChainPolicy', extras[0], address, ref.program)
-  const next = extras[1]
+  const registryInfo = existingRegistry(extras[1], ref.program)
+  const next = registryInfo
     ? decodePoolGroupRegistry(
-        decodeOwnedData(extras[1], registry, ref.program),
+        decodeOwnedData(registryInfo, registry, ref.program),
         registry.toBase58(),
       ).nextMemberIndex
     : 0
@@ -1016,12 +1019,14 @@ type ParsedCloseLanes = ParsedGroupWrite & {
   selector: bigint
   mints?: PublicKey[] | { members: PublicKey[] }
   confirmInFlightDrained: PoolGroupLaneKey[]
+  asGroupRole: boolean
 }
 
 /** Closes driven lanes the group no longer admits or the member no longer lists (permissionless). */
 export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
   ClosePoolGroupLanesParams,
-  ParsedCloseLanes
+  ParsedCloseLanes,
+  ClosePoolGroupLanesResult
 > {
   readonly name = 'closePoolGroupLanes'
 
@@ -1030,6 +1035,16 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
     params: SolanaGenerateParams<ClosePoolGroupLanesParams>,
   ): ParsedCloseLanes {
     const mints = parseTokenAddresses(this.name, params.tokenAddresses)
+    const asGroupRole: unknown = params.asGroupRole
+    if (asGroupRole !== undefined && typeof asGroupRole !== 'boolean')
+      throw new CCTParamsInvalidError(this.name, 'asGroupRole', 'must be a boolean')
+    // a role closes lanes the group still runs: never by default, only the ones named
+    if (asGroupRole && !mints?.length)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'tokenAddresses',
+        'a group role closing lanes the group still admits names each one',
+      )
     return {
       ...parseGroupWrite(this.name, params),
       selector: validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector),
@@ -1039,6 +1054,7 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
         'confirmInFlightDrained',
         params.confirmInFlightDrained,
       ),
+      asGroupRole: asGroupRole === true,
     }
   }
 
@@ -1047,16 +1063,28 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
    * reference, the group owner's wallet, then per lane its member, `ChainConfig`, `ChainConfigV2`,
    * FTF override, payer and the member's rent receiver. Without `tokenAddresses`, every closable
    * driven lane of the chain (`getProgramAccounts`).
+   * 2h group 3 (G11): with `asGroupRole`, a `CONFIG` / `TOKEN_MANAGER` / `CONNECTION` holder also
+   * closes lanes the group still admits, under any pause; without it, the member's opt-out of a lane
+   * the chain still admits is refused while the group pauses it (`LanePausedByGroup`).
    * @throws {@link CCTParamsInvalidError} if a lane is not a driven lane of the group, is still
-   *   enabled (`GroupLaneStillEnabled`), has no payer entry, is not paused outbound and
-   *   confirmed drained, or every lane is refused
+   *   enabled (`GroupLaneStillEnabled`, without `asGroupRole`), is an opt-out under the group's
+   *   pause (`LanePausedByGroup`), has no payer entry, is not paused outbound and confirmed
+   *   drained, `asGroupRole` is passed without the role, or every lane is refused
    */
   protected async plan(
     chain: SolanaChain,
     parsed: ParsedCloseLanes,
-  ): Promise<PoolGroupWritePlan<object>> {
+  ): Promise<PoolGroupWritePlan<ClosePoolGroupLanesResult>> {
     const { ref, selector } = parsed
     const { group, record, data } = await readChainRecord(this.name, chain, ref, selector)
+    if (parsed.asGroupRole)
+      requireGate(
+        this.name,
+        group,
+        parsed.authority,
+        { kind: 'token', needed: { any: roleBit('CONNECTION_ROLE') } },
+        'close_group_lanes as a group role',
+      )
     const excluded = new Set((parsed.excludedLanes ?? []).map((l) => l.tokenAddress))
     const named = parsed.mints
     const explicit = !!named
@@ -1093,14 +1121,30 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
           `${where} is not a driven lane of this member (NotGroupDrivenLane)${s && isUnread(s) ? `: ${s.reason}` : ''}`,
         )
       }
-      const enabled =
-        poolGroupChainAdmits(record, data, m.memberIndex) && memberChainsOf(m).has(selector)
-      if (enabled) {
+      const admitted = poolGroupChainAdmits(record, data, m.memberIndex)
+      const enabled = admitted && memberChainsOf(m).has(selector)
+      if (enabled && !parsed.asGroupRole) {
         if (!explicit) return
         throw new CCTParamsInvalidError(
           this.name,
           'tokenAddresses',
-          `${where} is still enabled (GroupLaneStillEnabled): the chain record must stop admitting it, or the member drop the chain`,
+          `${where} is still enabled (GroupLaneStillEnabled): the chain record must stop admitting it, or the member drop the chain; or a CONFIG_ROLE, TOKEN_MANAGER_ROLE or CONNECTION_ROLE holder closes it with asGroupRole`,
+        )
+      }
+      // G11 (members.rs:1131-1176): the opt-out of a lane the chain still admits honours the
+      // group's pauses (the record's group or chain pause, or the lane's)
+      const pausedByGroup =
+        record.groupPaused ||
+        record.pausedOutbound ||
+        record.pausedInbound ||
+        s.ext.pausedOutbound ||
+        s.ext.pausedInbound
+      if (admitted && !parsed.asGroupRole && pausedByGroup) {
+        if (!explicit) return
+        throw new CCTParamsInvalidError(
+          this.name,
+          'tokenAddresses',
+          `${where} is still admitted and the group pauses it (LanePausedByGroup): the member's opt-out waits until the group lifts the pause (group, chain or lane), or a group role closes it with asGroupRole`,
         )
       }
       lanes.push({ entry: closeLaneEntry(this.name, ref.program, m, s), state: s })
@@ -1127,7 +1171,8 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
       ]),
       ...sealLanes('confirmInFlightDrained', parsed.confirmInFlightDrained),
     }
-    if (!lanes.length) return { group: ref.group, items: [], judge: null, expected, extra: {} }
+    const extra = { byGroupRole: parsed.asGroupRole }
+    if (!lanes.length) return { group: ref.group, items: [], judge: null, expected, extra }
     const items = await fittedItems(
       this.name,
       chain,
@@ -1145,7 +1190,9 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
           )
         )[0]!,
       {
-        signerRoles: { [parsed.authority.toBase58()]: 'payer' },
+        signerRoles: {
+          [parsed.authority.toBase58()]: parsed.asGroupRole ? 'pool-group-role' : 'payer',
+        },
         tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
         describe: (l) => `the lane of ${l.mint.toBase58()}`,
       },
@@ -1155,8 +1202,9 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
       items,
       judge: { failsClosedSeverity: 'error', drainConfirmed: lanes.map((l) => l.entry.key) },
       judgeEach: true,
-      expected,
-      extra: {},
+      expected: { ...expected, ...(parsed.asGroupRole && { 'close.asGroupRole': true }) },
+      expectedEvents: ['GroupLaneClosed'],
+      extra,
       partition: {
         operation: this.name,
         inputs: (left) => ({
@@ -1185,6 +1233,7 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
       selector: bigField(field(first.data, 'remoteChainSelector')) ?? 0n,
       mints: { members },
       confirmInFlightDrained: unsealLanes(sealed, 'confirmInFlightDrained'),
+      asGroupRole: sealed['close.asGroupRole'] === true,
     }
   }
 }

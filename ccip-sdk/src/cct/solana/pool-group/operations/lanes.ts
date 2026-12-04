@@ -49,7 +49,12 @@ import {
   deriveTokenPoolFeeVaultPda,
 } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
-import { decodePoolGroupChainConfigV2, poolGroupPdas, poolGroupRecordView } from '../accounts.ts'
+import {
+  type PoolGroupStateTail,
+  decodePoolGroupChainConfigV2,
+  poolGroupPdas,
+  poolGroupRecordView,
+} from '../accounts.ts'
 import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, decodeSections } from '../decode.ts'
 import { type PoolGroupLaneState, isUnread, laneFormat } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
@@ -79,6 +84,7 @@ import {
   validateSelector,
 } from './common.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
+import { requireStateLayout } from './member-slots.ts'
 import {
   CONFIRM_LEGACY_POOL_DATA,
   requireLegacyConfirmed,
@@ -345,6 +351,18 @@ async function readJoinTarget(
       : [],
     parsed.confirmedLegacy,
   )
+  // 2h group 3 (G6): only a bound member of the group links (`count_linked_lane`,
+  // `MintNotGroupMember`), after the refusals above (group 3 deviation 3: the program's order)
+  pools.forEach((pool, i) => {
+    requireStateLayout(mints[i]!, pool.address, pool.tail)
+    const t = pool.tail
+    if (!(t.layout === 'group64' && t.member && t.group === ref.group.toBase58()))
+      throw new CCTParamsInvalidError(
+        operation,
+        `tokenAddresses[${i}]`,
+        `${mints[i]!.toBase58()} is not a bound member of this pool group (MintNotGroupMember): join it (joinPoolGroup), or bind a pre-2h member (bindPoolGroupMembers), before linking`,
+      )
+  })
   // legacy data from own pools needs the approver even under open membership (Q8)
   const owner = membershipApprover(
     operation,
@@ -550,8 +568,8 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
 
 type ParsedUnlink = ParsedGroupWrite & { selector: bigint; lanes: LaneMints }
 
-/** The named policy records a lane references on its chain. */
-const laneRecords = (program: PublicKey, s: PoolGroupLaneState) =>
+/** The named policy records a lane references on its chain (the unlink's derivation, reused by detach). @internal */
+export const laneRecords = (program: PublicKey, s: PoolGroupLaneState) =>
   (s.ext?.policySlots ?? []).flatMap((p) =>
     p ? [poolGroupPdas.policyChain(program, new PublicKey(p), s.selector).toBase58()] : [],
   )
@@ -598,6 +616,7 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
       ref.program,
       mints.map((mint) => ({ mint, selector })),
     )
+    const boundLanes: string[] = []
     const lanes = mints.map((mint, i) => {
       const where = `the lane of ${mint.toBase58()} toward ${selector}`
       const s = states[i]
@@ -613,6 +632,17 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
           `tokenAddresses[${i}]`,
           `${where} is group-driven (LaneGroupDriven): it leaves with closePoolGroupLanes, after the member drops the chain or the group stops admitting it`,
         )
+      // G11 (lanes.rs:478-488): the token owner cannot move a lane out of its group's pause
+      const pause = unlinkBlockingPause(s, pools[i]!.tail, ref.group)
+      if (pause)
+        throw new CCTParamsInvalidError(
+          this.name,
+          `tokenAddresses[${i}]`,
+          `${where} is paused by the pool group (${pause}) (LanePausedByGroup): the group lifts that pause (its owner or UNPAUSER_ROLE), or a CONFIG_ROLE, TOKEN_MANAGER_ROLE or CONNECTION_ROLE holder detaches the lane (detachPoolGroupMemberLanes)`,
+        )
+      const t = pools[i]!.tail
+      if (t.layout === 'group64' && t.member && t.group === ref.group.toBase58())
+        boundLanes.push(mint.toBase58())
       return {
         mint,
         refs: laneRecords(ref.program, s),
@@ -664,6 +694,15 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
         [`lanes.${selector}.linked`]: mints.map((m) => [m.toBase58(), true]),
         [`lanes.${selector}.records`]: lanes.map((l) => [l.mint.toBase58(), l.refs]),
       },
+      // a bound member's unlinked lane fails closed (rule 1): the owner's own act, a warning
+      findings: boundLanes.map((mint) => ({
+        check: 'LANE_UNREADABLE' as const,
+        severity: 'warning' as const,
+        tokenAddress: mint,
+        remoteChainSelector: selector,
+        reason: `MEMBER_LANE_UNLINKED: after the unlink, the lane of ${mint} toward ${selector} fails closed (MemberLaneNotLinked) while the mint is a bound member of this group: a member has no standalone lane; close it, or leave the group to use it standalone`,
+      })),
+      expectedEvents: ['LaneUnlinked'],
       extra: {},
     }
   }
@@ -1165,3 +1204,27 @@ export const POOL_GROUP_LANE_OPERATIONS = {
   initPoolGroupLanes: new InitPoolGroupLanes(),
   setPoolGroupLanePoolData: new SetPoolGroupLanePoolData(),
 } as const
+
+/**
+ * The pause of its group that refuses the token owner's unlink of a lane (`lane_paused_by_group` +
+ * the token pause, `lanes.rs:478-488`): the record's group or chain pause (either direction), the
+ * lane's own pause, or the group's token pause on the mint; `null` when none. Pure.
+ * @internal
+ */
+export function unlinkBlockingPause(
+  state: Pick<PoolGroupLaneState, 'groupChain' | 'ext'>,
+  tail: PoolGroupStateTail,
+  group: PublicKey,
+): string | null {
+  const r = state.groupChain?.record
+  if (r?.groupPaused) return 'the group pause'
+  if (r?.pausedOutbound || r?.pausedInbound) return "the chain's pause"
+  if (state.ext?.pausedOutbound || state.ext?.pausedInbound) return "the lane's pause"
+  if (
+    tail.layout === 'group64' &&
+    tail.group === group.toBase58() &&
+    (tail.pausedOutbound || tail.pausedInbound)
+  )
+    return 'the token pause'
+  return null
+}

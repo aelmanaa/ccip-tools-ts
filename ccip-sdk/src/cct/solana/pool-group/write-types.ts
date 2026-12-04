@@ -208,6 +208,13 @@ export type PoolGroupUnsignedResult = {
   findings: MultiTokenPoolLaneFinding[]
   /** Follow-up writes this one makes necessary. */
   followUps?: PoolGroupFollowUp[]
+  /**
+   * The pool-group events the transactions emit when they land, by name (S9 §2.11), for the ops that
+   * declare them (membership, fee tokens, bind, detach): a Squads caller checks them after execution
+   * against the executed transactions' logs. Events that depend on state at landing (a sweep moving
+   * or skipping a token) are listed when predicted.
+   */
+  expectedEvents?: string[]
 }
 
 /**
@@ -1693,6 +1700,22 @@ export type JoinPoolGroupParams = PoolGroupWriteParams & {
   groupApprover?: string
   /** Lanes this join makes materializable on an unpaused chain that admits them; refused unless listed here. */
   acknowledgeLiveAdmission?: PoolGroupLaneKey[]
+  /**
+   * A joining token's fee vault must be empty in its own mint and in every fee token the group lists
+   * (fees earned before the join are the owner's). With `true`, a funded vault is emptied in the same
+   * transaction by the pool owner's `withdrawFeeTokens` to `authority`'s token account (the owner is
+   * the join's signer, so no second actor, and nothing can dust the vault in between); otherwise a
+   * funded vault is refused with the amounts. A frozen funded vault cannot be withdrawn: thaw it
+   * first. Defaults to `false`.
+   */
+  withdrawFirst?: boolean
+  /**
+   * The lanes the join stops at once (2h group 3, invariant M): each joining mint's standalone lanes
+   * in this pool program (rule 1, `MemberLaneNotLinked`) and its lanes linked to other groups
+   * (rule 2, `LaneMintNotMember`). Refused unless each is listed here, or paused both ways; listing a
+   * lane the join does not stop is refused (an exact list).
+   */
+  acknowledgeStoppedLanes?: PoolGroupLaneKey[]
 }
 
 /** Result fields of `joinPoolGroup`. */
@@ -1704,6 +1727,10 @@ export type JoinPoolGroupResult = {
    * and may land in any order.
    */
   memberIndices: Record<string, number>
+  /** The lanes the join stops (rules 1 and 2), as acknowledged or paused. */
+  stoppedLanes: PoolGroupLaneKey[]
+  /** The fee vaults `withdrawFirst` empties in the join's transaction: per mint, the fee mint and amount. */
+  withdrawn: { tokenAddress: string; feeTokenMint: string; amount: bigint }[]
 }
 
 /**
@@ -1752,8 +1779,127 @@ export type SetPoolGroupMemberRemoteTokensResult = {
 
 /** `close_group_members`: the token owner, or the pool group owner or policy admin. */
 export type ClosePoolGroupMembersParams = PoolGroupWriteParams & {
-  /** The members, by mint; each must have no driven lane left. */
+  /** The members, by mint; each must have no driven lane and no counted hand-linked lane left. */
   tokenAddresses: string[]
+}
+
+/** One fee token's sweep at a leave: predicted on the unsigned path, read from the landed events when signed. */
+export type PoolGroupSweepOutcome = {
+  /** The fee mint (the member's own mint for the in-mint vault). */
+  feeTokenMint: string
+  /**
+   * `'nothing'` (an absent or empty vault, no recipient set, a closed mint), `'moved'` to the group
+   * fee recipient, `'unswept'` (a gate skips it: the amount stays in the vault and becomes the token
+   * owner's after the leave), or `'refused'` (a prediction the program refuses; never landed).
+   */
+  outcome: 'nothing' | 'moved' | 'unswept' | 'refused'
+  /** The amount, in the fee token's base units. */
+  amount: bigint
+  /** Why it was not swept (`FeeUnsweptReason`), or why the program refuses. */
+  reason?: string
+  /** The token account it moved to. */
+  recipient?: string
+}
+
+/** Result fields of `closePoolGroupMembers`. */
+export type ClosePoolGroupMembersResult = {
+  /** Per member, every fee token's sweep (the mint first, then the listed tokens in list order). */
+  sweeps: {
+    /** The member's mint. */
+    tokenAddress: string
+    /** Its sweeps. */
+    sweeps: PoolGroupSweepOutcome[]
+  }[]
+  /**
+   * Members whose slot is marked `left`: until this group cuts over, they cannot join or be bound in
+   * another group of this pool program.
+   */
+  left: string[]
+}
+
+/**
+ * `set_group_fee_tokens` (2h group 3, G6): the fee tokens a leaving member's vault is swept in,
+ * besides its own mint. `FEE_COLLECTOR_ROLE` only; the group must be at version 3.
+ */
+export type SetPoolGroupFeeTokensParams = PoolGroupWriteParams & {
+  /**
+   * At most 4 distinct mints, each an initialized SPL Token mint or a Token-2022 mint without
+   * TransferHook, Pausable, NonTransferable, DefaultAccountState, PermanentDelegate or
+   * MintCloseAuthority; `[]` clears the list. `'billing'` lists the router's enabled billing tokens
+   * (refused above 4).
+   */
+  feeTokens: string[] | 'billing'
+  /** The router whose billing tokens `'billing'` lists and the coverage warning reads; defaults to the pool program's `PoolConfig` router. */
+  router?: string
+}
+
+/** Result fields of `setPoolGroupFeeTokens`. */
+export type SetPoolGroupFeeTokensResult = {
+  /** The registry account: created at version 2, resized from version 1, or its list replaced. */
+  registry: 'created' | 'resized' | 'replaced'
+  /** Rent `authority` pays for the registry (0 when it is version 2 already). */
+  rentLamports: number
+  /** The list before the write. */
+  previousFeeTokens: string[]
+  /** The list written (from `GroupFeeTokensSet` when signed). */
+  feeTokens: string[]
+}
+
+/**
+ * `bind_group_member` (2h group 3, G6): binds members in their mint's `State` slot and counts their
+ * hand-linked lanes in the group. A member of a pre-2h group must be bound before it links again and
+ * before the group's cutover. Signer: the token owner, or a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE`
+ * holder (who can bind every member). Re-callable: a bound member keeps its index and count, and
+ * only lanes not counted yet are added.
+ */
+export type BindPoolGroupMembersParams = PoolGroupWriteParams & {
+  /** The members, by mint; defaults to every member not bound to this group, and bound members with uncounted hand-linked lanes. */
+  tokenAddresses?: string[]
+  /**
+   * The lanes the bind stops at once: each mint's standalone lanes (rule 1) and its lanes in other
+   * groups (rule 2), and, when a member's lanes do not fit one transaction, the uncounted lanes of
+   * its later transactions until they land (rule 4). Refused unless each is listed here or paused
+   * both ways (an exact list).
+   */
+  acknowledgeStoppedLanes?: PoolGroupLaneKey[]
+}
+
+/** Result fields of `bindPoolGroupMembers`. */
+export type BindPoolGroupMembersResult = {
+  /** Per member: its index, the lanes counted, and whether its slot was created (64 bytes of rent). From `GroupMemberBound` when signed. */
+  bound: { tokenAddress: string; memberIndex: number; lanesCounted: number; newTail: boolean }[]
+  /** The lanes the bind stops (rules 1, 2 and the later pages' rule 4). */
+  stoppedLanes: PoolGroupLaneKey[]
+}
+
+/**
+ * `detach_member_lanes` (2h group 3, G11): the group closes hand-linked lanes of one chain (EVM
+ * removal of a token's inline records). Signer: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or
+ * `CONNECTION_ROLE`. Works under any pause and after the cutover. The lanes' `ChainConfig`,
+ * `ChainConfigV2` and FTF override close (rent to each token owner's wallet): the owner's inline
+ * settings are lost, and a relink starts unpaused.
+ */
+export type DetachPoolGroupMemberLanesParams = PoolGroupWriteParams & {
+  /** The chain. */
+  remoteChainSelector: bigint
+  /** The lanes' mints. */
+  tokenAddresses: string[]
+  /** The caller's statement that the lanes close (they stop at once). */
+  confirmDetach: true
+  /** Live lanes the caller agrees to stop; every lane not paused both ways must be listed (an exact list). */
+  acknowledgeStoppedLanes?: PoolGroupLaneKey[]
+}
+
+/** Result fields of `detachPoolGroupMemberLanes`. */
+export type DetachPoolGroupMemberLanesResult = {
+  /** Per lane: who took the rent (from `LaneDetached` when signed), how much, and whether it released a counted lane. */
+  detached: {
+    tokenAddress: string
+    remoteChainSelector: bigint
+    refundedTo: string
+    lamports: number
+    countReleased: boolean
+  }[]
 }
 
 /** A raw overwrite of a chain record's subset bitmap. */
@@ -1831,6 +1977,19 @@ export type ClosePoolGroupLanesParams = PoolGroupWriteParams & {
   tokenAddresses?: string[]
   /** Lanes whose inbound in-flight messages the caller confirms drained. */
   confirmInFlightDrained?: PoolGroupLaneKey[]
+  /**
+   * 2h group 3 (G11): `authority` closes as a group role (`CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or
+   * `CONNECTION_ROLE`), so lanes the chain still admits for a member that still lists the chain are
+   * closed too, under any pause (EVM removal of the token's records). Without it such a lane is
+   * refused (`GroupLaneStillEnabled`), as before.
+   */
+  asGroupRole?: boolean
+}
+
+/** Result fields of `closePoolGroupLanes`. */
+export type ClosePoolGroupLanesResult = {
+  /** Whether the close runs as a group role (`GroupLaneClosed.byGroupRole` for each still-admitted lane). */
+  byGroupRole: boolean
 }
 
 /** Unsigned params of `linkPoolGroupLanes` (`link_lanes`). */
@@ -1908,11 +2067,13 @@ export type GenerateClosePoolGroupMembersParams = SolanaGenerateParams<
   ClosePoolGroupMembersParams & PoolGroupGenerateBatchOptions
 >
 /** Unsigned result of `closePoolGroupMembers`. */
-export type GenerateClosePoolGroupMembersResult = PoolGroupUnsignedResult
+export type GenerateClosePoolGroupMembersResult = PoolGroupUnsignedResult &
+  ClosePoolGroupMembersResult
 /** Signed params of `closePoolGroupMembers`; durable nonces are refused here. */
 export type ExecuteClosePoolGroupMembersParams = SolanaExecuteParams<ClosePoolGroupMembersParams>
 /** Signed result of `closePoolGroupMembers`. */
-export type ExecuteClosePoolGroupMembersResult = PoolGroupExecuteResult
+export type ExecuteClosePoolGroupMembersResult = PoolGroupExecuteResult &
+  ClosePoolGroupMembersResult
 
 /** Unsigned params of `setPoolGroupChainLanes` (`set_group_chain_lanes`). */
 export type GenerateSetPoolGroupChainLanesParams = SolanaGenerateParams<
@@ -1942,11 +2103,50 @@ export type GenerateClosePoolGroupLanesParams = SolanaGenerateParams<
   ClosePoolGroupLanesParams & PoolGroupGenerateBatchOptions
 >
 /** Unsigned result of `closePoolGroupLanes`. */
-export type GenerateClosePoolGroupLanesResult = PoolGroupUnsignedResult
+export type GenerateClosePoolGroupLanesResult = PoolGroupUnsignedResult & ClosePoolGroupLanesResult
 /** Signed params of `closePoolGroupLanes`; durable nonces are refused here. */
 export type ExecuteClosePoolGroupLanesParams = SolanaExecuteParams<ClosePoolGroupLanesParams>
 /** Signed result of `closePoolGroupLanes`. */
-export type ExecuteClosePoolGroupLanesResult = PoolGroupExecuteResult
+export type ExecuteClosePoolGroupLanesResult = PoolGroupExecuteResult & ClosePoolGroupLanesResult
+
+/** Unsigned params of `setPoolGroupFeeTokens` (`set_group_fee_tokens`). */
+export type GenerateSetPoolGroupFeeTokensParams = SolanaGenerateParams<
+  SetPoolGroupFeeTokensParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `setPoolGroupFeeTokens`. */
+export type GenerateSetPoolGroupFeeTokensResult = PoolGroupUnsignedResult &
+  SetPoolGroupFeeTokensResult
+/** Signed params of `setPoolGroupFeeTokens`; durable nonces are refused here. */
+export type ExecuteSetPoolGroupFeeTokensParams = SolanaExecuteParams<SetPoolGroupFeeTokensParams>
+/** Signed result of `setPoolGroupFeeTokens`. */
+export type ExecuteSetPoolGroupFeeTokensResult = PoolGroupExecuteResult &
+  SetPoolGroupFeeTokensResult
+
+/** Unsigned params of `bindPoolGroupMembers` (`bind_group_member`). */
+export type GenerateBindPoolGroupMembersParams = SolanaGenerateParams<
+  BindPoolGroupMembersParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `bindPoolGroupMembers`. */
+export type GenerateBindPoolGroupMembersResult = PoolGroupUnsignedResult &
+  BindPoolGroupMembersResult
+/** Signed params of `bindPoolGroupMembers`; durable nonces are refused here. */
+export type ExecuteBindPoolGroupMembersParams = SolanaExecuteParams<BindPoolGroupMembersParams>
+/** Signed result of `bindPoolGroupMembers`. */
+export type ExecuteBindPoolGroupMembersResult = PoolGroupExecuteResult & BindPoolGroupMembersResult
+
+/** Unsigned params of `detachPoolGroupMemberLanes` (`detach_member_lanes`). */
+export type GenerateDetachPoolGroupMemberLanesParams = SolanaGenerateParams<
+  DetachPoolGroupMemberLanesParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `detachPoolGroupMemberLanes`. */
+export type GenerateDetachPoolGroupMemberLanesResult = PoolGroupUnsignedResult &
+  DetachPoolGroupMemberLanesResult
+/** Signed params of `detachPoolGroupMemberLanes`; durable nonces are refused here. */
+export type ExecuteDetachPoolGroupMemberLanesParams =
+  SolanaExecuteParams<DetachPoolGroupMemberLanesParams>
+/** Signed result of `detachPoolGroupMemberLanes`. */
+export type ExecuteDetachPoolGroupMemberLanesResult = PoolGroupExecuteResult &
+  DetachPoolGroupMemberLanesResult
 
 // ─── member administration (2g, S7) ──────────────────────────────────────────────────────────
 

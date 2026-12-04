@@ -314,6 +314,14 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
     async () => (await import('./membership.ts')).POOL_GROUP_MEMBERSHIP_OPERATIONS,
   ),
   ...lazyRechecks(
+    ['setPoolGroupFeeTokens'],
+    async () => (await import('./fee-tokens.ts')).POOL_GROUP_FEE_TOKEN_OPERATIONS,
+  ),
+  ...lazyRechecks(
+    ['bindPoolGroupMembers', 'detachPoolGroupMemberLanes'],
+    async () => (await import('./bind-members.ts')).POOL_GROUP_BIND_OPERATIONS,
+  ),
+  ...lazyRechecks(
     ['withdrawPoolGroupMemberFeeTokens', 'setPoolGroupMemberLaneInline'],
     async () => (await import('./member-admin.ts')).POOL_GROUP_MEMBER_ADMIN_OPERATIONS,
   ),

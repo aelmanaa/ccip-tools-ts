@@ -12,16 +12,7 @@
 import type { Buffer } from 'buffer'
 
 import { BN } from '@coral-xyz/anchor'
-import {
-  createAssociatedTokenAccountIdempotentInstruction,
-  getAssociatedTokenAddressSync,
-} from '@solana/spl-token'
-import {
-  type AccountInfo,
-  type AccountMeta,
-  type TransactionInstruction,
-  PublicKey,
-} from '@solana/web3.js'
+import { type AccountInfo, type AccountMeta, PublicKey } from '@solana/web3.js'
 
 import { encodeAddressToAny } from '../../../../shared/codec.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
@@ -29,13 +20,9 @@ import {
   deriveTokenPoolChainConfigOverridePda,
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../../solana/token-pool.ts'
-import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { decodeRemoteAddress, laneFamilyOf, parseRemoteAddress } from '../../../remote-address.ts'
-import {
-  deriveTokenPoolChainConfigPda,
-  deriveTokenPoolFeeVaultPda,
-} from '../../programs/token-pool.ts'
+import { deriveTokenPoolChainConfigPda } from '../../programs/token-pool.ts'
 import {
   type GroupChainPolicyAccount,
   type PoolGroupMemberAccount,
@@ -45,10 +32,9 @@ import {
   poolGroupPdas,
 } from '../accounts.ts'
 import type { PoolGroupLaneState } from '../lane.ts'
-import type { PoolState } from '../remote-lane.ts'
 import type { PoolGroupLaneKey, PoolGroupMemberRemoteToken } from '../types.ts'
 import { type ParsedPoolGroupRef, listPoolGroupMembers, validateSelector } from './common.ts'
-import { feeVaultTokenAccount, meta } from './lanes.ts'
+import { meta } from './lanes.ts'
 import { laneId } from './write-common.ts'
 
 /** `MAX_MEMBER_REMOTE_CHAINS` (`btp/groups.rs:2556` at `c8169a8`: `= MAX_GROUP_CHAINS`, 2h group 4). */
@@ -440,19 +426,6 @@ export function tokenAccountAmount(info: AccountInfo<Buffer> | null | undefined)
   return info.data.readBigUInt64LE(64)
 }
 
-/** The in-token fee vault balance of each pool, in order (one paged read). @internal */
-export async function feeVaultBalances(
-  chain: SolanaChain,
-  program: PublicKey,
-  pools: readonly PoolState[],
-): Promise<bigint[]> {
-  const infos = await getMultipleAccountsInfoPaged(
-    chain.connection,
-    pools.map((p) => feeVaultTokenAccount(program, p)),
-  )
-  return pools.map((_, i) => tokenAccountAmount(infos[i]))
-}
-
 /**
  * A join's fee rules (2g N1, D11): the group must have a fee recipient (`GroupFeeRecipientRequired`),
  * and each mint's in-token fee vault must be empty (`FeeVaultNotEmpty`), so no fee collected
@@ -478,50 +451,4 @@ export function requireJoinFees(
       `poolGroupMembers[${funded}].tokenAddress`,
       `the token's in-token fee vault holds ${balances[funded]} (FeeVaultNotEmpty): its pool owner withdraws it first with withdrawFeeTokens`,
     )
-}
-
-/**
- * The five fee-sweep accounts of each leaving member (`sweep_member_fees`: mint, token program,
- * fee vault PDA, its token account, the recipient's token account) and, when the vault holds fees
- * and a recipient is set, the idempotent creation of the recipient's token account (the program
- * checks it only then; otherwise the vault account stands in).
- * @internal
- */
-export async function memberFeeSweeps(
-  chain: SolanaChain,
-  program: PublicKey,
-  payer: PublicKey,
-  group: { admin: { feeRecipient: PublicKey } },
-  pools: readonly PoolState[],
-): Promise<{ metas: AccountMeta[]; create?: TransactionInstruction; amount: bigint }[]> {
-  const balances = await feeVaultBalances(chain, program, pools)
-  const recipient = group.admin.feeRecipient
-  return pools.map((pool, i) => {
-    const { mint, tokenProgram } = pool.state
-    const vault = feeVaultTokenAccount(program, pool)
-    const amount = balances[i]!
-    const sweeps = amount > 0n && !recipient.equals(PublicKey.default)
-    const target = sweeps
-      ? getAssociatedTokenAddressSync(mint, recipient, true, tokenProgram)
-      : vault
-    return {
-      metas: [
-        meta(mint, false),
-        meta(tokenProgram, false),
-        meta(deriveTokenPoolFeeVaultPda(program, mint), false),
-        meta(vault, true),
-        meta(target, true),
-      ],
-      amount,
-      ...(sweeps && {
-        create: createAssociatedTokenAccountIdempotentInstruction(
-          payer,
-          target,
-          recipient,
-          mint,
-          tokenProgram,
-        ),
-      }),
-    }
-  })
 }

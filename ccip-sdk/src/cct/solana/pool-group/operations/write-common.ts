@@ -19,7 +19,13 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { deriveEventAuthorityPda, deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
-import { poolGroupPdas, poolGroupsCoder } from '../accounts.ts'
+import {
+  type PoolGroupStateTail,
+  poolGroupPdas,
+  poolGroupsCoder,
+  poolStateAllowListLen,
+  readStateGroupTail,
+} from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
 import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
@@ -458,7 +464,7 @@ export async function readPoolStates(
   program: PublicKey,
   mints: readonly PublicKey[],
   owner?: PublicKey,
-): Promise<PoolState[]> {
+): Promise<(PoolState & { tail: PoolGroupStateTail })[]> {
   const addresses = mints.map((m) => deriveTokenPoolConfigPda(program, m))
   const infos = await getMultipleAccountsInfoPaged(chain.connection, addresses)
   return mints.map((mint, i) => {
@@ -478,7 +484,8 @@ export async function readPoolStates(
         'authority',
         `${owner.toBase58()} does not own the pool of ${mint.toBase58()} (owner ${pool.state.owner.toBase58()}), who signs for its lanes`,
       )
-    return pool
+    // 2h group 3: the mint's group slot (its token pause and bound membership)
+    return { ...pool, tail: readStateGroupTail(info!.data, poolStateAllowListLen(info!.data)) }
   })
 }
 

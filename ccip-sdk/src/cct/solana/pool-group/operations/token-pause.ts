@@ -1,8 +1,12 @@
 /**
- * The token pause (2h G9, S8 §2.4, §3.5): `set_token_pause`, a token-wide pause per direction of
- * mints in a pool group, kept in a 48-byte tail of each mint's pool `State`
- * (`StatePauseTail`, chainlink-ccip-solana-2h 5c9cfb9 `base-token-pool/src/groups.rs:2287-2350`,
- * `burnmint-token-pool/src/instructions/groups/pause.rs:227-385`).
+ * The token pause (2h G9, S8 §2.4, §3.5; S9 §2.6): `set_token_pause`, a token-wide pause per
+ * direction of mints in a pool group, kept in the 64-byte group slot of each mint's pool `State`
+ * (`StateGroupTail`, chainlink-ccip-solana-2h c8169a8 `base-token-pool/src/groups.rs:2344-2360`,
+ * `burnmint-token-pool/src/instructions/groups/pause.rs:280-385`). Since 2h group 3 the slot also
+ * holds the mint's bound membership: a mint bound in another group is refused
+ * (`MintIsMemberOfOtherGroup`), and a slot whose mint left another group is taken only with the
+ * token owner's signature and that group cut over, whose `Group` is the mint's proof account (N2).
+ * A new slot costs 64 bytes of rent, paid by `authority`.
  *
  * The `State` has one slot. A group creates it, or takes it from another group, only with a proof
  * of relationship per mint: its `GroupMember` in this group, else one of its `ChainConfigV2`s linked
@@ -43,13 +47,14 @@ import {
   poolGroupPdas,
   poolStateAllowListLen,
   readStateGroupTail,
+  stateTailPause,
 } from '../accounts.ts'
-import { toBigInt } from '../decode.ts'
+import { decodeParity, toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
 import type { PoolGroupLaneRequest } from '../operations/lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
-import { requireGate } from '../roles.ts'
+import { isParityGroup, requireGate } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
 import type {
@@ -57,7 +62,7 @@ import type {
   SetPoolGroupTokenPauseParams,
   SetPoolGroupTokenPauseResult,
 } from '../write-types.ts'
-import { type ParsedPoolGroupRef, readPoolGroup } from './common.ts'
+import { type ParsedPoolGroupRef, decodeOwned, readPoolGroup } from './common.ts'
 import { requirePauseGate } from './pauses.ts'
 import {
   type ParsedGroupWrite,
@@ -130,8 +135,13 @@ export type MintFacts = {
   state: PublicKey
   /** The token owner (`State.config.owner`). */
   owner: PublicKey
-  /** The slot as stored: the group holding it and its flags; `null` when there is none. */
-  held: { group: string; flags: Flags } | null
+  /**
+   * The slot as stored: the group holding it, its flags, and the membership fields (the mint is a
+   * bound member of that group, or left it); `null` when there is none.
+   */
+  held: { group: string; flags: Flags; member?: boolean; left?: boolean } | null
+  /** When the slot names a group the mint left: whether that group has cut over (N2's proof). */
+  leftCutOver?: boolean
   /** The proof of relationship with this group: the member, else a linked lane, else none. */
   proof: PublicKey | null
   /** The mint's lanes linked to this group (the make-live check's lanes). */
@@ -174,6 +184,13 @@ export function planTokenPause(
     const param = `tokenAddresses[${m}]`
     let held = f.held
     writes.forEach((write, w) => {
+      // G9 (Q13): once a mint is bound, only its group writes the slot (owner or not)
+      if (held?.member && held.group !== groupAddress.toBase58())
+        throw new CCTParamsInvalidError(
+          operation,
+          param,
+          `${f.mint.toBase58()} is a bound member of the pool group ${held.group} (MintIsMemberOfOtherGroup): only its own group pauses it`,
+        )
       const ours = held?.group === groupAddress.toBase58() ? held : null
       const flags: Flags = ours ? ours.flags : [false, false]
       const next = applyTokenPause(flags, write)
@@ -197,16 +214,33 @@ export function planTokenPause(
             `the pool group ${held.group} pauses ${f.mint.toBase58()} (outbound ${held.flags[0]}, inbound ${held.flags[1]}); taking its token pause would lift that pause, so its token owner ${f.owner.toBase58()} must co-sign: pass tokenOwner (TokenPauseHeldByOtherGroup)`,
           )
         if (ownerSigns) cosigner = f.owner
+        // N2: the slot of a mint that left another group moves only with the owner and that
+        // group cut over (rule 6 then stops its lanes there for good)
+        if (held?.left && !(ownerSigns && f.leftCutOver))
+          throw new CCTParamsInvalidError(
+            operation,
+            param,
+            `${f.mint.toBase58()} left the pool group ${held.group}, whose slot still holds it (its lanes there stay stopped only while it does) (MintIsMemberOfOtherGroup): taking it needs ${[
+              ...(ownerSigns
+                ? []
+                : [`its token owner ${f.owner.toBase58()} to co-sign (tokenOwner)`]),
+              ...(f.leftCutOver
+                ? []
+                : [`${held.group} cut over first (setPoolGroupParityCutover)`]),
+            ].join(' and ')}`,
+          )
       } else if (flags[0] === next[0] && flags[1] === next[1]) return
       if (flags.some((c, i) => c && !next[i])) cleared = true
       entries[w]!.push({
         mint: f.mint,
         state: f.state,
-        // any account when the owner co-signs: the group stands in for a missing proof
-        proof: f.proof ?? groupAddress,
+        // a left slot's proof is the left group (N2); any account when the owner co-signs: the
+        // group stands in for a missing proof
+        proof: !ours && held?.left ? new PublicKey(held.group) : (f.proof ?? groupAddress),
         ...(cosigner && { cosigner }),
       })
-      held = { group: groupAddress.toBase58(), flags: next }
+      // Minor 2: the group's own slot keeps its membership fields; a taken slot has none
+      held = ours ? { ...ours, flags: next } : { group: groupAddress.toBase58(), flags: next }
     })
     if (entries.some((list) => list.some((e) => e.mint.equals(f.mint)))) changed.push(f)
   })
@@ -274,12 +308,21 @@ export function tokenPauseMintFacts(
     mint,
     state: stateAddress,
     owner: pool.state.owner,
-    held:
-      tail.layout === 'group64'
-        ? { group: tail.group, flags: [tail.pausedOutbound, tail.pausedInbound] }
-        : null,
+    held: heldOf(tail),
     proof: isMember ? poolGroupPdas.groupMember(ref.program, mint) : laneProof,
     lanes,
+  }
+}
+
+/** A slot as the pause planner reads it ({@link stateTailPause} plus the membership fields). */
+function heldOf(tail: Parameters<typeof stateTailPause>[0]): MintFacts['held'] {
+  const pause = stateTailPause(tail)
+  if (!pause || tail.layout !== 'group64') return null
+  return {
+    group: pause.group,
+    flags: [pause.outbound, pause.inbound],
+    member: tail.member,
+    left: tail.left,
   }
 }
 
@@ -401,6 +444,31 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
         m,
       ),
     )
+    // N2: the groups the mints left (other than this one), and whether each has cut over
+    const leftGroups = [
+      ...new Set(
+        facts.flatMap((f) =>
+          f.held?.left && f.held.group !== ref.group.toBase58() ? [f.held.group] : [],
+        ),
+      ),
+    ]
+    const cutOver = new Map<string, boolean>()
+    if (leftGroups.length) {
+      const infos = await getMultipleAccountsInfoPaged(
+        chain.connection,
+        leftGroups.map((g) => new PublicKey(g)),
+      )
+      leftGroups.forEach((g, i) => {
+        const info = infos[i]
+        let done = false
+        if (info?.owner.equals(ref.program)) {
+          const d = decodeOwned('group', info, new PublicKey(g), ref.program)
+          done = isParityGroup(d) && decodeParity(d.parity).parityCutover
+        }
+        cutOver.set(g, done)
+      })
+      for (const f of facts) if (f.held?.left) f.leftCutOver = cutOver.get(f.held.group) ?? false
+    }
     const writes = tokenPauseWrites(parsed.pausedOutbound, parsed.pausedInbound)
     const { entries, cleared, changed } = planTokenPause(
       this.name,

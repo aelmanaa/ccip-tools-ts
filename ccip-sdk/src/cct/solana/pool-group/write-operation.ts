@@ -27,7 +27,7 @@ import {
 } from '../operation.ts'
 import type { SolanaDurableNonce } from '../serialize.ts'
 import { parsePublicKey } from '../validate.ts'
-import { landedPoolGroupEvents } from './events.ts'
+import { type PoolGroupEvent, landedPoolGroupEvents } from './events.ts'
 import type { ParsedPoolGroupRef } from './operations/common.ts'
 import {
   type PoolGroupPackItem,
@@ -138,6 +138,19 @@ export type PoolGroupWritePlan<X extends object> = {
    * `affectedLanes` with the judged ones (live P2 O-S2).
    */
   affectedLanes?: PoolGroupLaneKey[]
+  /**
+   * The events the transactions emit when they land, by name (S9 §2.11): the unsigned result's
+   * `expectedEvents`, so a Squads caller can check them after execution.
+   */
+  expectedEvents?: PoolGroupEvent['name'][]
+  /**
+   * Reads the op's outcome from the landed transactions' events (signed path only): result fields
+   * that replace the predicted ones, and findings (a prediction the landing contradicts).
+   */
+  outcomes?: (events: readonly PoolGroupEvent[]) => {
+    extra?: Partial<X>
+    findings?: MultiTokenPoolLaneFinding[]
+  }
 }
 
 /** Lanes, each once, in order. */
@@ -375,7 +388,11 @@ export abstract class PoolGroupWriteOperation<
   private async buildParts(
     chain: SolanaChain,
     parsed: Parsed,
-  ): Promise<{ result: PoolGroupUnsignedResult; extra: X }> {
+  ): Promise<{
+    result: PoolGroupUnsignedResult
+    extra: X
+    outcomes?: PoolGroupWritePlan<X>['outcomes']
+  }> {
     if (!this.writesTo2g) await requireParity2h(chain, parsed.program, this.name)
     let current = parsed
     const left: MultiTokenPoolLaneFinding[] = []
@@ -523,8 +540,10 @@ export abstract class PoolGroupWriteOperation<
           ...unbound.findings,
         ],
         ...(followUps.length && { followUps }),
+        ...(plan.expectedEvents?.length && { expectedEvents: [...new Set(plan.expectedEvents)] }),
       },
       extra,
+      ...(plan.outcomes && { outcomes: plan.outcomes }),
     }
   }
 
@@ -563,6 +582,7 @@ export abstract class PoolGroupWriteOperation<
     refreshAccountState(chain)
     const parsed = this.prepare({ ...rest, payer: wallet.publicKey.toBase58() })
     let extra: X | undefined
+    let outcomes: PoolGroupWritePlan<X>['outcomes']
     const result = await executePoolGroupTransactions({
       operation: this.name,
       chain,
@@ -571,6 +591,7 @@ export abstract class PoolGroupWriteOperation<
         refreshAccountState(chain)
         const parts = await this.buildParts(chain, parsed)
         extra = parts.extra
+        outcomes = parts.outcomes
         return parts.result
       },
     })
@@ -580,11 +601,14 @@ export abstract class PoolGroupWriteOperation<
       parsed.program,
       result.transactions.map((t) => t.hash),
     )
+    // the op's outcome as landed (bind, detach, the leave's sweeps, fee tokens)
+    const outcome = outcomes?.(landed.events)
     return {
       ...result,
       ...extra!,
+      ...outcome?.extra,
       events: landed.events,
-      findings: [...result.findings, ...landed.findings],
+      findings: [...result.findings, ...landed.findings, ...(outcome?.findings ?? [])],
     }
   }
 

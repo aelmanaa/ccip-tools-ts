@@ -1,0 +1,814 @@
+/**
+ * The group's fee tokens (2h group 3, G6, S9 §2.3, §2.5): `set_group_fee_tokens`, and what a join
+ * and a leave need from the list. Program of record: chainlink-ccip-solana-2h c8169a8,
+ * `burnmint-token-pool/src/instructions/groups/membership.rs` (the TLV walk `:311-330`, the mint
+ * filter `:347-367`, the sweep `Sweep::one` + `sweep_gate` + `owner_must_fail` `:454-596`,
+ * `set_group_fee_tokens` `:607-680`) and `members.rs` (the join's +2 and the leave's +4 accounts
+ * per listed token).
+ *
+ * The SDK follows the program's own Token-2022 TLV walk, not spl-token's `getExtensionTypes`: the
+ * program stops at a zero-type entry and spl-token reads past it (design m7, Q9), and only the
+ * program decides what it accepts.
+ *
+ * @packageDocumentation
+ */
+
+import { Buffer } from 'buffer'
+
+import { BorshAccountsCoder } from '@coral-xyz/anchor'
+import {
+  TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
+  createAssociatedTokenAccountIdempotentInstruction,
+  getAssociatedTokenAddressSync,
+} from '@solana/spl-token'
+import {
+  type AccountInfo,
+  type AccountMeta,
+  type TransactionInstruction,
+  PublicKey,
+  SystemProgram,
+} from '@solana/web3.js'
+
+import type { SolanaChain } from '../../../../solana/index.ts'
+import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
+import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
+import type { SolanaGenerateParams } from '../../operation.ts'
+import {
+  deriveTokenPoolFeeVaultPda,
+  deriveTokenPoolGlobalConfigPda,
+} from '../../programs/token-pool.ts'
+import { parsePublicKey } from '../../validate.ts'
+import {
+  GROUP_REGISTRY_V2_LEN,
+  MAX_POOL_GROUP_FEE_TOKENS,
+  decodePoolGroupRegistry,
+  poolGroupPdas,
+} from '../accounts.ts'
+import type { PoolGroupEvent } from '../events.ts'
+import { createPoolGroupProgram } from '../program.ts'
+import { decodeRoleTable, isParityGroup, requireGate } from '../roles.ts'
+import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import type {
+  PoolGroupGuardOptions,
+  PoolGroupSweepOutcome,
+  SetPoolGroupFeeTokensParams,
+  SetPoolGroupFeeTokensResult,
+} from '../write-types.ts'
+import {
+  type ParsedPoolGroupRef,
+  decodeOwned,
+  decodeOwnedData,
+  listPoolGroupMembers,
+  memcmp,
+  readPoolGroup,
+} from './common.ts'
+import { meta } from './lanes.ts'
+import { tokenAccountAmount } from './members-common.ts'
+import { existingRegistry } from './token-membership.ts'
+import {
+  type ParsedGroupWrite,
+  decodeOne,
+  eventAccounts,
+  field,
+  parseGroupWrite,
+  proposalBase,
+} from './write-common.ts'
+
+// ─── Token accounts and mints, read in place (membership.rs:190-330) ─────────────────────────
+
+/** SPL Token mint: `decimals` @44, `is_initialized` @45; the base mint length. */
+const MINT_INITIALIZED_AT = 45
+const MINT_BASE_LEN = 82
+/** SPL Token account `state` @108 (2 = frozen). */
+const TOKEN_ACCOUNT_STATE_AT = 108
+const TOKEN_ACCOUNT_FROZEN = 2
+/** Token-2022: the account type after the 165-byte base, then the TLV extensions. */
+const TOKEN_2022_ACCOUNT_TYPE_AT = 165
+const TOKEN_2022_TLV_AT = 166
+/** Token-2022 account types. @internal */
+export const TOKEN_2022_MINT = 1
+/** Token-2022 account types. @internal */
+export const TOKEN_2022_ACCOUNT = 2
+
+/** Token-2022 `ExtensionType` values the program reads (spl-token-2022 interface). @internal */
+export const TOKEN_2022_EXTENSIONS = {
+  MintCloseAuthority: 3,
+  DefaultAccountState: 6,
+  MemoTransfer: 8,
+  NonTransferable: 9,
+  PermanentDelegate: 12,
+  TransferHook: 14,
+  Pausable: 26,
+} as const
+
+/**
+ * `FEE_TOKEN_FORBIDDEN_EXTENSIONS` (`membership.rs:219-226`): extensions a listed fee token may not
+ * carry; each lets a third party or the mint's configuration fail a sweep or take the funds.
+ * @internal
+ */
+export const FEE_TOKEN_FORBIDDEN_EXTENSIONS = [
+  'MintCloseAuthority',
+  'TransferHook',
+  'Pausable',
+  'NonTransferable',
+  'DefaultAccountState',
+  'PermanentDelegate',
+] as const satisfies readonly (keyof typeof TOKEN_2022_EXTENSIONS)[]
+
+/**
+ * `token_2022_extension` (`membership.rs:473-491`), ported byte for byte: the value of extension
+ * `extension` of a Token-2022 account of `accountType` (1 mint, 2 account), or `null`. The walk
+ * stops at a zero type (spl-token reads past it, design m7) and at a truncated entry.
+ * @internal
+ */
+export function token2022Extension(
+  data: Uint8Array,
+  accountType: number,
+  extension: number,
+): Buffer | null {
+  if (data[TOKEN_2022_ACCOUNT_TYPE_AT] !== accountType) return null
+  const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+  let at = TOKEN_2022_TLV_AT
+  while (at + 4 <= buf.length) {
+    const kind = buf.readUInt16LE(at)
+    const len = buf.readUInt16LE(at + 2)
+    if (kind === 0) return null
+    if (at + 4 + len > buf.length) return null
+    if (kind === extension) return buf.subarray(at + 4, at + 4 + len)
+    at += 4 + len
+  }
+  return null
+}
+
+const isTokenProgram = (owner: PublicKey | undefined) =>
+  !!owner && (owner.equals(TOKEN_PROGRAM_ID) || owner.equals(TOKEN_2022_PROGRAM_ID))
+
+/**
+ * `is_initialized_mint` (`membership.rs:494-504`): an SPL Token or Token-2022 mint, initialized; an
+ * extended Token-2022 account must carry the mint account type.
+ * @internal
+ */
+export function isInitializedMint(info: AccountInfo<Buffer> | null | undefined): boolean {
+  if (!info || !isTokenProgram(info.owner)) return false
+  const d = info.data
+  return (
+    d.length >= MINT_BASE_LEN &&
+    d[MINT_INITIALIZED_AT] === 1 &&
+    (d.length === MINT_BASE_LEN || d[TOKEN_2022_ACCOUNT_TYPE_AT] === TOKEN_2022_MINT)
+  )
+}
+
+/**
+ * Why a mint cannot be a listed fee token (`require_safe_fee_token`, `membership.rs:509-528`), or
+ * `null` when it can: an initialized SPL Token mint, or a Token-2022 mint without the
+ * {@link FEE_TOKEN_FORBIDDEN_EXTENSIONS}. The reason names the extension.
+ * @internal
+ */
+export function feeTokenRefusal(info: AccountInfo<Buffer> | null | undefined): string | null {
+  if (!info) return 'does not exist'
+  if (!isInitializedMint(info)) return 'is not an initialized SPL Token or Token-2022 mint'
+  if (!info.owner.equals(TOKEN_2022_PROGRAM_ID)) return null
+  const found = FEE_TOKEN_FORBIDDEN_EXTENSIONS.filter(
+    (name) => token2022Extension(info.data, TOKEN_2022_MINT, TOKEN_2022_EXTENSIONS[name]) !== null,
+  )
+  return found.length
+    ? `is a Token-2022 mint with ${found.join(', ')}, which lets a third party gate or take a sweep`
+    : null
+}
+
+/** `token_account_exists`: owned by `program` and long enough to hold its state byte. */
+const tokenAccountExists = (info: AccountInfo<Buffer> | null | undefined, program: PublicKey) =>
+  !!info && info.owner.equals(program) && info.data.length > TOKEN_ACCOUNT_STATE_AT
+
+const tokenAccountFrozen = (info: AccountInfo<Buffer>) =>
+  info.data[TOKEN_ACCOUNT_STATE_AT] === TOKEN_ACCOUNT_FROZEN
+
+/** `mint_gate` (`membership.rs:558-573`): a TransferHook with a program set, or a paused Pausable. */
+function mintGate(info: AccountInfo<Buffer>): PoolGroupFeeUnsweptReason | null {
+  if (!info.owner.equals(TOKEN_2022_PROGRAM_ID)) return null
+  const hook = token2022Extension(info.data, TOKEN_2022_MINT, TOKEN_2022_EXTENSIONS.TransferHook)
+  if (hook && hook.length >= 64 && hook.subarray(32, 64).some((b) => b !== 0))
+    return 'MintTransferHook'
+  const pause = token2022Extension(info.data, TOKEN_2022_MINT, TOKEN_2022_EXTENSIONS.Pausable)
+  return pause && pause.length > 32 && pause[32] !== 0 ? 'MintPaused' : null
+}
+
+/** A `FeeUnsweptReason` of the program (`base_token_pool` events), by name. */
+export type PoolGroupFeeUnsweptReason =
+  | 'VaultFrozen'
+  | 'RecipientFrozen'
+  | 'RecipientRequiresMemo'
+  | 'MintPaused'
+  | 'MintTransferHook'
+
+/** One fee token's sweep at a leave, as {@link predictSweep} sees it before sending. @internal */
+export type SweepInput = {
+  /** The fee mint (the member's own mint for the in-mint sweep). */
+  feeMint: PublicKey
+  feeMintInfo: AccountInfo<Buffer> | null | undefined
+  /** The token program passed for it (the SDK passes the fee mint's owner, B1). */
+  tokenProgram: PublicKey
+  /** The vault token account passed, and its account. */
+  vault: PublicKey
+  vaultInfo: AccountInfo<Buffer> | null | undefined
+  /** The recipient token account passed, and its account (`null`: the op creates it first). */
+  recipient: PublicKey
+  recipientInfo: AccountInfo<Buffer> | null | undefined
+  /** The `[FEE_VAULT, mint]` PDA of the leaving mint. */
+  feeVaultPda: PublicKey
+  /** The group fee recipient's wallet (`PublicKey.default`: none set). */
+  recipientWallet: PublicKey
+  /** The member's own mint (the token owner controls its gates). */
+  inMint: boolean
+  /** The signer may manage members (`CONFIG`, `TOKEN_MANAGER`): every gate is a skip. */
+  byGroupAdmin: boolean
+}
+
+/** What {@link predictSweep} predicts for one fee token. @internal */
+export type SweepPrediction =
+  | { kind: 'nothing' }
+  | { kind: 'moved'; amount: bigint; recipient: PublicKey }
+  | { kind: 'unswept'; amount: bigint; reason: PoolGroupFeeUnsweptReason }
+  /** The program refuses the leave: `MemberFeesFrozen` (the owner on its own mint's gate) or `InvalidInputs` (B1, a wrong account). */
+  | {
+      kind: 'refused'
+      error: 'MemberFeesFrozen' | 'InvalidInputs'
+      reason: string
+      amount?: bigint
+      gate?: PoolGroupFeeUnsweptReason
+    }
+
+/**
+ * `Sweep::one` + `sweep_gate` + `owner_must_fail` (`membership.rs:454-596`), ported as a pure
+ * prediction over accounts read once. A recipient account the op creates in the same transaction
+ * (`recipientInfo` null) is predicted as created: frozen only when the mint's DefaultAccountState
+ * is frozen, never memo-gated.
+ * @internal
+ */
+export function predictSweep(s: SweepInput): SweepPrediction {
+  const mintProgram = s.feeMintInfo?.owner
+  // a fee mint owned by neither token program (a closed mint) has nothing to move
+  if (!isTokenProgram(mintProgram)) return { kind: 'nothing' }
+  const program = mintProgram!
+  if (!s.tokenProgram.equals(program))
+    return {
+      kind: 'refused',
+      error: 'InvalidInputs',
+      reason: `the token program passed for ${s.feeMint.toBase58()} is not its owner ${program.toBase58()} (review B1)`,
+    }
+  if (!s.vault.equals(getAssociatedTokenAddressSync(s.feeMint, s.feeVaultPda, true, program)))
+    return {
+      kind: 'refused',
+      error: 'InvalidInputs',
+      reason: `the vault passed for ${s.feeMint.toBase58()} is not the fee vault's token account`,
+    }
+  if (!tokenAccountExists(s.vaultInfo, program)) return { kind: 'nothing' }
+  const amount = tokenAccountAmount(s.vaultInfo)
+  if (
+    amount === 0n ||
+    s.recipientWallet.equals(PublicKey.default) ||
+    !isInitializedMint(s.feeMintInfo)
+  )
+    return { kind: 'nothing' }
+  if (
+    !s.recipient.equals(getAssociatedTokenAddressSync(s.feeMint, s.recipientWallet, true, program))
+  )
+    return {
+      kind: 'refused',
+      error: 'InvalidInputs',
+      reason: `the recipient passed for ${s.feeMint.toBase58()} is not the fee recipient's token account`,
+    }
+  const gate = sweepGate(s, program)
+  if (gate) {
+    if (!s.byGroupAdmin && ownerMustFail(gate, s.inMint))
+      return {
+        kind: 'refused',
+        error: 'MemberFeesFrozen',
+        amount,
+        gate,
+        reason: `the member's own mint ${s.feeMint.toBase58()} holds ${amount} in its fee vault, and ${gateText(gate)} stops its sweep (MemberFeesFrozen): its token owner thaws the vault or recipient, unpauses the mint or clears its hook; or a CONFIG_ROLE or TOKEN_MANAGER_ROLE holder removes the member (the amount stays the owner's)`,
+      }
+    return { kind: 'unswept', amount, reason: gate }
+  }
+  return { kind: 'moved', amount, recipient: s.recipient }
+}
+
+/** `sweep_gate`, in its order: vault frozen, mint gated, recipient frozen, recipient memo-gated. */
+function sweepGate(s: SweepInput, program: PublicKey): PoolGroupFeeUnsweptReason | null {
+  if (tokenAccountFrozen(s.vaultInfo!)) return 'VaultFrozen'
+  const gate = mintGate(s.feeMintInfo!)
+  if (gate) return gate
+  const r = s.recipientInfo
+  if (r === null || r === undefined) {
+    // created in the same transaction: initialized frozen when the mint says so
+    const state = token2022Extension(
+      s.feeMintInfo!.data,
+      TOKEN_2022_MINT,
+      TOKEN_2022_EXTENSIONS.DefaultAccountState,
+    )
+    return state && state[0] === TOKEN_ACCOUNT_FROZEN ? 'RecipientFrozen' : null
+  }
+  if (tokenAccountExists(r, program)) {
+    if (tokenAccountFrozen(r)) return 'RecipientFrozen'
+    const memo = token2022Extension(r.data, TOKEN_2022_ACCOUNT, TOKEN_2022_EXTENSIONS.MemoTransfer)
+    if (memo && memo.length > 0 && memo[0] !== 0) return 'RecipientRequiresMemo'
+  }
+  return null
+}
+
+/** `owner_must_fail`: every gate of the member's own mint except the memo-gated recipient. @internal */
+export const ownerMustFail = (reason: PoolGroupFeeUnsweptReason, inMint: boolean): boolean =>
+  inMint && reason !== 'RecipientRequiresMemo'
+
+const gateText = (gate: PoolGroupFeeUnsweptReason) =>
+  ({
+    VaultFrozen: 'a frozen fee vault',
+    RecipientFrozen: "a frozen fee recipient's token account",
+    RecipientRequiresMemo: "a memo-requiring fee recipient's token account",
+    MintPaused: 'a paused mint',
+    MintTransferHook: 'a transfer hook',
+  })[gate]
+
+/** A sweep prediction as the leave reports it. @internal */
+export function sweepOutcomeOf(feeMint: PublicKey, p: SweepPrediction): PoolGroupSweepOutcome {
+  const feeTokenMint = feeMint.toBase58()
+  switch (p.kind) {
+    case 'nothing':
+      return { feeTokenMint, outcome: 'nothing', amount: 0n }
+    case 'moved':
+      return { feeTokenMint, outcome: 'moved', amount: p.amount, recipient: p.recipient.toBase58() }
+    case 'unswept':
+      return { feeTokenMint, outcome: 'unswept', amount: p.amount, reason: p.reason }
+    case 'refused':
+      return { feeTokenMint, outcome: 'refused', amount: p.amount ?? 0n, reason: p.reason }
+  }
+}
+
+// ─── the join's and the leave's accounts per listed token ────────────────────────────────────
+
+/**
+ * A listed fee token's vault of `mint`: the `[FEE_VAULT, mint]` PDA's token account under the fee
+ * mint's owner program (`fee_vault_ata`, `membership.rs:576-579`). A mint owned by neither token
+ * program (closed) derives under its owner, as the program does; the account is then absent.
+ * @internal
+ */
+export function listedFeeVault(
+  program: PublicKey,
+  mint: PublicKey,
+  feeMint: PublicKey,
+  feeMintOwner: PublicKey,
+): PublicKey {
+  return getAssociatedTokenAddressSync(
+    feeMint,
+    deriveTokenPoolFeeVaultPda(program, mint),
+    true,
+    feeMintOwner,
+  )
+}
+
+/** A listed fee token as read once: its mint account (owner = its token program). @internal */
+export type ListedFeeToken = { mint: PublicKey; info: AccountInfo<Buffer> | null | undefined }
+
+/** The owner program of a listed fee mint (the system program when the mint is gone). */
+export const feeMintOwner = (t: ListedFeeToken): PublicKey =>
+  t.info?.owner ?? SystemProgram.programId
+
+/**
+ * The join's two accounts per listed token, in list order (`members.rs` `join_group`): the fee mint
+ * and the member's vault for it (read-only; never read for existence: absent is allowed).
+ * @internal
+ */
+export function joinListedMetas(
+  program: PublicKey,
+  mint: PublicKey,
+  listed: readonly ListedFeeToken[],
+): AccountMeta[] {
+  return listed.flatMap((t) => [
+    meta(t.mint, false),
+    meta(listedFeeVault(program, mint, t.mint, feeMintOwner(t)), false),
+  ])
+}
+
+/**
+ * The leave's four accounts per listed token, in list order (`sweep_member_fees`): the fee mint,
+ * its owner token program (B1), the vault (w) and the fee recipient's token account (w; the vault
+ * stands in when no recipient is set, which the program then never checks).
+ * @internal
+ */
+export function leaveListedMetas(
+  program: PublicKey,
+  mint: PublicKey,
+  listed: readonly ListedFeeToken[],
+  recipientWallet: PublicKey,
+): AccountMeta[] {
+  return listed.flatMap((t) => {
+    const owner = feeMintOwner(t)
+    const vault = listedFeeVault(program, mint, t.mint, owner)
+    const recipient =
+      recipientWallet.equals(PublicKey.default) || !isTokenProgram(owner)
+        ? vault
+        : getAssociatedTokenAddressSync(t.mint, recipientWallet, true, owner)
+    return [meta(t.mint, false), meta(owner, false), meta(vault, true), meta(recipient, true)]
+  })
+}
+
+/**
+ * The fee recipient's token account creations a leave carries before the instruction (m2): one per
+ * fee mint (the members' mints and every listed token), whatever the prediction, so a vault funded
+ * between read and landing still moves. None without a recipient, or for a closed mint.
+ * @internal
+ */
+export function recipientAtaCreations(
+  payer: PublicKey,
+  recipientWallet: PublicKey,
+  mints: readonly { mint: PublicKey; owner: PublicKey | undefined }[],
+): TransactionInstruction[] {
+  if (recipientWallet.equals(PublicKey.default)) return []
+  const seen = new Set<string>()
+  return mints.flatMap(({ mint, owner }) => {
+    if (!isTokenProgram(owner) || seen.has(mint.toBase58())) return []
+    seen.add(mint.toBase58())
+    return [
+      createAssociatedTokenAccountIdempotentInstruction(
+        payer,
+        getAssociatedTokenAddressSync(mint, recipientWallet, true, owner),
+        recipientWallet,
+        mint,
+        owner!,
+      ),
+    ]
+  })
+}
+
+/**
+ * The group's listed fee tokens and their mint accounts (one registry read, one paged mint read).
+ * A missing registry lists none.
+ * @internal
+ */
+export async function readListedFeeTokens(
+  chain: SolanaChain,
+  program: PublicKey,
+  registry: { info: AccountInfo<Buffer> | null | undefined; address: PublicKey },
+): Promise<ListedFeeToken[]> {
+  const info = existingRegistry(registry.info, program)
+  if (!info) return []
+  const { feeTokens } = decodePoolGroupRegistry(
+    decodeOwnedData(info, registry.address, program),
+    registry.address.toBase58(),
+  )
+  const mints = feeTokens.map((t) => new PublicKey(t))
+  const infos = mints.length ? await getMultipleAccountsInfoPaged(chain.connection, mints) : []
+  return mints.map((mint, i) => ({ mint, info: infos[i] }))
+}
+
+/**
+ * The enabled billing tokens of a router's FeeQuoter (design m1, Q3): `BillingTokenConfigWrapper`
+ * accounts (discriminator, version @8, `enabled` @9, mint @10), the enabled ones only. Core
+ * `getFeeTokens` lists every billing token, enabled or not; this reuses its router read.
+ * @internal
+ */
+export async function enabledBillingTokens(
+  chain: SolanaChain,
+  router: PublicKey,
+): Promise<string[]> {
+  const { feeQuoter } = await chain._getRouterConfig(router.toBase58())
+  const accounts = await chain.connection.getProgramAccounts(feeQuoter, {
+    filters: [
+      memcmp(0, BorshAccountsCoder.accountDiscriminator('BillingTokenConfigWrapper')),
+      memcmp(9, Uint8Array.of(1)),
+    ],
+  })
+  return [
+    ...new Set(accounts.map((a) => new PublicKey(a.account.data.subarray(10, 42)).toBase58())),
+  ].sort()
+}
+
+// ─── set_group_fee_tokens ────────────────────────────────────────────────────────────────────
+
+type ParsedFeeTokens = ParsedGroupWrite & {
+  /** The list, or `'billing'` (the router's enabled billing tokens). */
+  feeTokens: PublicKey[] | 'billing'
+  router?: PublicKey
+}
+
+/**
+ * The pre-flight of a fee-token list (`set_group_fee_tokens`): at most 4 (`TooManyGroupFeeTokens`),
+ * no default key (`InvalidFeeToken`), each once (`InvalidInputs`). Pure.
+ * @throws {@link CCTParamsInvalidError} (param `feeTokens`) otherwise
+ * @internal
+ */
+export function requireFeeTokenList(operation: string, list: readonly PublicKey[]): void {
+  if (list.length > MAX_POOL_GROUP_FEE_TOKENS)
+    throw new CCTParamsInvalidError(
+      operation,
+      'feeTokens',
+      `lists ${list.length} tokens (${list.map((k) => k.toBase58()).join(', ')}); a group lists at most ${MAX_POOL_GROUP_FEE_TOKENS} (TooManyGroupFeeTokens): pass an explicit list of the ones to sweep`,
+    )
+  list.forEach((k, i) => {
+    if (k.equals(PublicKey.default))
+      throw new CCTParamsInvalidError(
+        operation,
+        `feeTokens[${i}]`,
+        'is the default key (InvalidFeeToken)',
+      )
+    if (list.slice(0, i).some((o) => o.equals(k)))
+      throw new CCTParamsInvalidError(
+        operation,
+        `feeTokens[${i}]`,
+        `${k.toBase58()} is listed twice (InvalidInputs)`,
+      )
+  })
+}
+
+/**
+ * Lists the fee tokens a leaving member's vault is swept in (G6): `FEE_COLLECTOR_ROLE` only. The
+ * registry is created at version 2 when missing, or resized from version 1; the list is replaced
+ * whole.
+ */
+export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
+  SetPoolGroupFeeTokensParams,
+  ParsedFeeTokens,
+  SetPoolGroupFeeTokensResult
+> {
+  readonly name = 'setPoolGroupFeeTokens'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid (the list's bounds before any RPC) */
+  protected override prepare(
+    params: SolanaGenerateParams<SetPoolGroupFeeTokensParams>,
+  ): ParsedFeeTokens {
+    const raw: unknown = params.feeTokens
+    let feeTokens: ParsedFeeTokens['feeTokens']
+    if (raw === 'billing') feeTokens = 'billing'
+    else if (Array.isArray(raw)) {
+      feeTokens = raw.map((t: unknown, i) => parsePublicKey(this.name, `feeTokens[${i}]`, t))
+      requireFeeTokenList(this.name, feeTokens)
+    } else
+      throw new CCTParamsInvalidError(
+        this.name,
+        'feeTokens',
+        "must be an array of mints, or 'billing'",
+      )
+    return {
+      ...parseGroupWrite(this.name, params),
+      feeTokens,
+      ...(params.router !== undefined && {
+        router: parsePublicKey(this.name, 'router', params.router),
+      }),
+    }
+  }
+
+  /**
+   * `set_group_fee_tokens` with each fee mint as a remaining account, in list order.
+   * @throws {@link CCTParamsInvalidError} if `authority` does not hold `FEE_COLLECTOR_ROLE`, the
+   *   group is not at version 3, the list is out of bounds, or a mint is not a safe fee token
+   *   (`InvalidFeeToken`, naming the extension)
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: ParsedFeeTokens,
+  ): Promise<PoolGroupWritePlan<SetPoolGroupFeeTokensResult>> {
+    const { ref, authority } = parsed
+    const registryAddress = poolGroupPdas.groupRegistry(ref.program, ref.group)
+    const {
+      group,
+      extras: [registryRead],
+    } = await readPoolGroup(this.name, chain, ref, [registryAddress])
+    // lamports sent to the PDA are no registry: the program creates it over them
+    const registryInfo = existingRegistry(registryRead, ref.program)
+    if (!isParityGroup(group))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'poolGroupAddress',
+        `the pool group is at version ${group.version} (GroupNotMigrated): migratePoolGroup first`,
+      )
+    requireGate(
+      this.name,
+      group,
+      authority,
+      { kind: 'role', role: 'FEE_COLLECTOR_ROLE' },
+      'set_group_fee_tokens',
+    )
+    // the router whose enabled billing tokens the default lists and the coverage warning reads
+    const router =
+      parsed.router ??
+      (await chain.connection
+        .getAccountInfo(deriveTokenPoolGlobalConfigPda(ref.program))
+        .then((info) =>
+          info
+            ? decodeOwned(
+                'poolConfig',
+                info,
+                deriveTokenPoolGlobalConfigPda(ref.program),
+                ref.program,
+              ).router
+            : undefined,
+        )
+        .catch(() => undefined))
+    let billing: string[] | undefined
+    if (router)
+      billing = await enabledBillingTokens(chain, router).catch((err: unknown) => {
+        if (parsed.feeTokens === 'billing') throw err
+        return undefined
+      })
+    let list: PublicKey[]
+    if (parsed.feeTokens === 'billing') {
+      if (!billing)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'router',
+          "'billing' lists the enabled billing tokens of the pool program's router, which cannot be read: pass router, or an explicit list",
+        )
+      list = billing.map((t) => new PublicKey(t))
+      if (list.length > MAX_POOL_GROUP_FEE_TOKENS)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'feeTokens',
+          `the router enables ${list.length} billing tokens (${billing.join(', ')}); a group lists at most ${MAX_POOL_GROUP_FEE_TOKENS} (TooManyGroupFeeTokens): pass an explicit list of the ones to sweep`,
+        )
+      requireFeeTokenList(this.name, list)
+    } else list = parsed.feeTokens
+    const mintInfos = list.length ? await getMultipleAccountsInfoPaged(chain.connection, list) : []
+    list.forEach((mint, i) => {
+      const why = feeTokenRefusal(mintInfos[i])
+      if (why)
+        throw new CCTParamsInvalidError(
+          this.name,
+          `feeTokens[${i}]`,
+          `${mint.toBase58()} ${why} (InvalidFeeToken): list an initialized SPL Token mint, or a Token-2022 mint without TransferHook, Pausable, NonTransferable, DefaultAccountState, PermanentDelegate or MintCloseAuthority`,
+        )
+    })
+    const registry = registryInfo
+      ? decodePoolGroupRegistry(
+          decodeOwnedData(registryInfo, registryAddress, ref.program),
+          registryAddress.toBase58(),
+        )
+      : null
+    const previous = registry?.feeTokens ?? []
+    const next = list.map((k) => k.toBase58())
+    const change: SetPoolGroupFeeTokensResult['registry'] = !registry
+      ? 'created'
+      : registry.version === 1
+        ? 'resized'
+        : 'replaced'
+    const rent = await registryRent(chain, registryInfo)
+    const findings = [
+      ...(billing
+        ? billing
+            .filter((t) => !next.includes(t))
+            .map((t): MultiTokenPoolLaneFinding => ({
+              check: 'LANE_UNREADABLE',
+              severity: 'warning',
+              tokenAddress: '',
+              remoteChainSelector: 0n,
+              reason: `the router's billing token ${t} is not listed: a leaving member's fees in it are not swept to the group (the FEE_COLLECTOR withdraws them first with withdrawPoolGroupMemberFeeTokens)`,
+            }))
+        : []),
+      ...(await this.vaultFindings(chain, ref, previous, next)),
+    ]
+    const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
+      .methods.setGroupFeeTokens(list)
+      .accountsStrict({
+        group: ref.group,
+        groupRegistry: registryAddress,
+        authority,
+        systemProgram: SystemProgram.programId,
+        ...eventAccounts(ref.program),
+      })
+      .remainingAccounts(list.map((k) => meta(k, false)))
+      .instruction()
+    return {
+      group: ref.group,
+      items: [
+        {
+          tokenAddresses: [],
+          instructions: [ix],
+          signerRoles: { [authority.toBase58()]: 'pool-group-role' },
+          ...(!registryInfo && { createdPdas: [registryAddress] }),
+        },
+      ],
+      judge: null,
+      findings,
+      expected: {
+        'group.version': group.version,
+        'group.roles.FEE_COLLECTOR_ROLE': decodeRoleTable(group).FEE_COLLECTOR_ROLE,
+        'registry.feeTokens': previous,
+      },
+      expectedEvents: ['GroupFeeTokensSet'],
+      extra: { registry: change, rentLamports: rent, previousFeeTokens: previous, feeTokens: next },
+      outcomes: (events) => feeTokensOutcome(events, ref.group),
+    }
+  }
+
+  /**
+   * Per current member and changed token, the vault balance the change moves at its leave (Minor
+   * 4): an added token's whole balance goes to the group (pre-join earnings included); a removed
+   * token's stays the owner's.
+   */
+  private async vaultFindings(
+    chain: SolanaChain,
+    ref: ParsedPoolGroupRef,
+    previous: readonly string[],
+    next: readonly string[],
+  ): Promise<MultiTokenPoolLaneFinding[]> {
+    const added = next.filter((t) => !previous.includes(t))
+    const removed = previous.filter((t) => !next.includes(t))
+    const changed = [...added, ...removed]
+    if (!changed.length) return []
+    let members
+    try {
+      members = await listPoolGroupMembers(this.name, chain, ref.program, ref.group)
+    } catch {
+      return [] // a finding, not a gate: an RPC without getProgramAccounts skips it
+    }
+    if (!members.length) return []
+    const mintInfos = await getMultipleAccountsInfoPaged(
+      chain.connection,
+      changed.map((t) => new PublicKey(t)),
+    )
+    const owners = new Map(changed.map((t, i) => [t, mintInfos[i]?.owner]))
+    const pairs = members.flatMap(({ member }) =>
+      changed.flatMap((t) => {
+        const owner = owners.get(t)
+        return isTokenProgram(owner)
+          ? [
+              {
+                mint: member.mint,
+                token: t,
+                vault: listedFeeVault(
+                  ref.program,
+                  new PublicKey(member.mint),
+                  new PublicKey(t),
+                  owner!,
+                ),
+              },
+            ]
+          : []
+      }),
+    )
+    const infos = await getMultipleAccountsInfoPaged(
+      chain.connection,
+      pairs.map((p) => p.vault),
+    )
+    return pairs.flatMap((p, i) => {
+      const amount = tokenAccountAmount(infos[i])
+      if (!amount) return []
+      return [
+        {
+          check: 'LANE_UNREADABLE' as const,
+          severity: 'warning' as const,
+          tokenAddress: p.mint,
+          remoteChainSelector: 0n,
+          reason: added.includes(p.token)
+            ? `the member ${p.mint} holds ${amount} of ${p.token} in its fee vault: once listed, the whole balance (earnings before the listing included) goes to the group fee recipient at its leave; its token owner may withdraw it first while it is a member only through the FEE_COLLECTOR`
+            : `the member ${p.mint} holds ${amount} of ${p.token} in its fee vault: once unlisted, it is no longer swept at its leave and becomes the token owner's (the FEE_COLLECTOR withdraws it first with withdrawPoolGroupMemberFeeTokens to keep it)`,
+        },
+      ]
+    })
+  }
+
+  /** The list a proposal sets. */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedFeeTokens {
+    const [one] = decodeOne(this.name, instructions, ['setGroupFeeTokens'])
+    const raw = field(one!.data, 'feeTokens')
+    return {
+      ...proposalBase(ref, one!.ix.keys[2]!.pubkey, guardOptions),
+      feeTokens: (Array.isArray(raw) ? raw : []).filter(
+        (k): k is PublicKey => k instanceof PublicKey,
+      ),
+    }
+  }
+}
+
+/** The rent `set_group_fee_tokens` pays: a new 211-byte registry, or the 82 → 211-byte top-up. */
+async function registryRent(
+  chain: SolanaChain,
+  info: AccountInfo<Buffer> | null | undefined,
+): Promise<number> {
+  if (info && info.data.length >= GROUP_REGISTRY_V2_LEN) return 0
+  const need = await chain.connection.getMinimumBalanceForRentExemption(GROUP_REGISTRY_V2_LEN)
+  if (!info) return need
+  return Math.max(0, need - info.lamports)
+}
+
+/** The landed list, from `GroupFeeTokensSet` (S9 §2.11). */
+function feeTokensOutcome(
+  events: readonly PoolGroupEvent[],
+  group: PublicKey,
+): { extra?: Partial<SetPoolGroupFeeTokensResult> } {
+  const set = events.find(
+    (e): e is Extract<PoolGroupEvent, { name: 'GroupFeeTokensSet' }> =>
+      e.name === 'GroupFeeTokensSet' && e.data.group.equals(group),
+  )
+  return set ? { extra: { feeTokens: set.data.feeTokens.map((k) => k.toBase58()) } } : {}
+}
+
+/** The fee-token op, by name: the snapshot check runs its re-check. @internal */
+export const POOL_GROUP_FEE_TOKEN_OPERATIONS = {
+  setPoolGroupFeeTokens: new SetPoolGroupFeeTokens(),
+} as const

@@ -15,34 +15,47 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
-import { type TransactionInstruction, PublicKey, SystemProgram } from '@solana/web3.js'
+import { getAssociatedTokenAddressSync } from '@solana/spl-token'
+import {
+  type AccountMeta,
+  type TransactionInstruction,
+  PublicKey,
+  SystemProgram,
+} from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
+import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { deriveTokenAdminRegistryPda } from '../../programs/router.ts'
+import { deriveTokenPoolFeeVaultPda } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
 import {
   type GroupChainPolicyAccount,
   type PoolGroupMemberAccount,
+  type PoolGroupStateTail,
   GROUP_CHAIN_POLICY_FIXED_LEN,
   decodePoolGroupMember,
   decodePoolGroupRegistry,
   poolGroupPdas,
 } from '../accounts.ts'
 import { decodeParity, decodeSections } from '../decode.ts'
+import type { PoolGroupEvent } from '../events.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
+import type { PoolState } from '../remote-lane.ts'
 import { passesGate, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
 import type {
   ClosePoolGroupMembersParams,
+  ClosePoolGroupMembersResult,
   JoinPoolGroupParams,
   JoinPoolGroupResult,
   PoolGroupFollowUp,
   PoolGroupGuardOptions,
+  PoolGroupSweepOutcome,
   PoolGroupUnsignedResult,
   SetPoolGroupMemberRemoteTokensParams,
   SetPoolGroupMemberRemoteTokensResult,
@@ -55,8 +68,29 @@ import {
   parseTokenAddresses,
   readPoolGroup,
 } from './common.ts'
+import {
+  type ListedFeeToken,
+  type SweepPrediction,
+  feeMintOwner,
+  joinListedMetas,
+  leaveListedMetas,
+  listedFeeVault,
+  predictSweep,
+  readListedFeeTokens,
+  recipientAtaCreations,
+  sweepOutcomeOf,
+} from './fee-tokens.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
-import { feeVaultTokenAccount, laneBatchItems, meta, missingFeeVaults } from './lanes.ts'
+import { feeVaultTokenAccount, meta, missingFeeVaults } from './lanes.ts'
+import {
+  leftGroupOf,
+  leftSlotProofs,
+  listMintLanes,
+  membershipStops,
+  requireNotMemberElsewhere,
+  requireStateLayout,
+  requireStopsAcknowledged,
+} from './member-slots.ts'
 import {
   type CloseLaneEntry,
   type MemberChains,
@@ -64,10 +98,8 @@ import {
   admitsLive,
   chainRunsDriven,
   closeLaneEntry,
-  feeVaultBalances,
   memberChainsOf,
   memberEntriesOf,
-  memberFeeSweeps,
   parseMemberChains,
   pausedBothWays,
   publicRemoteTokens,
@@ -77,6 +109,7 @@ import {
   requireJoinFees,
   requireOwnRemoteTokens,
   requireRentReceiver,
+  tokenAccountAmount,
 } from './members-common.ts'
 import { requireNoBindingSession, requireRateLimitDecimals } from './parity-guards.ts'
 import {
@@ -85,6 +118,7 @@ import {
   pausedLanePdas,
   pausedLanesOf,
 } from './paused-lanes.ts'
+import { existingRegistry } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
   decodeOne,
@@ -178,7 +212,17 @@ type ParsedJoin = ParsedGroupWrite & {
   entries: JoinEntry[]
   groupApprover?: PublicKey
   acknowledged: PoolGroupLaneKey[]
+  withdrawFirst: boolean
+  stoppedAcknowledged: PoolGroupLaneKey[]
 }
+
+/**
+ * `joinNeedsDecimals` (S8 §6 seam, design Q2): the program checks the RATE_LIMIT decimals binding
+ * only for a member that lists remote tokens (group-driven lanes; `members.rs:318-334`, group 3
+ * deviation 1, kept in the merge). A member with only hand-linked lanes may keep RATE_LIMIT inline.
+ * @internal
+ */
+export const joinNeedsDecimals = (entry: { chains: MemberChains }): boolean => entry.chains.size > 0
 
 /** Tokens join a pool group (batched): the pool owner signs, with a group approver unless open. */
 export class JoinPoolGroup extends PoolGroupWriteOperation<
@@ -221,6 +265,12 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         'acknowledgeLiveAdmission',
         params.acknowledgeLiveAdmission,
       ),
+      withdrawFirst: parseFlag(this.name, 'withdrawFirst', params.withdrawFirst),
+      stoppedAcknowledged: parseLaneKeys(
+        this.name,
+        'acknowledgeStoppedLanes',
+        params.acknowledgeStoppedLanes,
+      ),
     }
   }
 
@@ -241,12 +291,14 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
     const memberAddresses = entries.map((e) => poolGroupPdas.groupMember(ref.program, e.mint))
     const {
       group,
-      extras: [registryInfo, receiverInfo, ...memberInfos],
+      extras: [registryRead, receiverInfo, ...memberInfos],
     } = await readPoolGroup(this.name, chain, { program: ref.program, group: ref.group }, [
       registryAddress,
       rentReceiver,
       ...memberAddresses,
     ])
+    // lamports sent to the registry PDA are no registry (S9a review major 4)
+    const registryInfo = existingRegistry(registryRead, ref.program)
     requireExpectedGroupOwner(this.name, group.owner, ref.expectedOwner ?? authority)
     requireRentReceiver(this.name, rentReceiver, receiverInfo)
     const owner = membershipApprover(
@@ -272,11 +324,24 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       entries.map((e) => e.mint),
       authority,
     )
+    // 2h group 3 (G6): one group per mint, and the slot must be writable
+    pools.forEach((pool, i) => {
+      requireStateLayout(entries[i]!.mint, pool.address, pool.tail)
+      requireNotMemberElsewhere(
+        this.name,
+        `poolGroupMembers[${i}].tokenAddress`,
+        entries[i]!.mint,
+        pool.tail,
+        ref.group,
+      )
+    })
     // 2h: a binding session freezes joins; group-driven lanes take RATE_LIMIT from the group,
-    // which must be bound to each joining mint's decimals (members.rs:300-309)
+    // which must be bound to the decimals of each joining mint that lists remote tokens
+    // (members.rs:318-334, group 3 deviation 1: `joinNeedsDecimals`)
     requireNoBindingSession(this.name, group)
     const binding = decodeParity(group.parity).rateLimitDecimals
-    pools.forEach((pool, i) =>
+    pools.forEach((pool, i) => {
+      if (!joinNeedsDecimals(entries[i]!)) return
       requireRateLimitDecimals(
         this.name,
         `poolGroupMembers[${i}].tokenAddress`,
@@ -284,9 +349,15 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         entries[i]!.mint.toBase58(),
         pool.state.decimals,
         'the pool group',
-      ),
-    )
-    requireJoinFees(this.name, group, await feeVaultBalances(chain, ref.program, pools))
+      )
+    })
+    requireJoinFees(this.name, group, [])
+    const listed = await readListedFeeTokens(chain, ref.program, {
+      info: registryInfo,
+      address: registryAddress,
+    })
+    const vaults = await joinVaults(chain, ref.program, pools, listed)
+    const withdrawn = requireJoinVaults(this.name, vaults, parsed.withdrawFirst)
     const next = registryInfo
       ? decodePoolGroupRegistry(
           decodeOwnedData(registryInfo, registryAddress, ref.program),
@@ -294,6 +365,36 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         ).nextMemberIndex
       : 0
     const memberIndices = Object.fromEntries(entries.map((e, i) => [e.mint.toBase58(), next + i]))
+    // review M3: a slot naming a group the mint left needs that group cut over, passed as a proof
+    const proofs = await leftSlotProofs(
+      this.name,
+      'poolGroupMembers',
+      chain,
+      ref.program,
+      ref.group,
+      pools.map((p, i) => ({ mint: entries[i]!.mint, tail: p.tail })),
+    )
+    // make-fail (A22/A23): the lanes the join stops at once (rules 1, 2, 4, 5)
+    const stops = (
+      await Promise.all(
+        entries.map(async (e) =>
+          membershipStops(
+            e.mint,
+            await listMintLanes(this.name, chain, ref.program, e.mint),
+            ref.group,
+            memberIndices[e.mint.toBase58()]!,
+            new Set(),
+          ),
+        ),
+      )
+    ).flat()
+    const stoppedLanes = requireStopsAcknowledged(
+      this.name,
+      'acknowledgeStoppedLanes',
+      'the join',
+      stops,
+      parsed.stoppedAcknowledged,
+    )
     requireOwnRemoteTokens(
       this.name,
       'poolGroupMembers',
@@ -321,16 +422,36 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       const pool = pools[i]!
       return {
         mint: e.mint,
+        left: leftGroupOf(pool.tail, ref.group),
         entry: { mint: e.mint, remoteTokens: memberEntriesOf(e.chains) },
         metas: [
           meta(pool.address, true), // 2h group 3: the join writes the bound `State` tail
           meta(memberAddresses[i]!, true),
           meta(deriveTokenAdminRegistryPda(pool.state.router, e.mint), false),
           meta(feeVaultTokenAccount(ref.program, pool), false),
+          // G6: +2 per listed fee token, in list order
+          ...joinListedMetas(ref.program, e.mint, listed),
         ],
       }
     })
-    const items = await laneBatchItems(
+    // per mint, before its join: its fee vault's creation, then `withdrawFirst`'s withdrawals
+    const created = await missingFeeVaults(chain, ref.program, parsed.payer, pools)
+    const prelude = new Map<string, TransactionInstruction[]>()
+    for (const [i, e] of entries.entries()) {
+      const ixs = [
+        ...(created.get(e.mint.toBase58()) ? [created.get(e.mint.toBase58())!] : []),
+        ...(await withdrawInstructions(
+          chain,
+          ref.program,
+          parsed.payer,
+          authority,
+          withdrawn.filter((w) => w.tokenAddress === e.mint.toBase58()),
+          pools[i]!,
+        )),
+      ]
+      if (ixs.length) prelude.set(e.mint.toBase58(), ixs)
+    }
+    const items = await fittedItems(
       this.name,
       chain,
       parsed,
@@ -346,14 +467,31 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
             systemProgram: SystemProgram.programId,
             ...eventAccounts(ref.program),
           })
-          .remainingAccounts([meta(rentReceiver, true), ...chunk.flatMap((l) => l.metas)])
+          .remainingAccounts([
+            meta(rentReceiver, true),
+            ...chunk.flatMap((l) => l.metas),
+            // the left groups the chunk's members name, once each (members.rs:296-305)
+            ...proofs
+              .filter((p) => chunk.some((l) => l.left === p.toBase58()))
+              .map((p) => meta(p, false)),
+          ])
           .instruction(),
       {
-        [authority.toBase58()]: 'pool-owner',
-        ...(owner && !owner.equals(authority) && { [owner.toBase58()]: 'pool-group-role' }),
+        signerRoles: {
+          [authority.toBase58()]: 'pool-owner',
+          ...(owner && !owner.equals(authority) && { [owner.toBase58()]: 'pool-group-role' }),
+        },
+        tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
+        describe: (l) => `the member ${l.mint.toBase58()}`,
+        // a fee vault created or emptied in the same transaction, first: its simulation needs it
+        simulate: prelude.size === 0,
+        ...(prelude.size && {
+          preludeOf: (chunk: typeof lanes) =>
+            chunk.flatMap((l) => prelude.get(l.mint.toBase58()) ?? []),
+        }),
       },
-      await missingFeeVaults(chain, ref.program, parsed.payer, pools),
     )
+    const rule4 = stops.filter((st) => st.rule === 4)
     return {
       group: ref.group,
       items: items.map((item, i) => ({
@@ -375,11 +513,32 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         ...(indexSensitive && { 'registry.nextMemberIndex': next }),
         'group.feeRecipient': group.admin.feeRecipient.toBase58(),
         'chains.admission': admissionExpected(records),
+        'registry.feeTokens': listed.map((t) => t.mint.toBase58()),
+        'members.slots': pools.map((p, i) => [entries[i]!.mint.toBase58(), slotSeal(p.tail)]),
+        'members.vaults': vaults.map((v) => [v.tokenAddress, v.feeTokenMint, String(v.amount)]),
         ...sealLanes('acknowledgeLiveAdmission', parsed.acknowledged),
+        ...sealLanes('acknowledgeStoppedLanes', parsed.stoppedAcknowledged),
+        ...(parsed.withdrawFirst && { 'join.withdrawFirst': true }),
       },
       goingLive: admitted,
+      findings: takenSlotFindings(
+        pools.map((p, i) => ({ mint: entries[i]!.mint, tail: p.tail })),
+        ref.group,
+      ),
+      expectedEvents: ['GroupMemberJoined'],
+      ...(rule4.length && {
+        followUps: () => [
+          {
+            operation: 'bindPoolGroupMembers',
+            reason: `${rule4.length} hand-linked lane(s) of the joining mints in this group fail closed until counted (MemberLaneNotCounted): bind the members after the join`,
+            inputs: { tokenAddresses: [...new Set(rule4.map((st) => st.key.tokenAddress))] },
+          },
+        ],
+      }),
       extra: {
         memberIndices,
+        stoppedLanes,
+        withdrawn,
         poolGroupTrust: poolGroupTrustOf(group, trustedPools(records)),
       },
     }
@@ -392,8 +551,11 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
     guardOptions: PoolGroupGuardOptions,
     sealed: Readonly<Record<string, unknown>>,
   ): ParsedJoin {
-    const ixs = decodeOne(this.name, instructions, ['joinGroup'], false)
-    const first = ixs[0]!
+    const decoded = decodeOne(this.name, instructions, ['joinGroup', 'withdrawFeeTokens'], false)
+    const ixs = decoded.filter((d) => d.name === 'joinGroup')
+    const first = ixs[0]
+    if (!first)
+      throw new CCTParamsInvalidError(this.name, 'transactions', 'the proposal joins no member')
     const owner = optionalSigner(first.ix.keys[2]?.pubkey, ref.program)
     const entries = ixs.flatMap((d) => {
       const members = field(d.data, 'params', 'members')
@@ -409,8 +571,157 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       ...(owner && { groupApprover: owner }),
       // the admission gate runs again with what the caller acknowledged (S5 review M1)
       acknowledged: unsealLanes(sealed, 'acknowledgeLiveAdmission'),
+      withdrawFirst: decoded.some((d) => d.name === 'withdrawFeeTokens'),
+      stoppedAcknowledged: unsealLanes(sealed, 'acknowledgeStoppedLanes'),
     }
   }
+}
+
+/** Parses an optional boolean flag (defaults to `false`). */
+function parseFlag(operation: string, param: string, value: unknown): boolean {
+  if (value !== undefined && typeof value !== 'boolean')
+    throw new CCTParamsInvalidError(operation, param, 'must be a boolean')
+  return value === true
+}
+
+/** One fee vault a join requires empty: the in-mint vault, or a listed token's. */
+type JoinVault = {
+  tokenAddress: string
+  feeTokenMint: string
+  amount: bigint
+  frozen: boolean
+}
+
+/**
+ * The vaults a join requires absent or empty (`require_fee_vault`, `require_listed_vault_empty`):
+ * per joining mint, its in-mint vault and each listed token's (one paged read; a listed token equal
+ * to the mint is its in-mint vault).
+ */
+async function joinVaults(
+  chain: SolanaChain,
+  program: PublicKey,
+  pools: readonly PoolState[],
+  listed: readonly ListedFeeToken[],
+): Promise<JoinVault[]> {
+  const wanted = pools.flatMap((pool) => {
+    const mint = pool.state.mint
+    const own = feeVaultTokenAccount(program, pool)
+    return [
+      { mint, feeMint: mint, vault: own },
+      ...listed
+        .filter((t) => !t.mint.equals(mint))
+        .map((t) => ({
+          mint,
+          feeMint: t.mint,
+          vault: listedFeeVault(program, mint, t.mint, feeMintOwner(t)),
+        })),
+    ]
+  })
+  const infos = await getMultipleAccountsInfoPaged(
+    chain.connection,
+    wanted.map((w) => w.vault),
+  )
+  return wanted.map((w, i) => ({
+    tokenAddress: w.mint.toBase58(),
+    feeTokenMint: w.feeMint.toBase58(),
+    amount: tokenAccountAmount(infos[i]),
+    frozen: (infos[i]?.data.length ?? 0) > 108 && infos[i]!.data[108] === 2,
+  }))
+}
+
+/**
+ * The join's vault rule (2g B5, G6 Q11): every vault absent or empty. A funded vault is emptied
+ * first with `withdrawFirst`; a funded frozen vault cannot be (thaw first). Pure.
+ * @returns The vaults `withdrawFirst` empties.
+ * @throws {@link CCTParamsInvalidError} otherwise (`FeeVaultNotEmpty`)
+ * @internal
+ */
+export function requireJoinVaults(
+  operation: string,
+  vaults: readonly JoinVault[],
+  withdrawFirst: boolean,
+): { tokenAddress: string; feeTokenMint: string; amount: bigint }[] {
+  const funded = vaults.filter((v) => v.amount > 0n)
+  const frozen = funded.filter((v) => v.frozen)
+  if (frozen.length)
+    throw new CCTParamsInvalidError(
+      operation,
+      'poolGroupMembers',
+      `${frozen.map((v) => `${v.tokenAddress}'s fee vault holds ${v.amount} of ${v.feeTokenMint}, frozen`).join('; ')} (FeeVaultNotEmpty): no withdrawal can move a frozen balance, so thaw the vault first (the fee mint's freeze authority), then withdraw it (withdrawFirst)`,
+    )
+  if (funded.length && !withdrawFirst)
+    throw new CCTParamsInvalidError(
+      operation,
+      'withdrawFirst',
+      `${funded.map((v) => `${v.tokenAddress}'s fee vault holds ${v.amount} of ${v.feeTokenMint}`).join('; ')} (FeeVaultNotEmpty): fees earned before a join are the token owner's, swept to the group at its leave otherwise. Pass withdrawFirst: true to withdraw them to authority in the join's transaction, or withdraw them first with withdrawFeeTokens`,
+      { context: { vaults: funded } },
+    )
+  return funded.map(({ tokenAddress, feeTokenMint, amount }) => ({
+    tokenAddress,
+    feeTokenMint,
+    amount,
+  }))
+}
+
+/** `withdrawFirst`'s instructions for one mint: the owner's `withdrawFeeTokens` per funded vault, to `authority`. */
+async function withdrawInstructions(
+  chain: SolanaChain,
+  program: PublicKey,
+  payer: PublicKey,
+  authority: PublicKey,
+  vaults: readonly { tokenAddress: string; feeTokenMint: string }[],
+  pool: PoolState,
+): Promise<TransactionInstruction[]> {
+  if (!vaults.length) return []
+  const { WithdrawFeeTokens } = await import('../../token-pool/operations/withdraw-fee-tokens.ts')
+  const op = new WithdrawFeeTokens()
+  const out: TransactionInstruction[] = []
+  for (const v of vaults)
+    out.push(
+      ...(
+        await op.generate(chain, {
+          tokenAddress: pool.state.mint.toBase58(),
+          poolProgramAddress: program.toBase58(),
+          feeTokenAddress: v.feeTokenMint,
+          recipient: authority.toBase58(),
+          payer: payer.toBase58(),
+          authority: authority.toBase58(),
+        })
+      ).instructions,
+    )
+  return out
+}
+
+/** A slot as the join's snapshot seals it (what the slot guards read). */
+const slotSeal = (tail: PoolGroupStateTail) =>
+  tail.layout === 'group64'
+    ? [tail.group, tail.member, tail.left, tail.pausedOutbound, tail.pausedInbound]
+    : tail.layout
+
+/**
+ * A join or bind that takes a slot another group holds with a pause in force drops that group's
+ * token pause on the mint (harmless: rule 2 stops the mint's lanes there): one warning per mint.
+ * @internal
+ */
+export function takenSlotFindings(
+  slots: readonly { mint: PublicKey; tail: PoolGroupStateTail }[],
+  group: PublicKey,
+): MultiTokenPoolLaneFinding[] {
+  return slots.flatMap(({ mint, tail }) =>
+    tail.layout === 'group64' &&
+    tail.group !== group.toBase58() &&
+    (tail.pausedOutbound || tail.pausedInbound)
+      ? [
+          {
+            check: 'LANE_UNREADABLE' as const,
+            severity: 'warning' as const,
+            tokenAddress: mint.toBase58(),
+            remoteChainSelector: 0n,
+            reason: `the write takes the slot of ${mint.toBase58()} from the pool group ${tail.group}, dropping its token pause there (outbound ${tail.pausedOutbound}, inbound ${tail.pausedInbound}); harmless: the mint's lanes in ${tail.group} stop anyway (rule 2, LaneMintNotMember)`,
+          },
+        ]
+      : [],
+  )
 }
 
 /** Decoded `Vec<MemberRemoteToken>` instruction data, per chain. */
@@ -954,7 +1265,8 @@ type ParsedCloseMembers = ParsedGroupWrite & {
 /** Closes memberships: the token owner (leaving), or a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder (removing). */
 export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
   ClosePoolGroupMembersParams,
-  ParsedCloseMembers
+  ParsedCloseMembers,
+  ClosePoolGroupMembersResult
 > {
   readonly name = 'closePoolGroupMembers'
 
@@ -970,28 +1282,37 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
 
   /**
    * `close_group_members`: the group owner's wallet (the fallback receiver; the signer once the
-   * owner renounced), then per member its `GroupMember`, pool `State`, rent receiver and the five
-   * fee-sweep accounts (mint, token program, fee vault PDA, its token account, the fee recipient's
-   * token account, created first when the vault holds fees).
+   * owner renounced), then per member its `GroupMember`, pool `State` (w: marked `left`), rent
+   * receiver, the five in-mint sweep accounts (mint, token program, fee vault PDA, its token
+   * account, the fee recipient's token account) and four per listed fee token (fee mint, its owner
+   * token program, the vault, the recipient's account). The fee recipient's token accounts of the
+   * mints and every listed token are created first, idempotently (design m2). The sweep is predicted
+   * from the accounts read once (`Sweep::one`).
    * @throws {@link CCTParamsInvalidError} if a token is not a member, still has driven lanes
-   *   (close them with closePoolGroupLanes), or `authority` is neither its pool owner nor a
-   *   `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder
+   *   (close them with closePoolGroupLanes) or counted hand-linked lanes
+   *   (`GroupMemberHasLinkedLanes`), `authority` is neither its pool owner nor a `CONFIG_ROLE` /
+   *   `TOKEN_MANAGER_ROLE` holder, the token owner leaves under the group's pause
+   *   (`MemberPausedByGroup`), or the sweep would fail on the member's own mint
+   *   (`MemberFeesFrozen`)
    */
   protected async plan(
     chain: SolanaChain,
     parsed: ParsedCloseMembers,
-  ): Promise<PoolGroupWritePlan<object>> {
+  ): Promise<PoolGroupWritePlan<ClosePoolGroupMembersResult>> {
     const { ref, authority } = parsed
     const addresses =
       'members' in parsed.lanes
         ? parsed.lanes.members
         : parsed.lanes.mints.map((m) => poolGroupPdas.groupMember(ref.program, m))
-    const { group, extras } = await readPoolGroup(
-      this.name,
-      chain,
-      { program: ref.program, group: ref.group },
-      addresses,
-    )
+    const registryAddress = poolGroupPdas.groupRegistry(ref.program, ref.group)
+    const {
+      group,
+      extras: [registryRead, ...extras],
+    } = await readPoolGroup(this.name, chain, { program: ref.program, group: ref.group }, [
+      registryAddress,
+      ...addresses,
+    ])
+    const registryInfo = existingRegistry(registryRead, ref.program)
     const members = addresses.map((a, i) => {
       const info = extras[i]
       const member = info?.owner.equals(ref.program)
@@ -1014,17 +1335,62 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
     const mints = members.map((m) => new PublicKey(m.mint))
     const pools = await readPoolStates(this.name, chain, ref.program, mints)
     const admin = passesGate(group, authority, { kind: 'members' })
-    pools.forEach((p, i) => {
+    const g = ref.group.toBase58()
+    for (const [i, p] of pools.entries()) {
       if (!admin && !p.state.owner.equals(authority))
         throw new CCTParamsInvalidError(
           this.name,
           'authority',
           `${authority.toBase58()} is neither the pool owner of ${members[i]!.mint} (leaving) nor a CONFIG_ROLE or TOKEN_MANAGER_ROLE holder of the pool group (removing), who close a membership`,
         )
+      requireStateLayout(mints[i]!, p.address, p.tail)
+      const bound = p.tail.layout === 'group64' && p.tail.member && p.tail.group === g
+      if (bound && p.tail.layout === 'group64' && p.tail.linkedLaneCount > 0) {
+        const counted = (await listMintLanes(this.name, chain, ref.program, mints[i]!))
+          .filter((l) => l.ext?.poolGroupAddress === g && !l.ext.groupDriven && l.ext.memberCounted)
+          .map((l) => String(l.remoteChainSelector))
+        throw new CCTParamsInvalidError(
+          this.name,
+          `tokenAddresses[${i}]`,
+          `${members[i]!.mint} still counts ${p.tail.linkedLaneCount} hand-linked lane(s) in this group${counted.length ? ` (toward ${counted.join(', ')})` : ''} (GroupMemberHasLinkedLanes): its token owner unlinks them (unlinkPoolGroupLanes), or a group role detaches them (detachPoolGroupMemberLanes), then it leaves`,
+        )
+      }
+      // G11: the token owner cannot leave a pause its group set (the group, or its token pause)
+      const tokenPaused =
+        p.tail.layout === 'group64' &&
+        p.tail.group === g &&
+        (p.tail.pausedOutbound || p.tail.pausedInbound)
+      if (!admin && (group.paused || tokenPaused))
+        throw new CCTParamsInvalidError(
+          this.name,
+          `tokenAddresses[${i}]`,
+          `the pool group pauses ${group.paused ? 'every transfer (group pause)' : `${members[i]!.mint} (its token pause)`}, so its token owner cannot leave (MemberPausedByGroup): the group lifts the pause (setPoolGroupPause / setPoolGroupTokenPause, owner or UNPAUSER_ROLE), or a CONFIG_ROLE or TOKEN_MANAGER_ROLE holder removes the member`,
+        )
+    }
+    const listed = await readListedFeeTokens(chain, ref.program, {
+      info: registryInfo,
+      address: registryAddress,
     })
-    // 2g D11: each member's in-token fee vault balance moves to the group fee recipient in the
-    // same instruction (members.rs sweep_member_fees); its token account must exist then
-    const sweeps = await memberFeeSweeps(chain, ref.program, parsed.payer, group, pools)
+    const recipientWallet = group.admin.feeRecipient
+    // 2g D11 + G6: each member's vaults move to the group fee recipient in the same instruction
+    // (sweep_member_fees); predicted from the accounts read once
+    const swept = await predictLeaveSweeps(
+      chain,
+      ref.program,
+      pools,
+      listed,
+      recipientWallet,
+      admin,
+    )
+    swept.forEach((sw, i) => {
+      const refused = sw.predictions.find((p) => p.kind === 'refused')
+      if (refused?.kind === 'refused')
+        throw new CCTParamsInvalidError(
+          this.name,
+          `tokenAddresses[${i}]`,
+          `${refused.reason}${refused.error === 'InvalidInputs' ? ' (InvalidInputs): report it' : ''}`,
+        )
+    })
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
     const entries = members.map((m, i) => ({
       mint: mints[i]!,
@@ -1032,12 +1398,21 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
         meta(addresses[i]!, true),
         meta(pools[i]!.address, true), // 2h group 3: the leave marks the `State` tail `left`
         meta(new PublicKey(m.rentReceiver), true),
-        ...sweeps[i]!.metas,
+        ...swept[i]!.inMint,
+        // G6: +4 per listed fee token, in list order
+        ...leaveListedMetas(ref.program, mints[i]!, listed, recipientWallet),
       ],
     }))
-    const prelude = new Map(
-      sweeps.flatMap((sw, i) => (sw.create ? [[mints[i]!.toBase58(), sw.create] as const] : [])),
-    )
+    // m2: the recipient's token account of every mint and listed token, whatever the prediction
+    const creations = (chunk: typeof entries) =>
+      recipientAtaCreations(parsed.payer, recipientWallet, [
+        ...chunk.map((e) => ({
+          mint: e.mint,
+          owner: pools.find((p) => p.state.mint.equals(e.mint))!.state.tokenProgram,
+        })),
+        ...listed.map((t) => ({ mint: t.mint, owner: t.info?.owner })),
+      ])
+    const withPrelude = !recipientWallet.equals(PublicKey.default)
     const items = await fittedItems(
       this.name,
       chain,
@@ -1048,7 +1423,7 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
           .closeGroupMembers()
           .accountsStrict({
             group: ref.group,
-            groupRegistry: poolGroupPdas.groupRegistry(ref.program, ref.group),
+            groupRegistry: registryAddress,
             groupApprover: null,
             authority,
             systemProgram: SystemProgram.programId,
@@ -1063,16 +1438,32 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
         signerRoles: { [authority.toBase58()]: admin ? 'pool-group-role' : 'pool-owner' },
         tokenAddressesOf: (chunk) => chunk.map((e) => e.mint.toBase58()),
         describe: (e) => `the member ${e.mint.toBase58()}`,
-        ...(prelude.size && {
-          simulate: false,
-          preludeOf: (chunk: typeof entries) =>
-            chunk.flatMap((e) => {
-              const ix = prelude.get(e.mint.toBase58())
-              return ix ? [ix] : []
-            }),
-        }),
+        ...(withPrelude && { simulate: false, preludeOf: creations }),
       },
     )
+    const sweeps = swept.map((sw, i) => ({
+      tokenAddress: mints[i]!.toBase58(),
+      sweeps: sw.predictions.map((p, j) => sweepOutcomeOf(sw.feeMints[j]!, p)),
+    }))
+    const left = pools.flatMap((p, i) =>
+      p.tail.layout === 'group64' && p.tail.member && p.tail.group === g
+        ? [mints[i]!.toBase58()]
+        : [],
+    )
+    const findings: MultiTokenPoolLaneFinding[] = [
+      ...sweeps.flatMap((m) =>
+        m.sweeps
+          .filter((sw) => sw.outcome === 'unswept')
+          .map((sw) => unsweptFinding(m.tokenAddress, sw.feeTokenMint, sw.amount, sw.reason)),
+      ),
+      ...left.map((mint) => ({
+        check: 'LANE_UNREADABLE' as const,
+        severity: 'warning' as const,
+        tokenAddress: mint,
+        remoteChainSelector: 0n,
+        reason: `LEFT_SLOT: the slot of ${mint} now holds it in ${g} until that group cuts over: the mint cannot join or be bound in another group of this pool program before (its lanes still linked here fail closed, rule 3)`,
+      })),
+    ]
     return {
       group: ref.group,
       items,
@@ -1080,26 +1471,185 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
       // each item fits one transaction; all together do not (10 members overflow a packet, live
       // P7-S1): judge each as its own simulated transaction, as the other batched member ops do
       judgeEach: true,
+      findings,
       expected: {
         'members.laneCount': members.map((m) => [m.mint, m.laneCount]),
         'group.feeRecipient': group.admin.feeRecipient.toBase58(),
+        'group.paused': group.paused,
+        'registry.feeTokens': listed.map((t) => t.mint.toBase58()),
+        'members.slots': pools.map((p, i) => [mints[i]!.toBase58(), slotSeal(p.tail)]),
       },
-      extra: {},
+      expectedEvents: [
+        'GroupMemberLeft',
+        ...(sweeps.some((m) => m.sweeps.some((sw) => sw.outcome === 'moved'))
+          ? (['MemberFeesWithdrawn'] as const)
+          : []),
+        ...(sweeps.some((m) => m.sweeps.some((sw) => sw.outcome === 'unswept'))
+          ? (['MemberFeesUnswept'] as const)
+          : []),
+      ],
+      extra: { sweeps, left },
+      outcomes: (events) => leaveOutcomes(events, ref.group, sweeps),
     }
   }
 
-  /** The members a proposal closes (after 7 accounts and the owner's wallet: 8 per member, member first). */
+  /** The members a proposal closes (after 7 accounts and the owner's wallet: member first; 8 + 4 per listed token each). */
   protected fromInstructions(
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
   ): ParsedCloseMembers {
     const ixs = decodeOne(this.name, instructions, ['closeGroupMembers'], false)
+    // the stride follows the listed fee tokens the snapshot sealed (a changed list is reported moved)
+    const listed = sealed['registry.feeTokens']
+    const stride = CLOSE_MEMBER_ACCOUNTS + 4 * (Array.isArray(listed) ? listed.length : 0)
     return {
       ...proposalBase(ref, ixs[0]!.ix.keys[3]!.pubkey, guardOptions),
-      lanes: { members: everyLane(ixs, 8, CLOSE_MEMBER_ACCOUNTS) },
+      lanes: { members: everyLane(ixs, 8, stride) },
     }
   }
+}
+
+/** A predicted unswept amount, as the leave's warning (`FEES_UNSWEPT` until the id is routed, Q12). */
+function unsweptFinding(
+  mint: string,
+  feeMint: string,
+  amount: bigint,
+  reason: string | undefined,
+): MultiTokenPoolLaneFinding {
+  return {
+    check: 'LANE_UNREADABLE',
+    severity: 'warning',
+    tokenAddress: mint,
+    remoteChainSelector: 0n,
+    reason: `FEES_UNSWEPT: the leave leaves ${amount} of ${feeMint} in the fee vault of ${mint} (${reason ?? 'a gate'}), which becomes the token owner's after the leave; the FEE_COLLECTOR can withdraw it first with withdrawPoolGroupMemberFeeTokens`,
+  }
+}
+
+/**
+ * Each leaving member's sweep, predicted (`Sweep::one` over accounts read once): its five in-mint
+ * accounts as the program takes them, and per fee mint (the mint, then each listed token other
+ * than it) the prediction.
+ */
+async function predictLeaveSweeps(
+  chain: SolanaChain,
+  program: PublicKey,
+  pools: readonly PoolState[],
+  listed: readonly ListedFeeToken[],
+  recipientWallet: PublicKey,
+  byGroupAdmin: boolean,
+): Promise<{ inMint: AccountMeta[]; feeMints: PublicKey[]; predictions: SweepPrediction[] }[]> {
+  const hasRecipient = !recipientWallet.equals(PublicKey.default)
+  const plans = pools.map((pool) => {
+    const { mint, tokenProgram } = pool.state
+    const feeVaultPda = deriveTokenPoolFeeVaultPda(program, mint)
+    const own = {
+      feeMint: mint,
+      owner: tokenProgram,
+      vault: feeVaultTokenAccount(program, pool),
+    }
+    const others = listed
+      .filter((t) => !t.mint.equals(mint))
+      .map((t) => ({
+        feeMint: t.mint,
+        owner: feeMintOwner(t),
+        vault: listedFeeVault(program, mint, t.mint, feeMintOwner(t)),
+      }))
+    const all = [own, ...others].map((x) => ({
+      ...x,
+      recipient: hasRecipient
+        ? getAssociatedTokenAddressSync(x.feeMint, recipientWallet, true, x.owner)
+        : x.vault,
+    }))
+    return { mint, feeVaultPda, all }
+  })
+  const keys = plans.flatMap((p) => p.all.flatMap((x) => [x.feeMint, x.vault, x.recipient]))
+  const infos = await getMultipleAccountsInfoPaged(chain.connection, keys)
+  let at = 0
+  return plans.map((p) => {
+    const predictions = p.all.map((x, j) => {
+      const [mintInfo, vaultInfo, recipientInfo] = [infos[at], infos[at + 1], infos[at + 2]]
+      at += 3
+      return predictSweep({
+        feeMint: x.feeMint,
+        feeMintInfo: mintInfo,
+        tokenProgram: x.owner,
+        vault: x.vault,
+        vaultInfo,
+        recipient: x.recipient,
+        recipientInfo: hasRecipient ? recipientInfo : undefined,
+        feeVaultPda: p.feeVaultPda,
+        recipientWallet,
+        inMint: j === 0,
+        byGroupAdmin,
+      })
+    })
+    const own = p.all[0]!
+    return {
+      inMint: [
+        meta(p.mint, false),
+        meta(own.owner, false),
+        meta(p.feeVaultPda, false),
+        meta(own.vault, true),
+        meta(own.recipient, true),
+      ],
+      feeMints: p.all.map((x) => x.feeMint),
+      predictions,
+    }
+  })
+}
+
+/**
+ * The leave's sweeps as landed (`MemberFeesWithdrawn`, `MemberFeesUnswept`), replacing the
+ * predicted ones; a difference from the prediction is a warning naming both (S9 §2.5).
+ * @internal
+ */
+export function leaveOutcomes(
+  events: readonly PoolGroupEvent[],
+  group: PublicKey,
+  predicted: ClosePoolGroupMembersResult['sweeps'],
+): { extra: Partial<ClosePoolGroupMembersResult>; findings: MultiTokenPoolLaneFinding[] } {
+  const findings: MultiTokenPoolLaneFinding[] = []
+  const sweeps = predicted.map((m) => ({
+    tokenAddress: m.tokenAddress,
+    sweeps: m.sweeps.map((p): PoolGroupSweepOutcome => {
+      const landed = events.find(
+        (e) =>
+          (e.name === 'MemberFeesWithdrawn' || e.name === 'MemberFeesUnswept') &&
+          e.data.group.equals(group) &&
+          e.data.mint.toBase58() === m.tokenAddress &&
+          e.data.feeTokenMint.toBase58() === p.feeTokenMint,
+      )
+      const actual: PoolGroupSweepOutcome = !landed
+        ? { feeTokenMint: p.feeTokenMint, outcome: 'nothing', amount: 0n }
+        : landed.name === 'MemberFeesWithdrawn'
+          ? {
+              feeTokenMint: p.feeTokenMint,
+              outcome: 'moved',
+              amount: BigInt(landed.data.amount.toString()),
+              recipient: landed.data.recipient.toBase58(),
+            }
+          : landed.name === 'MemberFeesUnswept'
+            ? {
+                feeTokenMint: p.feeTokenMint,
+                outcome: 'unswept',
+                amount: BigInt(landed.data.amount.toString()),
+                reason: Object.keys(landed.data.reason)[0] ?? 'unknown',
+              }
+            : p
+      if (actual.outcome !== p.outcome || actual.amount !== p.amount)
+        findings.push({
+          check: 'LANE_UNREADABLE',
+          severity: 'warning',
+          tokenAddress: m.tokenAddress,
+          remoteChainSelector: 0n,
+          reason: `the leave's sweep of ${p.feeTokenMint} landed as ${actual.outcome} ${actual.amount}, predicted ${p.outcome} ${p.amount} (the vault or a gate changed between read and landing)`,
+        })
+      return actual
+    }),
+  }))
+  return { extra: { sweeps }, findings }
 }
 
 /** The membership ops, by name: the snapshot check runs their re-checks. @internal */

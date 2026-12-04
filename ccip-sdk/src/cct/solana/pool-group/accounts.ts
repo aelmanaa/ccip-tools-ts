@@ -48,13 +48,15 @@ export const GROUP_CHAIN_POLICY_FIXED_LEN = 2074
 const GROUP_MEMBER_DISCRIMINATOR = BorshAccountsCoder.accountDiscriminator('GroupMember')
 const GROUP_REGISTRY_DISCRIMINATOR = BorshAccountsCoder.accountDiscriminator('GroupRegistry')
 const CHAIN_CONFIG_V2_DISCRIMINATOR = BorshAccountsCoder.accountDiscriminator('ChainConfigV2')
-/** `GROUP_REGISTRY_V1_LEN` (`bm/state.rs`): every registry `join_group` creates. */
-const GROUP_REGISTRY_V1_LEN = 8 + 1 + 1 + 32 + 4 + 4 + 4 + 28
-/** `GROUP_REGISTRY_V2_LEN`: version 1 plus `fee_token_count` and `fee_tokens[4]` (`set_group_fee_tokens`). */
-const GROUP_REGISTRY_V2_LEN = GROUP_REGISTRY_V1_LEN + 1 + 4 * 32
+/** `GROUP_REGISTRY_V1_LEN` (`bm/state.rs`): every registry `join_group` creates. @internal */
+export const GROUP_REGISTRY_V1_LEN = 8 + 1 + 1 + 32 + 4 + 4 + 4 + 28
+/** `GROUP_REGISTRY_V2_LEN`: version 1 plus `fee_token_count` and `fee_tokens[4]` (`set_group_fee_tokens`). @internal */
+export const GROUP_REGISTRY_V2_LEN = GROUP_REGISTRY_V1_LEN + 1 + 4 * 32
 /** `MAX_GROUP_FEE_TOKENS` (`bm/state.rs`): fee tokens a group lists besides each member's own mint. @internal */
 export const MAX_POOL_GROUP_FEE_TOKENS = 4
 const CHAIN_CONFIG_V2_STANDARD = 1
+/** The mint's offset in a `ChainConfigV2` (discriminator, bump, version, selector): the memcmp of a mint's lanes. @internal */
+export const CHAIN_CONFIG_V2_MINT_AT = 8 + 1 + 1 + 8
 const CHAIN_CONFIG_V2_WITH_EXT = 2
 
 /** One policy class (`POOL_GROUP_POLICY_CLASSES` is the program's index order). @internal */
