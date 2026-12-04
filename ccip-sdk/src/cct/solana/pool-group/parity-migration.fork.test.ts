@@ -36,9 +36,11 @@ import {
 import { SolanaChain } from '../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
+import { decodeRemoteAddress } from '../../remote-address.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import { POOL_GROUPS_PROGRAM, has2hBinary, upgradeForkTo2h } from './__tests__/fork-2h.ts'
+import { allowStandInOffRamp, poolStateOf, receiveOutcome } from './__tests__/receive-outcome.ts'
 import { type S7Manager, hasS7Build, loadS7 } from './__tests__/s7-frozen.ts'
 import { decodePoolGroupIdlAccount } from './accounts.ts'
 import { isUnread } from './lane.ts'
@@ -165,6 +167,56 @@ describe(
     })
     let runId: string | undefined
     const landed: string[] = []
+    /**
+     * The receive outcome of every probe (S8f, note 14 §7.7): per lane of both groups, a legacy and
+     * a long inbound transfer from each pool the lane or its records know, and from a stranger.
+     * Collected on 2g, after the upgrade, and after the migration; equal up to the cutover.
+     */
+    const outcomes = new Map<string, Map<string, string>>()
+    const STRANGER_POOL = '0x00000000000000000000000000000000000000ab'
+    async function receivePhase(phase: string) {
+      const conn = fork.connection!
+      const mints = [...L, ...(await cct.getPoolGroupLanes(ref(O))).map((l) => l.tokenAddress)]
+      const states = await readPoolGroupLaneStates(
+        chain,
+        POOL_GROUPS_PROGRAM,
+        mints.map((m) => ({ mint: new PublicKey(m), selector: SEPOLIA })),
+      )
+      const routers = new Set<string>()
+      for (const m of mints)
+        routers.add(
+          (await poolStateOf(conn, POOL_GROUPS_PROGRAM, new PublicKey(m))).router.toBase58(),
+        )
+      for (const r of routers) await allowStandInOffRamp(conn, new PublicKey(r), SEPOLIA)
+      const row = new Map<string, string>()
+      for (const [i, m] of mints.entries()) {
+        const st = states[i]
+        assert.ok(st && !isUnread(st), `${m} reads`)
+        const remote = st.chainConfig.base.remote
+        const own = remote.poolAddresses.map((a) =>
+          decodeRemoteAddress(Buffer.from(a.address), SEPOLIA),
+        )
+        const pools = [
+          ...new Set([MTTP, FLAGGED, STRANGER_POOL, ...own].map((x) => x.toLowerCase())),
+        ]
+        for (const pool of pools)
+          for (const format of ['legacy', 'long'] as const)
+            row.set(
+              `${m.slice(0, 6)} ${pool.slice(0, 6)}… ${format}`,
+              await receiveOutcome(
+                conn,
+                POOL_GROUPS_PROGRAM,
+                { mint: new PublicKey(m), selector: SEPOLIA, sourcePool: pool, format },
+                {
+                  remoteToken: Buffer.from(remote.tokenAddress.address),
+                  remoteDecimals: remote.decimals,
+                },
+                key.publicKey,
+              ),
+            )
+      }
+      outcomes.set(phase, row)
+    }
     /**
      * Runs the plan with the key, then the stranger (the cranks), until neither lands a step.
      * @returns the last run's block, and every step landed by name
@@ -379,6 +431,8 @@ describe(
         classSource: classes({ rateLimit: { kind: 'policy', policyId: policies.rateLimit } }),
         getChain: s7GetChain,
       })
+      fresh()
+      await receivePhase('2g')
     })
 
     it('on 2g: getPoolGroupParityStatus lists the scenarios with their before-the-upgrade fixes; the plan waits for the upgrade', async () => {
@@ -432,6 +486,7 @@ describe(
     it('after the upgrade: a third party migrates a lane early; the plan skips it, binds the uniform targets before the lanes, repairs FTF, leaves the G5 lane at revision 0, binds the mixed group after the lanes, and the post-check blocks on the blockers', async () => {
       await upgradeForkTo2h(chain)
       fresh()
+      await receivePhase('2h, before the migration')
       // the group and records first (a stranger cranks them), then the early lane
       await cct.migratePoolGroup({ ...ref(E), wallet: new AnchorWallet(stranger) })
       await pollFork(readGroup(E), (x) => x.version === 3)
@@ -550,6 +605,23 @@ describe(
       const named = await cct.getPoolGroupPolicy({ ...ref(E), policyId: policies.rateLimit! })
       assert.equal(named.rateLimitDecimals, 9, 'the uniform named target bound before the lanes')
       assert.equal((await cct.getPoolGroup(ref(O))).parity.rateLimitDecimals, 9)
+      // S8f (note 14 §7.7): every receive outcome is the same on 2g, after the upgrade, and after
+      // the migration (lanes converted, targets bound, the FTF repair), up to the cutover
+      fresh()
+      await receivePhase('2h, migrated')
+      const phases = [...outcomes.keys()]
+      const base = outcomes.get(phases[0]!)!
+      const lines = [...base.keys()].map(
+        (probe) => `${probe}: ${phases.map((ph) => outcomes.get(ph)!.get(probe)).join(' | ')}`,
+      )
+      console.log(`receive outcomes (${phases.join(' | ')}):\n${lines.join('\n')}`)
+      for (const probe of base.keys())
+        for (const ph of phases.slice(1))
+          assert.equal(outcomes.get(ph)!.get(probe), base.get(probe), `${probe} on ${ph}`)
+      assert.ok(
+        [...base.values()].some((o) => o === 'ok'),
+        'some probe is accepted',
+      )
     })
 
     it('review S8e M1: a cutover with acknowledged revision-0 lanes; the clear skips the record a revision-0 lane still reads (a finding, not a block) and the other group goes on', async () => {
