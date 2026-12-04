@@ -86,7 +86,14 @@ export type ParsedParity = {
   confirmLooserStrandedLimits: boolean
   bindingDecimals: Map<string, { group?: number; policies: Map<number, number> }>
   failClosedLanes: PoolGroupLaneKey[]
-  cutoverAcks: Map<string, { revisionZeroLanes: PoolGroupLaneKey[]; unboundTargets: Target[] }>
+  cutoverAcks: Map<
+    string,
+    {
+      revisionZeroLanes: PoolGroupLaneKey[]
+      unboundTargets: Target[]
+      stoppedLanes?: PoolGroupLaneKey[]
+    }
+  >
   newProgramSize?: number
 }
 
@@ -143,6 +150,8 @@ export function parseParity(params: GenerateMigratePoolGroupToParityParams): {
         )
         return { policyId: t.policyId }
       }),
+      // S9c: the live lanes the cutover's membership rules (6, 7) stop, passed to the op as is
+      stoppedLanes: parseLaneKeys(NAME, `acknowledge.cutover.${g}.stoppedLanes`, v.stoppedLanes),
     })
   }
   const ftfPer = params.ftfRepairLanesPerTransaction ?? FTF_REPAIR_LANES_PER_TRANSACTION
@@ -810,10 +819,13 @@ export async function expandGroup(
           ...opBase(ctx),
           cutover: true as const,
           confirmIrreversible: true as const,
-          ...((ack.revisionZeroLanes.length || ack.unboundTargets.length) && {
+          ...((ack.revisionZeroLanes.length ||
+            ack.unboundTargets.length ||
+            ack.stoppedLanes?.length) && {
             acknowledge: {
               revisionZeroLanes: ack.revisionZeroLanes,
               unboundTargets: ack.unboundTargets,
+              ...(ack.stoppedLanes?.length && { stoppedLanes: ack.stoppedLanes }),
             },
           }),
         },

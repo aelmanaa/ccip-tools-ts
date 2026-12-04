@@ -513,11 +513,10 @@ export function feeSweeps(
   const specs: StepSpec<Name>[] = []
   const findings: MultiTokenPoolLaneFinding[] = []
   if (parsed.selectors) return { specs, findings }
-  // TODO(shared code): a dedicated fee-finding code needs the EVM-owned check tuple; until then the
-  // token-level LANE_UNREADABLE warning (remoteChainSelector 0n) carries it
+  // a token-level FEES_UNSWEPT warning (remoteChainSelector 0n; the id routed in S9c)
   const warn = (tokenAddress: string, reason: string) =>
     findings.push({
-      check: 'LANE_UNREADABLE',
+      check: 'FEES_UNSWEPT',
       severity: 'warning',
       tokenAddress,
       remoteChainSelector: 0n,

@@ -892,6 +892,12 @@ export type SolanaMigratePoolGroupToParityParams = MultiTokenPoolPlanOptions &
                 policyId: number
               }
           )[]
+          /**
+           * Live lanes the cutover stops through the membership rules (rule 6: a mint that is not
+           * a bound member; rule 7: outside the chain record's subset), exactly as
+           * `setPoolGroupParityCutover.acknowledge.stoppedLanes`. S9d resolves them in the plan.
+           */
+          stoppedLanes?: MultiTokenPoolLaneKey[]
         }
       >
     }

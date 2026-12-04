@@ -760,6 +760,11 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
    * `RemotePoolRecordNotFound`, `GroupCcvsNotSynced`, then G5 on a revision-1 lane
    * (`LaneFeeNotFound`, `DestOverheadNotFound`, `InvalidTokenTransferFeeBps`,
    * `InvalidTokenTransferFeeDestBytesOverhead`). Receives: the same without the fee rules.
+   * 2h groups 3-4: first of all, both ways, the membership rules of the mint's 64-byte slot
+   * (`MemberLaneNotLinked` on an unlinked lane of a bound member, `LaneMintNotMember`,
+   * `MemberLaneNotCounted`, `SubsetTokenNotFound`), which come before any pause; sends, after the
+   * CCV sync, a providing SECURITY engine on a lane with a UID (`AdditionalPoolDataConflict`) or
+   * the legacy format (`ProviderRequiresLongPoolData`).
    */
   failsClosed: {
     /** Sends (and fee quotes, for the fee rules). */
