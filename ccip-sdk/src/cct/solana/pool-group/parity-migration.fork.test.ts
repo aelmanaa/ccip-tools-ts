@@ -17,7 +17,7 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
-import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
+import { Wallet as AnchorWallet, BN } from '@coral-xyz/anchor'
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
 
 import '../../../index.ts'
@@ -45,7 +45,7 @@ import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import { POOL_GROUPS_PROGRAM, has2hBinary, upgradeForkTo2h } from './__tests__/fork-2h.ts'
 import { allowStandInOffRamp, poolStateOf, receiveOutcome } from './__tests__/receive-outcome.ts'
 import { type S7Manager, hasS7Build, loadS7 } from './__tests__/s7-frozen.ts'
-import { decodePoolGroupIdlAccount } from './accounts.ts'
+import { decodePoolGroupIdlAccount, poolGroupPdas, poolGroupsCoder } from './accounts.ts'
 import { isUnread } from './lane.ts'
 import { readPoolGroupLaneStates } from './operations/lane.ts'
 import type { PoolGroupParityMigrationStepName } from './planners/types.ts'
@@ -159,6 +159,41 @@ describe(
         async () => (await fork.connection!.getAccountInfo(address))!.data.equals(data),
         (same) => same,
       )
+    }
+    /** Rewrites one IDL type stored at offset 8 of an account on the fork. */
+    async function patchType(
+      address: PublicKey,
+      type: string,
+      edit: (v: Record<string, unknown>) => void,
+    ) {
+      const info = (await fork.connection!.getAccountInfo(address))!
+      const data = Buffer.from(info.data)
+      const v = poolGroupsCoder.types.decode<Record<string, unknown>>(type, data.subarray(8))
+      edit(v)
+      poolGroupsCoder.types.encode(type, v).copy(data, 8)
+      await surfnetRequest(fork.connection!, 'surfnet_setAccount', [
+        address.toBase58(),
+        {
+          data: data.toString('hex'),
+          lamports: info.lamports,
+          owner: info.owner.toBase58(),
+          executable: false,
+        },
+      ])
+      await pollFork(
+        async () => (await fork.connection!.getAccountInfo(address))!.data.equals(data),
+        (same) => same,
+      )
+    }
+    /** Enables the FTF pair of a RATE_LIMIT section (the scenarios leave it disabled). */
+    const enableFtf = (rateLimit: Record<string, unknown>) => {
+      const cfg = {
+        enabled: true,
+        capacity: new BN(rl.capacity.toString()),
+        rate: new BN(rl.rate.toString()),
+      }
+      rateLimit.ftfOutbound = cfg
+      rateLimit.ftfInbound = { ...cfg }
     }
     const params = (over: Record<string, unknown> = {}) => ({
       poolProgramAddress: program,
@@ -519,6 +554,22 @@ describe(
       // resumes with the landed ids and refills exactly the repaired lanes, never L0 (it draws
       // RATE_LIMIT from the record, its override was governed on 2g, it was not repaired)
       const small = { ftfRepairLanesPerTransaction: 3 }
+      // the records 8vAdkK's lanes draw RATE_LIMIT from limit FTF, so an empty governed FTF bucket
+      // matters (with the FTF limit disabled, FTF transfers draw from the default bucket)
+      await patchType(
+        poolGroupPdas.groupChain(POOL_GROUPS_PROGRAM, E, SEPOLIA),
+        'GroupChainPolicy',
+        (v) => enableFtf((v.policy as { rateLimit: Record<string, unknown> }).rateLimit),
+      )
+      await patchType(
+        poolGroupPdas.policyChain(
+          POOL_GROUPS_PROGRAM,
+          poolGroupPdas.policy(POOL_GROUPS_PROGRAM, E, policies.rateLimit!),
+          SEPOLIA,
+        ),
+        'PolicyChainRecord',
+        (v) => enableFtf((v.sections as { rateLimit: Record<string, unknown> }).rateLimit),
+      )
       fresh()
       const plan0 = await cct.getPoolGroupParityMigrationPlan({
         ...params(small),
@@ -590,7 +641,7 @@ describe(
       })
       for (const m of lostMints)
         for (const b of await overrideBuckets(m))
-          assert.equal(b.tokens.toString(), b.cfg.capacity.toString(), `${m} refilled explicitly`)
+          assert.equal(b.tokens.toString(), rl.capacity.toString(), `${m} refilled explicitly`)
       fresh()
       const fixed = await cct.getPoolGroupParityMigrationPlan({
         ...params(small),
@@ -680,12 +731,15 @@ describe(
       assert.equal(g.parity.rateLimitDecimals, 9, 'the mixed group bound after the lanes')
       // M2 on the fork: the repaired lanes' FTF buckets were refilled, L0's override left as it was
       assert.deepEqual(await overrideTokens(L[0]!), l0Before)
-      for (const mint of [...lostMints, ...repairedOf.get(`${E.toBase58()}/${SEPOLIA}`)!]) {
+      // L1 moved to inline RATE_LIMIT with the mixed binding: its FTF buckets are its own now
+      for (const mint of [...lostMints, ...repairedOf.get(`${E.toBase58()}/${SEPOLIA}`)!].filter(
+        (m) => m !== L[1],
+      )) {
         for (const b of await overrideBuckets(mint))
           assert.equal(
             b.tokens.toString(),
-            b.cfg.capacity.toString(),
-            `${mint}'s FTF buckets refilled to their capacity`,
+            rl.capacity.toString(),
+            `${mint}'s FTF buckets refilled to the record's FTF capacity (a governed override keeps no config of its own)`,
           )
       }
       assert.equal(lanes.find((l) => l.tokenAddress === L[1])!.typeSource?.rateLimit.kind, 'inline')

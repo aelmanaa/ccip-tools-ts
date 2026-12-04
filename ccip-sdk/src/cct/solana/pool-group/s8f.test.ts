@@ -8,6 +8,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
+import { BN } from '@coral-xyz/anchor'
 import { Keypair } from '@solana/web3.js'
 
 import '../../../index.ts'
@@ -25,6 +26,7 @@ import {
   unsealRepair,
   wholeSetWriterRemains,
 } from './planners/parity-migration.ts'
+import { ftfBucketsEmpty } from './planners/parity-status.ts'
 import type { PoolGroupParityStatus } from './planners/types.ts'
 
 const silent = { debug() {}, info() {}, warn() {}, error() {} }
@@ -576,5 +578,25 @@ describe('S8g: review S8f MA1 and minors', () => {
     assert.equal(wholeSetWriterRemains(status, status.groups[0]!), false)
     const open = statusOf()
     assert.equal(wholeSetWriterRemains(open, open.groups[0]!), true, 'the cutover remains')
+  })
+
+  it('MA1 (fork finding): an empty governed FTF bucket counts only where the record FTF limit is enabled with a capacity', () => {
+    const cfg = (enabled: boolean, capacity: number) => ({
+      enabled,
+      capacity: new BN(capacity),
+      rate: new BN(enabled ? 1 : 0),
+    })
+    // a test double: only the fields laneSectionsFor and the check read
+    const lane = (ftf: ReturnType<typeof cfg>, tokens: bigint) =>
+      ({
+        ext: { poolGroupAddress: G, typeSource: { rateLimit: { kind: 'default' } } },
+        groupChain: {
+          record: { policy: { rateLimit: { ftfInbound: ftf, ftfOutbound: ftf } } },
+        },
+        ftfOverrideTokens: { inbound: tokens, outbound: tokens },
+      }) as unknown as Parameters<typeof ftfBucketsEmpty>[0]
+    assert.equal(ftfBucketsEmpty(lane(cfg(true, 100), 0n)), true)
+    assert.equal(ftfBucketsEmpty(lane(cfg(true, 100), 100n)), false)
+    assert.equal(ftfBucketsEmpty(lane(cfg(false, 0), 0n)), false, 'a disabled FTF limit')
   })
 })

@@ -32,7 +32,7 @@ import {
   poolStateAllowListLen,
   readStateGroupTail,
 } from '../accounts.ts'
-import { decodeFeeConfig, decodeParity, toBigInt } from '../decode.ts'
+import { decodeFeeConfig, decodeParity, decodeRateLimitConfig, toBigInt } from '../decode.ts'
 import {
   type IdlPolicySections,
   type PoolGroupLaneState,
@@ -40,6 +40,7 @@ import {
   isUnread,
   laneFailsClosed,
   laneFeeFailure,
+  laneSectionsFor,
 } from '../lane.ts'
 import { decodeOwned, listProgramAccounts, memcmp } from '../operations/common.ts'
 import { type PoolGroupLaneRequest, readPoolGroupLaneStates } from '../operations/lane.ts'
@@ -427,8 +428,7 @@ function applyGroup(
     if (
       ext.typeSource.rateLimit.kind !== 'inline' &&
       s.ftfOverride === 'governed' &&
-      s.ftfOverrideTokens?.inbound === 0n &&
-      s.ftfOverrideTokens.outbound === 0n
+      ftfBucketsEmpty(s)
     )
       status.ftfRefill.push({ ...key, poolGroupAddress: g })
     if (ext.extRevision >= 1) {
@@ -589,6 +589,29 @@ function applyGroup(
         fix: 'check the enumeration (an RPC that served getProgramAccounts partially); if the lanes do not exist the total is an accounting error: report it to the program team (the binding cannot finish, a cutover blocker for the group)',
       })
   }
+}
+
+/**
+ * Whether a governed FTF override is empty where it matters: every direction whose record FTF limit
+ * is enabled with a capacity holds 0, and there is one (a disabled record FTF limit keeps 0 tokens
+ * after any refill, review S8g fork run). An unread record counts both directions.
+ * @internal
+ */
+export function ftfBucketsEmpty(s: PoolGroupLaneState): boolean {
+  const tokens = s.ftfOverrideTokens
+  if (!tokens) return false
+  const record = laneSectionsFor(s, 'rateLimit')
+  if (!record || isUnread(record)) return tokens.inbound === 0n && tokens.outbound === 0n
+  const limited = (
+    [
+      ['inbound', record.rateLimit.ftfInbound],
+      ['outbound', record.rateLimit.ftfOutbound],
+    ] as const
+  ).filter(([, cfg]) => {
+    const c = decodeRateLimitConfig(cfg)
+    return c.enabled && c.capacity > 0n
+  })
+  return limited.length > 0 && limited.every(([d]) => tokens[d] === 0n)
 }
 
 /** `State` accounts with bytes no known tail explains (the token pause refuses them). */
