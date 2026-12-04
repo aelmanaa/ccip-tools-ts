@@ -223,7 +223,17 @@ async function poolLookupTable(
 
 To keep the vault as the table's authority instead, create it empty with `mode: 'createEmpty'` and `authority` set to the vault, and fill it from the vault with `generateUnsignedAppendToLookupTable`, which takes no recent slot.
 
-`solana.crankPayer` pays the permissionless lane creation and CCV sync; it defaults to the actor, and its rent comes back when the lanes close. Inside a vault message only the vault signs, so leave it unset under Squads.
+`solana.crankPayer` pays the permissionless steps (lane creation, CCV sync, the 2h migration's cranks); it defaults to the actor, and its rent comes back when the lanes close. Inside a vault message only the vault signs: leave it unset to have the vault run those steps in its batches, or set it to another key, whose steps then come back in `otherActorSteps` to sign outside the vault.
+
+### Writers that pass every chain record
+
+Some writes pass every chain record of the group: the cutover, the binding's Finish, `migrate_records`, a rate-limit bucket write on a default, a group default write, the group settings and the CCV schedules. On the 2h program they parse each record in place, which costs 200,000 to 290,000 compute units on a group with 24 full records, and their account lists grow with the records.
+
+- **Compute.** The SDK gives these transactions a limit of 1.1 times the simulated units and at least 50,000 units above them, since the records can grow between the simulation and the landing (a multisig's approval time). `walletMayAddComputeBudget` is refused when a transaction needs more than 200,000 units per instruction: a wallet that adds its own compute budget may leave that default. Let the SDK place the limit.
+- **The record lookup table.** When such a write does not fit one transaction (more than about 20 records inside a Squads vault message, about 28 from a wallet), the packer refuses it and names the fix: a lookup table holding the group, its chain records, the named policies and their records, the event authority and the program, passed in `solana.budget.lookupTableAddresses` (or `budget.lookupTableAddresses` on an op). The 2h migration creates it for you (`createPoolGroupRecordTable`), signed by `solana.lookupTablePayer` outside the vault, and reuses a table that key already holds; pass its `created.recordLookupTable` on every later call.
+- **Steps for other keys.** Steps paid or signed by another key than the vault, such as a crank paid by `solana.crankPayer` or the lookup table, come back in `otherActorSteps`: sign and send them outside the vault, before the batches of the same wave.
+
+On a Devnet fork, migrating a 2g group with 24 chain records through a 2-of-3 vault took 3 approval rounds: the vault's batches executed the 24-record writers through the record table (36 account locks on the execute transaction), and a hot key outside the vault signed the table and the cranks.
 
 ### How many approval rounds
 

@@ -14,7 +14,11 @@ Every SDK operation checks the signer against the group's role table before it b
 ## Differences from EVM
 
 - **One role per policy type.** Since program 2h a record is written one policy type at a time, as on EVM: `connection` needs `CONNECTION_ROLE` (and `CONFIG_ROLE` to change the allowed finality), `remotePool` needs `REMOTE_POOL_ROLE`, `fee` needs `FEE_ROLE`, `destOverhead` needs `DEST_OVERHEAD_ROLE`, `rateLimit` needs `RATE_LIMIT_ROLE`, and SECURITY needs `SECURITY_ROLE`.
-- **Detaching needs the whole class.** A write that detaches a record from its default, or creates or closes a record, moves every field of its classes, so it needs every type role of those classes in one signer, or `CONFIG_ROLE` or `POLICY_ROLE`.
+- **Detaching needs the whole section.** The program stores the six types in four sections (Connection with RemotePool, Fee with DestOverhead, RateLimit, Security). A write that detaches a record from its default, or creates or closes a record, moves every field of its sections, so it needs every type role of those sections in one signer, or `CONFIG_ROLE` or `POLICY_ROLE`.
+- **Remote pools and trust.** A linked lane's own remote pools and its trusted record (`trustedPoolsSource`) are `REMOTE_POOL_ROLE`'s, through the token gate. Letting an own pool send legacy pool data is a widening: a link with `allowLegacyFromOwnPools` needs a `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` approver even when membership is open.
+- **The decimals binding** (2h). `RATE_LIMIT_ROLE` begins and finishes a binding session and may cancel it; the proofs are permissionless; the owner finishes when a lane count needs its raise-only repair (`acceptProved`), and may cancel.
+- **The parity cutover** is the owner's alone, and one-way. The migration steps before it are permissionless.
+- **The token pause** follows the pause rules (set: owner or `PAUSER_ROLE`; clear: owner or `UNPAUSER_ROLE`), and the mint's token owner co-signs when the group has no membership or linked lane of that mint, or when another group holds the mint's pause.
 - **Allowed finality.** It lives in CONNECTION, on records. Only `CONFIG_ROLE` changes it on a chain or policy record; on a linked lane's inline record, `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE`.
 - **`CONNECTION_ROLE`** sets lane modes and subsets, member remote tokens and a linked lane's remote token. Solana has no remote token address providers.
 - **`FEE_COLLECTOR_ROLE`** also sets the group's fee recipient, and nobody else does, not even the owner.
@@ -49,12 +53,18 @@ The gates mirror EVM's: a **policy gate** passes `CONFIG_ROLE`, `POLICY_ROLE` or
 | `join_group`, `init_group_lanes`, `link_lanes` | `joinPoolGroup`, `initPoolGroupLanes`, `linkPoolGroupLanes` | The pool owner, plus a `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder unless membership is open |
 | `set_member_remote_tokens` | `setPoolGroupMemberRemoteTokens` | Token gate, `CONNECTION_ROLE`; the pool owner alone may only drop chains |
 | `assign_lane_policies` | `assignPoolGroupLanePolicies` | Token gate, by the classes moved |
-| `set_member_lane_inline` | `setPoolGroupMemberLaneInline` | Token gate, by the fields changed; allowed finality: `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` |
+| `set_member_lane_inline` | `setPoolGroupMemberLaneInline` | Token gate, by the fields changed (`remotePools`: `REMOTE_POOL_ROLE`; `rateLimitBucket`: `RATE_LIMIT_ROLE`; `securityHooks`, `securityPolicyEngine`: `SECURITY_ROLE`, or the owner for a blocklist-only change and for the engine); allowed finality: `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` |
 | `close_group_members` | `closePoolGroupMembers` | The pool owner (a leave), or `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` (a removal) |
 | `unlink_lanes` | `unlinkPoolGroupLanes` | The pool owner |
 | `set_group_pause`, `set_group_chain_pause`, `set_lane_pause` | `setPoolGroupPause`, `setPoolGroupChainPause`, `setPoolGroupLanePause` | Setting a flag: owner or `PAUSER_ROLE`; clearing one: owner or `UNPAUSER_ROLE` |
 | `withdraw_member_fee_tokens`, `set_group_fee_recipient` | `withdrawPoolGroupMemberFeeTokens`, `setPoolGroupFeeRecipient` | `FEE_COLLECTOR_ROLE` only |
 | `materialize_group_lanes`, `close_group_lanes`, CCV sync, `migrate_group` | `materializePoolGroupLanes`, `closePoolGroupLanes`, `syncPoolGroupCCVs`, `migratePoolGroup` | Anyone |
+| `migrate_records`, `migrate_lanes`, `init_lane_ftf_buckets` | `migratePoolGroupRecords`, `migratePoolGroupLanes`, `initPoolGroupLaneFtfBuckets` | Anyone (2h migration) |
+| `set_rate_limit_decimals` | `setPoolGroupRateLimitDecimals`, `bindPoolGroupRateLimitDecimals` | Begin and Finish: policy gate, `RATE_LIMIT_ROLE`; Prove: anyone; Finish with `acceptProved`: owner; Cancel: `RATE_LIMIT_ROLE` or owner |
+| `set_policy_rate_limit_bucket` | `setPoolGroupPolicyRateLimitBucket` | Policy gate, `RATE_LIMIT_ROLE` |
+| `set_parity_cutover` | `setPoolGroupParityCutover` | Owner |
+| `clear_record_legacy_pools` | `clearPoolGroupRecordLegacyPools` | Policy gate, `REMOTE_POOL_ROLE` |
+| `set_token_pause` | `setPoolGroupTokenPause` | Setting: owner or `PAUSER_ROLE`; clearing: owner or `UNPAUSER_ROLE`; plus the token owner where it must co-sign |
 
 ### The token owner
 
