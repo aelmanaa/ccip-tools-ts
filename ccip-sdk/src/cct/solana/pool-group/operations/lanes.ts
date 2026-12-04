@@ -32,7 +32,11 @@ import {
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { getAddressBytes } from '../../../../utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
-import type { PoolDataFormat } from '../../../multi-token-pool.ts'
+import type {
+  MultiTokenPoolLaneFinding,
+  MultiTokenPoolRemoteAttestation,
+  PoolDataFormat,
+} from '../../../multi-token-pool.ts'
 import {
   decodeRemoteAddress,
   parseRemoteAddress,
@@ -408,6 +412,7 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
       ref.program,
       mints.map((mint) => ({ mint, selector })),
     )
+    const findings: MultiTokenPoolLaneFinding[] = []
     const lanes = mints.map((mint, i) => {
       const where = `the lane of ${mint.toBase58()} toward ${selector}`
       const s = states[i]
@@ -417,6 +422,15 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
           `tokenAddresses[${i}]`,
           `${where} does not exist: create it in the group with initPoolGroupLanes`,
         )
+      // a lane with a factory UID refuses legacy pool data whatever the flag (S8c leftover)
+      if (parsed.allowLegacy && !isUnread(s) && s.ext?.uid)
+        findings.push({
+          check: 'POOL_DATA_FORMAT_MISMATCH',
+          severity: 'warning',
+          tokenAddress: mint.toBase58(),
+          remoteChainSelector: selector,
+          reason: `${where} has a factory UID, which refuses legacy pool data whatever allowLegacyFromOwnPools says: its own pools still need long data`,
+        })
       if (isUnread(s))
         throw new CCTParamsInvalidError(this.name, `tokenAddresses[${i}]`, `${where}: ${s.reason}`)
       if (!s.v2)
@@ -502,6 +516,7 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
       items,
       judge: { failsClosedSeverity: 'error' },
       judgeEach: true,
+      ...(findings.length && { findings }),
       expected: {
         'group.owner': group.owner.toBase58(),
         'group.openMembership': group.openMembership,
@@ -686,6 +701,8 @@ type ParsedInit = ParsedJoinedLanes & {
   entries: InitEntry[]
   /** The format the lanes send while RemotePool is inline (`pool_data_format`, no implicit value). */
   format: PoolDataFormat
+  /** `'legacy'` lanes toward an unreadable remote family: the attestations. */
+  attestations?: MultiTokenPoolRemoteAttestation[]
 }
 
 /** Parses the lanes to create: unique mints, remote addresses of the chain's family. */
@@ -752,7 +769,15 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
     const format: unknown = params.poolDataFormat ?? 'long'
     if (format !== 'legacy' && format !== 'long')
       throw new CCTParamsInvalidError(this.name, 'poolDataFormat', "must be 'legacy' or 'long'")
-    return { ...base, entries: parseInitEntries(this.name, params.lanes, base.selector), format }
+    const attestations: unknown = params.remoteAttestations
+    if (attestations !== undefined && !Array.isArray(attestations))
+      throw new CCTParamsInvalidError(this.name, 'remoteAttestations', 'must be an array')
+    return {
+      ...base,
+      entries: parseInitEntries(this.name, params.lanes, base.selector),
+      format,
+      ...(params.remoteAttestations && { attestations: params.remoteAttestations }),
+    }
   }
 
   /**
@@ -782,6 +807,7 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
           remoteToken: e.remoteToken,
           remotePools: e.remotePools,
         })),
+        parsed.attestations,
       )
     const { group, gcp, gcpAddress, pools, owner } = await readJoinTarget(
       this.name,

@@ -147,7 +147,9 @@ function laneState(
   ])
   const state = attachPoolGroupLaneRecords(base, keys, accounts, NOW)
   assert.ok(!isUnread(state))
-  return attachPoolGroupLaneToken(state, accounts)
+  const attached = attachPoolGroupLaneToken(state, accounts)
+  assert.ok(!isUnread(attached), isUnread(attached) ? attached.reason : '')
+  return attached
 }
 
 /** Every type from the group default; RemotePool and DestOverhead too (revision 1). */
@@ -255,10 +257,12 @@ describe('S8c lane rules: fail-closed codes per direction (resolve_lane_policy_w
     const s = laneState(DEFAULTS)
     const f = laneFailsClosed(s)
     assert.ok(!isUnread(f))
-    assert.deepEqual(poolGroupLaneStatus(s, 'outbound', f), {
-      status: 'incomplete',
-      missing: ['fee'],
-    })
+    const out = poolGroupLaneStatus(s, 'outbound', f)
+    assert.ok(out.status === 'incomplete')
+    assert.deepEqual(out.missing, ['fee'])
+    // review S8c m1: the program code and the fix reach the caller
+    assert.equal(out.code, f.find((x) => x.directions.includes('outbound'))!.code)
+    assert.match(out.reason ?? '', /;/)
     assert.deepEqual(poolGroupLaneStatus(s, 'inbound', f), { status: 'ok' })
   })
 })
@@ -426,7 +430,15 @@ describe('S8c token pause planning (TokenPauseCall::set)', () => {
     ...over,
   })
   const plan = (facts: MintFacts[], o?: boolean, i?: boolean, co?: PublicKey) =>
-    planTokenPause('setPoolGroupTokenPause', group, GROUP, owner, facts, tokenPauseWrites(o, i), co)
+    planTokenPause(
+      'setPoolGroupTokenPause',
+      group,
+      GROUP,
+      owner,
+      facts,
+      tokenPauseWrites(o, i),
+      co ? [co] : [],
+    )
 
   it('writes: Both when equal, one per direction otherwise; apply mirrors PauseDirection::apply', () => {
     assert.deepEqual(tokenPauseWrites(true, true), [{ direction: 'both', paused: true }])
@@ -444,14 +456,14 @@ describe('S8c token pause planning (TokenPauseCall::set)', () => {
   it('member or lane proof; none without the token owner; another group pausing needs the owner', () => {
     const p = plan([fact()], true)
     assert.equal(p.entries[0]!.length, 1)
-    assert.equal(p.entries[0]![0]!.cosigned, false)
+    assert.equal(p.entries[0]![0]!.cosigner, undefined)
     assert.throws(
       () => plan([fact({ proof: null })], true),
       (e: unknown) =>
         e instanceof CCTParamsInvalidError && /TokenPauseNoRelationship/.test(e.message),
     )
     const co = plan([fact({ proof: null })], true, undefined, tokenOwner)
-    assert.equal(co.entries[0]![0]!.cosigned, true)
+    assert.ok(co.entries[0]![0]!.cosigner?.equals(tokenOwner))
     assert.ok(co.entries[0]![0]!.proof.equals(GROUP)) // any account stands in when the owner signs
     const held: MintFacts['held'] = {
       group: Keypair.generate().publicKey.toBase58(),
@@ -463,6 +475,39 @@ describe('S8c token pause planning (TokenPauseCall::set)', () => {
         e instanceof CCTParamsInvalidError && /TokenPauseHeldByOtherGroup/.test(e.message),
     )
     assert.equal(plan([fact({ held })], true, undefined, tokenOwner).entries[0]!.length, 1)
+  })
+
+  it('token pause across owners: each mint co-signed by its own owner (S8c leftover)', () => {
+    const other = Keypair.generate().publicKey
+    const second = Keypair.generate().publicKey
+    const p = planTokenPause(
+      'setPoolGroupTokenPause',
+      group,
+      GROUP,
+      owner,
+      [fact({ proof: null }), fact({ mint: second, proof: null, owner: other })],
+      tokenPauseWrites(true, undefined),
+      [tokenOwner, other],
+    )
+    assert.deepEqual(
+      p.entries[0]!.map((e) => e.cosigner?.toBase58()),
+      [tokenOwner.toBase58(), other.toBase58()],
+    )
+    // an owner not listed still refuses its mint
+    assert.throws(
+      () =>
+        planTokenPause(
+          'setPoolGroupTokenPause',
+          group,
+          GROUP,
+          owner,
+          [fact({ mint: second, proof: null, owner: other })],
+          tokenPauseWrites(true, undefined),
+          [tokenOwner],
+        ),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && /TokenPauseNoRelationship/.test(e.message),
+    )
   })
 
   it('unchanged and clear-of-nothing mints build nothing; a clear marks the write make-live', () => {

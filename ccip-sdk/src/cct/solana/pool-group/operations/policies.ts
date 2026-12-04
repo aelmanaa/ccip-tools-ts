@@ -74,6 +74,7 @@ import {
   exactSection,
   mergedPoolDataFee,
   parseSectionUpdate,
+  r9Findings,
   requirePoolDataFee,
   sectionArg,
   sectionJudge,
@@ -108,6 +109,7 @@ import {
 import { readPoolGroupLaneStates } from './lane.ts'
 import {
   bindingSessionOf,
+  fanOutRemovalItems,
   flaggedRecordRemovals,
   requireRateLimitDecimals,
   requireTargetRefsUnchanged,
@@ -612,7 +614,11 @@ export class ClosePoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
   }
 }
 
-type ParsedPolicySection = ParsedPolicyChain & { section: SectionWrite; detach: boolean }
+type ParsedPolicySection = ParsedPolicyChain & {
+  section: SectionWrite
+  detach: boolean
+  fanOut?: boolean
+}
 
 /** Requires a policy (or its chain record) to carry a type, of any version. @internal */
 export function requireCarried(
@@ -654,6 +660,7 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
         update: parseSectionUpdate(this.name, params.section, base.selector),
       },
       detach: params.detachFromPolicyDefault === true,
+      fanOut: params.fanOutRemovals === true,
     }
   }
 
@@ -698,6 +705,14 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
         record.poolDataDemand,
         view.recordTypes.includes('fee'),
       )
+    const r9 =
+      section.kind === 'update'
+        ? r9Findings(
+            arg,
+            mergedPoolDataFee(record.sections, arg),
+            `the record of policy ${policyId} for ${selector}`,
+          )
+        : []
     requireGate(
       this.name,
       group,
@@ -738,10 +753,26 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
     )
     return {
       group: ref.group,
-      items: [item(ix, group.owner, authority)],
+      items: [
+        item(ix, group.owner, authority),
+        ...(parsed.fanOut
+          ? await fanOutRemovalItems(
+              chain,
+              {
+                poolProgramAddress: ref.program.toBase58(),
+                poolGroupAddress: ref.group.toBase58(),
+                payer: parsed.payer.toBase58(),
+                authority: authority.toBase58(),
+              },
+              removals.writes,
+            )
+          : []),
+      ],
       judge: sectionJudge(section),
-      ...(removals.findings.length && { findings: removals.findings }),
-      ...(removals.followUps.length && { followUps: () => removals.followUps }),
+      ...((removals.findings.length || r9.length) && {
+        findings: [...removals.findings, ...r9],
+      }),
+      ...(removals.followUps.length && !parsed.fanOut && { followUps: () => removals.followUps }),
       expected: {
         [`policyChainRecord.${policyId}.${selector}.${type}`]: sectionValue(
           record.sections,
@@ -812,6 +843,14 @@ export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
         undefined,
         poolGroupRecordView(policy).recordTypes.includes('fee'),
       )
+    const r9 =
+      section.kind === 'update'
+        ? r9Findings(
+            arg,
+            mergedPoolDataFee(policy.defaultPolicy, arg),
+            `policy ${policyId}'s default`,
+          )
+        : []
     requireGate(
       this.name,
       group,
@@ -841,6 +880,7 @@ export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
       group: ref.group,
       items: [item(ix, group.owner, authority)],
       judge: sectionJudge(section),
+      ...(r9.length && { findings: r9 }),
       expected: {
         [`policy.${policyId}.defaultPolicy.${type}`]: sectionValue(
           policy.defaultPolicy,

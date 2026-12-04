@@ -2544,6 +2544,9 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
           // a status makes the send pre-flight check the requested finality and the FTF bucket
           outboundStatus: r.outboundStatus,
           inboundStatus: r.inboundStatus,
+          // faster-than-finality transfers the lane refuses (G1), with why (review S8c m2)
+          ...(r.ftfFailsClosed?.outbound && { fastOutboundFailsClosed: r.ftfFailsClosed.outbound }),
+          ...(r.ftfFailsClosed?.inbound && { fastInboundFailsClosed: r.ftfFailsClosed.inbound }),
           ...(r.buckets && {
             outboundRateLimiterState: r.buckets.outbound,
             inboundRateLimiterState: r.buckets.inbound,

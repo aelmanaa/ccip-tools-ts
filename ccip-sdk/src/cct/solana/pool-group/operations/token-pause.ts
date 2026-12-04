@@ -23,14 +23,16 @@ import type { Buffer } from 'buffer'
 
 import {
   type AccountInfo,
-  type PublicKey,
   type TransactionInstruction,
+  PublicKey,
   SystemProgram,
 } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
+import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTDataDecodeError, CCTParamsInvalidError } from '../../../errors.ts'
+import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
@@ -50,7 +52,11 @@ import { poolState } from '../remote-lane.ts'
 import { requireGate } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
-import type { PoolGroupGuardOptions, SetPoolGroupTokenPauseParams } from '../write-types.ts'
+import type {
+  PoolGroupGuardOptions,
+  SetPoolGroupTokenPauseParams,
+  SetPoolGroupTokenPauseResult,
+} from '../write-types.ts'
 import { type ParsedPoolGroupRef, readPoolGroup } from './common.ts'
 import { requirePauseGate } from './pauses.ts'
 import {
@@ -80,7 +86,8 @@ type ParsedTokenPause = ParsedGroupWrite & {
   tokens: { mints: PublicKey[] } | { states: PublicKey[] }
   pausedOutbound?: boolean
   pausedInbound?: boolean
-  tokenOwner?: PublicKey
+  /** The co-signing token owners (one per transaction). */
+  tokenOwners: PublicKey[]
 }
 
 /** Parses an optional pause flag. */
@@ -132,7 +139,13 @@ export type MintFacts = {
 }
 
 /** One mint of one instruction: its pair of remaining accounts and whether the owner co-signs. */
-type Entry = { mint: PublicKey; state: PublicKey; proof: PublicKey; cosigned: boolean }
+type Entry = {
+  mint: PublicKey
+  state: PublicKey
+  proof: PublicKey
+  /** The token owner who co-signs for this mint, if one must. */
+  cosigner?: PublicKey
+}
 
 /**
  * Plans each mint through the instructions in order, as the program applies them
@@ -152,7 +165,7 @@ export function planTokenPause(
   authority: PublicKey,
   facts: readonly MintFacts[],
   writes: readonly Write[],
-  tokenOwner: PublicKey | undefined,
+  tokenOwners: readonly PublicKey[],
 ): { entries: Entry[][]; cleared: boolean; changed: MintFacts[] } {
   const entries: Entry[][] = writes.map(() => [])
   let cleared = false
@@ -166,11 +179,11 @@ export function planTokenPause(
       const next = applyTokenPause(flags, write)
       // `can_set_pause` on this group's flags (a slot it does not hold reads as clear)
       requirePauseGate(operation, group, authority, flags, next, 'set_token_pause')
-      let cosigned = false
+      let cosigner: PublicKey | undefined
       if (!ours) {
         // nothing to clear in a slot the group does not hold
         if (!next[0] && !next[1]) return
-        const ownerSigns = !!tokenOwner && tokenOwner.equals(f.owner)
+        const ownerSigns = tokenOwners.some((o) => o.equals(f.owner))
         if (!ownerSigns && !f.proof)
           throw new CCTParamsInvalidError(
             operation,
@@ -183,7 +196,7 @@ export function planTokenPause(
             param,
             `the pool group ${held.group} pauses ${f.mint.toBase58()} (outbound ${held.flags[0]}, inbound ${held.flags[1]}); taking its token pause would lift that pause, so its token owner ${f.owner.toBase58()} must co-sign: pass tokenOwner (TokenPauseHeldByOtherGroup)`,
           )
-        cosigned = ownerSigns
+        if (ownerSigns) cosigner = f.owner
       } else if (flags[0] === next[0] && flags[1] === next[1]) return
       if (flags.some((c, i) => c && !next[i])) cleared = true
       entries[w]!.push({
@@ -191,7 +204,7 @@ export function planTokenPause(
         state: f.state,
         // any account when the owner co-signs: the group stands in for a missing proof
         proof: f.proof ?? groupAddress,
-        cosigned,
+        ...(cosigner && { cosigner }),
       })
       held = { group: groupAddress.toBase58(), flags: next }
     })
@@ -220,7 +233,8 @@ function directionOf(data: unknown): Direction {
  */
 export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
   SetPoolGroupTokenPauseParams,
-  ParsedTokenPause
+  ParsedTokenPause,
+  SetPoolGroupTokenPauseResult
 > {
   readonly name = 'setPoolGroupTokenPause'
 
@@ -248,9 +262,18 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
       tokens: { mints },
       ...(pausedOutbound !== undefined && { pausedOutbound }),
       ...(pausedInbound !== undefined && { pausedInbound }),
-      ...(params.tokenOwner !== undefined && {
-        tokenOwner: parsePublicKey(this.name, 'tokenOwner', params.tokenOwner),
-      }),
+      tokenOwners: (params.tokenOwner === undefined
+        ? []
+        : Array.isArray(params.tokenOwner)
+          ? params.tokenOwner
+          : [params.tokenOwner]
+      ).map((o, i) =>
+        parsePublicKey(
+          this.name,
+          Array.isArray(params.tokenOwner) ? `tokenOwner[${i}]` : 'tokenOwner',
+          o,
+        ),
+      ),
     }
   }
 
@@ -267,7 +290,7 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
   protected async plan(
     chain: SolanaChain,
     parsed: ParsedTokenPause,
-  ): Promise<PoolGroupWritePlan<object>> {
+  ): Promise<PoolGroupWritePlan<SetPoolGroupTokenPauseResult>> {
     const { ref, authority } = parsed
     const mints =
       'mints' in parsed.tokens
@@ -315,7 +338,7 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
       authority,
       facts,
       writes,
-      parsed.tokenOwner,
+      parsed.tokenOwners,
     )
     const expected = {
       'tokens.pause': Object.fromEntries(
@@ -325,14 +348,23 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
         facts.map((f) => [f.mint.toBase58(), f.proof?.toBase58() ?? null]),
       ),
     }
-    if (!changed.length) return { group: ref.group, items: [], judge: null, expected, extra: {} }
+    if (!changed.length)
+      return { group: ref.group, items: [], judge: null, expected, extra: { otherActorSteps: [] } }
     const program = createPoolGroupProgram(chain, ref.program, parsed.payer)
     const roles = { [authority.toBase58()]: signerRole(group.owner, authority) }
     const items = []
-    for (const [w, write] of writes.entries())
-      for (const cosigned of [false, true]) {
-        const list = entries[w]!.filter((e) => e.cosigned === cosigned)
-        const owner = cosigned ? parsed.tokenOwner! : undefined
+    for (const [w, write] of writes.entries()) {
+      // one token owner per instruction: the uncosigned mints, then each co-signing owner's
+      const owners = [
+        undefined,
+        ...new Map(
+          entries[w]!.flatMap((e) =>
+            e.cosigner ? [[e.cosigner.toBase58(), e.cosigner] as const] : [],
+          ),
+        ).values(),
+      ]
+      for (const owner of owners) {
+        const list = entries[w]!.filter((e) => (owner ? !!e.cosigner?.equals(owner) : !e.cosigner))
         items.push(
           ...(await fittedItems(
             this.name,
@@ -366,6 +398,27 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
           )),
         )
       }
+    }
+    // the co-signing owners other than the authority: their transactions are theirs to sign
+    const otherActorSteps = [
+      ...new Map(
+        entries
+          .flat()
+          .filter((e) => e.cosigner && !e.cosigner.equals(authority))
+          .map((e) => [e.cosigner!.toBase58(), [] as string[]] as const),
+      ),
+    ].map(([signer]) => ({
+      signer,
+      tokenAddresses: [
+        ...new Set(
+          entries
+            .flat()
+            .filter((e) => e.cosigner?.toBase58() === signer)
+            .map((e) => e.mint.toBase58()),
+        ),
+      ],
+    }))
+    const findings = await this.takenPauseFindings(chain, ref, changed, parsed.tokenOwners)
     const lanes = changed.flatMap((f) => f.lanes)
     const affectedLanes: PoolGroupLaneKey[] = lanes.map((l) => ({
       tokenAddress: l.mint.toBase58(),
@@ -378,9 +431,67 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
       // on them (they are named, so no listing); a pure pause is not judged
       judge: cleared ? { failsClosedSeverity: 'error', lanes } : null,
       affectedLanes,
+      findings,
       expected,
-      extra: {},
+      extra: { otherActorSteps },
     }
+  }
+
+  /**
+   * A co-signed take of a slot another group holds with a pause in force lifts that group's token
+   * pause on the mint (review S8c m5): one warning per such mint, listing the other group's lanes of
+   * the mint (its `ChainConfigV2` PDAs on that group's chains, linked to it).
+   */
+  private async takenPauseFindings(
+    chain: SolanaChain,
+    ref: ParsedPoolGroupRef,
+    changed: readonly MintFacts[],
+    tokenOwners: readonly PublicKey[],
+  ): Promise<MultiTokenPoolLaneFinding[]> {
+    const ours = ref.group.toBase58()
+    const taken = changed.filter(
+      (f) =>
+        tokenOwners.some((o) => o.equals(f.owner)) &&
+        f.held &&
+        f.held.group !== ours &&
+        (f.held.flags[0] || f.held.flags[1]),
+    )
+    const findings: MultiTokenPoolLaneFinding[] = []
+    for (const f of taken) {
+      const other = new PublicKey(f.held!.group)
+      let names: string[] = []
+      try {
+        const { group } = await readPoolGroup(this.name, chain, {
+          program: ref.program,
+          group: other,
+        })
+        const selectors = group.chainSelectors.map(toBigInt)
+        const infos = await getMultipleAccountsInfoPaged(
+          chain.connection,
+          selectors.map((s) => deriveTokenPoolChainConfigV2Pda(ref.program, s, f.mint)),
+        )
+        names = selectors.flatMap((s, i) => {
+          const info = infos[i]
+          if (!info?.owner.equals(ref.program)) return []
+          try {
+            const lane = decodePoolGroupChainConfigV2(info.data, 'lane')
+            return lane.ext?.poolGroupAddress === other.toBase58() ? [String(s)] : []
+          } catch {
+            return []
+          }
+        })
+      } catch {
+        names = []
+      }
+      findings.push({
+        check: 'LANE_UNREADABLE',
+        severity: 'warning',
+        tokenAddress: f.mint.toBase58(),
+        remoteChainSelector: 0n,
+        reason: `the token owner takes the token pause of ${f.mint.toBase58()} from the pool group ${other.toBase58()}, which pauses it (outbound ${f.held!.flags[0]}, inbound ${f.held!.flags[1]}): that group's token pause is lifted on its lanes of the mint${names.length ? ` (toward ${names.join(', ')})` : ''}; pause them there with setPoolGroupLanePause if they must stay stopped`,
+      })
+    }
+    return findings
   }
 
   /** One mint's facts from its State, member and lane accounts, as read. */
@@ -469,15 +580,20 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
           .map((k) => [k.pubkey.toBase58(), k.pubkey] as const),
       ).values(),
     ]
-    const owner = decoded
-      .map((d) => optionalSigner(d.ix.keys[2]?.pubkey, ref.program))
-      .find((k): k is PublicKey => !!k)
+    const owners = [
+      ...new Map(
+        decoded
+          .map((d) => optionalSigner(d.ix.keys[2]?.pubkey, ref.program))
+          .filter((k): k is PublicKey => !!k)
+          .map((k) => [k.toBase58(), k] as const),
+      ).values(),
+    ]
     return {
       ...proposalBase(ref, decoded[0]!.ix.keys[1]!.pubkey, guardOptions),
       tokens: { states },
       ...(pausedOutbound !== undefined && { pausedOutbound }),
       ...(pausedInbound !== undefined && { pausedInbound }),
-      ...(owner && { tokenOwner: owner }),
+      tokenOwners: owners,
     }
   }
 }

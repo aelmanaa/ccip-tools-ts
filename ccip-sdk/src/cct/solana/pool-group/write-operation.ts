@@ -498,9 +498,14 @@ export abstract class PoolGroupWriteOperation<
       calldataHash: poolGroupTransactionsHash(packed.transactions),
       ...(parsed.expectedSnapshot && { expectedSnapshot: parsed.expectedSnapshot }),
     })
+    // S8 §3.4: an unbound group with linked lanes is visible on every write before the cutover
+    const unbound = await (
+      await import('./operations/parity-guards.ts')
+    ).rateLimitUnboundFindings(chain, parsed.program, plan.group)
     const followUps = [
       ...(plan.followUps ? plan.followUps(judgement) : []),
       ...partitioned.followUps,
+      ...unbound.followUps,
     ]
     return {
       result: {
@@ -514,6 +519,7 @@ export abstract class PoolGroupWriteOperation<
         findings: [
           ...(judgement?.findings ?? []).filter((f) => f.severity === 'warning'),
           ...partitioned.findings,
+          ...unbound.findings,
         ],
         ...(followUps.length && { followUps }),
       },

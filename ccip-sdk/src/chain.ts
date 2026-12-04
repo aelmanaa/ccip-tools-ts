@@ -737,7 +737,29 @@ export type LaneStatus =
       scope: 'global' | 'token' | 'chain'
       direction: TransferDirection
     }
-  | { status: 'incomplete'; missing: LaneRecordType[] }
+  | {
+      status: 'incomplete'
+      missing: LaneRecordType[]
+      /** The program error the direction fails with, when the pool reports it (multi-token pools). */
+      code?: string
+      /** Why, with the fix, when the pool reports it. */
+      reason?: string
+    }
+
+/**
+ * The error options carrying an `'incomplete'` status's program code and reason, when the pool
+ * reported them (multi-token pools), so the caller sees what fails and the fix.
+ */
+function incompleteContext(status: Extract<LaneStatus, { status: 'incomplete' }>) {
+  return status.code || status.reason
+    ? {
+        context: {
+          ...(status.code && { code: status.code }),
+          ...(status.reason && { reason: status.reason }),
+        },
+      }
+    : undefined
+}
 
 /** Compile-time helpers to keep {@link LaneFeature} and {@link LaneFeatures} in sync. */
 type LaneFeatureKeysMatch_ = [LaneFeature] extends [keyof LaneFeatures]
@@ -833,6 +855,13 @@ export type TokenPoolRemote = {
    * with lane-level pauses and config records (multi-token pools) report it.
    */
   inboundStatus?: LaneStatus
+  /**
+   * Why faster-than-finality transfers going out to this remote chain revert while full-finality
+   * ones pass (a multi-token pool lane missing its group-governed FTF bucket); absent otherwise.
+   */
+  fastOutboundFailsClosed?: string
+  /** Likewise for faster-than-finality transfers coming in from this remote chain. */
+  fastInboundFailsClosed?: string
 } & (
   | {
       /** Outbound rate limiter state for tokens leaving this chain (FTF/FCR/v2). */
@@ -1802,8 +1831,15 @@ export abstract class Chain<F extends ChainFamily = ChainFamily> {
       if (status) {
         if (status.status === 'paused') throw new CCIPTokenTransferPausedError(status, lane)
         if (status.status === 'incomplete')
-          throw new CCIPLaneConfigIncompleteError(status.missing, lane)
+          throw new CCIPLaneConfigIncompleteError(status.missing, lane, incompleteContext(status))
         const { finality, tokenArgs } = getRequestedFinality(message.extraArgs)
+        // a faster-than-finality send the pool refuses on this lane (full finality passes)
+        if (encodeFinality(finality) !== 0 && remote.fastOutboundFailsClosed)
+          throw new CCIPFinalityNotAllowedError(
+            finality,
+            { finalityDepth: 0 },
+            { context: { ...lane, reason: remote.fastOutboundFailsClosed } },
+          )
         const { finalityDepth, finalitySafe, tokenTransferFeeConfig } =
           await this.getTokenPoolConfig(tokenPool, {
             token,
@@ -1957,8 +1993,27 @@ export abstract class Chain<F extends ChainFamily = ChainFamily> {
           destChainSelector: this.network.chainSelector,
         }
         if (status.status === 'paused') throw new CCIPTokenTransferPausedError(status, lane)
-        throw new CCIPLaneConfigIncompleteError(status.missing, lane)
+        throw new CCIPLaneConfigIncompleteError(status.missing, lane, incompleteContext(status))
       }
+      // a faster-than-finality message the pool refuses on this lane (full finality passes)
+      if (
+        message.finality !== undefined &&
+        encodeFinality(message.finality) !== 0 &&
+        remote.fastInboundFailsClosed
+      )
+        throw new CCIPFinalityNotAllowedError(
+          message.finality,
+          { finalityDepth: 0 },
+          {
+            context: {
+              token,
+              tokenPool: tokenPool!,
+              sourceChainSelector: message.sourceChainSelector,
+              destChainSelector: this.network.chainSelector,
+              reason: remote.fastInboundFailsClosed,
+            },
+          },
+        )
       if (!remote.inboundRateLimiterState) continue
       // EVM pools debit the inbound bucket in local units only from 1.6.1
       // (TokenPool._validateReleaseOrMint); 1.5.1 and 1.6.0 consume the source-denominated

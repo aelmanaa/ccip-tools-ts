@@ -181,6 +181,13 @@ function lane2hFields(
     state.program,
   )
   const tail = readStateGroupTail(stateData, poolStateAllowListLen(stateData))
+  // an unexplained tail (group 3's 64 bytes): the token pause is unknown, never "none" (S8c m4)
+  if (tail.layout === 'invalid')
+    throw new CCTDataDecodeError(where, {
+      context: {
+        reason: `the mint's pool State carries ${tail.extraBytes} bytes past its standard length that no known tail explains, so its token pause cannot be read`,
+      },
+    })
   const override = accounts.override
     ? decodeOwned(
         'chainConfigOverride',

@@ -386,19 +386,31 @@ export function poolGroupLaneTokenKeys(state: PoolGroupLaneState): {
 export function attachPoolGroupLaneToken(
   state: PoolGroupLaneState,
   accounts: ReadonlyMap<string, AccountInfo<Buffer> | null | undefined>,
-): PoolGroupLaneState {
+): PoolGroupLaneState | Unread {
   const keys = poolGroupLaneTokenKeys(state)
   const info = accounts.get(keys.state.toBase58())
   if (info?.owner.equals(state.program)) {
+    let tail
     try {
-      const tail = readStateGroupTail(info.data, poolStateAllowListLen(info.data))
-      state.token = {
-        decimals: poolStateDecimals(info.data),
-        pause:
-          tail.layout === 'pause48'
-            ? { group: tail.group, outbound: tail.pausedOutbound, inbound: tail.pausedInbound }
-            : null,
-      }
+      tail = readStateGroupTail(info.data, poolStateAllowListLen(info.data))
+    } catch {
+      tail = null // too short to hold its allow list: the decimals read below decides
+    }
+    // bytes no known tail explains (group 3 writes a 64-byte one): the token pause cannot be read,
+    // so the lane is unreadable, never "not paused" (review S8c m4)
+    if (tail?.layout === 'invalid')
+      return unknown(
+        `the pool State of ${state.mint.toBase58()} carries ${tail.extraBytes} bytes past its standard length that no known tail explains, so its token pause cannot be read`,
+      )
+    try {
+      if (tail)
+        state.token = {
+          decimals: poolStateDecimals(info.data),
+          pause:
+            tail.layout === 'pause48'
+              ? { group: tail.group, outbound: tail.pausedOutbound, inbound: tail.pausedInbound }
+              : null,
+        }
     } catch {
       // too short to hold its decimals: left unset
     }
@@ -670,9 +682,14 @@ export function poolGroupLaneStatus(
   const paused = lanePauseStatus(state, direction)
   if (paused) return paused
   const fails = failsClosed.find((f) => f.directions.includes(direction))
-  return fails
-    ? { status: 'incomplete', missing: [laneFailsClosedRecordType(fails.code)] }
-    : { status: 'ok' }
+  if (!fails) return { status: 'ok' }
+  // the program error and the fix reach the caller (review S8c m1)
+  return {
+    status: 'incomplete',
+    missing: [laneFailsClosedRecordType(fails.code)],
+    code: fails.code,
+    reason: `${fails.reason}; ${laneFailsClosedFinding(fails.code).fix}`,
+  }
 }
 
 /**
@@ -722,9 +739,13 @@ export async function poolGroupRemoteBuckets(
       }
     }
     const buckets = laneRateLimiters(state, decoded)
-    const failsClosed = laneFailsClosed(state)
-    const ftf = laneFailsClosedFtf(state)
-    if (isUnread(buckets) || isUnread(failsClosed) || isUnread(ftf)) continue
+    if (isUnread(buckets)) continue
+    // a fail-closed rule that cannot be read never hides the lane's pause (review S8c m3): the
+    // statuses come from the pauses, and only the fail-closed fields are left out
+    const read = laneFailsClosed(state)
+    const failsClosed = isUnread(read) ? [] : read
+    const ftfRead = laneFailsClosedFtf(state)
+    const ftf = isUnread(ftfRead) ? {} : ftfRead
     const reasonOf = (d: LaneDirection) => {
       const f = failsClosed.find((x) => x.directions.includes(d))
       return f && { code: f.code, reason: f.reason }
@@ -737,7 +758,12 @@ export async function poolGroupRemoteBuckets(
       inboundStatus: poolGroupLaneStatus(state, 'inbound', failsClosed),
       ...(outboundFailsClosed && { outboundFailsClosed }),
       ...(inboundFailsClosed && { inboundFailsClosed }),
-      ...((ftf.outbound || ftf.inbound) && { ftfFailsClosed: ftf }),
+      ...((ftf.outbound || ftf.inbound) && {
+        ftfFailsClosed: {
+          ...(ftf.outbound && { outbound: ftf.outbound }),
+          ...(ftf.inbound && { inbound: ftf.inbound }),
+        },
+      }),
     })
   }
   return out
@@ -757,17 +783,15 @@ function isPoolGroupLane(
   return !isUnread(base) && decodePoolGroupLaneMarker(chainConfig, base) !== 'standard'
 }
 
-/** `WAIT_FOR_FINALITY` as an allowed finality config: full-finality transfers only. */
-const FULL_FINALITY_ONLY = { flags: 0, blockDepth: 0 } as const
-
 /**
  * The allowed finality and transfer fee a pool-group lane's sends apply
  * (`resolve_lane_policy_with`): Connection's finality from its record; the fee fields from the Fee
  * source and the destination overhead from the DestOverhead source, merged by value
  * ({@link laneMergedFee}: a record Fee with an inline DestOverhead takes the lane's own overhead).
  * `undefined` fields are inline (the lane's own `ChainConfigV2`). With `failsClosed`, sends and
- * quotes revert ({@link laneFailsClosed}, outbound), whatever the fee says; with the G1 rule
- * outbound ({@link laneFailsClosedFtf}) only full finality is allowed, since a faster one reverts.
+ * quotes revert ({@link laneFailsClosed}, outbound), whatever the fee says. The G1 rule
+ * ({@link laneFailsClosedFtf}) does not change the allowed finality: core refuses a faster send
+ * with its reason ({@link poolGroupRemoteBuckets}' `ftfFailsClosed`).
  * `null` for a lane that is not linked to a group, or that cannot be read.
  * @internal
  */
@@ -802,9 +826,9 @@ export async function poolGroupLaneConfig(
   )
     return null
   const outbound = failsClosed.find((f) => f.directions.includes('outbound'))
-  const finality = ftf.outbound
-    ? FULL_FINALITY_ONLY
-    : connectionSection?.connection.allowedFinalityConfig
+  // the allowed finality is the record's: a faster-than-finality send the lane refuses (G1) is
+  // refused by core's pre-flight with its own reason (`fastOutboundFailsClosed`, review S8c m2)
+  const finality = connectionSection?.connection.allowedFinalityConfig
   return {
     ...(finality && { allowedFinalityConfig: finality }),
     ...((fee || overhead) && merged && { tokenTransferFeeConfig: merged }),

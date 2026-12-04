@@ -15,6 +15,7 @@ import type {
   MultiTokenPoolInlineRemotePoolDrop,
   MultiTokenPoolLaneFinding,
   MultiTokenPoolLaneKey,
+  MultiTokenPoolRemoteAttestation,
   MultiTokenPoolSnapshot,
   PoolDataFormat,
 } from '../../multi-token-pool.ts'
@@ -731,7 +732,13 @@ export type SetPoolGroupChainPolicyParams = PoolGroupWriteParams & {
   /** The section to write. */
   section: PoolGroupSectionUpdate
   /** Required when the class still inherits the group default: the write detaches it, so later default writes no longer reach this chain. */
-  detachFromPoolGroupDefault?: boolean
+  detachFromPoolGroupDefault?: boolean /**
+   * A `remotePool` removal on a record whose pools were flagged for legacy data leaves lanes
+   * converted by `migratePoolGroupLanes` trusting the removed pool (their copy): `true` adds each
+   * such lane's inline `remotePools` removal to the result (`REMOTE_POOL_ROLE` on each lane; list
+   * the dropped pools in `confirmDropped`). Default `false`: a warning and a follow-up per lane.
+   */
+  fanOutRemovals?: boolean
 }
 /** `inherit_group_default`. `CONFIG_ROLE`, `POLICY_ROLE`, or the type's role. Only `fee`, `destOverhead` and `rateLimit`: Connection and RemotePool have no default, SECURITY is scheduled. */
 export type InheritPoolGroupDefaultParams = PoolGroupWriteParams & {
@@ -779,7 +786,13 @@ export type EditPoolGroupPolicyChainRecordParams = PoolGroupPolicyChainParams & 
   /** The section to write; the policy must carry its class. */
   section: PoolGroupSectionUpdate
   /** Required when the class still follows the policy default. */
-  detachFromPolicyDefault?: boolean
+  detachFromPolicyDefault?: boolean /**
+   * A `remotePool` removal on a record whose pools were flagged for legacy data leaves lanes
+   * converted by `migratePoolGroupLanes` trusting the removed pool (their copy): `true` adds each
+   * such lane's inline `remotePools` removal to the result (`REMOTE_POOL_ROLE` on each lane; list
+   * the dropped pools in `confirmDropped`). Default `false`: a warning and a follow-up per lane.
+   */
+  fanOutRemovals?: boolean
 }
 /** `set_policy_default`. `CONFIG_ROLE`, `POLICY_ROLE`, or the type roles of the fields it changes. Merged; passes every chain record of the policy. */
 export type SetPoolGroupPolicyDefaultParams = PoolGroupPolicyRef & {
@@ -1121,11 +1134,24 @@ export type SetPoolGroupTokenPauseParams = PoolGroupWriteParams & {
   /** Pause (`true`) or clear (`false`) inbound; not written when omitted. */
   pausedInbound?: boolean
   /**
-   * The mints' token owner (their pool `State`'s owner), co-signing for mints that have no
-   * relationship with the group yet, or whose pause another group holds. Mints owned by someone
-   * else need their own call.
+   * The mints' token owners (their pool `State`'s owner), co-signing for mints that have no
+   * relationship with the group yet, or whose pause another group holds: one owner, or several
+   * (mints are packed per owner, one co-signer per transaction).
    */
-  tokenOwner?: string
+  tokenOwner?: string | string[]
+}
+/** What `setPoolGroupTokenPause` leaves to other signers. */
+export type SetPoolGroupTokenPauseResult = {
+  /**
+   * The co-signing token owners other than `authority`, each with its mints: their transactions
+   * list them in `requiredSigners`, so each owner signs its own.
+   */
+  otherActorSteps: {
+    /** The token owner. */
+    signer: string
+    /** Its mints. */
+    tokenAddresses: string[]
+  }[]
 }
 /**
  * The SECURITY target rule: neither field is the group default; `remoteChainSelector` alone is that
@@ -1317,11 +1343,13 @@ export type GenerateSetPoolGroupTokenPauseParams = SolanaGenerateParams<
   SetPoolGroupTokenPauseParams & PoolGroupGenerateBatchOptions
 >
 /** Unsigned result of `setPoolGroupTokenPause`. */
-export type GenerateSetPoolGroupTokenPauseResult = PoolGroupUnsignedResult
+export type GenerateSetPoolGroupTokenPauseResult = PoolGroupUnsignedResult &
+  SetPoolGroupTokenPauseResult
 /** Signed params of `setPoolGroupTokenPause`; durable nonces are refused here. */
 export type ExecuteSetPoolGroupTokenPauseParams = SolanaExecuteParams<SetPoolGroupTokenPauseParams>
 /** Signed result of `setPoolGroupTokenPause`. */
-export type ExecuteSetPoolGroupTokenPauseResult = PoolGroupExecuteResult
+export type ExecuteSetPoolGroupTokenPauseResult = PoolGroupExecuteResult &
+  SetPoolGroupTokenPauseResult
 /** Unsigned params of `setPoolGroupLanePause` (`set_lane_pause`). */
 export type GenerateSetPoolGroupLanePauseParams = SolanaGenerateParams<
   SetPoolGroupLanePauseParams & PoolGroupGenerateBatchOptions
@@ -1572,9 +1600,16 @@ export type InitPoolGroupLanesParams = PoolGroupWriteParams & {
    * The pool data the lanes send while their RemotePool is inline (EVM `useLegacyPoolDataOnSend`);
    * default `'long'`, what an EVM MultiTokenPool expects. `'legacy'` only toward standard pools:
    * it is refused toward a remote multi-token pool, and needs `getChain` to read each lane's remote
-   * registry pool (G4/G16).
+   * registry pool (G4/G16), or, for a remote family the SDK cannot read, a `remoteAttestations`
+   * entry per lane that attests a pool which does not take long data.
    */
   poolDataFormat?: PoolDataFormat
+  /**
+   * `'legacy'` lanes toward a remote family the SDK cannot read: per lane, the attested remote pool
+   * (one of the lane's pools, `acceptsLongPoolData: false`, at most 24 hours valid). A readable
+   * remote is always read; an attestation never stands in for it.
+   */
+  remoteAttestations?: MultiTokenPoolRemoteAttestation[]
   /**
    * The `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE` holder who co-signs while membership is closed
    * (`group_approver`); defaults to `authority` when it holds one of them.

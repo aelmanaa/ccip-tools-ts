@@ -27,6 +27,7 @@ import {
   exactSection,
   mergedPoolDataFee,
   parseSectionUpdate,
+  r9Findings,
   requirePoolDataFee,
   sectionArg,
   sectionJudge,
@@ -44,7 +45,7 @@ import type {
   SetPoolGroupDefaultParams,
 } from '../write-types.ts'
 import { type ParsedPoolGroupRef, decodeOwned, readPoolGroup, validateSelector } from './common.ts'
-import { flaggedRecordRemovals } from './parity-guards.ts'
+import { fanOutRemovalItems, flaggedRecordRemovals } from './parity-guards.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -322,7 +323,7 @@ export class RemovePoolGroupChain extends PoolGroupWriteOperation<
 
 // ─── sections ────────────────────────────────────────────────────────────────────────────────
 
-type ParsedChainSection = ParsedChain & { section: SectionWrite; detach: boolean }
+type ParsedChainSection = ParsedChain & { section: SectionWrite; detach: boolean; fanOut?: boolean }
 
 /** Writes one policy type of a chain record, merged; detaching from the default is explicit. */
 export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
@@ -348,6 +349,7 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
         update: parseSectionUpdate(this.name, params.section, base.selector),
       },
       detach: params.detachFromPoolGroupDefault === true,
+      fanOut: params.fanOutRemovals === true,
     }
   }
 
@@ -376,6 +378,10 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
         record.poolDataDemand,
         true,
       )
+    const r9 =
+      section.kind === 'update'
+        ? r9Findings(arg, mergedPoolDataFee(record.policy, arg), `the chain record for ${selector}`)
+        : []
     requireGate(
       this.name,
       group,
@@ -420,10 +426,24 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
           instructions: [ix],
           signerRoles: { [authority.toBase58()]: signerRole(group.owner, authority) },
         },
+        ...(parsed.fanOut
+          ? await fanOutRemovalItems(
+              chain,
+              {
+                poolProgramAddress: ref.program.toBase58(),
+                poolGroupAddress: ref.group.toBase58(),
+                payer: parsed.payer.toBase58(),
+                authority: authority.toBase58(),
+              },
+              removals.writes,
+            )
+          : []),
       ],
       judge: sectionJudge(section),
-      ...(removals.findings.length && { findings: removals.findings }),
-      ...(removals.followUps.length && { followUps: () => removals.followUps }),
+      ...((removals.findings.length || r9.length) && {
+        findings: [...removals.findings, ...r9],
+      }),
+      ...(removals.followUps.length && !parsed.fanOut && { followUps: () => removals.followUps }),
       expected: {
         [`chainRecord.${selector}.${type}`]: sectionValue(record.policy, type, selector),
         [`chainRecord.${selector}.inherits`]: view.inherits,
@@ -624,6 +644,10 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
     // review S8b M3: the default after the write (no members of its own)
     if (section.kind === 'update')
       requirePoolDataFee(this.name, mergedPoolDataFee(group.defaultPolicy, arg), undefined, true)
+    const r9 =
+      section.kind === 'update'
+        ? r9Findings(arg, mergedPoolDataFee(group.defaultPolicy, arg), "the pool group's default")
+        : []
     requireGate(
       this.name,
       group,
@@ -659,6 +683,7 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
         },
       ],
       judge: sectionJudge(section),
+      ...(r9.length && { findings: r9 }),
       expected: {
         [`group.defaultPolicy.${type}`]: sectionValue(group.defaultPolicy, type, undefined),
         'group.chainSelectors': group.chainSelectors.map(toBigInt),

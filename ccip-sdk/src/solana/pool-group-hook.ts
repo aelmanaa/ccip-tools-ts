@@ -49,7 +49,8 @@ export type SolanaPoolGroupResolver = {
   /**
    * A pool-group lane's allowed finality and fee from its records, or `null` for a standard lane.
    * `failsClosed`: why every send and fee quote of the lane reverts. Faster-than-finality sends
-   * that revert (`FtfRateLimitBucketMissing`) show as a full-finality-only allowed finality.
+   * that revert (`FtfRateLimitBucketMissing`) keep the record's allowed finality: `remoteBuckets`'
+   * `ftfFailsClosed` carries their reason, which the send pre-flight refuses with.
    */
   laneConfig: (
     connection: Connection,

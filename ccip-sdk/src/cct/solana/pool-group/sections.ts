@@ -20,7 +20,7 @@ import type { LaneRecordType } from '../../../chain.ts'
 import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-5c9cfb9/BURN_MINT_TOKEN_POOL.ts'
 import { getAddressBytes } from '../../../utils.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
-import { longPoolDataBytes } from '../../multi-token-pool.ts'
+import { type MultiTokenPoolLaneFinding, longPoolDataBytes } from '../../multi-token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import { decodeRemoteAddress, parseRemoteAddress } from '../../remote-address.ts'
 import { parseAllowedFinality } from '../token-pool/operations/chain-config-v2.ts'
@@ -598,6 +598,34 @@ export function mergedPoolDataFee(
   const fee = { ...current.fee.tokenTransferFeeConfig, ...feeType, ...overhead }
   const format = remotePool ? remotePool.poolDataFormat : current.connection.poolDataFormat
   return { long: 'long' in format, fee }
+}
+
+/**
+ * R9 (S8 §3.1): an enabled fee with a cleared overhead `(0, 0)` is accepted by the writers but
+ * fails every send of a revision-1 linked lane taking DestOverhead from the record
+ * (`DestOverheadNotFound`). A live lane left so is refused by the lane guard; otherwise this
+ * warning says so, on a write that touches the fee or the overhead.
+ * @internal
+ */
+export function r9Findings(
+  arg: IdlPolicySection,
+  after: ReturnType<typeof mergedPoolDataFee>,
+  where: string,
+): MultiTokenPoolLaneFinding[] {
+  const touches =
+    ('feeType' in arg && !!arg.feeType) || ('destOverhead' in arg && !!arg.destOverhead)
+  const f = after.fee
+  if (!touches || !f.isEnabled || f.destGasOverhead !== 0 || f.destBytesOverhead !== 0) return []
+  return [
+    {
+      check: 'DEST_GAS_OVERHEAD_TOO_LOW',
+      severity: 'warning',
+      tokenAddress: '',
+      remoteChainSelector: 0n,
+      recordType: 'destOverhead',
+      reason: `${where} has an enabled fee with a cleared destination overhead (gas 0, bytes 0): every send of a migrated linked lane taking DestOverhead from it fails (DestOverheadNotFound); set a gas overhead`,
+    },
+  ]
 }
 
 /**

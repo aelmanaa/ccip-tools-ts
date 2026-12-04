@@ -18,16 +18,21 @@
 
 import { Buffer } from 'buffer'
 
-import type { PublicKey } from '@solana/web3.js'
+import { PublicKey } from '@solana/web3.js'
 
 import type { ChainGetter, LaneRecordType } from '../../../../chain.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
-import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
+import type {
+  MultiTokenPoolInlineRemotePoolDrop,
+  MultiTokenPoolLaneFinding,
+  MultiTokenPoolRemoteAttestation,
+} from '../../../multi-token-pool.ts'
 import { decodeRemoteAddress } from '../../../remote-address.ts'
 import type { GroupAccount, PoolGroupClassSourceByte, PoolGroupLaneExt } from '../accounts.ts'
 import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, decodeParity } from '../decode.ts'
 import { type IdlPolicySections, isUnread } from '../lane.ts'
+import type { PoolGroupPackItem } from '../packer.ts'
 import type { IdlPolicySection } from '../sections.ts'
 import type { PoolGroupFollowUp } from '../write-types.ts'
 
@@ -186,6 +191,8 @@ export async function requireLegacyTowardStandardPools(
   getChain: ChainGetter | undefined,
   remoteChainSelector: bigint,
   lanes: readonly { mint: string; remoteToken: string; remotePools: readonly string[] }[],
+  attestations: readonly MultiTokenPoolRemoteAttestation[] = [],
+  now: bigint = BigInt(Math.floor(Date.now() / 1000)),
 ): Promise<void> {
   const [
     { remoteChainOf, locateRemoteRegistry },
@@ -198,8 +205,32 @@ export async function requireLegacyTowardStandardPools(
     import('../../../evm/query.ts'),
     import('../../../evm/multi-token-pool/contracts.ts'),
   ])
+  const { attestationRefusal } = await import('../../../evm/pool-config-manager/guard-facts.ts')
   const refusal = (reason: string) => new CCTParamsInvalidError(operation, 'poolDataFormat', reason)
   const remote = await remoteChainOf({ getChain }, remoteChainSelector)
+  // a family the SDK cannot read: an attestation per lane, if valid, that its pool takes no long data
+  if ('status' in remote && attestations.length) {
+    for (const lane of lanes) {
+      const a = attestations.find(
+        (x) =>
+          x.remoteChainSelector === remoteChainSelector &&
+          x.remoteToken === lane.remoteToken &&
+          lane.remotePools.includes(x.remotePoolAddress),
+      )
+      if (!a)
+        throw refusal(
+          `the remote side of the lane of ${lane.mint} cannot be read (${remote.reason}) and no remoteAttestations entry names its remote token and one of its pools`,
+        )
+      const refused = attestationRefusal(a, { now })
+      if (refused)
+        throw refusal(`the attestation for the lane of ${lane.mint} is refused: ${refused}`)
+      if (a.acceptsLongPoolData)
+        throw refusal(
+          `the attested remote pool ${a.remotePoolAddress} of the lane of ${lane.mint} takes long pool data (a multi-token pool), and 'legacy' names no source token (G4/G16): create the lane with poolDataFormat 'long'`,
+        )
+    }
+    return
+  }
   if ('status' in remote)
     throw refusal(
       `'legacy' pool data is refused toward a remote multi-token pool (it expects 'long'), so the remote side must be read first, and it cannot be: ${remote.reason}; or create the lanes with 'long'`,
@@ -241,16 +272,21 @@ export async function flaggedRecordRemovals(
   selector: bigint,
   stored: IdlPolicySections,
   arg: IdlPolicySection,
-): Promise<{ findings: MultiTokenPoolLaneFinding[]; followUps: PoolGroupFollowUp[] }> {
-  const none = { findings: [], followUps: [] }
+): Promise<{
+  findings: MultiTokenPoolLaneFinding[]
+  followUps: PoolGroupFollowUp[]
+  writes: InlineRemovalWrite[]
+}> {
+  const none = { findings: [], followUps: [], writes: [] }
   const section = 'remotePool' in arg ? arg.remotePool?.[0] : undefined
   if (!section) return none
-  const flagged = stored.connection.remotePools.some((p) => p.allowLegacyPoolData)
   const kept = section.remotePools.map((p) => Buffer.from(p.address))
   const removed = stored.connection.remotePools
     .map((p) => Buffer.from(p.address.address))
     .filter((a) => !kept.some((k) => k.equals(a)))
-  if (!flagged || !removed.length) return none
+  // any removal (review S8c m6): a converted lane keeps a copy of a pool the record held flagged,
+  // and the flag may already be cleared (after the cutover) while the copy stays
+  if (!removed.length) return none
   const { listPoolGroupLaneRequests } = await import('./get-pool-group-lane.ts')
   const { readPoolGroupLaneStates } = await import('./lane.ts')
   let requests
@@ -274,11 +310,13 @@ export async function flaggedRecordRemovals(
         },
       ],
       followUps: [],
+      writes: [],
     }
   }
   const states = await readPoolGroupLaneStates(chain, program, requests)
   const findings: MultiTokenPoolLaneFinding[] = []
   const followUps: PoolGroupFollowUp[] = []
+  const writes: InlineRemovalWrite[] = []
   for (const s of states) {
     if (!s || isUnread(s) || !s.ext || s.ext.extRevision < 1) continue
     if (s.ext.typeSource.remotePool.kind !== 'inline') continue
@@ -296,35 +334,146 @@ export async function flaggedRecordRemovals(
       remoteChainSelector: selector,
       reason: `the lane was converted by migratePoolGroupLanes and keeps ${spelled.join(', ')} as an own pool (own_pool_copied), so it still trusts what the record drops: remove it from the lane with setPoolGroupMemberLaneInline (remotePools)`,
     })
+    const write: InlineRemovalWrite = {
+      tokenAddress,
+      remoteChainSelector: selector,
+      update: {
+        kind: 'remotePools',
+        pools: own.flatMap((b, i) =>
+          copiesRemoved(i)
+            ? []
+            : [
+                {
+                  address: decodeRemoteAddress(b, selector),
+                  allowLegacyPoolDataOnReceive: i < 32 && ((s.ext!.ownPoolLegacy >>> i) & 1) === 1,
+                },
+              ],
+        ),
+      },
+      confirmDropped: [
+        {
+          lane: { tokenAddress, remoteChainSelector: selector },
+          remotePools: spelled,
+          flags: [],
+        },
+      ],
+    }
+    writes.push(write)
     followUps.push({
       operation: 'setPoolGroupMemberLaneInline',
       reason: `drop ${spelled.join(', ')} from the lane of ${tokenAddress} toward ${selector}, which still trusts it after the record removes it`,
-      inputs: {
-        tokenAddress,
-        remoteChainSelector: selector,
-        update: {
-          kind: 'remotePools',
-          pools: own.flatMap((b, i) =>
-            copiesRemoved(i)
-              ? []
-              : [
-                  {
-                    address: decodeRemoteAddress(b, selector),
-                    allowLegacyPoolDataOnReceive:
-                      i < 32 && ((s.ext!.ownPoolLegacy >>> i) & 1) === 1,
-                  },
-                ],
-          ),
-        },
-        confirmDropped: [
-          {
-            lane: { tokenAddress, remoteChainSelector: selector },
-            remotePools: spelled,
-            flags: [],
-          },
-        ],
-      },
+      inputs: { ...write },
     })
   }
-  return { findings, followUps }
+  return { findings, followUps, writes }
+}
+
+/** One inline `remotePools` removal a flagged-record removal leaves to do. @internal */
+export type InlineRemovalWrite = {
+  tokenAddress: string
+  remoteChainSelector: bigint
+  update: {
+    kind: 'remotePools'
+    pools: { address: string; allowLegacyPoolDataOnReceive: boolean }[]
+  }
+  confirmDropped: MultiTokenPoolInlineRemotePoolDrop[]
+}
+
+/**
+ * `fanOutRemovals` (S8 §3.3): the inline `remotePools` writes of the removal follow-ups, built by
+ * the inline op on current state (with the authority of the record write) and returned as items of
+ * the same result, after the record write. The judge of the record write simulates them together:
+ * the pools they drop must be in its `confirmDropped` (each follow-up lists them).
+ * @internal
+ */
+export async function fanOutRemovalItems(
+  chain: SolanaChain,
+  base: { poolProgramAddress: string; poolGroupAddress: string; payer: string; authority: string },
+  writes: readonly InlineRemovalWrite[],
+): Promise<PoolGroupPackItem[]> {
+  const { POOL_GROUP_MEMBER_ADMIN_OPERATIONS } = await import('./member-admin.ts')
+  const op = POOL_GROUP_MEMBER_ADMIN_OPERATIONS.setPoolGroupMemberLaneInline
+  const program = new PublicKey(base.poolProgramAddress)
+  const items: PoolGroupPackItem[] = []
+  for (const w of writes) {
+    const built = await op.generate(chain, { ...w, ...base })
+    const tokenAddress = w.tokenAddress
+    for (const tx of built.transactions)
+      items.push({
+        tokenAddresses: [tokenAddress],
+        instructions: tx.instructions.filter((ix) => ix.programId.equals(program)),
+        signerRoles: Object.fromEntries(
+          tx.requiredSigners.filter((r) => r.role !== 'payer').map((r) => [r.address, r.role]),
+        ),
+      })
+  }
+  return items
+}
+
+/**
+ * `RATE_LIMIT_UNBOUND` (S8 §3.4): a write on a group without cutover whose chain records are
+ * unbound while lanes are linked to it carries this warning with the binding follow-up, so the
+ * state is visible long before the cutover (on a pre-2h group it also explains the onboarding
+ * freeze, M2). The group target only: named policies are read by the binding planner. Not a
+ * pool-group (or not version 3), or bound, or cut over: none.
+ * @internal
+ */
+export async function rateLimitUnboundFindings(
+  chain: SolanaChain,
+  program: PublicKey,
+  group: PublicKey,
+): Promise<{ findings: MultiTokenPoolLaneFinding[]; followUps: PoolGroupFollowUp[] }> {
+  const none = { findings: [], followUps: [] }
+  const { getMultipleAccountsInfoPaged } = await import('../../../../solana/utils.ts')
+  const { decodePoolGroupIdlAccount, poolGroupPdas } = await import('../accounts.ts')
+  const [info] = await getMultipleAccountsInfoPaged(chain.connection, [group])
+  if (!info?.owner.equals(program)) return none
+  let decoded
+  try {
+    decoded = decodePoolGroupIdlAccount('group', info.data, group.toBase58())
+  } catch {
+    return none
+  }
+  if (decoded.version < 3) return none
+  const parity = decodeParity(decoded.parity)
+  if (parity.parityCutover || parity.rateLimitDecimals !== null || parity.bindingSession)
+    return none
+  const selectors = decoded.chainSelectors.map((s) => BigInt(s.toString()))
+  const records = await getMultipleAccountsInfoPaged(
+    chain.connection,
+    selectors.map((s) => poolGroupPdas.groupChain(program, group, s)),
+  )
+  let lanes = 0
+  records.forEach((r, i) => {
+    if (!r) return
+    try {
+      lanes += decodePoolGroupIdlAccount(
+        'groupChainPolicy',
+        r.data,
+        String(selectors[i]),
+      ).memberLaneCount
+    } catch {
+      // unreadable: not counted
+    }
+  })
+  if (!lanes) return none
+  return {
+    findings: [
+      {
+        check: 'LANE_UNREADABLE',
+        severity: 'warning',
+        tokenAddress: '',
+        remoteChainSelector: 0n,
+        recordType: 'rateLimit',
+        reason: `RATE_LIMIT_UNBOUND: the pool group's chain records have no RATE_LIMIT decimals binding while ${lanes} lane(s) are linked to it: links, lane creations, joins and materializations drawing RATE_LIMIT from it are refused until it is bound, and after the cutover its lanes drawing RATE_LIMIT from it fail closed (RateLimitDecimalsUnbound); bind it with bindPoolGroupRateLimitDecimals`,
+      },
+    ],
+    followUps: [
+      {
+        operation: 'bindPoolGroupRateLimitDecimals',
+        reason: "bind the pool group's RATE_LIMIT decimals (RATE_LIMIT_UNBOUND)",
+        inputs: { poolGroupAddress: group.toBase58() },
+      },
+    ],
+  }
 }
