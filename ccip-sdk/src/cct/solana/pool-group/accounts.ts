@@ -965,3 +965,29 @@ export function readStateGroupTail(data: Buffer, allowListLen: number): PoolGrou
 
 /** `MAX_GROUP_CHAINS` (base-token-pool `groups.rs:40`): chains per pool group, records per policy. @internal */
 export const MAX_POOL_GROUP_CHAINS = 24
+
+/**
+ * What a record lookup table of a pool group should hold (S8 §2.6 item 4) for its whole-set writers
+ * (the binding's `Finish`, the bucket default writes, the cutover, the CCV defaults, `migrate_records`,
+ * `clear_record_legacy_pools`): the group, every group chain record, the named policies and their
+ * chain records, the event authority and the program. Pure: the caller passes the selectors.
+ * @internal
+ */
+export function poolGroupRecordTableAddresses(
+  program: PublicKey,
+  group: PublicKey,
+  selectors: readonly bigint[],
+  policies: readonly { policyId: number; selectors: readonly bigint[] }[],
+): PublicKey[] {
+  const out = [
+    group,
+    ...selectors.map((s) => poolGroupPdas.groupChain(program, group, s)),
+    ...policies.flatMap((p) => {
+      const policy = poolGroupPdas.policy(program, group, p.policyId)
+      return [policy, ...p.selectors.map((s) => poolGroupPdas.policyChain(program, policy, s))]
+    }),
+    PublicKey.findProgramAddressSync([Buffer.from('__event_authority')], program)[0],
+    program,
+  ]
+  return [...new Map(out.map((k) => [k.toBase58(), k])).values()]
+}

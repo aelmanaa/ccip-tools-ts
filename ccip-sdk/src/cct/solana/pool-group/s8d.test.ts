@@ -8,12 +8,17 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { type PublicKey, Keypair } from '@solana/web3.js'
+import { type PublicKey, Keypair, TransactionInstruction } from '@solana/web3.js'
+import { sha256, toUtf8Bytes } from 'ethers'
 
 import '../../../index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
-import type { PoolGroupClassSourceByte, PoolGroupLaneExt } from './accounts.ts'
+import {
+  type PoolGroupClassSourceByte,
+  type PoolGroupLaneExt,
+  poolGroupRecordTableAddresses,
+} from './accounts.ts'
 import { GROUP, PROGRAM, SEPOLIA, chainWith, hex } from './fixtures.test.helpers.ts'
 import type { PoolGroupLaneState } from './lane.ts'
 import { finishCheck, parseStep } from './operations/binding.ts'
@@ -23,6 +28,7 @@ import {
   predictLaneConversion,
 } from './operations/migration.ts'
 import { TRUST_REF } from './operations/parity-guards.ts'
+import { computeLimitFor } from './packer.ts'
 import {
   bindingMembers,
   chooseDecimals,
@@ -366,5 +372,31 @@ describe('S8d param refusals before any RPC', () => {
       cct.generateUnsignedMigratePoolGroupRecords({ ...ref, payer, policyIds: [-1] }),
       isParam('policyIds[0]'),
     )
+  })
+})
+
+describe('S8d §2.6: the compute floor of whole-set writers and the record table', () => {
+  const ix = (name: string) =>
+    new TransactionInstruction({
+      programId: PROGRAM,
+      keys: [],
+      data: Buffer.from(sha256(toUtf8Bytes(`global:${name}`)).slice(2, 18), 'hex'),
+    })
+  it('a simulated 205k Finish gets at least 255k; other writes 1.1 × the simulation', () => {
+    assert.equal(computeLimitFor([ix('set_rate_limit_decimals')], 205_000), 255_000)
+    assert.equal(computeLimitFor([ix('set_parity_cutover')], 600_000), Math.ceil(600_000 * 1.1))
+    assert.equal(computeLimitFor([ix('migrate_lanes')], 205_000), Math.ceil(205_000 * 1.1))
+    assert.equal(computeLimitFor([ix('set_rate_limit_decimals')], 1_390_000), 1_400_000)
+  })
+  it('poolGroupRecordTableAddresses: group, chain records, policies and records, event authority, program', () => {
+    const keys = poolGroupRecordTableAddresses(
+      PROGRAM,
+      GROUP,
+      [1n, 2n],
+      [{ policyId: 0, selectors: [1n] }],
+    )
+    assert.equal(keys.length, 1 + 2 + 2 + 1 + 1)
+    assert.ok(keys[0]!.equals(GROUP))
+    assert.ok(keys.at(-1)!.equals(PROGRAM))
   })
 })
