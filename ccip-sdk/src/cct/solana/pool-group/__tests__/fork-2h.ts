@@ -1,8 +1,9 @@
 /**
- * The shared 2h setup of the pool-group fork suites (S8 §5.2, M6): upgrade the Devnet pool-groups
- * program in place ON THE FORK to the 2h binary (5c9cfb9), then migrate the fixture groups with the
- * program's permissionless instructions through the S8d ops. After the real Devnet upgrade the probe finds `parity2h` and the
- * upgrade does nothing.
+ * The shared 2h setup of the pool-group fork suites (S8 §5.2, M6; S9 §5.2): upgrade the Devnet
+ * pool-groups program in place ON THE FORK to the 2h binary (groups 1-4, c8169a8 since S9a), then
+ * migrate the fixture groups with the program's permissionless instructions through the S8d ops,
+ * bind their decimals, and bind their members (2h group 3: raw `bind_group_member` until S9b ships
+ * the op). After the real Devnet upgrade the probe finds `parity2h` and the upgrade does nothing.
  *
  * The binary is not in the repository: `POOL_GROUPS_2H_SO` names it (default: the artifact in
  * `~/projects/docs-cct-foundry-notes`, provenance in its `.BUILD.md` sidecar); the suites skip when
@@ -15,7 +16,9 @@
  * - RATE_LIMIT_ROLE comes from a role-table cheatcode (`surfnet_setAccount`) for the binding run:
  *   the fork has no key of a real role holder;
  * - a group no lane draws RATE_LIMIT from is bound at 9 decimals, passed explicitly (the planner
- *   never guesses: it blocks without `decimals`).
+ *   never guesses: it blocks without `decimals`);
+ * - S9a: the fixture members are bound with raw `bind_group_member` instructions, signed by a test
+ *   key that holds CONFIG_ROLE through the same cheatcode for the run only.
  */
 
 import assert from 'node:assert/strict'
@@ -24,7 +27,15 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 
 import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
-import { Keypair, LAMPORTS_PER_SOL, PublicKey } from '@solana/web3.js'
+import {
+  type Connection,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  PublicKey,
+  SystemProgram,
+  Transaction,
+  sendAndConfirmTransaction,
+} from '@solana/web3.js'
 
 import {
   type ForkUpgrade,
@@ -32,10 +43,13 @@ import {
   upgradeForkProgram,
 } from '../../../../solana/__tests__/surfpool.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
+import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
 import { SolanaTokenManager } from '../../index.ts'
-import { decodePoolGroupIdlAccount, poolGroupPdas } from '../accounts.ts'
+import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { decodePoolGroupIdlAccount, decodePoolGroupRegistry, poolGroupPdas } from '../accounts.ts'
 import { decodePoolGroupEvents } from '../events.ts'
-import { getPoolGroupProgramFeatures } from '../program.ts'
+import { eventAccounts } from '../operations/write-common.ts'
+import { createPoolGroupProgram, getPoolGroupProgramFeatures } from '../program.ts'
 import { setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { decodeRoleTable } from '../roles.ts'
 import { type PoolGroupRole, POOL_GROUP_ROLES } from '../types.ts'
@@ -44,22 +58,24 @@ import { type PoolGroupRole, POOL_GROUP_ROLES } from '../types.ts'
 export const POOL_GROUPS_PROGRAM = new PublicKey('22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7')
 
 /**
- * The 2h binary: chainlink-ccip-solana 5c9cfb9 built with the Devnet program id (the one source hunk
- * every Devnet build applies: `declare_id!` in `burnmint-token-pool/src/lib.rs`), with Solana
- * 3.1.14's `cargo-build-sbf`. The same build without the hunk reproduces the program's
- * `5c9cfb9-local` artifact byte for byte (sha256 `b39f4975…bba5f5bca`). The local build itself cannot
- * run at the Devnet address: Anchor refuses it (`DeclaredProgramIdMismatch`), and the id is also
- * inlined in code and in compile-time PDAs, so it cannot be patched.
+ * The 2h binary (S9a interim, groups 1-4 before the group 4 review-fix round): chainlink-ccip-solana
+ * c8169a8 built with the Devnet program id (the one source hunk every Devnet build applies:
+ * `declare_id!` in `burnmint-token-pool/src/lib.rs`), with Solana 3.1.14's `cargo-build-sbf`. The
+ * same build without the hunk reproduces the program's `c8169a8-local` artifact byte for byte (sha256
+ * `ef18d66c…e8cc5302ef6`; the exact commands are in the artifact's `.BUILD.md`). The local build
+ * itself cannot run at the Devnet address: Anchor refuses it (`DeclaredProgramIdMismatch`), and the
+ * id is also inlined in code and in compile-time PDAs, so it cannot be patched. S9e moves the pin to
+ * the fix round's final tip.
  */
 export const POOL_GROUPS_2H_SO =
   process.env.POOL_GROUPS_2H_SO ??
   join(
     homedir(),
-    'projects/docs-cct-foundry-notes/solana-groups/artifacts/burnmint_token_pool-devnet-5c9cfb9-s8a.so',
+    'projects/docs-cct-foundry-notes/solana-groups/artifacts/burnmint_token_pool-devnet-c8169a8-s9.so',
   )
-/** Its pinned sha256 (2,411,480 bytes). */
+/** Its pinned sha256 (2,519,184 bytes). */
 export const POOL_GROUPS_2H_SHA256 =
-  'd32983368c6a6256be07c4fb23043f505d5795bdccbb94a18603be657748343a'
+  'd2ff2feb95164760ef5cfadddb26897dc39e9a893fed1a1971a65a7fb0a46985'
 
 /**
  * Whether the 2h binary is present (the suites skip without it).
@@ -232,6 +248,133 @@ async function retried<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Runs `run` while `key` also holds `role` in `group` (a role-table cheatcode: the fork has no key of
+ * a real role holder), then restores the table it read. `settled` is awaited before the restore: the
+ * restore rewrites the whole account from a read, so it must not race a write `run` landed.
+ */
+async function withForkRole<T>(
+  connection: Connection,
+  group: PublicKey,
+  role: PoolGroupRole,
+  key: PublicKey,
+  run: () => Promise<T>,
+  settled?: () => Promise<unknown>,
+): Promise<T> {
+  const read = async () =>
+    decodePoolGroupIdlAccount(
+      'group',
+      (await connection.getAccountInfo(group))!.data,
+      group.toBase58(),
+    )
+  const roles = decodeRoleTable(await read())
+  const holders = (r: PoolGroupRole) => roles[r].map((h) => new PublicKey(h))
+  const restore = Object.fromEntries(POOL_GROUP_ROLES.map((r) => [r, holders(r)]))
+  await setGroupRolesOnFork(connection, group, {
+    ...restore,
+    [role]: [...holders(role).slice(0, 3), key],
+  })
+  await pollFork(read, (g) => g.roles.sets.some((set) => set.holders.some((h) => h.equals(key))))
+  let done = false
+  try {
+    const out = await run()
+    done = true
+    return out
+  } finally {
+    if (done && settled) await settled()
+    await setGroupRolesOnFork(connection, group, restore)
+    await pollFork(read, (g) => !g.roles.sets.some((set) => set.holders.some((h) => h.equals(key))))
+  }
+}
+
+/** What {@link bindForkGroupMembers} did to one group. */
+export type ForkGroupMemberBinding = {
+  group: string
+  /** Each member bound by this run, with the hand-linked lanes it counted. */
+  bound: { mint: string; lanesCounted: number; signature: string }[]
+  /** The registry after the run (`null`: the group has no member). */
+  registry: { memberCount: number; boundMemberCount: number } | null
+}
+
+/**
+ * Binds every member of a migrated group (2h group 3, `bind_group_member`), counting each member's
+ * hand-linked lanes in the group that are not counted yet, so the group's cutover passes
+ * `MembersNotBound` and the members' linked lanes pass rule 4. Raw instructions, one per member,
+ * signed by `payer` holding CONFIG_ROLE for the run only (S9b replaces this with
+ * `bindPoolGroupMembers`). A member bound already with every lane counted is skipped.
+ */
+export async function bindForkGroupMembers(
+  chain: SolanaChain,
+  group: PublicKey,
+  payer: Keypair,
+  program: PublicKey = POOL_GROUPS_PROGRAM,
+): Promise<ForkGroupMemberBinding> {
+  const { connection } = chain
+  const cct = managerOf(chain)
+  const ref = { poolProgramAddress: program.toBase58(), poolGroupAddress: group.toBase58() }
+  const registryAddress = poolGroupPdas.groupRegistry(program, group)
+  const readRegistry = async () => {
+    const info = await connection.getAccountInfo(registryAddress)
+    return info ? decodePoolGroupRegistry(info.data, registryAddress.toBase58()) : null
+  }
+  const out: ForkGroupMemberBinding = { group: group.toBase58(), bound: [], registry: null }
+  const { poolGroupMembers } = await cct.getPoolGroupMembers(ref)
+  const lanes = poolGroupMembers.length
+    ? await cct.getPoolGroupLanes({ ...ref, kind: 'linked' })
+    : []
+  const todo = poolGroupMembers.flatMap((m) => {
+    const uncounted = lanes.filter((l) => l.tokenAddress === m.tokenAddress && !l.memberCounted)
+    return m.membership?.bound && !uncounted.length ? [] : [{ member: m, uncounted }]
+  })
+  if (todo.length) {
+    const client = createPoolGroupProgram(chain, program, payer.publicKey)
+    await withForkRole(
+      connection,
+      group,
+      'CONFIG_ROLE',
+      payer.publicKey,
+      async () => {
+        for (const { member, uncounted } of todo) {
+          const mint = new PublicKey(member.tokenAddress)
+          const ix = await client.methods
+            .bindGroupMember()
+            .accountsStrict({
+              group,
+              groupMember: poolGroupPdas.groupMember(program, mint),
+              state: deriveTokenPoolConfigPda(program, mint),
+              groupRegistry: registryAddress,
+              authority: payer.publicKey,
+              systemProgram: SystemProgram.programId,
+              ...eventAccounts(program),
+            })
+            .remainingAccounts(
+              uncounted.map((l) => ({
+                pubkey: deriveTokenPoolChainConfigV2Pda(program, l.remoteChainSelector, mint),
+                isSigner: false,
+                isWritable: true,
+              })),
+            )
+            .instruction()
+          const signature = await retried(() =>
+            sendAndConfirmTransaction(connection, new Transaction().add(ix), [payer], {
+              commitment: 'confirmed',
+            }),
+          )
+          out.bound.push({ mint: member.tokenAddress, lanesCounted: uncounted.length, signature })
+        }
+      },
+      // reads trail confirmations: the restore must not race the last bind
+      () => pollFork(readRegistry, (r) => !r || r.boundMemberCount >= r.memberCount, 20_000),
+    )
+  }
+  const registry = await pollFork(readRegistry, (r) => !r || r.boundMemberCount >= r.memberCount)
+  out.registry = registry && {
+    memberCount: registry.memberCount,
+    boundMemberCount: registry.boundMemberCount,
+  }
+  return out
+}
+
 /** What {@link bindForkGroupDecimals} did to one group. */
 export type ForkGroupBinding = {
   group: string
@@ -289,47 +432,42 @@ export async function bindForkGroupDecimals(
       assert.fail(`${group.toBase58()}: the binding plan is blocked: ${plan.blockedBy.reason}`)
     decimals = decimalsIfNoLane
   }
-  const roles = decodeRoleTable(decoded)
-  const holders = (role: PoolGroupRole) => roles[role].map((h) => new PublicKey(h))
-  const restore = Object.fromEntries(POOL_GROUP_ROLES.map((r) => [r, holders(r)]))
-  await setGroupRolesOnFork(connection, group, {
-    ...restore,
-    RATE_LIMIT_ROLE: [...holders('RATE_LIMIT_ROLE').slice(0, 3), payer.publicKey],
-  })
-  await pollFork(read, (g) =>
-    g.roles.sets.some((set) => set.holders.some((h) => h.equals(payer.publicKey))),
-  )
-  let finished = false
-  try {
-    const run = await retried(() =>
-      cct.bindPoolGroupRateLimitDecimals({
-        ...ref,
-        ...(decimals !== undefined && { decimals }),
-        wallet: new AnchorWallet(payer),
-      }),
-    )
-    out.steps = run.steps.map((s) => s.name)
-    out.proved = run.steps
-      .filter((s) => s.name === 'proveLanes')
-      .reduce((n, s) => n + s.progress, 0)
-    if (run.blockedBy) assert.fail(`${group.toBase58()}: binding stopped: ${run.blockedBy.reason}`)
-    finished = true
-  } catch (err) {
-    // leave no open session behind (it would freeze the group for every later suite)
-    await cct
-      .setPoolGroupRateLimitDecimals({
-        ...ref,
-        step: { kind: 'cancel' },
-        wallet: new AnchorWallet(payer),
-      })
-      .catch(() => undefined)
-    throw err
-  } finally {
+  await withForkRole(
+    connection,
+    group,
+    'RATE_LIMIT_ROLE',
+    payer.publicKey,
+    async () => {
+      try {
+        const run = await retried(() =>
+          cct.bindPoolGroupRateLimitDecimals({
+            ...ref,
+            ...(decimals !== undefined && { decimals }),
+            wallet: new AnchorWallet(payer),
+          }),
+        )
+        out.steps = run.steps.map((s) => s.name)
+        out.proved = run.steps
+          .filter((s) => s.name === 'proveLanes')
+          .reduce((n, s) => n + s.progress, 0)
+        if (run.blockedBy)
+          assert.fail(`${group.toBase58()}: binding stopped: ${run.blockedBy.reason}`)
+      } catch (err) {
+        // leave no open session behind (it would freeze the group for every later suite)
+        await cct
+          .setPoolGroupRateLimitDecimals({
+            ...ref,
+            step: { kind: 'cancel' },
+            wallet: new AnchorWallet(payer),
+          })
+          .catch(() => undefined)
+        throw err
+      }
+    },
     // the restore rewrites the whole account from a read: wait until the read shows the bound
     // group, or it would write the group back as it was before Finish
-    if (finished) await pollFork(read, (g) => g.parity.rateLimitDecimalsSet, 20_000)
-    await setGroupRolesOnFork(connection, group, restore)
-  }
+    () => pollFork(read, (g) => g.parity.rateLimitDecimalsSet, 20_000),
+  )
   const after = await pollFork(
     read,
     (g) =>
@@ -350,6 +488,7 @@ export async function forkTo2h(chain: SolanaChain): Promise<{
   upgrade: ForkUpgrade | null
   groups: ForkGroupMigration[]
   bindings: ForkGroupBinding[]
+  memberBindings: ForkGroupMemberBinding[]
 }> {
   const upgrade = await upgradeForkTo2h(chain)
   const payer = Keypair.generate()
@@ -357,6 +496,7 @@ export async function forkTo2h(chain: SolanaChain): Promise<{
   await chain.connection.confirmTransaction(sig, 'confirmed')
   const groups: ForkGroupMigration[] = []
   const bindings: ForkGroupBinding[] = []
+  const memberBindings: ForkGroupMemberBinding[] = []
   for (const group of FORK_FIXTURE_GROUPS) {
     const migration = await migrateForkGroupTo2h(chain, group, payer)
     // every fixture lane converts (review S8a minor 4): a refused lane stays revision 0 and the
@@ -366,6 +506,14 @@ export async function forkTo2h(chain: SolanaChain): Promise<{
     const binding = await bindForkGroupDecimals(chain, group, payer)
     assert.notEqual(binding.decimals, null, `${group.toBase58()} is not bound: ${binding.reason}`)
     bindings.push(binding)
+    // 2h group 3: every member bound (the cutover's `MembersNotBound`, rule 4 on linked lanes)
+    const members = await bindForkGroupMembers(chain, group, payer)
+    if (members.registry)
+      assert.ok(
+        members.registry.boundMemberCount >= members.registry.memberCount,
+        `${group.toBase58()}: members left unbound`,
+      )
+    memberBindings.push(members)
   }
-  return { upgrade, groups, bindings }
+  return { upgrade, groups, bindings, memberBindings }
 }

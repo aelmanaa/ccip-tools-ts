@@ -472,10 +472,10 @@ describe(
         await pause(true)
         const paused = await pollFork(
           async () => (await chain.connection.getAccountInfo(state))!,
-          (a) => readStateGroupTail(a.data, poolStateAllowListLen(a.data)).layout === 'pause48',
+          (a) => readStateGroupTail(a.data, poolStateAllowListLen(a.data)).layout === 'group64',
         )
         const tail = readStateGroupTail(paused.data, poolStateAllowListLen(paused.data))
-        assert.equal(tail.layout, 'pause48')
+        assert.equal(tail.layout, 'group64')
         assert.ok('group' in tail && tail.group === group.toBase58())
         vectors[`state-paused:${lane.mint.toBase58()}`] = hex(paused.data)
         await pause(false)
