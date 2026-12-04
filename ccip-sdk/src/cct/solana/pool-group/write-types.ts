@@ -885,10 +885,16 @@ export type AssignPoolGroupLanePoliciesParams = PoolGroupWriteParams & {
   inlineRateLimitBuckets?: {
     /** The lane's mint; one of `tokenAddresses`. */
     tokenAddress: string
-    /** The default bucket's direction. */
+    /** The bucket's direction. */
     direction: 'outbound' | 'inbound'
     /** Its config, in the mint's own units. */
     config: RateLimitConfig
+    /**
+     * The lane's fast-finality bucket (in its FTF override) instead of the default one (S9 §3.3):
+     * the binding planner writes the FTF pair with the default pair, so the moved lane's FTF limit
+     * never follows a stale stored config.
+     */
+    fastFinality?: boolean
   }[]
 }
 /**
@@ -1801,6 +1807,12 @@ export type SetPoolGroupMemberRemoteTokensParams = PoolGroupWriteParams & {
   closeDroppedLanes?: boolean
   /** Lanes whose inbound in-flight messages the caller confirms drained. */
   confirmInFlightDrained?: PoolGroupLaneKey[]
+  /**
+   * Lanes to close whose remote side the caller confirms stopped sending toward this chain: they
+   * close without the outbound pause (the close ends their sends; a bound member's leave pauses
+   * nothing, S9 revision 2). Still listed in `confirmInFlightDrained`.
+   */
+  confirmRemoteOutboundStopped?: PoolGroupLaneKey[]
   /** Lanes the write makes materializable on an unpaused chain; refused unless listed here. */
   acknowledgeLiveAdmission?: PoolGroupLaneKey[]
   /**
@@ -2035,6 +2047,12 @@ export type ClosePoolGroupLanesParams = PoolGroupWriteParams & {
   tokenAddresses?: string[]
   /** Lanes whose inbound in-flight messages the caller confirms drained. */
   confirmInFlightDrained?: PoolGroupLaneKey[]
+  /**
+   * Lanes whose remote side the caller confirms stopped sending toward this chain: closed without
+   * the outbound pause (S9 revision 2: a deregistration pauses nothing). Still listed in
+   * `confirmInFlightDrained`.
+   */
+  confirmRemoteOutboundStopped?: PoolGroupLaneKey[]
   /**
    * 2h group 3 (G11): `authority` closes as a group role (`CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or
    * `CONNECTION_ROLE`), so lanes the chain still admits for a member that still lists the chain are

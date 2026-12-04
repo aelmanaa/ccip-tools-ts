@@ -16,28 +16,18 @@
  * @packageDocumentation
  */
 
-import {
-  AddressLookupTableAccount,
-  AddressLookupTableProgram,
-  PublicKey,
-  TransactionInstruction,
-} from '@solana/web3.js'
+import { PublicKey, TransactionInstruction } from '@solana/web3.js'
 
-import { ChainFamily } from '../../../../networks.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolPlanBlock,
 } from '../../../multi-token-pool.ts'
-import {
-  AppendToLookupTable,
-  EXTEND_CHUNK_SIZE,
-} from '../../token-admin-registry/operations/append-to-lookup-table.ts'
-import { CreateLookupTable } from '../../token-admin-registry/operations/create-lookup-table.ts'
 import { parsePublicKey, validateInteger } from '../../validate.ts'
 import { poolGroupPdas, poolGroupRecordTableAddresses } from '../accounts.ts'
 import { PROVE_LANES_PER_TRANSACTION } from '../operations/binding.ts'
 import { parsePoolGroupProgram } from '../operations/common.ts'
+import { parseFeeTokenList } from '../operations/fee-tokens.ts'
 import { POOL_GROUP_LIFECYCLE_OPERATIONS } from '../operations/lifecycle.ts'
 import { POOL_GROUP_MIGRATION_OPERATIONS } from '../operations/migration.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from '../operations/policies.ts'
@@ -45,18 +35,23 @@ import { laneId, parseLaneKeys } from '../operations/write-common.ts'
 import { oneTransactionChecks } from '../packer.ts'
 import { roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
-import type { PoolGroupUnsignedTx } from '../write-types.ts'
 import { type ParsedBinding, expandBinding, laneSetHash } from './bind-decimals.ts'
 import {
   type Expansion,
   type PlannerContext,
   type StepSpec,
   keys,
+  laneKeyOf,
   specOf,
   stepId,
-  toPlannerTx,
 } from './context.ts'
-import { groupSigner, opBase, opStep } from './flow-common.ts'
+import { findLookupTable, groupSigner, lookupTableStep, opBase, opStep } from './flow-common.ts'
+import {
+  type ParsedMembership,
+  cutoverMembership,
+  cutoverProblems,
+  membershipSteps,
+} from './parity-members.ts'
 import { readParityStatus } from './parity-status.ts'
 import type {
   GenerateMigratePoolGroupToParityParams,
@@ -95,6 +90,8 @@ export type ParsedParity = {
     }
   >
   newProgramSize?: number
+  /** S9d: fee tokens, the member-lane resolution and the in-flight runbook. */
+  membership: ParsedMembership
 }
 
 /**
@@ -154,6 +151,24 @@ export function parseParity(params: GenerateMigratePoolGroupToParityParams): {
       stoppedLanes: parseLaneKeys(NAME, `acknowledge.cutover.${g}.stoppedLanes`, v.stoppedLanes),
     })
   }
+  const laneSet = (param: string, value: unknown) =>
+    new Set(parseLaneKeys(NAME, param, value).map((l) => laneKeyOf(l)))
+  const membership: ParsedMembership = {
+    feeTokens: parseFeeTokenList(NAME, 'feeTokens', params.feeTokens),
+    feeTokensGiven: params.feeTokens !== undefined,
+    detach: laneSet('resolve.detach', params.resolve?.detach),
+    acknowledgeStop: laneSet('resolve.acknowledgeStop', params.resolve?.acknowledgeStop),
+    acknowledgeStoppedLanes: laneSet('acknowledgeStoppedLanes', params.acknowledgeStoppedLanes),
+    remoteStopped: laneSet('confirmRemoteOutboundStopped', params.confirmRemoteOutboundStopped),
+    drained: laneSet('confirmInFlightDrained', params.confirmInFlightDrained),
+  }
+  for (const k of membership.detach)
+    if (membership.acknowledgeStop.has(k))
+      throw new CCTParamsInvalidError(
+        NAME,
+        'resolve',
+        `lists ${k} in both detach and acknowledgeStop: a lane is either detached or left to stop`,
+      )
   const ftfPer = params.ftfRepairLanesPerTransaction ?? FTF_REPAIR_LANES_PER_TRANSACTION
   validateInteger(NAME, 'ftfRepairLanesPerTransaction', ftfPer, 1, 32)
   if (params.newProgramSize !== undefined)
@@ -176,9 +191,14 @@ export function parseParity(params: GenerateMigratePoolGroupToParityParams): {
       ),
       cutoverAcks,
       ...(params.newProgramSize !== undefined && { newProgramSize: params.newProgramSize }),
+      membership,
     },
   }
 }
+
+/** The lanes the caller acknowledged to stop at the cutover of `g` (`acknowledge.cutover.<g>.stoppedLanes`). */
+const cutoverAcksOf = (parsed: ParsedParity, g: string): Set<string> =>
+  new Set((parsed.cutoverAcks.get(g)?.stoppedLanes ?? []).map((l) => laneKeyOf(l)))
 
 const targetName = (t: Target) => (t === 'group' ? 'group' : `policy:${t.policyId}`)
 const policyIdOf = (t: Target) => (t === 'group' ? null : t.policyId)
@@ -304,8 +324,15 @@ function statusFindings(status: PoolGroupParityStatus): MultiTokenPoolLaneFindin
   return [
     ...lane('REMOTE_POOL_RECORD_EMPTY', 'remotePool', status.emptyRemotePoolRecords),
     ...lane('DEST_BYTES_OVERHEAD_TOO_LOW', 'destOverhead', status.overheadDrift),
-    ...lane('LANE_UNREADABLE', 'remotePool', status.ownPoolsOverflow),
+    ...lane('OWN_POOLS_OVERFLOW', 'remotePool', status.ownPoolsOverflow),
     ...lane('FEE_NOT_ENABLED', 'fee', status.failClosedAfterMigration),
+    ...status.stateLayout.map((x) => ({
+      check: 'STATE_LAYOUT_INVALID' as const,
+      severity: 'warning' as const,
+      tokenAddress: x.tokenAddress,
+      remoteChainSelector: 0n,
+      reason: `${x.extraBytes} bytes past the standard length: ${x.fix}`,
+    })),
     ...status.unreadableLanes.map((x) => ({
       check: 'LANE_UNREADABLE' as const,
       severity: 'warning' as const,
@@ -445,6 +472,18 @@ export async function expandGroup(
   }
   // the 2h writers below need a version-3 group and version-2 records: planned once those landed
   if (early.length) return { specs, findings }
+
+  // ── 4b, 5a, 5c: fee tokens, the member-lane resolution, the early bind (S9d, Q4, Q11) ──
+  const members = await membershipSteps(
+    ctx,
+    parsed.membership,
+    status,
+    g,
+    parsed.cutover,
+    cutoverAcksOf(parsed, G),
+  )
+  specs.push(...members.specs)
+  findings.push(...members.findings)
 
   // ── 5b: the uniform targets (or the one with the open session), one session at a time ──
   const targets = status.decimalsPerTarget.filter((t) => t.poolGroupAddress === G)
@@ -672,7 +711,7 @@ export async function expandGroup(
   }
 
   // ── 8, 9, 10: the G5 list, the dry run, the lanes (never while a binding session is open) ──
-  const before10 = [...bindIds, ...ftfIds]
+  const before10 = [...bindIds, ...ftfIds, ...members.ids]
   const migrateIds: string[] = []
   if (migrating && !g.bindingSession && !bindIds.length) {
     const checkId = stepId(ctx, 'checkFailClosedLanes')
@@ -748,6 +787,7 @@ export async function expandGroup(
   // ── 12, 13, 14: the post-check, the cutover, the legacy clear ──
   const ack = parsed.cutoverAcks.get(G) ?? { revisionZeroLanes: [], unboundTargets: [] }
   let cutId: string | undefined
+  let stopped = false
   if (!g.parityCutover) {
     const problems = postCheckProblems(status, g, parsed)
     for (const l of onChain(status.ftfRepair, G))
@@ -800,6 +840,11 @@ export async function expandGroup(
         })
       return { specs, findings }
     }
+    // S9d: the cutover's membership stops (rules 6, 7) resolved here, with their in-flight waits
+    const cut = cutoverMembership(ctx, parsed.membership, status, G, cutoverAcksOf(parsed, G))
+    specs.push(...cut.waits)
+    findings.push(...cut.findings)
+    stopped = cut.stoppedLanes.length > 0
     cutId = stepId(ctx, 'setPoolGroupParityCutover')
     specs.push(
       opStep(
@@ -808,7 +853,7 @@ export async function expandGroup(
           id: cutId,
           name: 'setPoolGroupParityCutover',
           operation: 'setPoolGroupParityCutover',
-          dependsOn: [checkId, ...after],
+          dependsOn: [checkId, ...after, ...cut.waitIds],
           summary: `the one-way parity cutover of ${G} (owner)`,
           writeSet: [keys.group(group), ...selectors.map((s) => keys.chain(group, s))],
           guardReads: [],
@@ -821,11 +866,11 @@ export async function expandGroup(
           confirmIrreversible: true as const,
           ...((ack.revisionZeroLanes.length ||
             ack.unboundTargets.length ||
-            ack.stoppedLanes?.length) && {
+            cut.stoppedLanes.length) && {
             acknowledge: {
               revisionZeroLanes: ack.revisionZeroLanes,
               unboundTargets: ack.unboundTargets,
-              ...(ack.stoppedLanes?.length && { stoppedLanes: ack.stoppedLanes }),
+              ...(cut.stoppedLanes.length && { stoppedLanes: cut.stoppedLanes }),
             },
           }),
         },
@@ -899,6 +944,17 @@ export async function expandGroup(
         'reexecutePendingInboundFtf',
         'faster-than-finality messages that failed during the migration are re-executed manually (ccip-cli manual-exec)',
         pass,
+      ),
+    )
+  // 15b: messages that failed on lanes the bind, a detach or the cutover stopped
+  if (stopped)
+    specs.push(
+      virtual(
+        ctx,
+        'reexecuteStoppedInbound',
+        'messages that failed on lanes the bind, a detach or the cutover stopped are re-executed manually once the lane works again (ccip-cli manual-exec)',
+        pass,
+        cutId ? [cutId] : [],
       ),
     )
   return { specs, findings }
@@ -1000,6 +1056,21 @@ export function postCheckProblems(
       `${d.policyId ?? 'group'}/${d.remoteChainSelector} (${d.stored} stored, ${d.found} found)`,
   )
   const unreadable = onChain(status.unreadableLanes, G).map(laneId)
+  // S9d (2h group 3): every member bound, every hand-linked lane a counted member lane (or
+  // resolved), each slot's count equal to its counted lanes, no State layout blocker
+  const hand = status.handLinkedLanes.filter((l) => l.poolGroupAddress === G)
+  const uncounted = hand.filter((l) => l.class === 'member' && !l.counted).map(laneId)
+  const countDrift = status.members
+    .filter((m) => m.poolGroupAddress === G && m.status === 'bound')
+    .flatMap((m) => {
+      const counted = hand.filter(
+        (l) => l.tokenAddress === m.tokenAddress && l.class === 'member' && l.counted,
+      ).length
+      return counted === m.linkedLaneCount
+        ? []
+        : [`${m.tokenAddress} (slot ${m.linkedLaneCount}, lanes ${counted})`]
+    })
+  const cutProblems = cutoverProblems(parsed.membership, status, G, cutoverAcksOf(parsed, G))
   const problems = [
     ...notMigrated.map(
       (x) => `${x} (run the plan again: migratePoolGroup, migratePoolGroupRecords)`,
@@ -1029,6 +1100,17 @@ export function postCheckProblems(
           `lanes that cannot be read: ${unreadable.join(', ')} (fix the lane, or the RPC that serves it, and run the plan again)`,
         ]
       : []),
+    ...(uncounted.length
+      ? [
+          `hand-linked member lanes not counted (MemberLaneNotCounted): ${uncounted.join(', ')} (bindPoolGroupMembers, step 5c)`,
+        ]
+      : []),
+    ...(countDrift.length
+      ? [
+          `members whose slot counts other than their counted lanes: ${countDrift.join(', ')} (report it to the program team)`,
+        ]
+      : []),
+    ...cutProblems,
   ]
   return problems
 }
@@ -1086,40 +1168,6 @@ export async function wholeSetWriterFits(
 }
 
 /**
- * An existing lookup table of `authority` that holds every address (minor 2: no duplicate
- * table when a later call does not pass the one created), found with `getProgramAccounts` on the
- * lookup table program by authority; `undefined` when none, or when the RPC refuses the scan.
- */
-async function findRecordTable(
-  ctx: PlannerContext,
-  authority: string,
-  addresses: readonly PublicKey[],
-): Promise<string | undefined> {
-  let found
-  try {
-    found = await ctx.chain.connection.getProgramAccounts(AddressLookupTableProgram.programId, {
-      filters: [{ memcmp: { offset: 22, bytes: authority } }],
-    })
-  } catch {
-    return undefined
-  }
-  for (const { pubkey, account } of found) {
-    try {
-      const table = new AddressLookupTableAccount({
-        key: pubkey,
-        state: AddressLookupTableAccount.deserialize(account.data),
-      })
-      if (!table.isActive()) continue
-      const held = new Set(table.state.addresses.map((a) => a.toBase58()))
-      if (addresses.every((a) => held.has(a.toBase58()))) return pubkey.toBase58()
-    } catch {
-      // not a lookup table this check can read
-    }
-  }
-  return undefined
-}
-
-/**
  * The record table of one group (§2.6 item 4): nothing when no whole-set writer remains or one
  * fits without it; an existing table of the table payer added to the run's budget (with a finding
  * for unsigned callers); else the `createPoolGroupRecordTable` step. Returns that step's id.
@@ -1157,7 +1205,7 @@ async function recordTable(
       (a): a is string => a !== undefined,
     ),
   )) {
-    existing = await findRecordTable(ctx, authority, keys)
+    existing = await findLookupTable(ctx, authority, keys)
     if (existing) break
   }
   if (existing) {
@@ -1185,7 +1233,7 @@ async function recordTable(
       (a): a is string => a !== undefined,
     ),
   )) {
-    const older = await findRecordTable(ctx, authority, withoutRegistry)
+    const older = await findLookupTable(ctx, authority, withoutRegistry)
     if (!older) continue
     findings.push({
       check: 'RECORD_TABLE_STALE',
@@ -1197,98 +1245,16 @@ async function recordTable(
     break
   }
   const id = stepId(ctx, 'createPoolGroupRecordTable')
-  specs.push(recordTableStep(ctx, runCtx, id, keys))
-  return id
-}
-
-/**
- * `createPoolGroupRecordTable`: a lookup table holding the group's records (§2.6 item 4), created
- * and filled by `lookupTablePayer` (its authority), slot-bound: it is never a Squads vault step.
- * The signed run adds it to the run's budget; an unsigned caller passes `created.recordLookupTable`
- * in `solana.budget.lookupTableAddresses` on the next calls.
- */
-function recordTableStep(
-  ctx: PlannerContext,
-  runCtx: PlannerContext,
-  id: string,
-  addresses: PublicKey[],
-): StepSpec<Name> {
-  const create = new CreateLookupTable()
-  const append = new AppendToLookupTable()
-  const additionalAddresses = addresses.map((a) => a.toBase58())
-  const useTable = (table: string) => {
-    runCtx.budget = {
-      ...runCtx.budget,
-      lookupTableAddresses: [...(runCtx.budget?.lookupTableAddresses ?? []), table],
-    }
-  }
-  return specOf(
-    ctx,
-    {
+  specs.push(
+    lookupTableStep<Name>(ctx, runCtx, {
       id,
       name: 'createPoolGroupRecordTable',
-      operation: 'createLookupTable',
-      summary: `create the record lookup table of ${ctx.ref.group.toBase58()} (${addresses.length} addresses) for its whole-set writers`,
-      inputs: { addresses: additionalAddresses },
-      writeSet: [],
-      guardReads: [],
-      signer: { kind: 'anyone', ...(ctx.lookupTablePayer && { address: ctx.lookupTablePayer }) },
-    },
-    {
-      run: {
-        generate: async (payer) => {
-          const p = ctx.lookupTablePayer ?? payer
-          const made = await create.generate(ctx.chain, {
-            mode: 'createEmpty',
-            payer: p,
-            authority: p,
-          })
-          // the table does not exist before its creation lands, so the extends are built from the
-          // address the creation derives, without reading it (appendToLookupTable reads it)
-          const table = new PublicKey(made.lookupTableAddress)
-          const extendTxs: PoolGroupUnsignedTx[] = []
-          for (let i = 0; i < addresses.length; i += EXTEND_CHUNK_SIZE)
-            extendTxs.push(
-              toPlannerTx(
-                {
-                  family: ChainFamily.Solana,
-                  instructions: [
-                    AddressLookupTableProgram.extendLookupTable({
-                      payer: new PublicKey(p),
-                      authority: new PublicKey(p),
-                      lookupTable: table,
-                      addresses: addresses.slice(i, i + EXTEND_CHUNK_SIZE),
-                    }),
-                  ],
-                },
-                p,
-                [],
-                'lookup-table-authority',
-              ),
-            )
-          return {
-            transactions: [toPlannerTx(made, p, [], 'lookup-table-authority'), ...extendTxs],
-            findings: [],
-            created: { recordLookupTable: made.lookupTableAddress },
-          }
-        },
-        execute: async (wallet) => {
-          const made = await create.execute(ctx.chain, { mode: 'createEmpty', wallet })
-          const filled = await append.execute(ctx.chain, {
-            lookupTableAddress: made.lookupTableAddress,
-            additionalAddresses,
-            wallet,
-          })
-          useTable(made.lookupTableAddress)
-          return {
-            hashes: [...made.hashes, ...filled.hashes],
-            findings: [],
-            created: { recordLookupTable: made.lookupTableAddress },
-          }
-        },
-      },
-    },
+      summary: `create the record lookup table of ${ctx.ref.group.toBase58()} (${keys.length} addresses) for its whole-set writers`,
+      addresses: keys,
+      createdKey: 'recordLookupTable',
+    }),
   )
+  return id
 }
 
 /** For tests: the plan's step names. @internal */

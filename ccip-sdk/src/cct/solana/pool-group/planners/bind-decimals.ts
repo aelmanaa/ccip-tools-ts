@@ -344,7 +344,7 @@ export async function expandBinding(
   const ownedByRun = ours && landedBegin !== undefined
   if (bound !== null && !session) {
     findings.push({
-      check: 'LANE_UNREADABLE',
+      check: 'DECIMALS_BOUND',
       severity: 'warning',
       tokenAddress: '',
       remoteChainSelector: 0n,
@@ -496,6 +496,7 @@ export async function expandBinding(
                 tokenAddress: w.tokenAddress,
                 direction: w.direction,
                 config: w.target,
+                ...(w.fastFinality && { fastFinality: true }),
               })),
             }),
           },
@@ -511,7 +512,7 @@ export async function expandBinding(
           recordType: 'rateLimit',
           reason:
             l.action === 'write'
-              ? `moving RATE_LIMIT inline writes the lane's ${l.direction} bucket in the same transaction: ${l.target.capacity} at ${l.target.rate}/s (${parsed.strandedLimits === 'scaled' ? `the record's ${l.record.capacity} at ${l.record.rate}/s scaled from ${decimals} to the mint's ${l.mintDecimals} decimals` : "the record's limit the lane has now"}; the stored inline bucket was ${l.inline.enabled ? `${l.inline.capacity} at ${l.inline.rate}/s` : 'disabled'})`
+              ? `moving RATE_LIMIT inline writes the lane's ${l.fastFinality ? 'fast-finality ' : ''}${l.direction} bucket in the same transaction: ${l.target.capacity} at ${l.target.rate}/s (${parsed.strandedLimits === 'scaled' ? `the record's ${l.record.capacity} at ${l.record.rate}/s scaled from ${decimals} to the mint's ${l.mintDecimals} decimals` : "the record's limit the lane has now"}; the stored inline bucket was ${l.inline.enabled ? `${l.inline.capacity} at ${l.inline.rate}/s` : 'disabled'})`
               : `the record does not limit the lane's ${l.direction} transfers, but its stored inline bucket (${l.inline.capacity} at ${l.inline.rate}/s) applies once RATE_LIMIT is inline: check it, and write another with setPoolGroupMemberLaneInline (rateLimitBucket) if it is not the limit you want`,
         })
       }
@@ -660,7 +661,7 @@ export async function expandBinding(
     }
   if (up.length)
     findings.push({
-      check: 'LANE_UNREADABLE',
+      check: 'LANE_COUNT_DRIFT',
       severity: 'warning',
       tokenAddress: '',
       remoteChainSelector: up[0]!,
@@ -817,6 +818,8 @@ export type StrandedInlineLimit = {
   loosens: boolean
   /** `keep`: the stored config is the target; `write`: the move writes the target; `warn`: the record does not limit this direction, the stored config does. */
   action: 'keep' | 'write' | 'warn'
+  /** The fast-finality bucket (the lane's FTF override), written with the default pair (S9 §3.3, Q6). */
+  fastFinality?: boolean
 }
 
 /**
@@ -836,11 +839,28 @@ export function strandedInlineLimits(
   if (!record || isUnread(record) || !state.token) return []
   const mintDecimals = state.token.decimals
   const { base } = state.chainConfig
-  return (['outbound', 'inbound'] as const).map((direction) => {
-    const rec = decodeRateLimitConfig(record.rateLimit[direction])
-    const inline = decodeRateLimitConfig(
-      (direction === 'outbound' ? base.outboundRateLimit : base.inboundRateLimit).cfg,
-    )
+  const pair = (fastFinality: boolean) =>
+    (['outbound', 'inbound'] as const).map((direction) => {
+      const rec = decodeRateLimitConfig(
+        fastFinality
+          ? direction === 'outbound'
+            ? record.rateLimit.ftfOutbound
+            : record.rateLimit.ftfInbound
+          : record.rateLimit[direction],
+      )
+      const inline = fastFinality
+        ? state.ftfOverrideConfig![direction]
+        : decodeRateLimitConfig(
+            (direction === 'outbound' ? base.outboundRateLimit : base.inboundRateLimit).cfg,
+          )
+      return limitOf(direction, rec, inline, fastFinality)
+    })
+  const limitOf = (
+    direction: 'outbound' | 'inbound',
+    rec: RateLimitConfig,
+    inline: RateLimitConfig,
+    fastFinality: boolean,
+  ): StrandedInlineLimit => {
     const target: RateLimitConfig =
       rec.enabled && scale
         ? {
@@ -861,9 +881,15 @@ export function strandedInlineLimits(
       inline,
       loosens:
         rec.enabled && target.enabled && (target.capacity > rec.capacity || target.rate > rec.rate),
-      action: same ? 'keep' : rec.enabled ? 'write' : 'warn',
+      // S9 §3.3 (Q6): the FTF pair follows the record's FTF config, a disabled one included (an
+      // enabled stored config would otherwise apply a limit nobody chose)
+      action: same ? 'keep' : rec.enabled || fastFinality ? 'write' : 'warn',
+      ...(fastFinality && { fastFinality: true }),
     }
-  })
+  }
+  // the FTF pair only where the lane has its override (it holds the FTF buckets); without one, FTF
+  // transfers draw on the default bucket
+  return [...pair(false), ...(state.ftfOverrideConfig ? pair(true) : [])]
 }
 
 /** For tests: the step specs' names. @internal */

@@ -18,10 +18,7 @@ import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneKey } from '../../../multi-token-pool.ts'
 import { decodeRemoteAddress } from '../../../remote-address.ts'
-import {
-  deriveTokenPoolConfigPda,
-  deriveTokenPoolProgramDataPda,
-} from '../../programs/token-pool.ts'
+import { deriveTokenPoolProgramDataPda } from '../../programs/token-pool.ts'
 import {
   type GroupAccount,
   type GroupChainPolicyAccount,
@@ -29,8 +26,6 @@ import {
   decodePoolGroupChainConfigV2,
   poolGroupPdas,
   poolGroupRecordView,
-  poolStateAllowListLen,
-  readStateGroupTail,
 } from '../accounts.ts'
 import { decodeFeeConfig, decodeParity, decodeRateLimitConfig, toBigInt } from '../decode.ts'
 import {
@@ -48,6 +43,11 @@ import { overheadDriftReason, predictLaneConversion } from '../operations/migrat
 import { laneId } from '../operations/write-common.ts'
 import { getPoolGroupProgramFeatures } from '../program.ts'
 import { bindingMembers, recount } from './bind-decimals.ts'
+import {
+  applyGroupMembership,
+  readBillingTokens,
+  readGroupMembership,
+} from './parity-membership.ts'
 import type { PoolGroupParityLaneItem, PoolGroupParityStatus } from './types.ts'
 
 /** The fix text of a 2g write, made before the upgrade with the S7 SDK. */
@@ -262,7 +262,18 @@ export async function readParityStatus(
     records: [],
     policies: [],
     flaggedRecords: [],
-    stateSlack: [],
+    stateLayout: [],
+    registries: [],
+    members: [],
+    handLinkedLanes: [],
+    mintsInTwoGroups: [],
+    memberStandaloneLanes: [],
+    feeVaults: [],
+    subsetStops: [],
+    cutoverMembershipStops: [],
+    pausedOwnerExits: [],
+    leftSlots: [],
+    chainCapacity: [],
     ownPoolsOverflow: [],
     decimalsPerTarget: [],
     onboardingFrozen: [],
@@ -280,6 +291,14 @@ export async function readParityStatus(
     blockers: [],
   }
   const before = (fix: string) => (parity2h ? fix : `${BEFORE}${fix}`)
+  // S9d: each mint's groups program-wide (a mint in two groups: the bind stops the other's lanes)
+  const groupsOfMint = new Map<string, Set<string>>()
+  for (const [g, lanes] of lanesByGroup)
+    for (const l of lanes) {
+      const m = l.mint.toBase58()
+      groupsOfMint.set(m, (groupsOfMint.get(m) ?? new Set()).add(g))
+    }
+  const billing = await readBillingTokens(chain, program)
   for (const address of groups) {
     const read = await readGroup(
       chain,
@@ -287,8 +306,28 @@ export async function readParityStatus(
       address,
       lanesByGroup.get(address.toBase58()) ?? [],
     )
-    applyGroup(status, read, await readPoolGroupLaneStates(chain, program, read.lanes), before)
-    status.stateSlack.push(...(await stateSlackOf(chain, program, read.lanes)))
+    const states = await readPoolGroupLaneStates(chain, program, read.lanes)
+    applyGroup(status, read, states, before)
+    // S9d (2h group 3, items 1-8): the membership lists, the State layouts (replacing stateSlack)
+    const parity = decodeParity(read.group.parity)
+    applyGroupMembership(
+      status,
+      await readGroupMembership(
+        operation,
+        chain,
+        program,
+        {
+          address,
+          parityCutover: parity.parityCutover,
+          chains: read.group.chainSelectors.length,
+          policyChains: read.policies.map((p) => ({ policyId: p.id, chains: p.records.length })),
+        },
+        states,
+        [...new Set(read.lanes.map((l) => l.mint.toBase58()))],
+        billing,
+      ),
+      groupsOfMint,
+    )
   }
   if (opts.pendingInboundFtf) status.pendingInboundFtf = await pendingInbound(chain, status)
   status.blockers = blockersOf(status)
@@ -614,38 +653,6 @@ export function ftfBucketsEmpty(s: PoolGroupLaneState): boolean {
   return limited.length > 0 && limited.every(([d]) => tokens[d] === 0n)
 }
 
-/** `State` accounts with bytes no known tail explains (the token pause refuses them). */
-async function stateSlackOf(
-  chain: SolanaChain,
-  program: PublicKey,
-  lanes: readonly PoolGroupLaneRequest[],
-): Promise<PoolGroupParityStatus['stateSlack']> {
-  const mints = [...new Set(lanes.map((l) => l.mint.toBase58()))]
-  const infos = await getMultipleAccountsInfoPaged(
-    chain.connection,
-    mints.map((m) => deriveTokenPoolConfigPda(program, new PublicKey(m))),
-  )
-  return mints.flatMap((m, i) => {
-    const info = infos[i]
-    if (!info?.owner.equals(program)) return []
-    let tail
-    try {
-      tail = readStateGroupTail(info.data, poolStateAllowListLen(info.data))
-    } catch {
-      return []
-    }
-    return tail.layout === 'invalid'
-      ? [
-          {
-            tokenAddress: m,
-            extraBytes: tail.extraBytes,
-            fix: 'the pool State has bytes no known layout explains: setPoolGroupTokenPause refuses the mint (InvalidStateLayout); not fixable through the SDK, report it',
-          },
-        ]
-      : []
-  })
-}
-
 /** The ProgramData allocation (2g, for the extend). */
 async function extendOf(
   chain: SolanaChain,
@@ -754,8 +761,10 @@ function blockersOf(status: PoolGroupParityStatus): string[] {
     out.push(
       `fail closed once migrated (G5; left at revision 0 unless acknowledged): ${lanes(status.failClosedAfterMigration)}`,
     )
-  if (status.stateSlack.length)
-    out.push(`pool States with slack: ${status.stateSlack.map((s) => s.tokenAddress).join(', ')}`)
+  if (status.stateLayout.length)
+    out.push(
+      `pool States no 2h layout explains (InvalidStateLayout): ${status.stateLayout.map((s) => `${s.tokenAddress} (+${s.extraBytes} B)`).join(', ')}`,
+    )
   const down = status.laneTotalDrift.filter((d) => d.found < d.stored)
   if (down.length)
     out.push(

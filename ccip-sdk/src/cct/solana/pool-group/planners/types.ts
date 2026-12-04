@@ -45,6 +45,7 @@ import type {
 export const POOL_GROUP_ONBOARDING_STEPS = [
   'createPoolGroup',
   'setPoolGroupDefaults',
+  'setPoolGroupFeeTokens',
   'tokenDeployPool',
   'tokenRegisterAdmin',
   'tokenAcceptAdmin',
@@ -103,12 +104,17 @@ export type PoolGroupChainEnablementStepName = (typeof POOL_GROUP_CHAIN_ENABLEME
  */
 export const POOL_GROUP_LEAVE_STEPS = [
   'withdrawMemberFeeTokens',
+  'createLeaveLookupTable',
+  'dropMemberRemoteTokens',
   'pauseLaneOutbound',
   'awaitRemoteOutboundStop',
   'awaitDrain',
   'unlinkPoolGroupLanes',
+  'dropAndUnlink',
+  'detachAndCloseLanes',
   'raiseOwnFee',
   'dropChainsAndCloseLanes',
+  'awaitOutboundDrain',
   'closePoolGroupMembers',
 ] as const
 /** One token removal step name. */
@@ -150,7 +156,13 @@ export const POOL_GROUP_PARITY_MIGRATION_STEPS = [
   'awaitProgramUpgrade',
   'createPoolGroupRecordTable',
   'migratePoolGroup',
+  'setPoolGroupFeeTokens',
   'migratePoolGroupRecords',
+  'resolveMemberLanes',
+  'awaitRemoteOutboundStop',
+  'awaitDrain',
+  'detachPoolGroupMemberLanes',
+  'bindPoolGroupMembers',
   'bindUniformTargets',
   'initPoolGroupLaneFtfBuckets',
   'resetPoolGroupLaneBuckets',
@@ -162,6 +174,7 @@ export const POOL_GROUP_PARITY_MIGRATION_STEPS = [
   'setPoolGroupParityCutover',
   'clearPoolGroupRecordLegacyPools',
   'reexecutePendingInboundFtf',
+  'reexecuteStoppedInbound',
 ] as const
 /** One 2h migration step name. */
 export type PoolGroupParityMigrationStepName = (typeof POOL_GROUP_PARITY_MIGRATION_STEPS)[number]
@@ -375,6 +388,19 @@ export type SolanaOnboardMultiTokenPoolTokensParams = MultiTokenPoolPlanOptions 
        * before it lands. Without it a live chain gives `blockedBy`.
        */
       acknowledgeLiveAdmission?: boolean
+      /**
+       * 2h group 3 (G6): the fee tokens the group lists before the first join, when it lists none:
+       * at most 4 mints, or `'billing'` (the default: the pool program router's enabled billing
+       * tokens). `FEE_COLLECTOR_ROLE` signs it.
+       */
+      feeTokens?: string[] | 'billing'
+      /**
+       * 2h group 3: lanes the joins stop at once (each token's standalone lanes in this pool
+       * program, rule 1, and its lanes linked to other groups, rule 2), once their remote side
+       * stopped and nothing is in flight. Unlisted, a join that stops a live lane is refused with
+       * the list (close the lanes, or list them here).
+       */
+      acknowledgeStoppedLanes?: MultiTokenPoolLaneKey[]
     }
     /** Not on Solana. */
     evm?: never
@@ -496,6 +522,23 @@ export type SolanaRemoveMultiTokenPoolTokenParams = MultiTokenPoolPlanOptions &
        * `awaitDrain`, because closing strands inbound messages still in flight.
        */
       confirmInFlightDrained?: MultiTokenPoolLaneKey[]
+      /**
+       * 2h group 3 (S9 revision 2): `'leave'` (the default): the token owner leaves. A bound member
+       * pauses nothing: the remote side stops, the inbound drains, one owner transaction unlinks its
+       * hand-linked lanes, drops its chains and closes its driven lanes, the outbound drains
+       * (`confirmOutboundDrained`), then the leave. An unbound (pre-2h) member keeps the pause flow,
+       * its unlink lifting the group's lane pause in the same transaction. `'deregister'`: a group
+       * admin removes the token (EVM `applyTokenProfileUpdates` removal): its remote tokens are
+       * dropped first (no crank can recreate a driven lane after it), then per chain its hand-linked
+       * lanes are detached and its driven lanes closed as a group role (pauses never block; the
+       * owner's inline settings are lost), then the admin closes the member.
+       */
+      mode?: 'leave' | 'deregister'
+      /**
+       * A bound member's leave: lanes whose outbound messages (sent from this chain before the
+       * unlink) the caller confirms executed on the remote side; the leave waits for them.
+       */
+      confirmOutboundDrained?: MultiTokenPoolLaneKey[]
     }
     /** Not on Solana. */
     evm?: never
@@ -672,14 +715,124 @@ export type PoolGroupParityStatus = {
     /** The lanes reading it. */
     lanes: MultiTokenPoolLaneKey[]
   })[]
-  /** Mints whose pool `State` carries bytes no known tail explains (the token pause refuses them). */
-  stateSlack: {
+  /**
+   * Item 8 (replaces S8's `stateSlack`): every member's and every linked mint's pool `State` whose
+   * length is neither the standard one nor the standard one + 64 (a 48-byte pre-group-3 tail, or any
+   * other slack). A blocker: every 2h path that reads the tail refuses it (`InvalidStateLayout`).
+   */
+  stateLayout: {
     /** The mint. */
     tokenAddress: string
-    /** Bytes past the standard length. */
+    /** Bytes past the standard length (0 when shorter than it). */
     extraBytes: number
     /** What to do. */
     fix: string
+  }[]
+  /** Per group: its registry (2h group 3), or `null` before the first join or fee list. */
+  registries: {
+    /** The pool group. */
+    poolGroupAddress: string
+    /** The registry version (1, or 2 once it lists fee tokens); `null` when there is none. */
+    version: number | null
+    /** Members. */
+    memberCount: number
+    /** Members bound in their mint's `State` slot (the cutover needs every one: `MembersNotBound`). */
+    boundMemberCount: number
+    /** The fee tokens a leave sweeps besides the member's mint. */
+    feeTokens: string[]
+    /** The router's enabled billing tokens the list leaves out (`null`: not read). */
+    unlistedBillingTokens: string[] | null
+  }[]
+  /** Every `GroupMember` with its mint's slot: bound here, unbound, bound in another group, or left. */
+  members: {
+    /** The pool group. */
+    poolGroupAddress: string
+    /** The member's mint. */
+    tokenAddress: string
+    /** `'bound'` here, `'unbound'` (a pre-2h member), `'boundElsewhere'`, or `'left'` a group. */
+    status: 'bound' | 'unbound' | 'boundElsewhere' | 'left'
+    /** The group its slot names, when another. */
+    slotGroup?: string
+    /** Its counted hand-linked lanes, while bound here. */
+    linkedLaneCount: number
+  }[]
+  /**
+   * Items 1-3: each hand-linked lane, classified by its mint's slot: (a) `'member'` of the lane's
+   * group (`counted` or not: an uncounted one is bound at 5c), (b) `'nonMember'` (a mint that never
+   * joined, or left), (c) `'otherGroupMember'` (bound in another group). (b) and (c) are resolved at
+   * 5a (`resolve.detach` / `resolve.acknowledgeStop`), else the plan blocks before the cutover.
+   */
+  handLinkedLanes: (MultiTokenPoolLaneKey & {
+    /** The lane's group. */
+    poolGroupAddress: string
+    /** Its class. */
+    class: 'member' | 'nonMember' | 'otherGroupMember'
+    /** Counted in its mint's membership (`member_counted`). */
+    counted: boolean
+    /** Open in some direction now (not paused, not failing closed). */
+    live: boolean
+  })[]
+  /** Mints with lanes linked to more than one group (the bind stops the others: rule 2). */
+  mintsInTwoGroups: {
+    /** The mint. */
+    tokenAddress: string
+    /** The groups its lanes link to. */
+    poolGroupAddresses: string[]
+  }[]
+  /** Item 4: standalone lanes of member mints (a bind stops them: rule 1, `MemberLaneNotLinked`). */
+  memberStandaloneLanes: (MultiTokenPoolLaneKey & {
+    /** The group the mint is a member of. */
+    poolGroupAddress: string
+    /** A 1.6-only lane (a `ChainConfig` alone). */
+    v1Only: boolean
+  })[]
+  /** Item 5: per member, the fee balances in its vault, and which a leave would sweep. */
+  feeVaults: {
+    /** The pool group. */
+    poolGroupAddress: string
+    /** The member's mint. */
+    tokenAddress: string
+    /** The fee token (the member's own mint for the in-mint vault). */
+    feeTokenAddress: string
+    /** The balance, in base units. */
+    amount: bigint
+    /** Swept at a leave: the member's own mint, or a token the group lists. */
+    listed: boolean
+    /** The vault account is frozen (the owner's leave is then refused for its own mint). */
+    frozen: boolean
+  }[]
+  /** Item 6, rule 7: live hand-linked lanes the cutover stops (CONNECTION from a Subset record that does not admit the member). */
+  subsetStops: (MultiTokenPoolLaneKey & {
+    /** The pool group. */
+    poolGroupAddress: string
+  })[]
+  /** Rule 6: live lanes linked to the group whose mint is not a bound member: the cutover stops them. */
+  cutoverMembershipStops: (MultiTokenPoolLaneKey & {
+    /** The pool group. */
+    poolGroupAddress: string
+  })[]
+  /** Item 7: lanes the group pauses (lane, chain, group or token pause): their owners cannot unlink until it lifts. */
+  pausedOwnerExits: (MultiTokenPoolLaneKey & {
+    /** The pool group. */
+    poolGroupAddress: string
+  })[]
+  /** Mints whose slot names a group they left: until that group cuts over, no other group can take them. */
+  leftSlots: {
+    /** The mint. */
+    tokenAddress: string
+    /** The group it left. */
+    poolGroupAddress: string
+    /** Whether that group has cut over (the slot is then released). */
+    cutOver: boolean
+  }[]
+  /** Groups and named policies with more than 24 chains, and their allocation. */
+  chainCapacity: {
+    /** The pool group. */
+    poolGroupAddress: string
+    /** The named policy, or `null` for the group. */
+    policyId: number | null
+    /** Its chains. */
+    chains: number
   }[]
   /** Lanes with more than 32 own pools once converted (`TooManyLaneRemotePools`). */
   ownPoolsOverflow: PoolGroupParityLaneItem[]
@@ -893,9 +1046,11 @@ export type SolanaMigratePoolGroupToParityParams = MultiTokenPoolPlanOptions &
               }
           )[]
           /**
-           * Live lanes the cutover stops through the membership rules (rule 6: a mint that is not
-           * a bound member; rule 7: outside the chain record's subset), exactly as
-           * `setPoolGroupParityCutover.acknowledge.stoppedLanes`. S9d resolves them in the plan.
+           * Lanes the cutover may stop through the membership rules (rule 6: a mint that is not a
+           * bound member; rule 7: outside the chain record's subset). The plan computes the
+           * cutover's exact list itself (S9d); a lane listed here is resolved (as
+           * `resolve.acknowledgeStop`) and stops without the in-flight waits (as
+           * `acknowledgeStoppedLanes`).
            */
           stoppedLanes?: MultiTokenPoolLaneKey[]
         }
@@ -903,6 +1058,35 @@ export type SolanaMigratePoolGroupToParityParams = MultiTokenPoolPlanOptions &
     }
     /** The 2h binary's size in bytes, for the pre-flight's extend size (2g only). */
     newProgramSize?: number
+    /**
+     * The fee tokens step 4b lists when a group lists none (2h group 3, G6): at most 4 mints, or
+     * `'billing'` (the default: the pool program router's enabled billing tokens). Passed as a list,
+     * a group whose list differs is rewritten too.
+     */
+    feeTokens?: string[] | 'billing'
+    /**
+     * Step 5a (Q11): what to do with the lanes the bind or the cutover stops. Without an entry, a
+     * hand-linked lane of a non-member (b) or of another group's member (c), a member's standalone
+     * lane and a member's lane in another group block the step that stops them, with each owner's
+     * fix. Exact lists (a lane the plan does not find is ignored, so a resumed plan stays valid).
+     */
+    resolve?: {
+      /** Hand-linked lanes of the group the group detaches (`detachPoolGroupMemberLanes`, group role). */
+      detach?: MultiTokenPoolLaneKey[]
+      /** Lanes left in place: they stop at the bind (rules 1, 2) or the cutover (rules 6, 7). */
+      acknowledgeStop?: MultiTokenPoolLaneKey[]
+    }
+    /**
+     * Live lanes whose stop (by the bind, a detach or the cutover) the operator accepts without the
+     * in-flight waits (the in-flight runbook, Minor 6): messages that then fail are re-executed
+     * manually (step 15b). Other live stopped lanes wait for `confirmRemoteOutboundStopped` (or the
+     * remote read) and `confirmInFlightDrained`.
+     */
+    acknowledgeStoppedLanes?: MultiTokenPoolLaneKey[]
+    /** Lanes whose remote side the caller attests stopped sending (unreadable remotes only). */
+    confirmRemoteOutboundStopped?: MultiTokenPoolLaneKey[]
+    /** Lanes whose inbound messages in flight the caller attests drained. */
+    confirmInFlightDrained?: MultiTokenPoolLaneKey[]
     /** Solana execution options (`crankPayer` pays the permissionless steps, `lookupTablePayer` the record table). */
     solana?: SolanaMultiTokenPoolPlannerExecutionOptions
     /** Not on Solana. */
@@ -958,6 +1142,8 @@ export type SolanaMultiTokenPoolPlannerBindings = {
       create?: PoolGroupOnboardingCreate
       laneKind?: 'driven' | 'linked'
       acknowledgeLiveAdmission?: boolean
+      feeTokens?: string[] | 'billing'
+      acknowledgeStoppedLanes?: MultiTokenPoolLaneKey[]
     }
     tokenExtension: NonNullable<SolanaMultiTokenPoolOnboardingToken['solana']>
     plan: PoolGroupPlan<PoolGroupOnboardingStepName>
@@ -985,6 +1171,8 @@ export type SolanaMultiTokenPoolPlannerBindings = {
       remoteChainSelectors?: bigint[]
       confirmRemoteOutboundStopped?: MultiTokenPoolLaneKey[]
       confirmInFlightDrained?: MultiTokenPoolLaneKey[]
+      mode?: 'leave' | 'deregister'
+      confirmOutboundDrained?: MultiTokenPoolLaneKey[]
     }
     tokenExtension: object
     plan: PoolGroupPlan<PoolGroupLeaveStepName>

@@ -6,10 +6,16 @@
  * @packageDocumentation
  */
 
-import { PublicKey } from '@solana/web3.js'
+import {
+  AddressLookupTableAccount,
+  AddressLookupTableProgram,
+  ComputeBudgetProgram,
+  PublicKey,
+} from '@solana/web3.js'
 
 import type { ChainGetter, LaneRecordType } from '../../../../chain.ts'
 import type { FinalityAllowed } from '../../../../extra-args.ts'
+import { ChainFamily } from '../../../../networks.ts'
 import { canonicalJson } from '../../../canonical.ts'
 import { type PlannedStepFields, stableChunks } from '../../../multi-token-pool-plan-engine.ts'
 import type {
@@ -19,6 +25,11 @@ import type {
   MultiTokenPoolStepSigner,
 } from '../../../multi-token-pool.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import {
+  AppendToLookupTable,
+  EXTEND_CHUNK_SIZE,
+} from '../../token-admin-registry/operations/append-to-lookup-table.ts'
+import { CreateLookupTable } from '../../token-admin-registry/operations/create-lookup-table.ts'
 import { parseAllowedFinality } from '../../token-pool/operations/chain-config-v2.ts'
 import { poolGroupPdas } from '../accounts.ts'
 import { POOL_GROUP_POLICY_TYPES } from '../decode.ts'
@@ -31,6 +42,7 @@ import { CheckMultiTokenPoolLane } from '../operations/multi-token-pool.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from '../operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from '../operations/policies.ts'
 import { readPoolStates } from '../operations/write-common.ts'
+import { executePoolGroupTransactions, packPoolGroupTransactions } from '../packer.ts'
 import {
   type PoolGroupGate,
   FINALITY_WRITE,
@@ -53,6 +65,7 @@ import type {
   PoolGroupSectionUpdate,
   PoolGroupTypeSource,
   PoolGroupUnsignedResult,
+  PoolGroupUnsignedTx,
 } from '../write-types.ts'
 import {
   type PlannerContext,
@@ -63,6 +76,7 @@ import {
   laneKeyOf,
   specOf,
   stepId,
+  toPlannerTx,
 } from './context.ts'
 
 /** Lanes per materialize, assign or sync step (the op packs them into as many transactions as fit). @internal */
@@ -860,6 +874,226 @@ export function checkStep<Name extends string>(
             .map((f) => `${f.check} on ${f.tokenAddress} → ${f.remoteChainSelector}: ${f.reason}`)
             .join('; ')}`,
         }
+      },
+    },
+  )
+}
+
+/**
+ * A step whose ops land in **one** transaction (S9 revision 2, M1: a bound member's unlink, chain
+ * drop and lane close; never split, so no lane is left sending while the others stopped). Each op
+ * builds on current state with all its guards (`generate` with the step's signer as `authority`);
+ * their instructions (compute budget left out) are packed as one item under the run's budget, so a
+ * write that does not fit is refused with the packer's reason (pass a lookup table), never split.
+ * The signed path builds the same and sends it with the wallet.
+ * @internal
+ */
+export function oneTransactionStep<Name extends string>(
+  ctx: PlannerContext,
+  fields: Omit<PlannedStepFields<Name>, 'inputs' | 'signer'> & { signer: MultiTokenPoolStepSigner },
+  parts: readonly {
+    op: PoolGroupOpLike<{ authority?: string }>
+    params: Record<string, unknown>
+    /** This part's signer when it is not the step's (a second signer of the transaction). */
+    signer?: MultiTokenPoolStepSigner
+  }[],
+): StepSpec<Name> {
+  const authority = resolvedAddress(ctx, fields.signer)
+  const authorityOf = (p: (typeof parts)[number]) =>
+    p.signer ? resolvedAddress(ctx, p.signer) : authority
+  const build = async (payer: string) => {
+    const built = []
+    for (const p of parts)
+      built.push(
+        await p.op.generate(ctx.chain, { ...p.params, authority: authorityOf(p), payer } as never),
+      )
+    const instructions = built.flatMap((r) =>
+      r.transactions.flatMap((t) =>
+        t.instructions.filter((ix) => !ix.programId.equals(ComputeBudgetProgram.programId)),
+      ),
+    )
+    const signerRoles = Object.fromEntries(
+      built.flatMap((r) =>
+        r.transactions.flatMap((t) =>
+          t.requiredSigners
+            .filter((s) => s.role !== 'payer' && s.address !== payer)
+            .map((s) => [s.address, s.role] as const),
+        ),
+      ),
+    )
+    const tokenAddresses = [
+      ...new Set(built.flatMap((r) => r.transactions.flatMap((t) => t.tokenAddresses))),
+    ]
+    const packed = await packPoolGroupTransactions({
+      operation: ctx.operation,
+      chain: ctx.chain,
+      payer: new PublicKey(payer),
+      items: [{ tokenAddresses, instructions, signerRoles }],
+      ...(ctx.budget && { budget: ctx.budget }),
+    })
+    return {
+      transactions: packed.transactions,
+      findings: built.flatMap((r) => r.findings),
+      affectedLanes: built.flatMap((r) => r.affectedLanes),
+      goingLive: built.flatMap((r) => r.goingLive),
+    } satisfies PoolGroupUnsignedResult
+  }
+  return specOf(
+    ctx,
+    {
+      ...fields,
+      inputs: Object.fromEntries(
+        parts.map((p, i) => [`${i}`, inputsOf({ ...p.params, authority: authorityOf(p) })]),
+      ),
+    },
+    {
+      run: {
+        generate: async (payer) => {
+          const r = await build(payer)
+          return { transactions: r.transactions, findings: r.findings }
+        },
+        execute: async (wallet) => {
+          const r = await executePoolGroupTransactions({
+            operation: ctx.operation,
+            chain: ctx.chain,
+            wallet,
+            build: () => build(wallet.publicKey.toBase58()),
+          })
+          return { hashes: r.transactions.map((t) => t.hash), findings: r.findings }
+        },
+      },
+    },
+  )
+}
+
+/**
+ * An existing lookup table of `authority` that holds every address (minor 2: no duplicate
+ * table when a later call does not pass the one created), found with `getProgramAccounts` on the
+ * lookup table program by authority; `undefined` when none, or when the RPC refuses the scan.
+ */
+export async function findLookupTable(
+  ctx: PlannerContext,
+  authority: string,
+  addresses: readonly PublicKey[],
+): Promise<string | undefined> {
+  let found
+  try {
+    found = await ctx.chain.connection.getProgramAccounts(AddressLookupTableProgram.programId, {
+      filters: [{ memcmp: { offset: 22, bytes: authority } }],
+    })
+  } catch {
+    return undefined
+  }
+  for (const { pubkey, account } of found) {
+    try {
+      const table = new AddressLookupTableAccount({
+        key: pubkey,
+        state: AddressLookupTableAccount.deserialize(account.data),
+      })
+      if (!table.isActive()) continue
+      const held = new Set(table.state.addresses.map((a) => a.toBase58()))
+      if (addresses.every((a) => held.has(a.toBase58()))) return pubkey.toBase58()
+    } catch {
+      // not a lookup table this check can read
+    }
+  }
+  return undefined
+}
+
+/**
+ * A lookup table a planner creates (the migration's record table, §2.6 item 4; the removal's leave
+ * table under Squads, S9d), created and filled by `lookupTablePayer` (its authority), slot-bound:
+ * it is never a Squads vault step. The signed run adds it to the run's budget; an unsigned caller
+ * passes `created[createdKey]` in `solana.budget.lookupTableAddresses` on the next calls.
+ * @internal
+ */
+export function lookupTableStep<Name extends string>(
+  ctx: PlannerContext,
+  runCtx: PlannerContext,
+  opts: {
+    id: string
+    name: Name
+    summary: string
+    addresses: readonly PublicKey[]
+    createdKey: string
+    dependsOn?: string[]
+  },
+): StepSpec<Name> {
+  const { id, addresses } = opts
+  const create = new CreateLookupTable()
+  const append = new AppendToLookupTable()
+  const additionalAddresses = addresses.map((a) => a.toBase58())
+  const useTable = (table: string) => {
+    runCtx.budget = {
+      ...runCtx.budget,
+      lookupTableAddresses: [...(runCtx.budget?.lookupTableAddresses ?? []), table],
+    }
+  }
+  return specOf(
+    ctx,
+    {
+      id,
+      name: opts.name,
+      operation: 'createLookupTable',
+      ...(opts.dependsOn && { dependsOn: opts.dependsOn }),
+      summary: opts.summary,
+      inputs: { addresses: additionalAddresses },
+      writeSet: [],
+      guardReads: [],
+      signer: { kind: 'anyone', ...(ctx.lookupTablePayer && { address: ctx.lookupTablePayer }) },
+    },
+    {
+      run: {
+        generate: async (payer) => {
+          const p = ctx.lookupTablePayer ?? payer
+          const made = await create.generate(ctx.chain, {
+            mode: 'createEmpty',
+            payer: p,
+            authority: p,
+          })
+          // the table does not exist before its creation lands, so the extends are built from the
+          // address the creation derives, without reading it (appendToLookupTable reads it)
+          const table = new PublicKey(made.lookupTableAddress)
+          const extendTxs: PoolGroupUnsignedTx[] = []
+          for (let i = 0; i < addresses.length; i += EXTEND_CHUNK_SIZE)
+            extendTxs.push(
+              toPlannerTx(
+                {
+                  family: ChainFamily.Solana,
+                  instructions: [
+                    AddressLookupTableProgram.extendLookupTable({
+                      payer: new PublicKey(p),
+                      authority: new PublicKey(p),
+                      lookupTable: table,
+                      addresses: addresses.slice(i, i + EXTEND_CHUNK_SIZE),
+                    }),
+                  ],
+                },
+                p,
+                [],
+                'lookup-table-authority',
+              ),
+            )
+          return {
+            transactions: [toPlannerTx(made, p, [], 'lookup-table-authority'), ...extendTxs],
+            findings: [],
+            created: { [opts.createdKey]: made.lookupTableAddress },
+          }
+        },
+        execute: async (wallet) => {
+          const made = await create.execute(ctx.chain, { mode: 'createEmpty', wallet })
+          const filled = await append.execute(ctx.chain, {
+            lookupTableAddress: made.lookupTableAddress,
+            additionalAddresses,
+            wallet,
+          })
+          useTable(made.lookupTableAddress)
+          return {
+            hashes: [...made.hashes, ...filled.hashes],
+            findings: [],
+            created: { [opts.createdKey]: made.lookupTableAddress },
+          }
+        },
       },
     },
   )

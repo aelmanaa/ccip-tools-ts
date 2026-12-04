@@ -1025,6 +1025,7 @@ type ParsedCloseLanes = ParsedGroupWrite & {
   selector: bigint
   mints?: PublicKey[] | { members: PublicKey[] }
   confirmInFlightDrained: PoolGroupLaneKey[]
+  confirmRemoteOutboundStopped: PoolGroupLaneKey[]
   asGroupRole: boolean
 }
 
@@ -1075,6 +1076,11 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
         this.name,
         'confirmInFlightDrained',
         params.confirmInFlightDrained,
+      ),
+      confirmRemoteOutboundStopped: parseLaneKeys(
+        this.name,
+        'confirmRemoteOutboundStopped',
+        params.confirmRemoteOutboundStopped,
       ),
       asGroupRole: asGroupRole === true,
     }
@@ -1179,6 +1185,7 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
       this.name,
       lanes.map((l) => ({ key: l.entry.key, state: l.state })),
       parsed.confirmInFlightDrained,
+      parsed.confirmRemoteOutboundStopped,
     )
     // the pauses the drain gate reads, and the confirmation, are sealed (S5 review M1)
     const expected = {
@@ -1196,6 +1203,7 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
         !!l.state.ext?.pausedInbound,
       ]),
       ...sealLanes('confirmInFlightDrained', parsed.confirmInFlightDrained),
+      ...sealLanes('confirmRemoteOutboundStopped', parsed.confirmRemoteOutboundStopped),
     }
     const extra = { byGroupRole: parsed.asGroupRole }
     if (!lanes.length) return { group: ref.group, items: [], judge: null, expected, extra }
@@ -1261,6 +1269,7 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
       selector: bigField(field(first.data, 'remoteChainSelector')) ?? 0n,
       mints: { members },
       confirmInFlightDrained: unsealLanes(sealed, 'confirmInFlightDrained'),
+      confirmRemoteOutboundStopped: unsealLanes(sealed, 'confirmRemoteOutboundStopped'),
       asGroupRole: sealed['close.asGroupRole'] === true,
     }
   }

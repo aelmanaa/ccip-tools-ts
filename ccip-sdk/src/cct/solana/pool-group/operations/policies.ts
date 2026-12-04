@@ -960,7 +960,13 @@ type ParsedAssign = ParsedGroupWrite & {
 }
 
 /** An inline default bucket an assignment writes with it (`inlineRateLimitBuckets`). */
-type InlineBucket = { mint: PublicKey; direction: 'outbound' | 'inbound'; config: IdlRateLimit }
+type InlineBucket = {
+  mint: PublicKey
+  direction: 'outbound' | 'inbound'
+  config: IdlRateLimit
+  /** The lane's fast-finality (FTF) bucket, in its override (S9 §3.3, Q6). */
+  fastFinality: boolean
+}
 
 /** A rate-limit config as the program's IDL takes it. */
 type IdlRateLimit = { enabled: boolean; capacity: BN; rate: BN }
@@ -1195,13 +1201,21 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
           `${at}.direction`,
           "must be 'outbound' or 'inbound'",
         )
+      const fastFinality: unknown = b.fastFinality
+      if (fastFinality !== undefined && typeof fastFinality !== 'boolean')
+        throw new CCTParamsInvalidError(this.name, `${at}.fastFinality`, 'must be a boolean')
       return {
         mint,
         direction,
         config: toIdlRateLimit(parseRateLimitConfig(this.name, `${at}.config`, b.config)),
+        fastFinality: fastFinality === true,
       }
     })
-    const seen = new Set(buckets.map((b) => `${b.mint.toBase58()}/${b.direction}`))
+    const seen = new Set(
+      buckets.map(
+        (b) => `${b.mint.toBase58()}/${b.direction}/${b.fastFinality ? 'ftf' : 'default'}`,
+      ),
+    )
     if (seen.size !== buckets.length)
       throw new CCTParamsInvalidError(
         this.name,
@@ -1594,7 +1608,7 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
                 update: {
                   rateLimitBucket: {
                     direction: b.direction === 'outbound' ? { outbound: {} } : { inbound: {} },
-                    fastFinality: false,
+                    fastFinality: b.fastFinality,
                     config: b.config,
                   },
                 },
@@ -1607,6 +1621,22 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
                 systemProgram: SystemProgram.programId,
                 ...eventAccounts(ref.program),
               })
+              // an FTF bucket lives in the lane's override, the one remaining account
+              .remainingAccounts(
+                b.fastFinality
+                  ? [
+                      {
+                        pubkey: deriveTokenPoolChainConfigOverridePda(
+                          ref.program,
+                          selector,
+                          b.mint,
+                        ),
+                        isSigner: false,
+                        isWritable: true,
+                      },
+                    ]
+                  : [],
+              )
               .instruction(),
           ),
       )
@@ -1681,15 +1711,17 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       .map(({ data }) => {
         const b: unknown = Reflect.get(Object(field(data, 'params', 'update')), 'rateLimitBucket')
         const config: unknown = Reflect.get(Object(b), 'config')
-        if (!b || Reflect.get(Object(b), 'fastFinality') !== false || !isIdlRateLimit(config))
+        const fastFinality: unknown = Reflect.get(Object(b), 'fastFinality')
+        if (!b || typeof fastFinality !== 'boolean' || !isIdlRateLimit(config))
           throw new CCTParamsInvalidError(
             this.name,
             'transactions',
-            'an assignment carries only default-bucket set_member_lane_inline writes',
+            'an assignment carries only set_member_lane_inline RateLimitBucket writes',
           )
         return {
           mint: keyField(this.name, data, 'params', 'mint'),
           config,
+          fastFinality,
           direction:
             'outbound' in Object(Reflect.get(Object(b), 'direction'))
               ? ('outbound' as const)

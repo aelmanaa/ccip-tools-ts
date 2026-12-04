@@ -39,6 +39,7 @@ import {
   isUnread,
   laneFailsClosed,
   laneFormat,
+  laneMembershipFailure,
   laneOutboundRateLimiter,
   lanePauses,
   laneRemoteLegacy,
@@ -592,4 +593,44 @@ export async function readSolanaRemotePoolFacts(
     status: 'known',
     isMultiTokenPool: facts.registryPool === pool.address.toBase58() && facts.readsLongData,
   }
+}
+
+/**
+ * The directions a pool-group lane is open in now, as the write judge's lane view has it
+ * (write-guard `viewOf`): not paused, not failing closed, and inbound only with a remote pool to
+ * trust. `null` when the lane cannot be judged (an unread rule, format or pool list). @internal
+ */
+export function laneOpenDirections(
+  state: PoolGroupLaneState,
+): { outbound: boolean; inbound: boolean } | null {
+  if (!state.groupChain) return null
+  const fails = laneFailsClosed(state)
+  const format = laneFormat(state)
+  if (isUnread(fails) || isUnread(format)) return null
+  const pools = laneRemotePools(state, format)
+  if (isUnread(pools)) return null
+  const { pausedOutbound, pausedInbound } = lanePauses(state)
+  const blocks = (d: 'outbound' | 'inbound') => fails.some((f) => f.directions.includes(d))
+  return {
+    outbound: !pausedOutbound && !blocks('outbound'),
+    inbound: !pausedInbound && !blocks('inbound') && pools.length > 0,
+  }
+}
+
+/**
+ * The membership rule (6 or 7) the lane fails once its group is cut over, or `null`: the lane
+ * state with the chain record's `parity_cutover` set, judged by {@link laneMembershipFailure}
+ * (S9d: the migration's `cutoverMembershipStops` and `subsetStops`). @internal
+ */
+export function cutoverMembershipRule(state: PoolGroupLaneState): 6 | 7 | null {
+  if (!state.groupChain) return null
+  const after = {
+    ...state,
+    groupChain: {
+      ...state.groupChain,
+      record: { ...state.groupChain.record, parityCutover: true },
+    },
+  }
+  const f = laneMembershipFailure(after)
+  return f && !isUnread(f) && (f.rule === 6 || f.rule === 7) ? f.rule : null
 }

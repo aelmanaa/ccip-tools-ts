@@ -527,6 +527,38 @@ export async function enabledBillingTokens(
   ].sort()
 }
 
+/**
+ * A planner's fee-token list param: `'billing'` (the default) or at most 4 mints, parsed before any
+ * RPC (S9d: onboarding and migration). @internal
+ */
+export function parseFeeTokenList(
+  operation: string,
+  param: string,
+  value: unknown,
+): string[] | 'billing' {
+  if (value === undefined || value === 'billing') return 'billing'
+  if (!Array.isArray(value))
+    throw new CCTParamsInvalidError(operation, param, "must be an array of mints, or 'billing'")
+  const list = value.map((t: unknown, i) => parsePublicKey(operation, `${param}[${i}]`, t))
+  requireFeeTokenList(operation, list)
+  return list.map((k) => k.toBase58())
+}
+
+/**
+ * The router the pool program's `PoolConfig` names (the default of `'billing'`); `undefined` when it
+ * cannot be read. @internal
+ */
+export async function poolProgramRouter(
+  chain: SolanaChain,
+  program: PublicKey,
+): Promise<PublicKey | undefined> {
+  const address = deriveTokenPoolGlobalConfigPda(program)
+  return chain.connection
+    .getAccountInfo(address)
+    .then((info) => (info ? decodeOwned('poolConfig', info, address, program).router : undefined))
+    .catch(() => undefined)
+}
+
 // ─── set_group_fee_tokens ────────────────────────────────────────────────────────────────────
 
 type ParsedFeeTokens = ParsedGroupWrite & {
@@ -633,21 +665,7 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       'set_group_fee_tokens',
     )
     // the router whose enabled billing tokens the default lists and the coverage warning reads
-    const router =
-      parsed.router ??
-      (await chain.connection
-        .getAccountInfo(deriveTokenPoolGlobalConfigPda(ref.program))
-        .then((info) =>
-          info
-            ? decodeOwned(
-                'poolConfig',
-                info,
-                deriveTokenPoolGlobalConfigPda(ref.program),
-                ref.program,
-              ).router
-            : undefined,
-        )
-        .catch(() => undefined))
+    const router = parsed.router ?? (await poolProgramRouter(chain, ref.program))
     let billing: string[] | undefined
     if (router)
       billing = await enabledBillingTokens(chain, router).catch((err: unknown) => {

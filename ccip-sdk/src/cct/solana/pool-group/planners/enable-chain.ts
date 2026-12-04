@@ -12,6 +12,7 @@ import { AddressLookupTableProgram, PublicKey } from '@solana/web3.js'
 
 import type { LaneRecordType } from '../../../../chain.ts'
 import { ChainFamily } from '../../../../networks.ts'
+import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
   mergeBlocks,
@@ -29,10 +30,15 @@ import { parseRemoteAddress, parseUniqueRemoteAddresses } from '../../../remote-
 import { submit } from '../../submit.ts'
 import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate-limit.ts'
 import { U64_MAX, parsePublicKey, validateBigInt, validateInteger } from '../../validate.ts'
-import { poolGroupPdas } from '../accounts.ts'
+import {
+  LEGACY_MAX_POOL_GROUP_CHAINS,
+  MAX_POOL_GROUP_CHAINS,
+  poolGroupAccountLenForChains,
+  poolGroupPdas,
+} from '../accounts.ts'
 import { POOL_GROUP_POLICY_TYPES } from '../decode.ts'
 import { POOL_GROUP_CHAIN_OPERATIONS } from '../operations/chains.ts'
-import { parsePoolGroupRef } from '../operations/common.ts'
+import { decodeOwned, parsePoolGroupRef } from '../operations/common.ts'
 import { GetPoolGroupMembers } from '../operations/get-pool-group-members.ts'
 import {
   GetPoolGroupPolicy,
@@ -279,6 +285,13 @@ export type EnablementInputs = {
   }
   /** The given lookup tables, as read (absent: no table at that address). */
   lookupTables: { table: string; addresses: string[]; authority?: string }[]
+  /**
+   * 2h group 4 (G19): the top-up the 25th chain costs (the account grows once to its 48-chain
+   * length, rent from the signer), for the group (a new chain record) and the named policy (a new
+   * policy record); absent when nothing grows. With the signer's balance when read (Squads: the
+   * vault pays).
+   */
+  growth?: { group?: number; policy?: number; signerLamports?: number }
 }
 
 /**
@@ -335,7 +348,56 @@ export async function readEnablementInputs(
       ...(authority && { authority }),
     })
   }
-  return { state, mints, ...(policy && { policy }), lookupTables }
+  const growth = await growthOf(ctx, parsed, state)
+  return { state, mints, ...(policy && { policy }), lookupTables, ...(growth && { growth }) }
+}
+
+/**
+ * The rent the 25th chain's growth takes (2h group 4, G19, top-up only): a group with 24 chains
+ * and 24-chain room grows by a new chain record, a named policy with 24 records by a new policy
+ * record. `undefined` when nothing grows.
+ */
+async function growthOf(
+  ctx: PlannerContext,
+  parsed: ParsedEnablement,
+  state: EnablementInputs['state'],
+): Promise<EnablementInputs['growth']> {
+  if (!state.group) return undefined
+  const C = parsed.selector
+  const addsChain = !state.group.remoteChainSelectors.includes(C)
+  const wanted: { kind: 'group' | 'policy'; address: PublicKey }[] = []
+  if (addsChain && state.group.chainCount === LEGACY_MAX_POOL_GROUP_CHAINS)
+    wanted.push({ kind: 'group', address: ctx.ref.group })
+  if (parsed.policy !== undefined)
+    wanted.push({
+      kind: 'policy',
+      address: poolGroupPdas.policy(ctx.ref.program, ctx.ref.group, parsed.policy),
+    })
+  if (!wanted.length) return undefined
+  const infos = await getMultipleAccountsInfoPaged(
+    ctx.chain.connection,
+    wanted.map((w) => w.address),
+  )
+  const out: NonNullable<EnablementInputs['growth']> = {}
+  for (const [i, w] of wanted.entries()) {
+    const info = infos[i]
+    if (!info) continue
+    if (w.kind === 'policy') {
+      // a policy grows on its 25th record (a record it does not have yet)
+      const policy = decodeOwned('policy', info, w.address, ctx.ref.program)
+      const chains = policy.chainSelectors.map((x) => BigInt(x.toString()))
+      if (chains.includes(C) || chains.length !== LEGACY_MAX_POOL_GROUP_CHAINS) continue
+    }
+    const len = poolGroupAccountLenForChains(w.kind, LEGACY_MAX_POOL_GROUP_CHAINS + 1)
+    if (info.data.length >= len) continue
+    const full = poolGroupAccountLenForChains(w.kind, MAX_POOL_GROUP_CHAINS)
+    const rent = await ctx.chain.connection.getMinimumBalanceForRentExemption(full)
+    out[w.kind] = Math.max(0, rent - info.lamports)
+  }
+  if (out.group === undefined && out.policy === undefined) return undefined
+  if (ctx.squads)
+    out.signerLamports = await ctx.chain.connection.getBalance(new PublicKey(ctx.actor))
+  return out
 }
 
 /**
@@ -908,6 +970,27 @@ export function expandEnablementFrom(
         }),
       )
     }
+  // 2h group 4 (G19): the 25th chain grows the group (and a named policy) once, rent from the signer
+  const growth = inputs.growth
+  if (growth) {
+    const total = (growth.group ?? 0) + (growth.policy ?? 0)
+    findings.push({
+      check: 'ACCOUNT_LOCKS_EXCEEDED',
+      severity: 'warning',
+      tokenAddress: '',
+      remoteChainSelector: C,
+      reason: `the 25th chain grows ${[growth.group !== undefined && 'the pool group', growth.policy !== undefined && `policy ${parsed.policy}`].filter(Boolean).join(' and ')} to the 48-chain length once (192 bytes each, top-up only): ${total} lamports of rent from the step's signer${ctx.squads ? ' (the Squads vault)' : ''}; whole-set writers above 24 records need the group's record lookup table`,
+    })
+    if (growth.signerLamports !== undefined && growth.signerLamports < total)
+      blocks.push({
+        reason: `growthRent: the Squads vault pays the growth rent of the 25th chain (${total} lamports) and holds ${growth.signerLamports}: fund the vault first`,
+        steps: specs
+          .filter((sp) =>
+            ['addPoolGroupChain', 'initPoolGroupPolicyChainRecord'].includes(sp.step.name),
+          )
+          .map((sp) => sp.step.id),
+      })
+  }
   const blockedBy = mergeBlocks(blocks)
   return {
     specs,

@@ -43,14 +43,21 @@ import { U64_MAX, validateBigInt, validateInteger } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
 import { POOL_GROUP_CHAIN_OPERATIONS } from '../operations/chains.ts'
 import { parsePoolGroupProgram, parsePoolGroupRef } from '../operations/common.ts'
+import { POOL_GROUP_FEE_TOKEN_OPERATIONS, parseFeeTokenList } from '../operations/fee-tokens.ts'
 import { GetPoolGroupPolicy } from '../operations/get-pool-group-policy.ts'
 import { POOL_GROUP_LANE_OPERATIONS } from '../operations/lanes.ts'
 import { POOL_GROUP_LIFECYCLE_OPERATIONS } from '../operations/lifecycle.ts'
 import { parseMemberChains } from '../operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
+import { parseLaneKeys } from '../operations/write-common.ts'
 import { packPoolGroupTransactions } from '../packer.ts'
+import { getPoolGroupProgramFeatures } from '../program.ts'
 import { policyRole } from '../roles.ts'
-import type { GetPoolGroupChainResult, PoolGroupMemberRemoteToken } from '../types.ts'
+import type {
+  GetPoolGroupChainResult,
+  PoolGroupLaneKey,
+  PoolGroupMemberRemoteToken,
+} from '../types.ts'
 import type {
   PoolGroupMemberEntry,
   PoolGroupSectionUpdate,
@@ -147,6 +154,10 @@ export type ParsedOnboarding = {
   /** The group id when created (given, or generated on this call). */
   poolGroupId?: string
   check: LaneCheckInputs
+  /** The fee tokens the group lists before the first join (S9d; default `'billing'`). */
+  feeTokens: string[] | 'billing'
+  /** Lanes the joins may stop (rules 1, 2: the tokens' standalone and other-group lanes), exact per join. */
+  acknowledgeStoppedLanes: PoolGroupLaneKey[]
 }
 
 /**
@@ -311,6 +322,12 @@ export function parseOnboarding(params: GenerateOnboardMultiTokenPoolTokensParam
       laneKind,
       acknowledgeLiveAdmission: solana.acknowledgeLiveAdmission === true,
       unpause: params.unpause === true,
+      feeTokens: parseFeeTokenList(NAME, 'solana.feeTokens', solana.feeTokens),
+      acknowledgeStoppedLanes: parseLaneKeys(
+        NAME,
+        'solana.acknowledgeStoppedLanes',
+        solana.acknowledgeStoppedLanes,
+      ),
       ...(create && { create }),
       ...(poolGroupId !== undefined && params.poolGroupAddress === undefined && { poolGroupId }),
       check: laneCheckOptions(params),
@@ -607,6 +624,8 @@ export type OnboardingInputs = {
   policies: Map<number, { recordTypes: LaneRecordType[]; remoteChainSelectors: bigint[] }>
   /** The tokens' mint decimals, by mint (those that could be read). */
   mintDecimals?: Map<string, number>
+  /** The program is 2h (`parity2h`): a group then lists its fee tokens before the first join (S9d). */
+  parity2h?: boolean
 }
 
 /** The selectors an onboarding reads: every token's chains and the chains `create` adds. */
@@ -662,7 +681,10 @@ export async function readOnboardingInputs(
       // not a mint: the token steps refuse it with their own reason
     }
   })
-  return { state, tokenSteps, policies, mintDecimals }
+  const parity2h = (await getPoolGroupProgramFeatures(ctx.chain, ctx.ref.program)).includes(
+    'parity2h',
+  )
+  return { state, tokenSteps, policies, mintDecimals, parity2h }
 }
 
 /**
@@ -719,7 +741,7 @@ export async function expandOnboarding(
 export function expandOnboardingFrom(
   ctx: PlannerContext,
   parsed: ParsedOnboarding,
-  { state, tokenSteps, policies, mintDecimals }: OnboardingInputs,
+  { state, tokenSteps, policies, mintDecimals, parity2h }: OnboardingInputs,
 ): Expansion<Name> {
   const created = createChains(parsed.create)
   // the initial roles the create step passes (one source for the step and the approver): the
@@ -1017,6 +1039,13 @@ export function expandOnboardingFrom(
               ...opBase(ctx),
               poolGroupMembers: members,
               ...(approver && { groupApprover: approver }),
+              // S9d: the stops of this chunk's mints the caller acknowledged (the op's list is exact)
+              ...(() => {
+                const mine = parsed.acknowledgeStoppedLanes.filter((l) =>
+                  chunk.some((t) => t.mint === l.tokenAddress),
+                )
+                return mine.length ? { acknowledgeStoppedLanes: mine } : {}
+              })(),
             },
             { authority: joinSigner.authority },
           ),
@@ -1316,6 +1345,31 @@ export function expandOnboardingFrom(
       }
   }
 
+  // S9d (2h group 3, G6): the group lists its fee tokens before the first join, so a leave sweeps
+  // members' fees in them (default the router's enabled billing tokens; FEE_COLLECTOR_ROLE)
+  const joins = specs.filter((sp) => ['joinPoolGroup', 'initPoolGroupLanes'].includes(sp.step.name))
+  const v3 = state.group ? state.group.version >= 3 : !!parsed.create
+  if (parity2h && v3 && joins.length && !state.group?.registry?.feeTokens.length) {
+    const id = stepId(ctx, 'setPoolGroupFeeTokens')
+    specs.push(
+      opStep(
+        ctx,
+        {
+          id,
+          name: 'setPoolGroupFeeTokens',
+          operation: 'setPoolGroupFeeTokens',
+          dependsOn: afterCreate,
+          summary: `list the fee tokens a leave sweeps (${Array.isArray(parsed.feeTokens) ? parsed.feeTokens.join(', ') || 'none' : "the router's enabled billing tokens"}) before the first join`,
+          writeSet: [keys.registry(g)],
+          guardReads: [keys.group(g)],
+          signer: groupSigner(ctx, { kind: 'role', role: 'FEE_COLLECTOR_ROLE' }),
+        },
+        POOL_GROUP_FEE_TOKEN_OPERATIONS.setPoolGroupFeeTokens,
+        { ...opBase(ctx), feeTokens: parsed.feeTokens },
+      ),
+    )
+    for (const j of joins) j.step.dependsOn = [...new Set([...j.step.dependsOn, id])]
+  }
   // review minor 3: a closed group no one can approve for blocks its membership writes
   const membership = specs
     .filter((sp) => ['joinPoolGroup', 'initPoolGroupLanes'].includes(sp.step.name))

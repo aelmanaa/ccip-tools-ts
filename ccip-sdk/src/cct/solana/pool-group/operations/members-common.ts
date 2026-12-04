@@ -315,6 +315,8 @@ export function pausedOutbound(state: PoolGroupLaneState): boolean {
  * sending and no inbound message is still in flight. A pause is never a drain: pausing inbound is
  * exactly what makes in-flight messages fail on arrival, and after the close they can never execute.
  * Until the SDK can check in-flight messages itself (design §17 Q8), the confirmation is required.
+ * @param remoteStopped - Lanes whose remote side the caller attests stopped sending: closed without
+ *   the outbound pause (a bound member's leave and a deregistration pause nothing, S9 revision 2).
  * @throws {@link CCTParamsInvalidError} (param `confirmInFlightDrained`) otherwise
  * @internal
  */
@@ -322,9 +324,13 @@ export function requireDrained(
   operation: string,
   lanes: readonly { key: PoolGroupLaneKey; state: PoolGroupLaneState }[],
   confirmed: readonly PoolGroupLaneKey[],
+  remoteStopped: readonly PoolGroupLaneKey[] = [],
 ): void {
   const ok = new Set(confirmed.map(laneId))
-  const sending = lanes.filter((l) => !pausedOutbound(l.state))
+  // S9d (revision 2, M1): a lane whose remote side the caller attests stopped needs no pause here:
+  // the close ends its sends, and the drain below still guards the inbound messages in flight
+  const stopped = new Set(remoteStopped.map(laneId))
+  const sending = lanes.filter((l) => !pausedOutbound(l.state) && !stopped.has(laneId(l.key)))
   if (sending.length)
     throw new CCTParamsInvalidError(
       operation,
