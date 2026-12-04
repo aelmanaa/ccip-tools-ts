@@ -171,7 +171,13 @@ describe(
             tokenAddress: mints[0]!,
             getChain,
           }
-          const removalSolana = { tokenAddresses: mints.slice(1), confirmInFlightDrained: lanes }
+          // S9d: a bound member's leave waits for its outbound drain after the exit lands (the fresh
+          // mints never sent, so the run attests it with the other waits)
+          const removalSolana = {
+            tokenAddresses: mints.slice(1),
+            confirmInFlightDrained: lanes,
+            confirmOutboundDrained: lanes,
+          }
           const rows: Row[] = []
           const perTx: Record<string, number[]> = {}
           const lanesPerTx = (
@@ -356,7 +362,25 @@ describe(
                   last.ready.flatMap((r) => (r.snapshot ? [[r.step.id, r.snapshot]] : [])),
                 ),
               })
-              assert.deepEqual(otherActorSteps, [])
+              // S9b/S9d: the leave lookup table (G2 lists fee tokens) is the lookup-table payer's step:
+              // a plain wallet transaction of that key, before the vault's batches
+              for (const other of otherActorSteps) {
+                assert.equal(other.address, creator!.publicKey.toBase58(), JSON.stringify(other))
+                for (const id of other.stepIds)
+                  for (const tx of last.ready.find((r) => r.step.id === id)!.transactions) {
+                    const { blockhash } = await conn.getLatestBlockhash()
+                    const v0 = new VersionedTransaction(
+                      new TransactionMessage({
+                        payerKey: creator!.publicKey,
+                        recentBlockhash: blockhash,
+                        instructions: tx.instructions,
+                      }).compileToV0Message(tx.lookupTables ?? []),
+                    )
+                    v0.sign([creator!])
+                    await conn.confirmTransaction(await conn.sendTransaction(v0), 'confirmed')
+                  }
+                landed.push(...other.stepIds)
+              }
               lanesPerTx(
                 'materializePoolGroupLanes',
                 last.ready.map((r) => ({ ...r.step, n: r.transactions.length })),
@@ -404,7 +428,7 @@ describe(
             cct.generateUnsignedRemoveMultiTokenPoolToken({
               ...removal,
               ...common,
-              solana: { budget, ...removalSolana },
+              solana: { budget, ...removalSolana, lookupTablePayer: creator!.publicKey.toBase58() },
             }),
           )
           assert.equal(removed.blockedBy, undefined, removed.blockedBy?.reason ?? '')
@@ -476,7 +500,7 @@ describe(
             cct.generateUnsignedRemoveMultiTokenPoolToken({
               ...removal,
               ...common,
-              solana: { budget, ...removalSolana },
+              solana: { budget, ...removalSolana, lookupTablePayer: creator!.publicKey.toBase58() },
             }),
           )
           console.log(`S6 scaling N=${N}`, JSON.stringify(rows))
