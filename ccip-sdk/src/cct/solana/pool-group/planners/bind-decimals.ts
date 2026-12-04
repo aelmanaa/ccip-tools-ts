@@ -22,6 +22,7 @@
 
 import { PublicKey } from '@solana/web3.js'
 
+import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { canonicalHash } from '../../../canonical.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../../errors.ts'
 import type {
@@ -265,7 +266,7 @@ export async function expandBinding(
   let selectors = group.chainSelectors.map(toBigInt)
   let bound: number | null = decodeParity(group.parity).rateLimitDecimals
   if (policy) {
-    const info = await ctx.chain.connection.getAccountInfo(policy)
+    const [info] = await getMultipleAccountsInfoPaged(ctx.chain.connection, [policy])
     if (!info)
       throw new CCTParamsInvalidError(NAME, 'policyId', `policy ${policyId} does not exist`)
     const decoded = decodeOwned('policy', info, policy, ctx.ref.program)
@@ -288,9 +289,8 @@ export async function expandBinding(
       ? poolGroupPdas.policyChain(ctx.ref.program, policy, s)
       : poolGroupPdas.groupChain(ctx.ref.program, g, s),
   )
-  const recordInfos = await Promise.all(
-    recordAddresses.map((a) => ctx.chain.connection.getAccountInfo(a)),
-  )
+  // one paged read at one point (never the cached single-account read)
+  const recordInfos = await getMultipleAccountsInfoPaged(ctx.chain.connection, recordAddresses)
   const records = recordAddresses.map((address, i) => {
     const info = recordInfos[i]
     if (!info)
@@ -658,7 +658,9 @@ async function strandedMoves(
       else {
         const address = s.ext.policySlots[src.slot]!
         if (!policyIds.has(address)) {
-          const info = await ctx.chain.connection.getAccountInfo(new PublicKey(address))
+          const [info] = await getMultipleAccountsInfoPaged(ctx.chain.connection, [
+            new PublicKey(address),
+          ])
           if (!info)
             throw new CCTParamsInvalidError(NAME, 'lanes', `the policy ${address} does not exist`)
           policyIds.set(
