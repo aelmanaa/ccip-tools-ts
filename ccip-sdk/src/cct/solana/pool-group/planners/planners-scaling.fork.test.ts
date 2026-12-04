@@ -24,7 +24,17 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import { Wallet as AnchorWallet } from '@coral-xyz/anchor'
-import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram } from '@solana/web3.js'
+import {
+  Connection,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+  SYSVAR_RENT_PUBKEY,
+  SystemProgram,
+  TransactionMessage,
+  VersionedTransaction,
+} from '@solana/web3.js'
 
 import '../../../../index.ts'
 import { reachableRpcEndpoint, rpcEndpoint } from '../../../../../../scripts/test-endpoints.ts'
@@ -42,9 +52,18 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaTokenManager } from '../../index.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { forkTo2h, has2hBinary } from '../__tests__/fork-2h.ts'
+import { createForkGroup48, createForkLookupTable, sendIxs } from '../__tests__/group-48.ts'
+import {
+  TEST_POLICY_ENGINE,
+  initRulesIx,
+  rulesAddress,
+  upgradeForkTestEngine,
+} from '../__tests__/test-policy-engine.ts'
+import { poolGroupAccountLenForChains, poolGroupRecordTableAddresses } from '../accounts.ts'
 import { allRoles, setGroupRolesOnFork } from '../roles.test.helpers.ts'
 import { SquadsHarness } from '../squads.test.helpers.ts'
-import { toPoolGroupSquadsBatch } from '../squads.ts'
+import { toPoolGroupSquadsBatch, toPoolGroupSquadsTransaction } from '../squads.ts'
+import type { PoolGroupUnsignedTx } from '../write-types.ts'
 import type { GeneratePoolGroupPlanResult, SolanaMultiTokenPoolRemoteChainConfig } from './types.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
@@ -469,5 +488,471 @@ describe(
           await stopFork(started)
         }
       })
+  },
+)
+
+/** One whole-set writer's measured transaction. */
+type Measured = {
+  writer: string
+  mode: 'wallet' | 'squads'
+  bytes: number
+  locks: number
+  cu: number
+}
+
+/** The wire size and account locks of an unsigned transaction compiled for `payer`. */
+function measure(
+  writer: string,
+  payer: PublicKey,
+  tx: PoolGroupUnsignedTx,
+): Omit<Measured, 'mode'> & { mode: 'wallet' } {
+  const message = new TransactionMessage({
+    payerKey: payer,
+    recentBlockhash: PublicKey.default.toBase58(),
+    instructions: tx.instructions,
+  }).compileToV0Message(tx.lookupTables ?? [])
+  const bytes = 1 + 64 * message.header.numRequiredSignatures + message.serialize().length
+  const locks =
+    message.staticAccountKeys.length +
+    message.addressTableLookups.reduce(
+      (n, l) => n + l.writableIndexes.length + l.readonlyIndexes.length,
+      0,
+    )
+  return { writer, mode: 'wallet', bytes, locks, cu: tx.computeUnitLimit }
+}
+
+describe(
+  'S9e: a pool group at the 48-chain cap on the Devnet fork (the 25th chain, whole-set writers at 48 records, wallet and Squads)',
+  { skip: !isSurfpoolAvailable() || !has2hBinary() || !process.env.SCALING, timeout: 3_600_000 },
+  () => {
+    it('48 chains: growth top-up only; every writer fits with the record table, locks measured (Q16)', async () => {
+      const owner = Keypair.generate()
+      const started = await startFork({ upstreamUrl: rpcEndpoint('RPC_SOLANA_DEVNET') })
+      const conn = started.connection
+      const rows: Measured[] = []
+      try {
+        const chain = new SolanaChain(conn, networkInfo('solana-devnet'), { apiClient: null })
+        const cctOf = () =>
+          SolanaTokenManager.fromChain(
+            new SolanaChain(
+              new Connection(conn.rpcEndpoint, 'confirmed'),
+              networkInfo('solana-devnet'),
+              {
+                apiClient: null,
+              },
+            ),
+          )
+        await forkTo2h(chain)
+        await conn.confirmTransaction(
+          await conn.requestAirdrop(owner.publicKey, 200 * LAMPORTS_PER_SOL),
+        )
+        const wallet = new AnchorWallet(owner)
+
+        // ── the 25th chain grows the group once, 192 B, top-up only ──
+        const { group, selectors, growth } = await createForkGroup48(cctOf(), PROGRAM, wallet)
+        console.log('S9e 48 chains: the 25th chain', JSON.stringify(growth))
+        assert.equal(growth.lengthBefore, poolGroupAccountLenForChains('group', 24))
+        assert.equal(growth.lengthAfter, poolGroupAccountLenForChains('group', 48))
+        assert.equal(growth.lengthAfter - growth.lengthBefore, 192)
+        assert.equal(growth.lamportsAfter, Math.max(growth.lamportsBefore, growth.rentAfter))
+        const ref = { poolProgramAddress: PROGRAM, poolGroupAddress: group }
+        let read = await cctOf().getPoolGroup(ref)
+        assert.equal(read.chainCount, 48)
+        assert.equal(read.chainCapacity, 48)
+        // every grant for the writes below; the record table above 24 records
+        await setGroupRolesOnFork(
+          conn,
+          new PublicKey(group),
+          allRoles(owner.publicKey),
+          owner.publicKey,
+        )
+        const table = await createForkLookupTable(
+          conn,
+          owner,
+          poolGroupRecordTableAddresses(
+            new PublicKey(PROGRAM),
+            new PublicKey(group),
+            selectors,
+            [],
+          ),
+        )
+        const budget = { lookupTableAddresses: [table.toBase58()] }
+
+        // ── wallet: the whole-set writers at 48 records ──
+        const writers: [
+          string,
+          (
+            payer: string,
+            extra: Record<string, unknown>,
+          ) => Promise<{ transactions: PoolGroupUnsignedTx[] }>,
+        ][] = [
+          [
+            'set_group_default (fee)',
+            (payer, extra) =>
+              cctOf().generateUnsignedSetPoolGroupDefault({
+                ...ref,
+                section: {
+                  recordType: 'fee',
+                  finalityFeeUSDCents: 5 + rows.length,
+                  isEnabled: true,
+                },
+                payer,
+                ...extra,
+              }),
+          ],
+          [
+            'set_group_default (destOverhead)',
+            (payer, extra) =>
+              cctOf().generateUnsignedSetPoolGroupDefault({
+                ...ref,
+                section: {
+                  recordType: 'destOverhead',
+                  destGasOverhead: 150_000 + rows.length,
+                  destBytesOverhead: 224,
+                },
+                payer,
+                ...extra,
+              }),
+          ],
+          [
+            'set_group_settings',
+            (payer, extra) =>
+              cctOf().generateUnsignedSetPoolGroupSettings({
+                ...ref,
+                minCCVActivationDelay: 86_400 + rows.length,
+                payer,
+                ...extra,
+              }),
+          ],
+        ]
+        for (const [name, build] of writers) {
+          const unsigned = await build(owner.publicKey.toBase58(), { budget })
+          assert.equal(unsigned.transactions.length, 1, `${name}: one transaction`)
+          const m = measure(name, owner.publicKey, unsigned.transactions[0]!)
+          rows.push(m)
+          assert.ok(m.locks <= 64 && m.bytes <= 1232, JSON.stringify(m))
+          // and it lands
+          const tx = unsigned.transactions[0]!
+          const { blockhash } = await conn.getLatestBlockhash()
+          const v0 = new VersionedTransaction(
+            new TransactionMessage({
+              payerKey: owner.publicKey,
+              recentBlockhash: blockhash,
+              instructions: tx.instructions,
+            }).compileToV0Message(tx.lookupTables ?? []),
+          )
+          v0.sign([owner])
+          await conn.confirmTransaction(await conn.sendTransaction(v0), 'confirmed')
+        }
+
+        // ── set_member_remote_tokens at 48 chains: a fresh member lists all 48, then drops them ──
+        // (a join needs the group's fee recipient)
+        await cctOf().setPoolGroupFeeRecipient({
+          ...ref,
+          feeRecipient: owner.publicKey.toBase58(),
+          wallet,
+        })
+        await surfnetRequest(conn, 'surfnet_setProgramAuthority', [
+          PROGRAM,
+          owner.publicKey.toBase58(),
+        ])
+        const { tokenAddress } = await cctOf().deployToken({
+          decimals: 9,
+          withMetaplex: false,
+          wallet,
+        })
+        await cctOf().onboardToken({
+          tokenAddress,
+          poolType: 'burn-mint',
+          poolProgramAddress: PROGRAM,
+          remoteChains: [],
+          wallet,
+        })
+        await cctOf().joinPoolGroup({
+          ...ref,
+          poolGroupMembers: [{ tokenAddress, remoteTokens: [] }],
+          wallet,
+        })
+        const all = [
+          { remoteChainSelectors: selectors, token: `0x${'5a'.repeat(20)}`, decimals: 18 },
+        ]
+        const upsert = await cctOf().generateUnsignedSetPoolGroupMemberRemoteTokens({
+          ...ref,
+          upsert: [{ tokenAddress, remoteTokens: all }],
+          payer: owner.publicKey.toBase58(),
+          budget,
+        })
+        for (const [i, t] of upsert.transactions.entries())
+          rows.push(measure(`set_member_remote_tokens (add 48) tx ${i}`, owner.publicKey, t))
+        await cctOf().setPoolGroupMemberRemoteTokens({
+          ...ref,
+          upsert: [{ tokenAddress, remoteTokens: all }],
+          budget,
+          wallet,
+        })
+        const [member] = (
+          await cctOf().getPoolGroupMembers({ ...ref, tokenAddresses: [tokenAddress] })
+        ).poolGroupMembers
+        assert.equal(member?.remoteTokens.flatMap((r) => r.remoteChainSelectors).length, 48)
+        const drop = await cctOf().setPoolGroupMemberRemoteTokens({
+          ...ref,
+          removeChains: selectors.map((remoteChainSelector) => ({
+            tokenAddress,
+            remoteChainSelector,
+          })),
+          budget,
+          wallet,
+        })
+        rows.push({
+          writer: 'set_member_remote_tokens (drop 48)',
+          mode: 'wallet',
+          bytes: 0,
+          locks: 0,
+          cu: drop.transactions.length,
+        })
+
+        // ── a bound exit too large for one transaction without a table (S9d M1): createExitLookupTable ──
+        const EXIT_CHAINS = selectors.slice(0, 10)
+        const { tokenAddress: Y } = await cctOf().deployToken({
+          decimals: 9,
+          withMetaplex: false,
+          wallet,
+        })
+        await cctOf().onboardToken({
+          tokenAddress: Y,
+          poolType: 'burn-mint',
+          poolProgramAddress: PROGRAM,
+          remoteChains: [],
+          wallet,
+        })
+        await cctOf().joinPoolGroup({
+          ...ref,
+          poolGroupMembers: [
+            {
+              tokenAddress: Y,
+              remoteTokens: [
+                { remoteChainSelectors: EXIT_CHAINS, token: `0x${'6b'.repeat(20)}`, decimals: 18 },
+              ],
+            },
+          ],
+          wallet,
+        })
+        for (const remoteChainSelector of EXIT_CHAINS) {
+          // the record's pools (driven lanes trust them); the remote sides are never read here
+          await cctOf().setPoolGroupChainPolicy({
+            ...ref,
+            remoteChainSelector,
+            section: {
+              recordType: 'remotePool',
+              remotePools: [`0x${'7c'.repeat(20)}`],
+              poolDataFormat: 'long',
+            },
+            wallet,
+          })
+          await cctOf().setPoolGroupChainLanes({
+            ...ref,
+            remoteChainSelector,
+            laneMode: 'all-members',
+            drivenLanesPaused: true,
+            wallet,
+          })
+          await cctOf().materializePoolGroupLanes({
+            ...ref,
+            remoteChainSelector,
+            tokenAddresses: [Y],
+            wallet,
+          })
+        }
+        const exitLanes = EXIT_CHAINS.map((remoteChainSelector) => ({
+          tokenAddress: Y,
+          remoteChainSelector,
+        }))
+        assert.equal(
+          (await cctOf().getPoolGroupLanes(ref)).filter((l) => l.tokenAddress === Y).length,
+          EXIT_CHAINS.length,
+        )
+        const unreadable: ChainGetter = (selector) =>
+          Promise.reject(new CCTParamsInvalidError('test', 'getChain', `unreadable ${selector}`))
+        const exitPlan = await cctOf().getMultiTokenPoolTokenRemovalPlan({
+          ...ref,
+          tokenAddress: Y,
+          getChain: unreadable,
+          solana: {
+            confirmRemoteOutboundStopped: exitLanes,
+            confirmInFlightDrained: exitLanes,
+            confirmOutboundDrained: exitLanes,
+          },
+          payer: owner.publicKey.toBase58(),
+        })
+        console.log(
+          'S9e 48 chains: exit of 10 driven lanes, planned',
+          exitPlan.steps.map((x) => x.name).join(','),
+          exitPlan.blockedBy?.reason ?? '',
+        )
+        assert.ok(
+          exitPlan.steps.some((x) => x.name === 'createExitLookupTable'),
+          'the exit needs its table',
+        )
+        const exited = await cctOf().removeMultiTokenPoolToken({
+          ...ref,
+          tokenAddress: Y,
+          getChain: unreadable,
+          solana: {
+            confirmRemoteOutboundStopped: exitLanes,
+            confirmInFlightDrained: exitLanes,
+            confirmOutboundDrained: exitLanes,
+          },
+          wallet,
+        })
+        assert.equal(exited.blockedBy, undefined, exited.blockedBy?.reason ?? '')
+        const names = exited.steps.map((x) => x.name)
+        console.log('S9e 48 chains: exit landed', names.join(','))
+        assert.ok(names.indexOf('createExitLookupTable') < names.indexOf('dropAndUnlink'))
+        assert.equal(exited.steps.find((x) => x.name === 'dropAndUnlink')!.hashes.length, 1)
+        assert.ok(
+          !(await cctOf().getPoolGroupLanes(ref)).some((l) => l.tokenAddress === Y),
+          'every lane closed',
+        )
+        assert.ok(
+          !(await cctOf().getPoolGroupMembers(ref)).poolGroupMembers.some(
+            (m) => m.tokenAddress === Y,
+          ),
+          'Y left',
+        )
+
+        // ── Squads: the same writers inside vaultTransactionExecute ──
+        const [creator, m1, m2, m3] = [0, 1, 2, 3].map(() => Keypair.generate())
+        for (const k of [creator!, m1!, m2!, m3!])
+          await conn.confirmTransaction(
+            await conn.requestAirdrop(k.publicKey, 10 * LAMPORTS_PER_SOL),
+          )
+        const squads = new SquadsHarness(conn)
+        await squads.create(
+          creator!,
+          Keypair.generate(),
+          [m1!.publicKey, m2!.publicKey, m3!.publicKey],
+          2,
+        )
+        const vault = squads.vault
+        await squads.send(
+          'fundVault',
+          [creator!],
+          [
+            SystemProgram.transfer({
+              fromPubkey: creator!.publicKey,
+              toPubkey: vault,
+              lamports: 5 * LAMPORTS_PER_SOL,
+            }),
+          ],
+        )
+        await setGroupRolesOnFork(conn, new PublicKey(group), allRoles(vault), vault)
+        const squadsBudget = {
+          executor: 'squads-v4' as const,
+          lookupTableAddresses: [table.toBase58()],
+        }
+        const viaSquads = async (
+          name: string,
+          unsigned: { transactions: PoolGroupUnsignedTx[] },
+        ) => {
+          assert.equal(unsigned.transactions.length, 1, `${name}: one vault transaction`)
+          const tx = toPoolGroupSquadsTransaction(unsigned.transactions[0]!, vault.toBase58())
+          const index = await squads.propose(m1!, tx)
+          await squads.approve(index, m1!, m2!)
+          await squads.execute(m3!, index, tx)
+          const size = squads.sizes.get('vaultTransactionExecute')!
+          rows.push({
+            writer: name,
+            mode: 'squads',
+            bytes: size.bytes,
+            locks: size.locks,
+            cu: tx.computeUnitLimit,
+          })
+          assert.ok(size.locks <= 64, `${name}: ${size.locks} locks`)
+        }
+        for (const [name, build] of writers)
+          await viaSquads(name, await build(vault.toBase58(), { budget: squadsBudget }))
+        read = await cctOf().getPoolGroup(ref)
+        if (!read.parity.parityCutover)
+          await viaSquads(
+            'set_parity_cutover',
+            await cctOf().generateUnsignedSetPoolGroupParityCutover({
+              ...ref,
+              cutover: true,
+              confirmIrreversible: true,
+              payer: vault.toBase58(),
+              budget: squadsBudget,
+            }),
+          )
+        // an engine swap with detach on the group default: refused under Squads before any RPC
+        await upgradeForkTestEngine(conn)
+        const rulesId = Keypair.generate().publicKey
+        await sendIxs(
+          conn,
+          [owner],
+          initRulesIx(owner.publicKey, rulesId, {
+            poolProgram: new PublicKey(PROGRAM),
+            group: new PublicKey(group),
+          }),
+        )
+        const engineOf = (statics: PublicKey[]) => ({
+          program: TEST_POLICY_ENGINE.toBase58(),
+          staticAccounts: [rulesAddress(rulesId), ...statics].map(String),
+          writableStatics: [],
+          onSend: true,
+          onReceive: true,
+        })
+        // a 4-static engine's attach at the 48-record default does not fit a Squads execute (58
+        // inner locks; the packer reserves 7 execute accounts and the table): refused before any send
+        let attachRefusal = ''
+        await assert.rejects(
+          cctOf().generateUnsignedSetPoolGroupPolicyEngine({
+            ...ref,
+            engine: engineOf([SYSVAR_RENT_PUBKEY, SYSVAR_CLOCK_PUBKEY, SystemProgram.programId]),
+            payer: vault.toBase58(),
+            budget: squadsBudget,
+          }),
+          (e: unknown) => {
+            attachRefusal = e instanceof Error ? e.message : String(e)
+            return e instanceof CCTParamsInvalidError
+          },
+        )
+        console.log('S9e 48 chains: Squads attach of a 4-static engine:', attachRefusal)
+        // a 1-static engine (its rules account) attaches through the vault
+        await viaSquads(
+          'set_policy_engine (attach, 1 static, group default)',
+          await cctOf().generateUnsignedSetPoolGroupPolicyEngine({
+            ...ref,
+            engine: engineOf([]),
+            payer: vault.toBase58(),
+            budget: squadsBudget,
+          }),
+        )
+        let swapRefusal = ''
+        await assert.rejects(
+          cctOf().generateUnsignedSetPoolGroupPolicyEngine({
+            ...ref,
+            engine: {
+              // SPL Memo v2: an executable program the pool allows as an engine
+              program: 'MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr',
+              staticAccounts: [0, 1, 2, 3].map(() => Keypair.generate().publicKey.toBase58()),
+              writableStatics: [],
+              onSend: true,
+              onReceive: true,
+            },
+            payer: vault.toBase58(),
+            budget: squadsBudget,
+          }),
+          (e: unknown) => {
+            swapRefusal = e instanceof Error ? e.message : String(e)
+            return e instanceof CCTParamsInvalidError && e.context.param === 'skipDetach'
+          },
+        )
+        console.log('S9e 48 chains: Squads engine swap with detach:', swapRefusal)
+      } finally {
+        console.log('S9e 48 chains: measured', JSON.stringify(rows))
+        await new Promise((r) => setTimeout(r, 1_500))
+        await stopFork(started)
+      }
+    })
   },
 )

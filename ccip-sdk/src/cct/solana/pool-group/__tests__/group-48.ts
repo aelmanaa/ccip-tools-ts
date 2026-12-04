@@ -18,6 +18,7 @@ import {
   sendAndConfirmTransaction,
 } from '@solana/web3.js'
 
+import { networkInfo } from '../../../../networks.ts'
 import SELECTORS from '../../../../selectors.ts'
 import { pollFork } from '../../../../solana/__tests__/surfpool.ts'
 import type { SolanaTokenManager } from '../../index.ts'
@@ -32,6 +33,14 @@ export function evmTestnetSelectors(n = MAX_POOL_GROUP_CHAINS): bigint[] {
   const all = Object.values(SELECTORS)
     .filter((s) => s.family === 'EVM' && s.network_type === 'TESTNET' && !s.deprecated)
     .map((s) => s.selector)
+    // only selectors the SDK resolves (an address is parsed per chain family)
+    .filter((selector) => {
+      try {
+        return networkInfo(selector).family === 'EVM'
+      } catch {
+        return false
+      }
+    })
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   const unique = [...new Set(all)]
   assert.ok(unique.length >= n, `only ${unique.length} EVM testnet selectors`)
