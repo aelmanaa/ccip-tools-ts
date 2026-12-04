@@ -9,14 +9,28 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { type AccountInfo, type PublicKey, Keypair } from '@solana/web3.js'
+import {
+  type AccountInfo,
+  type Connection,
+  Keypair,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+} from '@solana/web3.js'
 
 import '../../../index.ts'
+import { deriveTokenPoolChainConfigOverridePda } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
-import { LANE_LINKED_MARKER, STATE_GROUP_PAUSE_MARKER, poolGroupsCoder } from './accounts.ts'
+import {
+  LANE_LINKED_MARKER,
+  POOL_GROUP_MEMBER_DISCRIMINATOR,
+  STATE_GROUP_PAUSE_MARKER,
+  poolGroupPdas,
+  poolGroupsCoder,
+} from './accounts.ts'
 import {
   type GroupChainOpts,
   type Tail,
+  CC_ADDR,
   GCP,
   GROUP,
   MINT,
@@ -26,9 +40,11 @@ import {
   RECORD,
   SEPOLIA,
   STATE,
+  V2_ADDR,
   bn,
   chainConfigData,
   chainConfigV2Data,
+  clockData,
   groupChainData,
   policyChainData,
   stateData,
@@ -45,9 +61,11 @@ import {
   lanePauseStatus,
   lanePauses,
   laneRemoteLegacy,
+  poolGroupLaneConfig,
   poolGroupLaneRecordKeys,
   poolGroupLaneStatus,
   poolGroupLaneTokenKeys,
+  poolGroupRemoteBuckets,
 } from './lane.ts'
 import { feeCoverageRecords } from './operations/member-admin.ts'
 import {
@@ -62,6 +80,7 @@ import {
   type MintFacts,
   applyTokenPause,
   planTokenPause,
+  tokenPauseMintFacts,
   tokenPauseWrites,
 } from './operations/token-pause.ts'
 import { parseEnablement } from './planners/enable-chain.ts'
@@ -641,5 +660,188 @@ describe('S8c review S8b fixes (pure)', () => {
         /InvalidTokenTransferFeeDestGasOverhead/.test(e.message),
     )
     requireInlineFeeConfig('op', 'p', bad, { fee: false, overhead: false })
+  })
+})
+
+// ─── review S8c (M1, m1, m2, m3, m7) ─────────────────────────────────────────────────────────
+
+const SYSVAR_PROGRAM_ID = new PublicKey('Sysvar1111111111111111111111111111111111111')
+
+/** A fake connection serving a linked lane's accounts (and the clock), for the core resolver. */
+function laneConnection(tail: Tail, opts: Parameters<typeof laneState>[1] = {}) {
+  const v2 = chainConfigV2Data({ group: GROUP, ...tail })
+  opts.v2?.(v2)
+  const accounts = new Map<string, Buffer | null>([
+    [CC_ADDR.toBase58(), chainConfigData(LANE_LINKED_MARKER)],
+    [V2_ADDR.toBase58(), v2],
+    [GCP.toBase58(), groupChainData(opts.gcp)],
+    [STATE.toBase58(), opts.state === null ? null : (opts.state ?? stateData())],
+    [
+      deriveTokenPoolChainConfigOverridePda(PROGRAM, SEPOLIA, MINT).toBase58(),
+      opts.override ?? null,
+    ],
+    [SYSVAR_CLOCK_PUBKEY.toBase58(), clockData()],
+  ])
+  return {
+    getMultipleAccountsInfo: (keys: PublicKey[]) =>
+      Promise.resolve(
+        keys.map((k) => {
+          const d = accounts.get(k.toBase58())
+          return d ? info(d, k.equals(SYSVAR_CLOCK_PUBKEY) ? SYSVAR_PROGRAM_ID : PROGRAM) : null
+        }),
+      ),
+  } as unknown as Connection
+}
+
+describe('review S8c M1: the core resolver view (poolGroupLaneConfig, poolGroupRemoteBuckets)', () => {
+  const ftf: GroupChainOpts = { ...GOOD_FEE, ftfOutbound: { capacity: 10, rate: 1 } }
+  it('poolGroupLaneConfig: FTF failing keeps the record finality (m2) and failsClosed is set on a failing send', async () => {
+    const healthy = await poolGroupLaneConfig(
+      laneConnection(DEFAULTS, { gcp: ftf }),
+      PROGRAM,
+      MINT,
+      SEPOLIA,
+      chainConfigData(LANE_LINKED_MARKER),
+    )
+    assert.ok(healthy)
+    // review S8c m2: no full-finality-only rewrite; core refuses an FTF send with the reason
+    assert.notDeepEqual(healthy.allowedFinalityConfig, undefined)
+    assert.equal(healthy.failsClosed, undefined)
+    const failing = await poolGroupLaneConfig(
+      laneConnection(DEFAULTS),
+      PROGRAM,
+      MINT,
+      SEPOLIA,
+      chainConfigData(LANE_LINKED_MARKER),
+    )
+    assert.equal(failing?.failsClosed?.code, 'LaneFeeNotFound')
+  })
+  it('poolGroupRemoteBuckets: the fail-closed reasons, the FTF reasons, and the code on the status', async () => {
+    const r = await poolGroupRemoteBuckets(laneConnection(DEFAULTS, { gcp: ftf }), PROGRAM, MINT, [
+      { selector: SEPOLIA, chainConfig: chainConfigData(LANE_LINKED_MARKER), override: null },
+    ])
+    const view = r.get(SEPOLIA)
+    assert.ok(view)
+    assert.match(view.ftfFailsClosed?.outbound ?? '', /FtfRateLimitBucketMissing/)
+    assert.equal(view.ftfFailsClosed?.inbound, undefined)
+    assert.equal(view.outboundFailsClosed, undefined)
+    assert.deepEqual(view.outboundStatus, { status: 'ok' })
+    const failing = (
+      await poolGroupRemoteBuckets(laneConnection(DEFAULTS), PROGRAM, MINT, [
+        { selector: SEPOLIA, chainConfig: chainConfigData(LANE_LINKED_MARKER), override: null },
+      ])
+    ).get(SEPOLIA)
+    assert.ok(failing)
+    assert.equal(failing.outboundFailsClosed?.code, 'LaneFeeNotFound')
+    const status = failing.outboundStatus
+    assert.ok(status.status === 'incomplete')
+    assert.equal(status.code, 'LaneFeeNotFound')
+    assert.match(status.reason ?? '', /LaneFeeNotFound|fee/)
+  })
+  it('m3: an unreadable fail-closed rule never hides the pause', async () => {
+    // a bound record and no State: the decimals rule cannot be read; the lane pause still shows
+    const r = await poolGroupRemoteBuckets(
+      laneConnection({ ...DEFAULTS, pausedOutbound: true }, { gcp: GOOD_FEE, state: null }),
+      PROGRAM,
+      MINT,
+      [{ selector: SEPOLIA, chainConfig: chainConfigData(LANE_LINKED_MARKER), override: null }],
+    )
+    const view = r.get(SEPOLIA)
+    assert.ok(view, 'the lane is still reported')
+    assert.equal(view.outboundStatus.status, 'paused')
+    assert.equal(view.outboundFailsClosed, undefined)
+  })
+})
+
+describe('review S8c m7: more lane-rule vectors', () => {
+  it('InvalidTokenTransferFeeBps: a 100% BPS record fee fails sends', () => {
+    assert.deepEqual(
+      codes(laneState(DEFAULTS, { gcp: { longFee: true, feeBps: 10_000, maxBpsFee: 10_000 } })),
+      { InvalidTokenTransferFeeBps: ['outbound'] },
+    )
+  })
+  it('InvalidTokenTransferFeeDestBytesOverhead: an inline overhead with gas and fewer than 32 bytes', () => {
+    const tail: Tail = { sources: [1, 1, 1, 1], rev1: { remotePool: 1, destOverhead: 0 } }
+    const s = laneState(tail, {
+      gcp: GOOD_FEE,
+      v2: (d) => {
+        d.writeUInt32LE(50_000, 54)
+        d.writeUInt32LE(16, 58)
+      },
+    })
+    assert.deepEqual(codes(s), { InvalidTokenTransferFeeDestBytesOverhead: ['outbound'] })
+  })
+  it('send and receive orders differ: a bound mismatch and an empty record give each path its first code', () => {
+    const s = laneState(DEFAULTS, {
+      gcp: { ...GOOD_FEE, rateLimitDecimals: 6, remotePools: [] },
+    })
+    const f = laneFailsClosed(s)
+    assert.ok(!isUnread(f))
+    const first = (d: 'outbound' | 'inbound') => f.find((x) => x.directions.includes(d))?.code
+    // the send path checks the decimals before RemotePool (resolve_lane_policy_with); the
+    // receive path resolves the remote pool first (mint_v2)
+    assert.equal(first('outbound'), 'InvalidRateLimitPolicyDecimals')
+    assert.ok(
+      ['RemotePoolRecordNotFound', 'InvalidRateLimitPolicyDecimals'].includes(first('inbound')!),
+    )
+  })
+  it('G1 inbound: an enabled record FTF inbound limit without the governed override fails FTF receives', async () => {
+    const s = laneState(DEFAULTS, {
+      gcp: { ...GOOD_FEE, ftfInbound: { capacity: 10, rate: 1 } },
+    })
+    const r = laneFailsClosedFtf(s)
+    assert.ok(!isUnread(r))
+    assert.match(r.inbound ?? '', /FtfRateLimitBucketMissing/)
+    assert.equal(r.outbound, undefined)
+    const governed = laneState(DEFAULTS, {
+      gcp: { ...GOOD_FEE, ftfInbound: { capacity: 10, rate: 1 } },
+      override: await overrideData(2),
+    })
+    assert.deepEqual(laneFailsClosedFtf(governed), {})
+  })
+  it('mintFacts proof selection: member here, member elsewhere, lane elsewhere, no lane', () => {
+    const OTHER = Keypair.generate().publicKey
+    const ref = { program: PROGRAM, group: GROUP }
+    const u32 = (n: number) => {
+      const b = Buffer.alloc(4)
+      b.writeUInt32LE(n)
+      return b
+    }
+    const member = (group: PublicKey) =>
+      info(
+        Buffer.concat([
+          POOL_GROUP_MEMBER_DISCRIMINATOR,
+          Buffer.from([1, 255]),
+          group.toBuffer(),
+          MINT.toBuffer(),
+          u32(0),
+          u32(0),
+          PublicKey.default.toBuffer(),
+          u32(0),
+          u32(0),
+        ]),
+      )
+    const laneOf = (group: PublicKey) => info(chainConfigV2Data({ group, sources: [1, 1, 1, 1] }))
+    const facts = (memberInfo: AccountInfo<Buffer> | null, laneInfo: AccountInfo<Buffer> | null) =>
+      tokenPauseMintFacts(
+        'setPoolGroupTokenPause',
+        ref,
+        MINT,
+        STATE,
+        [info(stateData()), memberInfo, laneInfo],
+        [SEPOLIA],
+        0,
+      )
+    const memberPda = poolGroupPdas.groupMember(PROGRAM, MINT)
+    // a member of this group: the member PDA
+    assert.ok(facts(member(GROUP), null).proof?.equals(memberPda))
+    // a member of another group, with a lane linked here: the lane
+    assert.ok(facts(member(OTHER), laneOf(GROUP)).proof?.equals(V2_ADDR))
+    // a lane of another group only: no proof (the owner must co-sign), and not this group's lane
+    const elsewhere = facts(member(OTHER), laneOf(OTHER))
+    assert.equal(elsewhere.proof, null)
+    assert.deepEqual(elsewhere.lanes, [])
+    // no member, no lane: no proof
+    assert.equal(facts(null, null).proof, null)
   })
 })

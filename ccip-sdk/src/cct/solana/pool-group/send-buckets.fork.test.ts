@@ -336,9 +336,9 @@ describe(
       for (let i = 0; i < 20 && (await status())?.status !== 'incomplete'; i++)
         await new Promise((r) => setTimeout(r, 500))
       const s = await status()
-      assert.equal(s?.status, 'incomplete')
       // review S8c m1: the program code and the fix reach the caller
-      assert.ok(s?.status === 'incomplete' && s.code === 'BpsFeeAboveGroupMax', JSON.stringify(s))
+      if (s?.status !== 'incomplete') assert.fail(`the lane reads ${JSON.stringify(s)}`)
+      assert.equal(s.code, 'BpsFeeAboveGroupMax')
       await assert.rejects(check(10n, 5), (e: unknown) => {
         assert.ok(e instanceof CCIPLaneConfigIncompleteError, String(e))
         assert.equal(e.context.code, 'BpsFeeAboveGroupMax')

@@ -258,6 +258,8 @@ export type GroupChainOpts = {
   outboundRate?: number
   /** The record's fast-finality outbound bucket; defaults to disabled. */
   ftfOutbound?: { capacity: number; rate: number }
+  /** The record's fast-finality inbound bucket; defaults to disabled. */
+  ftfInbound?: { capacity: number; rate: number }
   /** A pending CCV set of the record's SECURITY. */
   pending?: { outbound: PublicKey[]; inbound: PublicKey[]; epoch: bigint; activatesAt: bigint }
   /** The record's SECURITY hooks. */
@@ -305,6 +307,7 @@ export function groupChainData(opts: GroupChainOpts = {}): Buffer {
         outbound: Record<string, unknown>
         inbound: Record<string, unknown>
         ftfOutbound: Record<string, unknown>
+        ftfInbound: Record<string, unknown>
       }
       security: { current: Record<string, unknown> }
     }
@@ -325,6 +328,12 @@ export function groupChainData(opts: GroupChainOpts = {}): Buffer {
         enabled: true,
         capacity: bn(opts.ftfOutbound.capacity),
         rate: bn(opts.ftfOutbound.rate),
+      })
+    if (opts.ftfInbound)
+      Object.assign(policy.rateLimit.ftfInbound, {
+        enabled: true,
+        capacity: bn(opts.ftfInbound.capacity),
+        rate: bn(opts.ftfInbound.rate),
       })
     policy.security.current.outbound = opts.ccvs ?? []
     if (opts.hook)

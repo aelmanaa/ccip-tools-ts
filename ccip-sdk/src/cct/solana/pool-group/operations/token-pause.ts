@@ -213,6 +213,76 @@ export function planTokenPause(
   return { entries, cleared, changed }
 }
 
+/**
+ * One mint's facts from its `State`, `GroupMember` and lane accounts, as read: the token owner, the
+ * slot as stored, and the proof of relationship (its membership of this group, else a lane of its
+ * linked to this group, else none).
+ * @throws {@link CCTParamsInvalidError} if the mint has no pool `State` under the program
+ * @throws {@link CCTDataDecodeError} if the `State` carries bytes no tail explains
+ * @internal
+ */
+export function tokenPauseMintFacts(
+  operation: string,
+  ref: ParsedPoolGroupRef,
+  mint: PublicKey,
+  stateAddress: PublicKey,
+  accounts: readonly (AccountInfo<Buffer> | null | undefined)[],
+  selectors: readonly bigint[],
+  m: number,
+): MintFacts {
+  const [stateInfo, memberInfo, ...laneInfos] = accounts
+  const pool =
+    stateInfo?.owner.equals(ref.program) &&
+    poolState(stateAddress, stateInfo, `the pool State of ${mint.toBase58()}`)
+  if (!stateInfo || !pool || isUnread(pool))
+    throw new CCTParamsInvalidError(
+      operation,
+      `tokenAddresses[${m}]`,
+      `${mint.toBase58()} has no pool State under ${ref.program.toBase58()}${pool && isUnread(pool) ? ` (${pool.reason})` : ''}`,
+    )
+  const tail = readStateGroupTail(stateInfo.data, poolStateAllowListLen(stateInfo.data))
+  if (tail.layout === 'invalid')
+    throw new CCTDataDecodeError(stateAddress.toBase58(), {
+      context: {
+        reason: `the pool State of ${mint.toBase58()} carries ${tail.extraBytes} bytes past its standard length that no tail explains, so set_token_pause refuses it (InvalidStateLayout): not fixable through the SDK, report it`,
+      },
+    })
+  const group = ref.group.toBase58()
+  const member =
+    memberInfo?.owner.equals(ref.program) &&
+    memberInfo.data.subarray(0, 8).equals(POOL_GROUP_MEMBER_DISCRIMINATOR)
+      ? decodePoolGroupMember(memberInfo.data, mint.toBase58())
+      : null
+  const isMember = !!member && member.poolGroupAddress === group && member.mint === mint.toBase58()
+  const lanes: PoolGroupLaneRequest[] = []
+  let laneProof: PublicKey | null = null
+  selectors.forEach((selector, i) => {
+    const info = laneInfos[i]
+    if (!info?.owner.equals(ref.program)) return
+    const address = deriveTokenPoolChainConfigV2Pda(ref.program, selector, mint)
+    let lane
+    try {
+      lane = decodePoolGroupChainConfigV2(info.data, address.toBase58())
+    } catch {
+      return // not a pool-groups lane: no proof, not this group's
+    }
+    if (lane.ext?.poolGroupAddress !== group) return
+    laneProof ??= address
+    lanes.push({ mint, selector, v2: info })
+  })
+  return {
+    mint,
+    state: stateAddress,
+    owner: pool.state.owner,
+    held:
+      tail.layout === 'pause48'
+        ? { group: tail.group, flags: [tail.pausedOutbound, tail.pausedInbound] }
+        : null,
+    proof: isMember ? poolGroupPdas.groupMember(ref.program, mint) : laneProof,
+    lanes,
+  }
+}
+
 /** The IDL enum of a direction. */
 const idlDirection = (d: Direction) =>
   d === 'outbound' ? { outbound: {} } : d === 'inbound' ? { inbound: {} } : { both: {} }
@@ -321,7 +391,8 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
       'set_token_pause',
     )
     const facts = mints.map((mint, m) =>
-      this.mintFacts(
+      tokenPauseMintFacts(
+        this.name,
         ref,
         mint,
         keys[m * stride]!,
@@ -492,69 +563,6 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
       })
     }
     return findings
-  }
-
-  /** One mint's facts from its State, member and lane accounts, as read. */
-  private mintFacts(
-    ref: ParsedPoolGroupRef,
-    mint: PublicKey,
-    stateAddress: PublicKey,
-    accounts: readonly (AccountInfo<Buffer> | null | undefined)[],
-    selectors: readonly bigint[],
-    m: number,
-  ): MintFacts {
-    const [stateInfo, memberInfo, ...laneInfos] = accounts
-    const pool =
-      stateInfo?.owner.equals(ref.program) &&
-      poolState(stateAddress, stateInfo, `the pool State of ${mint.toBase58()}`)
-    if (!stateInfo || !pool || isUnread(pool))
-      throw new CCTParamsInvalidError(
-        this.name,
-        `tokenAddresses[${m}]`,
-        `${mint.toBase58()} has no pool State under ${ref.program.toBase58()}${pool && isUnread(pool) ? ` (${pool.reason})` : ''}`,
-      )
-    const tail = readStateGroupTail(stateInfo.data, poolStateAllowListLen(stateInfo.data))
-    if (tail.layout === 'invalid')
-      throw new CCTDataDecodeError(stateAddress.toBase58(), {
-        context: {
-          reason: `the pool State of ${mint.toBase58()} carries ${tail.extraBytes} bytes past its standard length that no tail explains, so set_token_pause refuses it (InvalidStateLayout): not fixable through the SDK, report it`,
-        },
-      })
-    const group = ref.group.toBase58()
-    const member =
-      memberInfo?.owner.equals(ref.program) &&
-      memberInfo.data.subarray(0, 8).equals(POOL_GROUP_MEMBER_DISCRIMINATOR)
-        ? decodePoolGroupMember(memberInfo.data, mint.toBase58())
-        : null
-    const isMember =
-      !!member && member.poolGroupAddress === group && member.mint === mint.toBase58()
-    const lanes: PoolGroupLaneRequest[] = []
-    let laneProof: PublicKey | null = null
-    selectors.forEach((selector, i) => {
-      const info = laneInfos[i]
-      if (!info?.owner.equals(ref.program)) return
-      const address = deriveTokenPoolChainConfigV2Pda(ref.program, selector, mint)
-      let lane
-      try {
-        lane = decodePoolGroupChainConfigV2(info.data, address.toBase58())
-      } catch {
-        return // not a pool-groups lane: no proof, not this group's
-      }
-      if (lane.ext?.poolGroupAddress !== group) return
-      laneProof ??= address
-      lanes.push({ mint, selector, v2: info })
-    })
-    return {
-      mint,
-      state: stateAddress,
-      owner: pool.state.owner,
-      held:
-        tail.layout === 'pause48'
-          ? { group: tail.group, flags: [tail.pausedOutbound, tail.pausedInbound] }
-          : null,
-      proof: isMember ? poolGroupPdas.groupMember(ref.program, mint) : laneProof,
-      lanes,
-    }
   }
 
   /** The mints (by their `State`s), directions and co-signing owner a proposal writes. */
