@@ -3,9 +3,10 @@
  * placed at its Devnet id with the loader (as the 2h pool), and its `Rules` accounts written with
  * an encoder generated from its IDL (`test-policy-engine-idl.ts`). Never part of the SDK.
  *
- * The binary is `test_policy_engine-devnet-7b2843b-final.so` (chainlink-ccip-solana-2h `7b2843b`
- * with the Devnet `declare_id!` hunk, Solana 3.1.14 `cargo-build-sbf`; provenance in its
- * `.BUILD.md`), overridable with `TEST_POLICY_ENGINE_SO`.
+ * The binary is `test_policy_engine-devnet-7b2843b-sbfv3.so` (chainlink-ccip-solana-2h `7b2843b`
+ * with the Devnet `declare_id!` hunk, built for sBPFv3 with Agave 4.3.2 `cargo-build-sbf --arch v3`,
+ * as Devnet requires since SIMD-0500; provenance in its `.BUILD.md`), overridable with
+ * `TEST_POLICY_ENGINE_SO`.
  */
 
 import { existsSync, readFileSync } from 'node:fs'
@@ -34,11 +35,11 @@ export const TEST_POLICY_ENGINE_SO =
   process.env.TEST_POLICY_ENGINE_SO ??
   join(
     homedir(),
-    'projects/docs-cct-foundry-notes/solana-groups/artifacts/test_policy_engine-devnet-7b2843b-final.so',
+    'projects/docs-cct-foundry-notes/solana-groups/artifacts/test_policy_engine-devnet-7b2843b-sbfv3.so',
   )
-/** Its pinned sha256 (278,288 bytes). */
+/** Its pinned sha256 (240,440 bytes). */
 export const TEST_POLICY_ENGINE_SHA256 =
-  '8e4554d4b41d4d7ec09ea1d13d17a269b548edfbcd070339964bb69ad83a0b67'
+  'd6a76a336fdf37c50e08289336b43538211106ca14763508a245afc6e0088bfe'
 
 /** Whether the engine binary is present; a requested fork run without it fails loudly. */
 export const hasTestEngineBinary = (): boolean => {

@@ -170,13 +170,15 @@ describe(
     })
 
     let upgrade: Awaited<ReturnType<typeof upgradeForkTo2h>>
-    it('upgrades in place with the loader (extend, then upgrade a slot later); the ELF hash is pinned', async () => {
+    it('upgrades in place with the loader (extend when needed, then upgrade a slot later); the ELF hash is pinned', async () => {
       upgrade = await upgradeForkTo2h(chain)
       assert.ok(upgrade, 'the fork was 2g')
       // the real loader path the Devnet upgrade takes, not the cheatcode (review S8a minor 3)
       if (!process.env.FORK_UPGRADE_ALLOW_WRITE_PROGRAM) {
         assert.equal(upgrade.method, 'loader')
-        assert.ok(upgrade.extendedBy > 0, 'the 2h binary is larger: the ProgramData was extended')
+        // Devnet's ProgramData was extended live on 2026-12-05 (to 2,583,680 B of code space) and the
+        // sBPFv3 binary (2,072,648 B) fits, so the fork upgrade needs no extend (`extendedBy` 0); the
+        // loader upgrade itself refuses a binary that does not fit, and the ELF hash is checked below.
       }
       console.log(
         `upgrade: method ${upgrade.method}, extended by ${upgrade.extendedBy} B, sha256 ${upgrade.sha256.slice(0, 12)}…`,

@@ -56,23 +56,26 @@ export const POOL_GROUPS_PROGRAM = new PublicKey('22P6h4QV5wswBX63KCncFGctC9dyVR
 /**
  * The 2h binary `T` (S9e): chainlink-ccip-solana-2h `7b2843b` (groups 1-4 with the group 4 review-fix
  * round; the branch tip differs in tests only) built with the Devnet program id (the one source hunk
- * every Devnet build applies: `declare_id!` in `burnmint-token-pool/src/lib.rs`), with Solana
- * 3.1.14's `cargo-build-sbf`. The same build without the hunk reproduces the program's
- * `7b2843b-local` artifact byte for byte (sha256 `94b22f6c…f8248647fe`; the exact commands are in the
- * artifact's `.BUILD.md`). It is the build of the live Devnet upgrade, so the fork and Devnet run the
- * same bytes. The local build itself cannot run at the Devnet address: Anchor refuses it
+ * every Devnet build applies: `declare_id!` in `burnmint-token-pool/src/lib.rs`).
+ *
+ * Since S9g it is the sBPFv3 build (`cargo-build-sbf --arch v3`, Agave 4.3.2: cargo-build-sbf 4.4.0,
+ * platform-tools v1.57; recipe in the artifact's `.BUILD.md`, reproduced byte for byte from a second
+ * clone). Devnet has accepted only sBPFv3 deploys and upgrades since SIMD-0500 activated there; the
+ * earlier sBPFv0 build (`-7b2843b-final.so`, sha256 `493fc3c4…aa42d76`) is refused by the loader.
+ * Surfpool does not enforce SIMD-0500, so the fork cannot catch a v0 binary: the pin is the guard.
+ * The local build itself cannot run at the Devnet address: Anchor refuses it
  * (`DeclaredProgramIdMismatch`), and the id is also inlined in code and in compile-time PDAs, so it
- * cannot be patched. S9a-S9d ran the interim `c8169a8` build.
+ * cannot be patched. S9a-S9d ran the interim `c8169a8` build, S9e-S9f the v0 build.
  */
 export const POOL_GROUPS_2H_SO =
   process.env.POOL_GROUPS_2H_SO ??
   join(
     homedir(),
-    'projects/docs-cct-foundry-notes/solana-groups/artifacts/burnmint_token_pool-devnet-7b2843b-final.so',
+    'projects/docs-cct-foundry-notes/solana-groups/artifacts/burnmint_token_pool-devnet-7b2843b-sbfv3.so',
   )
-/** Its pinned sha256 (2,526,264 bytes). */
+/** Its pinned sha256 (2,072,648 bytes). */
 export const POOL_GROUPS_2H_SHA256 =
-  '493fc3c4dc06fcd5eb2b92cd910072c9c62915966fcc2d7d5749b64cdaa42d76'
+  'b12b4f02fadd32c518fc7d12d4cabd94b58346d164440c7ebc86edf9910ac13e'
 
 /**
  * Whether the 2h binary is present (the suites skip without it).
