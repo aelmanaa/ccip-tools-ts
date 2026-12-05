@@ -3621,6 +3621,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupFeatures({})
    * ```
+   * @see {@link EVMTokenManager.isMultiTokenPool} (EVM)
    */
   getPoolGroupFeatures(opts: GetPoolGroupFeaturesParams): Promise<PoolGroupFeature[]> {
     return this.#getPoolGroupFeatures.query(this.chain, opts)
@@ -3639,6 +3640,9 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroup({ poolGroupId })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolState} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolRoles} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolRoleHolders} (EVM)
    */
   getPoolGroup(opts: GetPoolGroupParams): Promise<GetPoolGroupResult> {
     return this.#getPoolGroup.query(this.chain, opts)
@@ -3658,6 +3662,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupChain({ poolGroupId, remoteChainSelector })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolChainPauses} (EVM)
    */
   getPoolGroupChain(opts: GetPoolGroupChainParams): Promise<GetPoolGroupChainResult> {
     return this.#getPoolGroupChain.query(this.chain, opts)
@@ -3672,6 +3677,12 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupPolicy({ poolGroupId, policyId: 0, withChainRecords: true })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolConnectionPolicy} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolRemotePoolPolicy} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolRateLimitPolicy} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolFeePolicy} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolDestOverheadPolicy} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolSecurityPolicy} (EVM)
    */
   getPoolGroupPolicy(opts: GetPoolGroupPolicyParams): Promise<GetPoolGroupPolicyResult> {
     return this.#getPoolGroupPolicy.query(this.chain, opts)
@@ -3686,6 +3697,12 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupPolicyChainRecord({ poolGroupId, policyId: 0, remoteChainSelector })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolConnectionPolicy} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolRemotePoolPolicy} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolRateLimitPolicy} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolFeePolicy} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolDestOverheadPolicy} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolSecurityPolicy} (EVM)
    */
   getPoolGroupPolicyChainRecord(
     opts: GetPoolGroupPolicyChainRecordParams,
@@ -3703,6 +3720,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupMembers({ poolGroupId })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolTokenConfigs} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolConfiguredTokens} (EVM)
    */
   getPoolGroupMembers(opts: GetPoolGroupMembersParams): Promise<GetPoolGroupMembersResult> {
     return this.#getPoolGroupMembers.query(this.chain, opts)
@@ -3724,6 +3743,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   poolProgramAddress,
    * })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolTokenProfiles} (EVM)
    */
   getPoolGroupTokenMembership(
     opts: GetPoolGroupTokenMembershipParams,
@@ -3765,6 +3785,9 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupLane({ tokenAddress: mint, remoteChainSelector })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolLaneRecordLevels} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolLaneFees} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolInlineConfigs} (EVM)
    */
   getPoolGroupLane(opts: GetPoolGroupLaneParams): Promise<GetPoolGroupLaneResult> {
     return this.#getPoolGroupLane.query(this.chain, opts)
@@ -3785,6 +3808,9 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupLanes({ poolGroupId, remoteChainSelector })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolLaneConnections} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolLaneTokenTransferFeeConfigs} (EVM)
+   * @see {@link EVMTokenManager.getMultiTokenPoolLaneRateLimiterStates} (EVM)
    */
   getPoolGroupLanes(opts: GetPoolGroupLanesParams): Promise<GetPoolGroupLaneResult[]> {
     return this.#getPoolGroupLanes.query(this.chain, opts)
@@ -3799,6 +3825,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupHooks({ record: chainRecord })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolHooksState} (EVM)
    */
   getPoolGroupHooks(opts: GetPoolGroupHooksParams): Promise<GetPoolGroupHooksResult> {
     return this.#getPoolGroupHooks.query(this.chain, opts)
@@ -3816,6 +3843,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupListEntries({ list, fromSlot: 300_000_000n })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolHooksState} (EVM)
    */
   getPoolGroupListEntries(
     opts: GetPoolGroupListEntriesParams,
@@ -3866,6 +3894,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupRequiredCCVs({ tokenAddress: mint, remoteChainSelector, amount: 1_000n, direction: 'outbound', finality: 'finalized' })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolLaneVerifications} (EVM)
    */
   getPoolGroupRequiredCCVs(
     opts: GetPoolGroupRequiredCCVsParams,
@@ -3887,6 +3916,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.checkMultiTokenPoolSnapshot({ poolGroupId, snapshot, transaction })
    * ```
+   * @see {@link EVMTokenManager.checkMultiTokenPoolSnapshot} (EVM)
    */
   checkMultiTokenPoolSnapshot(
     opts: CheckPoolGroupSnapshotParams,
@@ -3939,6 +3969,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedDeployMultiTokenPoolStack} (EVM)
    */
   generateUnsignedCreatePoolGroup(
     opts: GenerateCreatePoolGroupParams,
@@ -3963,6 +3994,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const { poolGroupAddress } = await sol.createPoolGroup({ initialChains: [sepolia], wallet })
    * ```
+   * @see {@link EVMTokenManager.deployMultiTokenPoolStack} (EVM)
    */
   createPoolGroup(opts: ExecuteCreatePoolGroupParams): Promise<ExecuteCreatePoolGroupResult> {
     return POOL_GROUP_LIFECYCLE_OPERATIONS.createPoolGroup.execute(this.chain, opts)
@@ -3986,6 +4018,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedGrantMultiTokenPoolRole} (EVM)
    */
   generateUnsignedGrantPoolGroupRole(
     opts: GenerateGrantPoolGroupRoleParams,
@@ -4014,6 +4047,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.grantMultiTokenPoolRole} (EVM)
    */
   grantPoolGroupRole(
     opts: ExecuteGrantPoolGroupRoleParams,
@@ -4039,6 +4073,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedRevokeMultiTokenPoolRole} (EVM)
    */
   generateUnsignedRevokePoolGroupRole(
     opts: GenerateRevokePoolGroupRoleParams,
@@ -4067,6 +4102,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.revokeMultiTokenPoolRole} (EVM)
    */
   revokePoolGroupRole(
     opts: ExecuteRevokePoolGroupRoleParams,
@@ -4092,6 +4128,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedRenounceMultiTokenPoolRole} (EVM)
    */
   generateUnsignedRenouncePoolGroupRole(
     opts: GenerateRenouncePoolGroupRoleParams,
@@ -4120,6 +4157,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.renounceMultiTokenPoolRole} (EVM)
    */
   renouncePoolGroupRole(
     opts: ExecuteRenouncePoolGroupRoleParams,
@@ -4276,6 +4314,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: upgradeAuthority,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedSetMultiTokenPoolRouter} (EVM)
    */
   generateUnsignedSetMultiTokenPoolRouter(
     opts: GenerateSetMultiTokenPoolRouterParams,
@@ -4301,6 +4340,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * await sol.setMultiTokenPoolRouter({ poolGroupId, tokenAddresses: [mint], router: newRouter, wallet })
    * ```
+   * @see {@link EVMTokenManager.setMultiTokenPoolRouter} (EVM)
    */
   setMultiTokenPoolRouter(
     opts: ExecuteSetMultiTokenPoolRouterParams,
@@ -4374,6 +4414,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedCancelMultiTokenPoolDefaultAdminTransfer} (EVM)
    */
   generateUnsignedCancelPoolGroupOwnershipTransfer(
     opts: GenerateCancelPoolGroupOwnershipTransferParams,
@@ -4405,6 +4446,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.cancelMultiTokenPoolDefaultAdminTransfer} (EVM)
    */
   cancelPoolGroupOwnershipTransfer(
     opts: ExecuteCancelPoolGroupOwnershipTransferParams,
@@ -4433,6 +4475,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedChangeMultiTokenPoolDefaultAdminDelay} (EVM)
    */
   generateUnsignedChangePoolGroupAdminDelay(
     opts: GenerateChangePoolGroupAdminDelayParams,
@@ -4461,6 +4504,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.changeMultiTokenPoolDefaultAdminDelay} (EVM)
    */
   changePoolGroupAdminDelay(
     opts: ExecuteChangePoolGroupAdminDelayParams,
@@ -4486,6 +4530,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedRollbackMultiTokenPoolDefaultAdminDelay} (EVM)
    */
   generateUnsignedRollbackPoolGroupAdminDelay(
     opts: GenerateRollbackPoolGroupAdminDelayParams,
@@ -4514,6 +4559,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.rollbackMultiTokenPoolDefaultAdminDelay} (EVM)
    */
   rollbackPoolGroupAdminDelay(
     opts: ExecuteRollbackPoolGroupAdminDelayParams,
@@ -4539,6 +4585,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedRenounceMultiTokenPoolDefaultAdmin} (EVM)
    */
   generateUnsignedRenouncePoolGroupOwnership(
     opts: GenerateRenouncePoolGroupOwnershipParams,
@@ -4567,6 +4614,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.renounceMultiTokenPoolDefaultAdmin} (EVM)
    */
   renouncePoolGroupOwnership(
     opts: ExecuteRenouncePoolGroupOwnershipParams,
@@ -4656,6 +4704,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedBeginMultiTokenPoolDefaultAdminTransfer} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedTransferMultiTokenPoolOwnership} (EVM)
    */
   generateUnsignedTransferPoolGroupOwnership(
     opts: GenerateTransferPoolGroupOwnershipParams,
@@ -4685,6 +4735,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.beginMultiTokenPoolDefaultAdminTransfer} (EVM)
+   * @see {@link EVMTokenManager.transferMultiTokenPoolOwnership} (EVM)
    */
   transferPoolGroupOwnership(
     opts: ExecuteTransferPoolGroupOwnershipParams,
@@ -4712,6 +4764,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedAcceptMultiTokenPoolDefaultAdminTransfer} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedAcceptMultiTokenPoolOwnership} (EVM)
    */
   generateUnsignedAcceptPoolGroupOwnership(
     opts: GenerateAcceptPoolGroupOwnershipParams,
@@ -4743,6 +4797,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.acceptMultiTokenPoolDefaultAdminTransfer} (EVM)
+   * @see {@link EVMTokenManager.acceptMultiTokenPoolOwnership} (EVM)
    */
   acceptPoolGroupOwnership(
     opts: ExecuteAcceptPoolGroupOwnershipParams,
@@ -4887,6 +4943,11 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolConnectionPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolRemotePoolPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolRateLimitPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolFeePolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolDestOverheadPolicyConfigUpdates} (EVM)
    */
   generateUnsignedSetPoolGroupChainPolicy(
     opts: GenerateSetPoolGroupChainPolicyParams,
@@ -4920,6 +4981,11 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolConnectionPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolRemotePoolPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolRateLimitPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolFeePolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolDestOverheadPolicyConfigUpdates} (EVM)
    */
   setPoolGroupChainPolicy(
     opts: ExecuteSetPoolGroupChainPolicyParams,
@@ -5285,6 +5351,11 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolConnectionPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolRemotePoolPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolRateLimitPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolFeePolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolDestOverheadPolicyConfigUpdates} (EVM)
    */
   generateUnsignedEditPoolGroupPolicyChainRecord(
     opts: GenerateEditPoolGroupPolicyChainRecordParams,
@@ -5317,6 +5388,11 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolConnectionPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolRemotePoolPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolRateLimitPolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolFeePolicyConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolDestOverheadPolicyConfigUpdates} (EVM)
    */
   editPoolGroupPolicyChainRecord(
     opts: ExecuteEditPoolGroupPolicyChainRecordParams,
@@ -5403,6 +5479,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolTokenPolicyUpdates} (EVM)
    */
   generateUnsignedAssignPoolGroupLanePolicies(
     opts: GenerateAssignPoolGroupLanePoliciesParams,
@@ -5437,6 +5514,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolTokenPolicyUpdates} (EVM)
    */
   assignPoolGroupLanePolicies(
     opts: ExecuteAssignPoolGroupLanePoliciesParams,
@@ -5463,6 +5541,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolInlineRateLimitBucketUpdates} (EVM)
    */
   generateUnsignedResetPoolGroupLaneBuckets(
     opts: GenerateResetPoolGroupLaneBucketsParams,
@@ -5493,6 +5572,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolInlineRateLimitBucketUpdates} (EVM)
    */
   resetPoolGroupLaneBuckets(
     opts: ExecuteResetPoolGroupLaneBucketsParams,
@@ -5524,6 +5604,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolRateLimitPolicyBucketUpdates} (EVM)
    */
   generateUnsignedSetPoolGroupPolicyRateLimitBucket(
     opts: GenerateSetPoolGroupPolicyRateLimitBucketParams,
@@ -5555,6 +5636,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolRateLimitPolicyBucketUpdates} (EVM)
    */
   setPoolGroupPolicyRateLimitBucket(
     opts: ExecuteSetPoolGroupPolicyRateLimitBucketParams,
@@ -5584,6 +5666,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedPauseMultiTokenPoolGlobally} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedUnpauseMultiTokenPoolGlobally} (EVM)
    */
   generateUnsignedSetPoolGroupPause(
     opts: GenerateSetPoolGroupPauseParams,
@@ -5615,6 +5699,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.pauseMultiTokenPoolGlobally} (EVM)
+   * @see {@link EVMTokenManager.unpauseMultiTokenPoolGlobally} (EVM)
    */
   setPoolGroupPause(opts: ExecuteSetPoolGroupPauseParams): Promise<ExecuteSetPoolGroupPauseResult> {
     return POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupPause.execute(this.chain, opts)
@@ -5644,6 +5730,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedPauseMultiTokenPoolChains} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedUnpauseMultiTokenPoolChains} (EVM)
    */
   generateUnsignedSetPoolGroupChainPause(
     opts: GenerateSetPoolGroupChainPauseParams,
@@ -5678,6 +5766,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.pauseMultiTokenPoolChains} (EVM)
+   * @see {@link EVMTokenManager.unpauseMultiTokenPoolChains} (EVM)
    */
   setPoolGroupChainPause(
     opts: ExecuteSetPoolGroupChainPauseParams,
@@ -5707,6 +5797,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedStopMultiTokenPoolLanes} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedLiftMultiTokenPoolLaneStops} (EVM)
    */
   generateUnsignedSetPoolGroupLanePause(
     opts: GenerateSetPoolGroupLanePauseParams,
@@ -5739,6 +5831,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.stopMultiTokenPoolLanes} (EVM)
+   * @see {@link EVMTokenManager.liftMultiTokenPoolLaneStops} (EVM)
    */
   setPoolGroupLanePause(
     opts: ExecuteSetPoolGroupLanePauseParams,
@@ -5772,6 +5866,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedPauseMultiTokenPoolTokens} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedUnpauseMultiTokenPoolTokens} (EVM)
    */
   generateUnsignedSetPoolGroupTokenPause(
     opts: GenerateSetPoolGroupTokenPauseParams,
@@ -5802,6 +5898,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   poolGroupId, tokenAddresses: [mint], pausedOutbound: false, wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.pauseMultiTokenPoolTokens} (EVM)
+   * @see {@link EVMTokenManager.unpauseMultiTokenPoolTokens} (EVM)
    */
   setPoolGroupTokenPause(
     opts: ExecuteSetPoolGroupTokenPauseParams,
@@ -6086,6 +6184,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolInlineSecurityConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolSecurityPolicyConfigUpdates} (EVM)
    */
   generateUnsignedSchedulePoolGroupCCVs(
     opts: GenerateSchedulePoolGroupCCVsParams,
@@ -6119,6 +6219,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolInlineSecurityConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolSecurityPolicyConfigUpdates} (EVM)
    */
   schedulePoolGroupCCVs(
     opts: ExecuteSchedulePoolGroupCCVsParams,
@@ -6413,6 +6515,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedDeployMultiTokenPoolHooks} (EVM)
    */
   generateUnsignedCreatePoolGroupAllowlist(
     opts: GenerateCreatePoolGroupAllowlistParams,
@@ -6442,6 +6545,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.deployMultiTokenPoolHooks} (EVM)
    */
   createPoolGroupAllowlist(
     opts: ExecuteCreatePoolGroupAllowlistParams,
@@ -6467,6 +6571,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedDeployMultiTokenPoolHooks} (EVM)
    */
   generateUnsignedCreatePoolGroupBlocklist(
     opts: GenerateCreatePoolGroupBlocklistParams,
@@ -6495,6 +6600,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.deployMultiTokenPoolHooks} (EVM)
    */
   createPoolGroupBlocklist(
     opts: ExecuteCreatePoolGroupBlocklistParams,
@@ -6520,6 +6626,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolHooksAllowlistUpdates} (EVM)
    */
   generateUnsignedApplyPoolGroupListUpdates(
     opts: GenerateApplyPoolGroupListUpdatesParams,
@@ -6549,6 +6656,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolHooksAllowlistUpdates} (EVM)
    */
   applyPoolGroupListUpdates(
     opts: ExecuteApplyPoolGroupListUpdatesParams,
@@ -6574,6 +6682,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedTransferMultiTokenPoolHooksOwnership} (EVM)
    */
   generateUnsignedTransferPoolGroupListAdmin(
     opts: GenerateTransferPoolGroupListAdminParams,
@@ -6603,6 +6712,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.transferMultiTokenPoolHooksOwnership} (EVM)
    */
   transferPoolGroupListAdmin(
     opts: ExecuteTransferPoolGroupListAdminParams,
@@ -6627,6 +6737,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedAcceptMultiTokenPoolHooksOwnership} (EVM)
    */
   generateUnsignedAcceptPoolGroupListAdmin(
     opts: GenerateAcceptPoolGroupListAdminParams,
@@ -6655,6 +6766,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.acceptMultiTokenPoolHooksOwnership} (EVM)
    */
   acceptPoolGroupListAdmin(
     opts: ExecuteAcceptPoolGroupListAdminParams,
@@ -6680,6 +6792,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedSetMultiTokenPoolHooksPolicyEngine} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedSetMultiTokenPoolHooksBlocklist} (EVM)
    */
   generateUnsignedSetPoolGroupHookConfig(
     opts: GenerateSetPoolGroupHookConfigParams,
@@ -6709,6 +6823,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.setMultiTokenPoolHooksPolicyEngine} (EVM)
+   * @see {@link EVMTokenManager.setMultiTokenPoolHooksBlocklist} (EVM)
    */
   setPoolGroupHookConfig(
     opts: ExecuteSetPoolGroupHookConfigParams,
@@ -6735,6 +6851,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedSetMultiTokenPoolTokenDataProvider} (EVM)
    */
   generateUnsignedSetPoolGroupPolicyEngine(
     opts: GenerateSetPoolGroupPolicyEngineParams,
@@ -6764,6 +6881,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.setMultiTokenPoolTokenDataProvider} (EVM)
    */
   setPoolGroupPolicyEngine(
     opts: ExecuteSetPoolGroupPolicyEngineParams,
@@ -7075,6 +7193,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   poolGroupId, tokenAddress: mint, feeTokenAddress: mint, recipient: treasury, payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedWithdrawMultiTokenPoolFeeTokens} (EVM)
    */
   generateUnsignedWithdrawPoolGroupMemberFeeTokens(
     opts: GenerateWithdrawPoolGroupMemberFeeTokensParams,
@@ -7106,6 +7225,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   poolGroupId, tokenAddress: mint, feeTokenAddress: linkMint, recipient: treasury, wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.withdrawMultiTokenPoolFeeTokens} (EVM)
    */
   withdrawPoolGroupMemberFeeTokens(
     opts: ExecuteWithdrawPoolGroupMemberFeeTokensParams,
@@ -7144,6 +7264,11 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   update: { kind: 'rateLimits', inbound, outbound }, getChain, payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolInlineConnectionConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolInlineRemotePoolConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolInlineRateLimitConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolInlineFeeConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolInlineDestOverheadConfigUpdates} (EVM)
    */
   generateUnsignedSetPoolGroupMemberLaneInline(
     opts: GenerateSetPoolGroupMemberLaneInlineParams,
@@ -7176,6 +7301,11 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   update: { kind: 'remote', remotePoolAddresses: [pool] }, getChain, wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolInlineConnectionConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolInlineRemotePoolConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolInlineRateLimitConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolInlineFeeConfigUpdates} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolInlineDestOverheadConfigUpdates} (EVM)
    */
   setPoolGroupMemberLaneInline(
     opts: ExecuteSetPoolGroupMemberLaneInlineParams,
@@ -7209,6 +7339,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedMigrateTokenPoolToMultiTokenPool} (EVM)
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolTokenProfileUpdates} (EVM)
    */
   generateUnsignedJoinPoolGroup(
     opts: GenerateJoinPoolGroupParams,
@@ -7247,6 +7379,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.migrateTokenPoolToMultiTokenPool} (EVM)
+   * @see {@link EVMTokenManager.applyMultiTokenPoolTokenProfileUpdates} (EVM)
    */
   joinPoolGroup(opts: ExecuteJoinPoolGroupParams): Promise<ExecuteJoinPoolGroupResult> {
     return POOL_GROUP_MEMBERSHIP_OPERATIONS.joinPoolGroup.execute(this.chain, opts)
@@ -7275,6 +7409,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolRemoteTokenAddressProviderUpdates} (EVM)
    */
   generateUnsignedSetPoolGroupMemberRemoteTokens(
     opts: GenerateSetPoolGroupMemberRemoteTokensParams,
@@ -7311,6 +7446,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolRemoteTokenAddressProviderUpdates} (EVM)
    */
   setPoolGroupMemberRemoteTokens(
     opts: ExecuteSetPoolGroupMemberRemoteTokensParams,
@@ -7342,6 +7478,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolTokenProfileUpdates} (EVM)
    */
   generateUnsignedClosePoolGroupMembers(
     opts: GenerateClosePoolGroupMembersParams,
@@ -7376,6 +7513,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolTokenProfileUpdates} (EVM)
    */
   closePoolGroupMembers(
     opts: ExecuteClosePoolGroupMembersParams,
@@ -7551,6 +7689,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   payer: vault,
    * })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolSubsetTokenUpdates} (EVM)
    */
   generateUnsignedSetPoolGroupChainLanes(
     opts: GenerateSetPoolGroupChainLanesParams,
@@ -7585,6 +7724,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    *   wallet,
    * })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolSubsetTokenUpdates} (EVM)
    */
   setPoolGroupChainLanes(
     opts: ExecuteSetPoolGroupChainLanesParams,
@@ -7727,6 +7867,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const { steps, blockedBy } = await sol.getMultiTokenPoolTokenOnboardingPlan({ poolGroupId, tokens: [{ tokenAddress: mint, remoteTokens }], getChain, payer: vault })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolTokenOnboardingPlan} (EVM)
    */
   getMultiTokenPoolTokenOnboardingPlan(
     opts: GenerateOnboardMultiTokenPoolTokensParams,
@@ -7745,6 +7886,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const r = await sol.generateUnsignedOnboardMultiTokenPoolTokens({ poolGroupId, tokens: [{ tokenAddress: mint, remoteTokens }], getChain, payer: vault, maxReadySteps: 20, landedStepIds })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedOnboardMultiTokenPoolTokens} (EVM)
    */
   generateUnsignedOnboardMultiTokenPoolTokens(
     opts: GenerateOnboardMultiTokenPoolTokensParams,
@@ -7764,6 +7906,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const { steps, blockedBy } = await sol.onboardMultiTokenPoolTokens({ poolGroupId, tokens: [{ tokenAddress: mint, remoteTokens }], getChain, wallet })
    * ```
+   * @see {@link EVMTokenManager.onboardMultiTokenPoolTokens} (EVM)
    */
   onboardMultiTokenPoolTokens(
     opts: ExecuteOnboardMultiTokenPoolTokensParams,
@@ -7781,6 +7924,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const { steps, blockedBy } = await sol.getMultiTokenPoolChainEnablementPlan({ poolGroupId, remoteChain, tokenAddresses: 'all-members', getChain, payer: vault })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolChainEnablementPlan} (EVM)
    */
   getMultiTokenPoolChainEnablementPlan(
     opts: GenerateEnableMultiTokenPoolChainParams,
@@ -7799,6 +7943,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const r = await sol.generateUnsignedEnableMultiTokenPoolChain({ poolGroupId, remoteChain, tokenAddresses: 'all-members', getChain, payer: vault, maxReadySteps: 20, landedStepIds })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedEnableMultiTokenPoolChain} (EVM)
    */
   generateUnsignedEnableMultiTokenPoolChain(
     opts: GenerateEnableMultiTokenPoolChainParams,
@@ -7818,6 +7963,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const { steps, blockedBy } = await sol.enableMultiTokenPoolChain({ poolGroupId, remoteChain, tokenAddresses: 'all-members', getChain, wallet })
    * ```
+   * @see {@link EVMTokenManager.enableMultiTokenPoolChain} (EVM)
    */
   enableMultiTokenPoolChain(
     opts: ExecuteEnableMultiTokenPoolChainParams,
@@ -7835,6 +7981,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const { steps, blockedBy } = await sol.getMultiTokenPoolTokenRemovalPlan({ poolGroupId, tokenAddress: mint, getChain, payer: vault })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolTokenRemovalPlan} (EVM)
    */
   getMultiTokenPoolTokenRemovalPlan(
     opts: GenerateRemoveMultiTokenPoolTokenParams,
@@ -7853,6 +8000,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const r = await sol.generateUnsignedRemoveMultiTokenPoolToken({ poolGroupId, tokenAddress: mint, getChain, payer: vault, maxReadySteps: 20, landedStepIds })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedRemoveMultiTokenPoolToken} (EVM)
    */
   generateUnsignedRemoveMultiTokenPoolToken(
     opts: GenerateRemoveMultiTokenPoolTokenParams,
@@ -7872,6 +8020,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const { steps, blockedBy } = await sol.removeMultiTokenPoolToken({ poolGroupId, tokenAddress: mint, getChain, wallet })
    * ```
+   * @see {@link EVMTokenManager.removeMultiTokenPoolToken} (EVM)
    */
   removeMultiTokenPoolToken(
     opts: ExecuteRemoveMultiTokenPoolTokenParams,
@@ -7893,6 +8042,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const { steps, blockedBy } = await sol.getMultiTokenPoolLaneClosurePlan({ poolGroupId, tokenAddress: mint, remoteChainSelector, getChain, payer: vault })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolLaneClosurePlan} (EVM)
    */
   getMultiTokenPoolLaneClosurePlan(
     opts: GenerateCloseMultiTokenPoolLaneParams,
@@ -7912,6 +8062,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const r = await sol.generateUnsignedCloseMultiTokenPoolLane({ poolGroupId, tokenAddress: mint, remoteChainSelector, getChain, payer: vault, landedStepIds })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedCloseMultiTokenPoolLane} (EVM)
    */
   generateUnsignedCloseMultiTokenPoolLane(
     opts: GenerateCloseMultiTokenPoolLaneParams,
@@ -7932,6 +8083,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const { steps, blockedBy } = await sol.closeMultiTokenPoolLane({ poolGroupId, tokenAddress: mint, remoteChainSelector, getChain, wallet })
    * ```
+   * @see {@link EVMTokenManager.closeMultiTokenPoolLane} (EVM)
    */
   closeMultiTokenPoolLane(
     opts: ExecuteCloseMultiTokenPoolLaneParams,
@@ -8099,6 +8251,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getMultiTokenPoolLane({ tokenAddress: mint, remoteChainSelector })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolLane} (EVM)
    */
   getMultiTokenPoolLane(opts: SolanaMultiTokenPoolLaneParams): Promise<MultiTokenPoolLane> {
     return this.#getMultiTokenPoolLane.query(this.chain, opts)
@@ -8120,6 +8273,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.checkMultiTokenPoolLane({ tokenAddress: mint, remoteChainSelector, getChain })
    * ```
+   * @see {@link EVMTokenManager.checkMultiTokenPoolLane} (EVM)
    */
   checkMultiTokenPoolLane(
     opts: SolanaCheckMultiTokenPoolLaneParams,
@@ -8143,6 +8297,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getMultiTokenPoolTransferQuote({ tokenAddress: mint, remoteChainSelector, amount: 1_000n })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolTransferQuote} (EVM)
    */
   getMultiTokenPoolTransferQuote(
     opts: SolanaGetMultiTokenPoolTransferQuoteParams,

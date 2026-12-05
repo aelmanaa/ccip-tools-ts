@@ -84,7 +84,10 @@ const sidebars: SidebarsConfig = {
                   type: 'category',
                   label: 'Reference',
                   collapsed: false,
-                  items: ['guides/cct/reference/mttp-findings'],
+                  items: [
+                    'guides/cct/reference/mttp-findings',
+                    'guides/cct/reference/mttp-evm-solana-operations',
+                  ],
                 },
               ],
             },
