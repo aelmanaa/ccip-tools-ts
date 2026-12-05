@@ -208,9 +208,9 @@ function forms<Name extends string, P extends CommonParams>(flow: Flow<Name, P>)
       params: EVMExecuteParams<P>,
     ): Promise<ExecuteMultiTokenPoolPlanResult<Name>> {
       const wallet = await walletAddressOf(params.wallet)
-      const { wallet: w, ...rest } = params
-      const { ctx, options, expand } = await prepare(chain, rest as unknown as P, wallet)
-      return executeFlow(ctx, expand, options, w)
+      // the flow reads its own fields only: the wallet travels to the steps, never into a plan
+      const { ctx, options, expand } = await prepare(chain, params, wallet)
+      return executeFlow(ctx, expand, options, params.wallet)
     },
   }
 }

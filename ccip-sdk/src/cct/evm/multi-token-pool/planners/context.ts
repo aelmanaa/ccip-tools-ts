@@ -350,9 +350,12 @@ export function specOf<Name extends string>(
 }
 
 /** The generate and execute surface of an existing EVM op. @internal */
-export type EVMOpLike<P extends { sender?: string }> = {
+export type EVMOpLike<
+  P extends { sender?: string },
+  R extends { hash: string } = { hash: string },
+> = {
   generate(chain: EVMChain, params: P): Promise<UnsignedEVMTx>
-  execute(chain: EVMChain, params: EVMExecuteParams<P>): Promise<{ hash: string }>
+  execute(chain: EVMChain, params: EVMExecuteParams<P>): Promise<R>
 }
 
 /** The impact fields an MTTP op's unsigned or signed result may carry. */
@@ -375,7 +378,7 @@ type ImpactOf = {
  */
 export function bindDeploy<P extends { sender?: string }>(
   chain: EVMChain,
-  op: EVMOpLike<P>,
+  op: EVMOpLike<P, DeployResult>,
   params: Omit<P, 'sender'>,
   key: string,
 ): StepRun {
@@ -383,11 +386,11 @@ export function bindDeploy<P extends { sender?: string }>(
   return {
     generate: (sender) => run.generate(sender),
     execute: async (wallet, opts) => {
-      const r = (await op.execute(chain, {
+      const r = await op.execute(chain, {
         ...params,
         wallet,
         ...opts,
-      } as EVMExecuteParams<P>)) as unknown as DeployResult
+      } as EVMExecuteParams<P>)
       return {
         hashes: [r.hash],
         findings: [],

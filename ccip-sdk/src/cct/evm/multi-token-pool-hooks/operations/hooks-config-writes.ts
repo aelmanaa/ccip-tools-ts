@@ -25,6 +25,7 @@ import {
 import {
   type MultiTokenPoolOwnedWriteContext,
   MultiTokenPoolOwnedWriteOperation,
+  UNSEALED_OWNED_WRITE,
   ownedTargetInterface,
 } from '../../multi-token-pool/owned-write-operation.ts'
 import {
@@ -90,6 +91,7 @@ export class ApplyMultiTokenPoolHooksAllowlistUpdates extends MultiTokenPoolOwne
 > {
   readonly name = 'applyMultiTokenPoolHooksAllowlistUpdates'
   protected readonly kind = 'hooks'
+  protected readonly sealing = UNSEALED_OWNED_WRITE
 
   /**
    * Validates the hooks and both arrays as main's `applyAllowlistUpdates`, keeping them checksummed.
@@ -135,6 +137,7 @@ export class SetMultiTokenPoolHooksPolicyEngine extends MultiTokenPoolOwnedWrite
 > {
   readonly name = 'setMultiTokenPoolHooksPolicyEngine'
   protected readonly kind = 'hooks'
+  protected readonly sealing = UNSEALED_OWNED_WRITE
 
   /** Validates the addresses before any RPC, as main's `setPolicyEngine`; zero detaches. */
   protected override prepare(
@@ -177,6 +180,7 @@ export class SetMultiTokenPoolHooksBlocklist extends MultiTokenPoolOwnedWriteOpe
 > {
   readonly name = 'setMultiTokenPoolHooksBlocklist'
   protected readonly kind = 'hooks'
+  protected readonly sealing = UNSEALED_OWNED_WRITE
 
   /** Only the external-blocklist hooks have a blocklist. */
   protected override targetTypes(): readonly MultiTokenPoolContractType[] {

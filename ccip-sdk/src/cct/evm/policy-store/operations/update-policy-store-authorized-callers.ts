@@ -36,6 +36,7 @@ import {
 import {
   type MultiTokenPoolOwnedWriteContext,
   MultiTokenPoolOwnedWriteOperation,
+  SEALED_OWNED_WRITE,
   ownedTargetInterface,
 } from '../../multi-token-pool/owned-write-operation.ts'
 import type { MultiTokenPoolUnsignedTx } from '../../multi-token-pool/write-operation.ts'
@@ -118,7 +119,7 @@ export class UpdatePolicyStoreAuthorizedCallers extends MultiTokenPoolOwnedWrite
 > {
   readonly name = 'updatePolicyStoreAuthorizedCallers'
   protected readonly kind = 'policyStore'
-  protected override readonly seals = true
+  protected readonly sealing = SEALED_OWNED_WRITE
 
   /** Validates the lists as main's `updateAdvancedPoolHooksAuthorizedCallers`, before any RPC. */
   protected override prepare(params: UpdatePolicyStoreAuthorizedCallersParams): Parsed {

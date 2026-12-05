@@ -48,6 +48,7 @@ import {
   type MultiTokenPoolOwnedWriteContext,
   type MultiTokenPoolOwnedWriteImpact,
   MultiTokenPoolOwnedWriteOperation,
+  SEALED_OWNED_WRITE,
   ownedTargetInterface,
 } from '../owned-write-operation.ts'
 import type { MultiTokenPoolFollowUp, MultiTokenPoolUnsignedTx } from '../write-operation.ts'
@@ -92,7 +93,7 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
 > {
   readonly name = 'setPoolConfigManager'
   protected readonly kind = 'pool'
-  protected override readonly seals = true
+  protected readonly sealing = SEALED_OWNED_WRITE
   readonly #laneCheck = new CheckMultiTokenPoolLane()
 
   protected override prepare(params: SetPoolConfigManagerParams): SetPoolConfigManagerParams {

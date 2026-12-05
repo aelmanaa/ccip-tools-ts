@@ -4,13 +4,11 @@
  * @packageDocumentation
  */
 
-import { Contract, ZeroAddress, getAddress } from 'ethers'
-import type { TypedContract } from 'ethers-abitype'
+import { ZeroAddress, getAddress } from 'ethers'
 
-import type Router_ABI from '../../../evm/abi/Router.ts'
-import { interfaces } from '../../../evm/const.ts'
+import Router_ABI from '../../../evm/abi/Router.ts'
 import type { EVMChain } from '../../../evm/index.ts'
-import { isNotCcipContract } from '../query.ts'
+import { getTypedContract, isNotCcipContract } from '../query.ts'
 
 /** A Router's OnRamp and sorted OffRamps per chain, at `blockTag`: one `getOffRamps` per Router. @internal */
 export async function readRouterRamps(
@@ -19,11 +17,7 @@ export async function readRouterRamps(
   chains: readonly bigint[],
   blockTag: number,
 ): Promise<{ onRamp: string; offRamps: string[] }[]> {
-  const contract = new Contract(
-    router,
-    interfaces.Router,
-    chain.provider,
-  ) as unknown as TypedContract<typeof Router_ABI>
+  const contract = getTypedContract(chain, router, Router_ABI)
   const [offRamps, onRamps] = await Promise.all([
     chains.length ? contract.getOffRamps({ blockTag }) : [],
     Promise.all(chains.map((c) => contract.getOnRamp(c, { blockTag }))),

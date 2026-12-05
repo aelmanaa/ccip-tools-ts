@@ -7,13 +7,12 @@
  * @packageDocumentation
  */
 
-import { Contract, getAddress } from 'ethers'
-import type { TypedContract } from 'ethers-abitype'
+import { getAddress } from 'ethers'
 
-import type Router_ABI from '../../../evm/abi/Router.ts'
-import { interfaces } from '../../../evm/const.ts'
+import Router_ABI from '../../../evm/abi/Router.ts'
 import type { EVMChain } from '../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
+import { getTypedContract } from '../query.ts'
 import { type RampVersion, type RouterRampVersions, readRampVersions } from './router-ramps.ts'
 
 /**
@@ -56,11 +55,7 @@ export async function routerRegistryMismatches(
   registry: string,
   blockTag: number,
 ): Promise<{ ramp: string; version: string | undefined; registry: string }[]> {
-  const contract = new Contract(
-    router,
-    interfaces.Router,
-    chain.provider,
-  ) as unknown as TypedContract<typeof Router_ABI>
+  const contract = getTypedContract(chain, router, Router_ABI)
   const chains = [
     ...new Set(
       (await contract.getOffRamps({ blockTag })).map((o) => o.sourceChainSelector as bigint),

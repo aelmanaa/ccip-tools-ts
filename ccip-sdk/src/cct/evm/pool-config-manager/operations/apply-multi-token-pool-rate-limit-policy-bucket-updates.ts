@@ -7,8 +7,17 @@
 
 import { type PoolConfigManagerRole, policyRolesGate } from '../../multi-token-pool/contracts.ts'
 import { encodePolicyName, validatePolicyRecordKey } from '../contracts.ts'
-import { type MultiTokenPoolRecordState, policyRecordOf, recordKey } from '../projection.ts'
-import type { MultiTokenPoolRateLimits, RateLimitPolicyBucketUpdate } from '../records.ts'
+import {
+  type MultiTokenPoolRecordChange,
+  type MultiTokenPoolRecordState,
+  policyRecordOf,
+  recordKey,
+} from '../projection.ts'
+import type {
+  MultiTokenPoolRateLimits,
+  PolicyRecordKey,
+  RateLimitPolicyBucketUpdate,
+} from '../records.ts'
 import {
   type RateLimitBucketWriteParams,
   RateLimitBucketWriteOperation,
@@ -28,7 +37,10 @@ export type ApplyMultiTokenPoolRateLimitPolicyBucketUpdatesParams =
  *   exist, `sender` lacks the gate, or a lane guard refuses a loosened lane; `context.recordType` is
  *   `'rateLimit'`
  */
-export class ApplyMultiTokenPoolRateLimitPolicyBucketUpdates extends RateLimitBucketWriteOperation<RateLimitPolicyBucketUpdate> {
+export class ApplyMultiTokenPoolRateLimitPolicyBucketUpdates extends RateLimitBucketWriteOperation<
+  PolicyRecordKey,
+  RateLimitPolicyBucketUpdate
+> {
   readonly name = 'applyMultiTokenPoolRateLimitPolicyBucketUpdates'
   protected readonly pathPrefix = 'policies.rateLimit'
 
@@ -36,15 +48,19 @@ export class ApplyMultiTokenPoolRateLimitPolicyBucketUpdates extends RateLimitBu
     validatePolicyRecordKey(this.name, at, u)
   }
 
-  protected keyOf(u: RateLimitPolicyBucketUpdate): string {
+  protected keyOf(u: PolicyRecordKey): string {
     return recordKey(u.policyName, u.remoteChainSelector)
   }
 
   protected rateLimitsOf(
     state: MultiTokenPoolRecordState,
-    u: RateLimitPolicyBucketUpdate,
+    u: PolicyRecordKey,
   ): MultiTokenPoolRateLimits | undefined {
     return policyRecordOf(state, 'rateLimit', u)?.rateLimits
+  }
+
+  protected changeKey(c: MultiTokenPoolRecordChange): PolicyRecordKey | undefined {
+    return c.kind === 'setPolicyRateLimitBucket' ? c : undefined
   }
 
   protected missingRecord(u: RateLimitPolicyBucketUpdate): string {

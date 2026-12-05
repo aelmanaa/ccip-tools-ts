@@ -9,7 +9,13 @@ import { getAddress } from 'ethers'
 
 import { type PoolConfigManagerRole, tokenRolesGate } from '../../multi-token-pool/contracts.ts'
 import { validateAddress, validateUint64 } from '../../validate.ts'
-import { type MultiTokenPoolRecordState, inlineRecordOf, laneKey } from '../projection.ts'
+import type { MultiTokenPoolLaneKey } from '../contracts.ts'
+import {
+  type MultiTokenPoolRecordChange,
+  type MultiTokenPoolRecordState,
+  inlineRecordOf,
+  laneKey,
+} from '../projection.ts'
 import type { InlineRateLimitBucketUpdate, MultiTokenPoolRateLimits } from '../records.ts'
 import {
   type RateLimitBucketWriteParams,
@@ -30,7 +36,10 @@ export type ApplyMultiTokenPoolInlineRateLimitBucketUpdatesParams =
  *   exist, `sender` lacks the gate, or a lane guard refuses a loosened lane; `context.recordType` is
  *   `'rateLimit'`
  */
-export class ApplyMultiTokenPoolInlineRateLimitBucketUpdates extends RateLimitBucketWriteOperation<InlineRateLimitBucketUpdate> {
+export class ApplyMultiTokenPoolInlineRateLimitBucketUpdates extends RateLimitBucketWriteOperation<
+  MultiTokenPoolLaneKey,
+  InlineRateLimitBucketUpdate
+> {
   readonly name = 'applyMultiTokenPoolInlineRateLimitBucketUpdates'
   protected readonly pathPrefix = 'inline.rateLimit'
 
@@ -39,15 +48,19 @@ export class ApplyMultiTokenPoolInlineRateLimitBucketUpdates extends RateLimitBu
     validateUint64(this.name, `${at}.remoteChainSelector`, u.remoteChainSelector)
   }
 
-  protected keyOf(u: InlineRateLimitBucketUpdate): string {
+  protected keyOf(u: MultiTokenPoolLaneKey): string {
     return laneKey(u.tokenAddress, u.remoteChainSelector)
   }
 
   protected rateLimitsOf(
     state: MultiTokenPoolRecordState,
-    u: InlineRateLimitBucketUpdate,
+    u: MultiTokenPoolLaneKey,
   ): MultiTokenPoolRateLimits | undefined {
     return inlineRecordOf(state, 'rateLimit', u)?.rateLimits
+  }
+
+  protected changeKey(c: MultiTokenPoolRecordChange): MultiTokenPoolLaneKey | undefined {
+    return c.kind === 'setInlineRateLimitBucket' ? c : undefined
   }
 
   protected missingRecord(u: InlineRateLimitBucketUpdate): string {

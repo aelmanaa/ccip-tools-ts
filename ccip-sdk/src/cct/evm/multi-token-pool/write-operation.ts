@@ -216,7 +216,7 @@ export abstract class MultiTokenPoolWriteOperation<
       throw new CCTStateChangedError(
         this.name,
         `${changed.map((c) => c.path).join(', ')} moved between the build and the send`,
-        { context: { ...this.errorContext(params as unknown as Parsed), changed } },
+        { context: { ...this.errorContext(this.prepare(params)), changed } },
       )
     return unsigned
   }

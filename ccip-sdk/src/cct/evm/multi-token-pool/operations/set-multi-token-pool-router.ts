@@ -53,6 +53,7 @@ import {
   type MultiTokenPoolOwnedWriteContext,
   type MultiTokenPoolOwnedWriteImpact,
   MultiTokenPoolOwnedWriteOperation,
+  SEALED_OWNED_WRITE,
   ownedTargetInterface,
 } from '../owned-write-operation.ts'
 import { type RouterRampVersions, readRampVersions, readRouterRamps } from '../router-ramps.ts'
@@ -124,7 +125,7 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
 > {
   readonly name = 'setMultiTokenPoolRouter'
   protected readonly kind = 'pool'
-  protected override readonly seals = true
+  protected readonly sealing = SEALED_OWNED_WRITE
   readonly #laneCheck = new CheckMultiTokenPoolLane()
 
   /** Validates the Router as main's `setDynamicConfig` (non-zero), and the confirmed lanes. */

@@ -51,7 +51,7 @@ describe('sealed owner-gated writes', () => {
       new AcceptMultiTokenPoolHooksOwnership(),
     ]
     const sealing = ops
-      .filter((op) => (op as unknown as { seals: boolean }).seals)
+      .filter((op) => (op as unknown as { sealing: { seals: boolean } }).sealing.seals)
       .map((op) => op.name)
       .sort()
     assert.deepEqual([...OWNED_SEALED_OPS.keys()].sort(), sealing)
