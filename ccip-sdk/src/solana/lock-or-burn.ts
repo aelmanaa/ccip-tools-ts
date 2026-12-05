@@ -119,9 +119,9 @@ export type SolanaSimulateLockOrBurnOpts = {
     lookupTables?: AddressLookupTableAccount[]
   }
   /**
-   * Names the errors of a policy engine the pool calls (a pool group's attached engine): a refusal
-   * from an engine it knows is the pool's verdict, thrown as {@link CCIPSourcePoolRevertError} with
-   * the engine's error name. The SDK's `KNOWN_SOLANA_POLICY_ENGINE_ERRORS` is consulted after it; a
+   * Names the errors of a policy engine the pool calls (a pool group's attached engine): an error
+   * the engine marks as a transfer verdict (`verdict: true`) is the pool's verdict, thrown as
+   * {@link CCIPSourcePoolRevertError} with the engine's error name; its other errors stay raw. The SDK's `KNOWN_SOLANA_POLICY_ENGINE_ERRORS` is consulted after it; a
    * failure in any other program the pool calls is rethrown raw.
    */
   policyEngineErrors?: SolanaPolicyEngineErrorResolver
@@ -607,9 +607,12 @@ function asPoolRevert(
       failedProgram != null
         ? policyEngineErrorsOf(failedProgram, opts.policyEngineErrors)
         : undefined
-    if (!engineErrors) return err
+    // only an error the engine marks as judging the transfer is a verdict: a wiring or setup error
+    // (or one it does not declare) may come from an account this simulation got wrong
+    const engineError = engineErrors?.find((e) => e.code === code)
+    if (!engineError?.verdict) return err
     policyEngine = failedProgram
-    named = engineErrors.find((e) => e.code === code) ?? named
+    named = engineError
   }
   const source = policyEngine ? `policy engine ${policyEngine}: ` : ''
   const detail = named

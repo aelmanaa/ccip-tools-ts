@@ -622,7 +622,7 @@ describe('Solana simulateLockOrBurn: a policy engine the pool calls (live 2h F2)
 
   it("a caller's resolver names another engine; the built-in table still applies after it", async () => {
     const policyEngineErrors = (id: string) =>
-      id === OTHER_ENGINE.toBase58() ? [{ code: 6003, name: 'Frozen' }] : undefined
+      id === OTHER_ENGINE.toBase58() ? [{ code: 6003, name: 'Frozen', verdict: true }] : undefined
     await assert.rejects(
       simulate(engineError(OTHER_ENGINE, 6003), { ...baseOpts, policyEngineErrors }),
       (err: unknown) =>
@@ -634,16 +634,21 @@ describe('Solana simulateLockOrBurn: a policy engine the pool calls (live 2h F2)
       simulate(engineError(ENGINE, 6000), { ...baseOpts, policyEngineErrors }),
       (err: unknown) => err instanceof CCIPSourcePoolRevertError && err.context.error === 'Denied',
     )
-    // a known engine's code its table lacks: the engine's own log names it
-    await assert.rejects(
-      simulate(engineError(OTHER_ENGINE, 6100, 'Custom'), { ...baseOpts, policyEngineErrors }),
-      (err: unknown) => err instanceof CCIPSourcePoolRevertError && err.context.error === 'Custom',
-    )
   })
 
-  it('an unknown program, a framework error or an unknown sender is not a verdict', async () => {
+  it('an unknown program, a wiring or undeclared engine error, a framework error or an unknown sender is not a verdict', async () => {
+    const policyEngineErrors = (id: string) =>
+      id === OTHER_ENGINE.toBase58() ? [{ code: 6003, name: 'Frozen', verdict: true }] : undefined
     for (const [outcome, opts] of [
       [engineError(OTHER_ENGINE, 6000, 'Denied'), baseOpts],
+      // wiring and setup errors of a known engine (M1): the simulation may have got the accounts wrong
+      [engineError(ENGINE, 6006), baseOpts],
+      [engineError(ENGINE, 6009), baseOpts],
+      [engineError(ENGINE, 6012), baseOpts],
+      [engineError(ENGINE, 6013), baseOpts],
+      [engineError(ENGINE, 6002), baseOpts],
+      // a code the engine does not declare, even when its log names it
+      [engineError(OTHER_ENGINE, 6100, 'Custom'), { ...baseOpts, policyEngineErrors }],
       [engineError(ENGINE, 3012), baseOpts],
       [engineError(ENGINE, 6000), { ...baseOpts, originalSender: undefined }],
     ] as const)
@@ -655,9 +660,22 @@ describe('Solana simulateLockOrBurn: a policy engine the pool calls (live 2h F2)
 
   it('the built-in table is the test engine IDL errors, keyed by its Devnet id', () => {
     assert.deepEqual([...KNOWN_SOLANA_POLICY_ENGINE_ERRORS.keys()], [ENGINE.toBase58()])
+    const table = KNOWN_SOLANA_POLICY_ENGINE_ERRORS.get(ENGINE.toBase58()) ?? []
     assert.deepEqual(
-      KNOWN_SOLANA_POLICY_ENGINE_ERRORS.get(ENGINE.toBase58()),
+      table.map(({ verdict: _, ...e }) => e),
       TEST_ENGINE_IDL.errors,
+    )
+    // the transfer verdicts only; wiring, setup and attach/detach errors stay raw
+    assert.deepEqual(
+      table.filter((e) => e.verdict).map((e) => e.name),
+      [
+        'Denied',
+        'AmountCapExceeded',
+        'GroupNotAuthorized',
+        'VolumeCapExceeded',
+        'AdditionalDataRefused',
+        'DataTooLong',
+      ],
     )
   })
 })
