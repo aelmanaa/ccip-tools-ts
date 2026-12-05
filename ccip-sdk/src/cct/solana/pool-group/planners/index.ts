@@ -12,7 +12,7 @@ import type { SolanaChain } from '../../../../solana/index.ts'
 import { isWallet } from '../../../../solana/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { parseLandedStepIds, parseRunId } from '../../../multi-token-pool-plan-engine.ts'
-import { parsePublicKey } from '../../validate.ts'
+import { U64_MAX, parsePublicKey, validateBigInt } from '../../validate.ts'
 import { type ParsedPoolGroupRef, parsePoolGroupProgram } from '../operations/common.ts'
 import { parseLiveCheck } from '../write-operation.ts'
 import type { SolanaTxBudget } from '../write-types.ts'
@@ -26,12 +26,14 @@ import { expandRemoval, parseRemoval } from './remove-token.ts'
 import { type RunOptions, executeFlow, generateFlow, planFlow } from './run.ts'
 import type {
   ExecuteBindPoolGroupRateLimitDecimalsParams,
+  ExecuteCloseMultiTokenPoolLaneParams,
   ExecuteEnableMultiTokenPoolChainParams,
   ExecuteMigratePoolGroupToParityParams,
   ExecuteOnboardMultiTokenPoolTokensParams,
   ExecutePoolGroupPlanResult,
   ExecuteRemoveMultiTokenPoolTokenParams,
   GenerateBindPoolGroupRateLimitDecimalsParams,
+  GenerateCloseMultiTokenPoolLaneParams,
   GenerateEnableMultiTokenPoolChainParams,
   GenerateMigratePoolGroupToParityParams,
   GenerateOnboardMultiTokenPoolTokensParams,
@@ -163,6 +165,36 @@ const removal: Flow<PoolGroupLeaveStepName, GenerateRemoveMultiTokenPoolTokenPar
   },
 }
 
+/**
+ * A lane close as the removal it is: the token's lane to `remoteChainSelector` only.
+ * @throws {@link CCTParamsInvalidError} if the selector is invalid, or a removal-only field is given
+ * @internal
+ */
+export function laneClosureAsRemoval(
+  params: GenerateCloseMultiTokenPoolLaneParams,
+): GenerateRemoveMultiTokenPoolTokenParams {
+  const operation = 'closeMultiTokenPoolLane'
+  const { remoteChainSelector, solana, ...rest } = params
+  validateBigInt(operation, 'remoteChainSelector', remoteChainSelector, 1n, U64_MAX)
+  for (const field of ['tokenAddresses', 'remoteChainSelectors'])
+    if (solana && Reflect.get(solana, field) !== undefined)
+      throw new CCTParamsInvalidError(
+        operation,
+        `solana.${field}`,
+        'closes one lane: use removeMultiTokenPoolToken to batch tokens or chains',
+      )
+  return { ...rest, solana: { ...solana, remoteChainSelectors: [remoteChainSelector] } }
+}
+
+const laneClosure: Flow<PoolGroupLeaveStepName, GenerateCloseMultiTokenPoolLaneParams> = {
+  name: 'closeMultiTokenPoolLane',
+  prepare(chain, params, payer) {
+    const { ref, parsed } = parseRemoval(laneClosureAsRemoval(params))
+    const { ctx, options } = contextOf(this.name, chain, ref, params, payer)
+    return { ctx, options, expand: () => expandRemoval(ctx, parsed) }
+  },
+}
+
 const binding: Flow<
   PoolGroupRateLimitBindingStepName,
   GenerateBindPoolGroupRateLimitDecimalsParams
@@ -267,6 +299,11 @@ export const SOLANA_MULTI_TOKEN_POOL_PLANNERS = {
     GenerateRemoveMultiTokenPoolTokenParams,
     ExecuteRemoveMultiTokenPoolTokenParams
   >(removal, ({ wallet: _w, computeUnits: _c, ...rest }, payer) => ({ ...rest, payer })),
+  laneClosure: forms<
+    PoolGroupLeaveStepName,
+    GenerateCloseMultiTokenPoolLaneParams,
+    ExecuteCloseMultiTokenPoolLaneParams
+  >(laneClosure, ({ wallet: _w, computeUnits: _c, ...rest }, payer) => ({ ...rest, payer })),
   rateLimitBinding: forms<
     PoolGroupRateLimitBindingStepName,
     GenerateBindPoolGroupRateLimitDecimalsParams,

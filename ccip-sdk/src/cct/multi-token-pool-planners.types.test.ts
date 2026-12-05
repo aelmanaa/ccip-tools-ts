@@ -1,4 +1,5 @@
 import type {
+  CloseMultiTokenPoolLaneParams,
   EVMTokenManager,
   EnableMultiTokenPoolChainParams,
   OnboardMultiTokenPoolTokensParams,
@@ -13,6 +14,7 @@ import type {
  */
 import type { EVMMultiTokenPoolPlannerBindings } from './evm/multi-token-pool/planners/types.ts'
 import type {
+  CloseMultiTokenPoolLaneInput,
   EnableMultiTokenPoolChainInput,
   MultiTokenPoolFamily,
   MultiTokenPoolPlannerBindingsByFamily,
@@ -21,9 +23,11 @@ import type {
   RemoveMultiTokenPoolTokenInput,
 } from './multi-token-pool-planners.ts'
 import type {
+  ExecuteCloseMultiTokenPoolLaneParams,
   ExecuteEnableMultiTokenPoolChainParams,
   ExecuteOnboardMultiTokenPoolTokensParams,
   ExecuteRemoveMultiTokenPoolTokenParams,
+  GenerateCloseMultiTokenPoolLaneParams,
   GenerateEnableMultiTokenPoolChainParams,
   GenerateOnboardMultiTokenPoolTokensParams,
   GenerateRemoveMultiTokenPoolTokenParams,
@@ -63,6 +67,10 @@ export const _evmRemove: MutuallyAssignable<
   RemoveMultiTokenPoolTokenParams,
   RemoveMultiTokenPoolTokenInput<EVMB> & EVMB['unsignedSigner']
 > = true
+export const _evmClose: MutuallyAssignable<
+  CloseMultiTokenPoolLaneParams,
+  CloseMultiTokenPoolLaneInput<EVMB> & EVMB['unsignedSigner']
+> = true
 
 // 1b. each Solana flat alias (unsigned and signed) equals its generic source
 export const _solOnboard: MutuallyAssignable<
@@ -88,6 +96,14 @@ export const _solRemove: MutuallyAssignable<
 export const _solRemoveSigned: MutuallyAssignable<
   ExecuteRemoveMultiTokenPoolTokenParams,
   RemoveMultiTokenPoolTokenInput<SolB> & SolB['signedSigner']
+> = true
+export const _solClose: MutuallyAssignable<
+  GenerateCloseMultiTokenPoolLaneParams,
+  CloseMultiTokenPoolLaneInput<SolB> & SolB['unsignedSigner']
+> = true
+export const _solCloseSigned: MutuallyAssignable<
+  ExecuteCloseMultiTokenPoolLaneParams,
+  CloseMultiTokenPoolLaneInput<SolB> & SolB['signedSigner']
 > = true
 
 // 2. every manager planner method's param and result against the interface

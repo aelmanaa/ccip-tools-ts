@@ -24,6 +24,8 @@ import { parseEnablement } from './enable-chain.ts'
 import { memberRemoteTokensOf, parseOnboarding } from './onboard.ts'
 import { parseRemoval } from './remove-token.ts'
 import { evaluatePlan, executeFlow } from './run.ts'
+import type { SolanaCloseMultiTokenPoolLaneOptions } from './types.ts'
+import { laneClosureAsRemoval } from './index.ts'
 
 const SEPOLIA = networkInfo('ethereum-testnet-sepolia').chainSelector
 const BASE = networkInfo('ethereum-testnet-sepolia-base-1').chainSelector
@@ -453,5 +455,51 @@ describe('§4.1 runtime refusals (Solana)', () => {
         }),
       isParam('solana.remoteChainSelectors'),
     )
+  })
+
+  it('lane close: the removal of one lane, its batch fields and a bad selector refused', () => {
+    const tokenAddress = mint()
+    const drained = [{ tokenAddress, remoteChainSelector: SEPOLIA }]
+    const removal = laneClosureAsRemoval({
+      ...ref,
+      tokenAddress,
+      remoteChainSelector: SEPOLIA,
+      payer: PAYER,
+      solana: { confirmInFlightDrained: drained, mode: 'deregister' },
+    })
+    assert.deepEqual(removal, {
+      ...ref,
+      tokenAddress,
+      payer: PAYER,
+      solana: {
+        confirmInFlightDrained: drained,
+        mode: 'deregister',
+        remoteChainSelectors: [SEPOLIA],
+      },
+    })
+    const { parsed } = parseRemoval(removal)
+    assert.deepEqual(parsed.mints, [tokenAddress])
+    assert.deepEqual(parsed.selectors, [SEPOLIA])
+    assert.equal(parsed.mode, 'deregister')
+    assert.throws(
+      () => laneClosureAsRemoval({ ...ref, tokenAddress, remoteChainSelector: 0n, payer: PAYER }),
+      isParam('remoteChainSelector'),
+    )
+    // a JS caller's removal-only fields (the type has none)
+    for (const field of ['tokenAddresses', 'remoteChainSelectors']) {
+      const solana: SolanaCloseMultiTokenPoolLaneOptions = {}
+      Reflect.set(solana, field, [])
+      assert.throws(
+        () =>
+          laneClosureAsRemoval({
+            ...ref,
+            tokenAddress,
+            remoteChainSelector: SEPOLIA,
+            payer: PAYER,
+            solana,
+          }),
+        isParam(`solana.${field}`),
+      )
+    }
   })
 })

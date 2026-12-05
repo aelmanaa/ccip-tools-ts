@@ -108,7 +108,7 @@ function requireBothWhenDeferred(
   throw new CCTParamsInvalidError(
     operation,
     outbound === undefined ? 'pausedOutbound' : 'pausedInbound',
-    'the instruction writes both directions, and a Squads proposal or a durable-nonce transaction executes later: give both pausedOutbound and pausedInbound, so it never rewrites a flag set after it was built (run checkPoolGroupSnapshot before executing)',
+    'the instruction writes both directions, and a Squads proposal or a durable-nonce transaction executes later: give both pausedOutbound and pausedInbound, so it never rewrites a flag set after it was built (run checkMultiTokenPoolSnapshot before executing)',
   )
 }
 

@@ -265,7 +265,7 @@ export type PoolGroupSquadsTransaction = {
   /** The mints the transaction covers. */
   tokenAddresses: string[]
   /**
-   * The op's snapshot; store it next to the proposal and run `checkPoolGroupSnapshot` before
+   * The op's snapshot; store it next to the proposal and run `checkMultiTokenPoolSnapshot` before
    * execution. A multi-transaction step's snapshot binds all its transactions in order: pass every
    * transaction with the same `stepId` as `transactions`.
    */

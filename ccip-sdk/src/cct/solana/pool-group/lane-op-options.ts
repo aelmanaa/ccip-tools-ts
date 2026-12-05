@@ -18,7 +18,7 @@ export type PoolGroupLaneOpReport = {
   goingLive: PoolGroupLaneKey[]
   /**
    * The judgement as evidence: the slot, the hash of the lane accounts the guard read
-   * (`guardInputsHash`) and of the instruction (`calldataHash`). `checkPoolGroupSnapshot` cannot
+   * (`guardInputsHash`) and of the instruction (`calldataHash`). `checkMultiTokenPoolSnapshot` cannot
    * re-check it (no re-check is registered for the extended lane ops, so it refuses the snapshot):
    * a delayed proposal of an extended op has no SDK re-check; rebuild it right before execution.
    */

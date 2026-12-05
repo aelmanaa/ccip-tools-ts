@@ -21,7 +21,12 @@ import type {
   MultiTokenPoolSnapshot,
   PoolDataFormat,
 } from '../../../multi-token-pool.ts'
-import type { PoolGroupProgramRef, PoolGroupRef, PoolGroupRole } from '../types.ts'
+import type {
+  CheckPoolGroupSnapshotParams,
+  PoolGroupProgramRef,
+  PoolGroupRef,
+  PoolGroupRole,
+} from '../types.ts'
 import type {
   PoolGroupBatchOptions,
   PoolGroupFollowUp,
@@ -216,7 +221,7 @@ export type PoolGroupReadyStep<Name extends string> = {
   step: MultiTokenPoolPlanStep<Name>
   /** Its transactions, to land in order. */
   transactions: PoolGroupUnsignedTx[]
-  /** The op's snapshot: store it with the proposal, run `checkPoolGroupSnapshot` before executing. */
+  /** The op's snapshot: store it with the proposal, run `checkMultiTokenPoolSnapshot` before executing. */
   snapshot?: MultiTokenPoolSnapshot
   /** The op's warnings. */
   findings: MultiTokenPoolLaneFinding[]
@@ -561,6 +566,53 @@ export type GenerateRemoveMultiTokenPoolTokenParams = SolanaRemoveMultiTokenPool
 }
 /** Signed params of `removeMultiTokenPoolToken`. */
 export type ExecuteRemoveMultiTokenPoolTokenParams = SolanaRemoveMultiTokenPoolTokenParams & {
+  /** Signs and pays for every step it is the actor of. */
+  wallet: unknown
+  /** Compute unit limit of the `raiseOwnFee` transaction; simulated by default. */
+  computeUnits?: number
+  /** The default actor; defaults to the wallet. */
+  authority?: string
+}
+
+/**
+ * The Solana flow fields of `closeMultiTokenPoolLane`: the removal's, for one lane (no
+ * `tokenAddresses` batch, no chain filter: the lane's chain is `remoteChainSelector`).
+ */
+export type SolanaCloseMultiTokenPoolLaneOptions = SolanaMultiTokenPoolPlannerExecutionOptions &
+  Pick<
+    NonNullable<SolanaRemoveMultiTokenPoolTokenParams['solana']>,
+    'confirmRemoteOutboundStopped' | 'confirmInFlightDrained' | 'mode' | 'confirmOutboundDrained'
+  >
+
+/**
+ * Parameters of `closeMultiTokenPoolLane` (Solana): one token's lane to one chain leaves the pool
+ * group, the token's other lanes and its membership stay. The same plan as
+ * `removeMultiTokenPoolToken` with `solana.remoteChainSelectors: [remoteChainSelector]`. Destructive.
+ */
+export type SolanaCloseMultiTokenPoolLaneParams = MultiTokenPoolPlanOptions &
+  PoolGroupRef & {
+    /** The mint whose lane closes. */
+    tokenAddress: string
+    /** The remote chain whose lane closes. */
+    remoteChainSelector: bigint
+    /** Lowest acceptable `destGasOverhead` of the lane check; defaults to 200,000. */
+    minDestGasOverhead?: number
+    /** Highest acceptable transfer fee in bps of the lane check; defaults to 1,000. */
+    maxTransferFeeBps?: number
+    /** Solana execution options and flow fields (as `removeMultiTokenPoolToken`'s). */
+    solana?: SolanaCloseMultiTokenPoolLaneOptions
+    /** Not on Solana. */
+    evm?: never
+  }
+/** Unsigned params of `closeMultiTokenPoolLane`. */
+export type GenerateCloseMultiTokenPoolLaneParams = SolanaCloseMultiTokenPoolLaneParams & {
+  /** Fee payer of every transaction. */
+  payer: string
+  /** The default actor of every step; defaults to `payer`. */
+  authority?: string
+}
+/** Signed params of `closeMultiTokenPoolLane`. */
+export type ExecuteCloseMultiTokenPoolLaneParams = SolanaCloseMultiTokenPoolLaneParams & {
   /** Signs and pays for every step it is the actor of. */
   wallet: unknown
   /** Compute unit limit of the `raiseOwnFee` transaction; simulated by default. */
@@ -1178,17 +1230,31 @@ export type SolanaMultiTokenPoolPlannerBindings = {
   tokenRemoval: {
     target: PoolGroupRef
     policyField: object
-    extension: SolanaPlannerExecution & {
+    extension: SolanaLaneClosureExtension & {
       tokenAddresses?: string[]
       remoteChainSelectors?: bigint[]
-      confirmRemoteOutboundStopped?: MultiTokenPoolLaneKey[]
-      confirmInFlightDrained?: MultiTokenPoolLaneKey[]
-      mode?: 'leave' | 'deregister'
-      confirmOutboundDrained?: MultiTokenPoolLaneKey[]
     }
     tokenExtension: object
     plan: PoolGroupPlan<PoolGroupLeaveStepName>
     generated: GeneratePoolGroupPlanResult<PoolGroupLeaveStepName>
     executed: ExecutePoolGroupPlanResult<PoolGroupLeaveStepName>
   }
+  laneClosure: {
+    target: PoolGroupRef
+    policyField: object
+    extension: SolanaLaneClosureExtension
+    tokenExtension: object
+    plan: PoolGroupPlan<PoolGroupLeaveStepName>
+    generated: GeneratePoolGroupPlanResult<PoolGroupLeaveStepName>
+    executed: ExecutePoolGroupPlanResult<PoolGroupLeaveStepName>
+  }
+  snapshotCheck: CheckPoolGroupSnapshotParams
+}
+
+/** The removal's flow fields for one lane (the lane close's extension). @internal */
+type SolanaLaneClosureExtension = SolanaPlannerExecution & {
+  confirmRemoteOutboundStopped?: MultiTokenPoolLaneKey[]
+  confirmInFlightDrained?: MultiTokenPoolLaneKey[]
+  mode?: 'leave' | 'deregister'
+  confirmOutboundDrained?: MultiTokenPoolLaneKey[]
 }

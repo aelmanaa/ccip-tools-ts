@@ -970,7 +970,7 @@ export type GetPoolGroupRequiredCCVsResult = {
   finalityApplied: boolean
 }
 /**
- * One proposal transaction for `checkPoolGroupSnapshot`: its instructions, and the lookup tables it
+ * One proposal transaction for `checkMultiTokenPoolSnapshot`: its instructions, and the lookup tables it
  * compiles with, as the write returned them (`lookupTables`, on an unsigned transaction) or as
  * addresses (`lookupTableAddresses`, on a Squads transaction). The re-check judges the instructions
  * with those tables: a whole-set writer above 24 records does not fit a transaction without its
@@ -983,7 +983,7 @@ export type PoolGroupSnapshotTransaction = Pick<
   /** The lookup tables' addresses (with or instead of `lookupTables`). */
   lookupTableAddresses?: string[]
 }
-/** Params of `checkPoolGroupSnapshot`. */
+/** Params of `checkMultiTokenPoolSnapshot` (and its deprecated alias `checkPoolGroupSnapshot`). */
 export type CheckPoolGroupSnapshotParams = PoolGroupRef & {
   /** The snapshot a pool-group op returned with the proposal. */
   snapshot: MultiTokenPoolSnapshot

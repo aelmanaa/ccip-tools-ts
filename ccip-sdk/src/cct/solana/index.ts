@@ -78,12 +78,14 @@ import {
 } from './pool-group/planners/index.ts'
 import type {
   ExecuteBindPoolGroupRateLimitDecimalsParams,
+  ExecuteCloseMultiTokenPoolLaneParams,
   ExecuteEnableMultiTokenPoolChainParams,
   ExecuteMigratePoolGroupToParityParams,
   ExecuteOnboardMultiTokenPoolTokensParams,
   ExecutePoolGroupPlanResult,
   ExecuteRemoveMultiTokenPoolTokenParams,
   GenerateBindPoolGroupRateLimitDecimalsParams,
+  GenerateCloseMultiTokenPoolLaneParams,
   GenerateEnableMultiTokenPoolChainParams,
   GenerateMigratePoolGroupToParityParams,
   GenerateOnboardMultiTokenPoolTokensParams,
@@ -3883,11 +3885,29 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTDataDecodeError} if an account cannot be decoded
    * @example
    * ```ts
+   * const result = await cct.checkMultiTokenPoolSnapshot({ poolGroupId, snapshot, transaction })
+   * ```
+   */
+  checkMultiTokenPoolSnapshot(
+    opts: CheckPoolGroupSnapshotParams,
+  ): Promise<MultiTokenPoolSnapshotCheck> {
+    return this.#checkPoolGroupSnapshot.query(this.chain, opts)
+  }
+
+  /**
+   * Re-reads the values a snapshot recorded and reports which moved.
+   * @deprecated Use {@link checkMultiTokenPoolSnapshot}, the name EVM uses too; this alias stays
+   * for existing callers.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), the snapshot covers
+   *   other instructions, or it was not built by a Solana pool-group op
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @example
+   * ```ts
    * const result = await cct.checkPoolGroupSnapshot({ poolGroupId, snapshot, transaction })
    * ```
    */
   checkPoolGroupSnapshot(opts: CheckPoolGroupSnapshotParams): Promise<MultiTokenPoolSnapshotCheck> {
-    return this.#checkPoolGroupSnapshot.query(this.chain, opts)
+    return this.checkMultiTokenPoolSnapshot(opts)
   }
 
   // Pool groups (lifecycle and roles)
@@ -5603,7 +5623,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Builds the unsigned `set_group_chain_pause` transactions: sets one or both direction flags of a
    * chain record; an omitted direction keeps its flag.
    * @remarks The instruction writes both directions: with `executor: 'squads-v4'` give both
-   * (an omitted one is refused), and run `checkPoolGroupSnapshot` before executing, which reports a
+   * (an omitted one is refused), and run `checkMultiTokenPoolSnapshot` before executing, which reports a
    * flag set by someone else meanwhile. Clearing a flag makes lanes live, so the op runs the lane check on every lane
    * it makes live (needs `getChain`, no attestations) and refuses an error finding; `goingLive` and
    * `findings` are returned. Signer: the owner or `PAUSER_ROLE` to set, the owner or `UNPAUSER_ROLE` to clear. Each
@@ -5634,7 +5654,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Signs and sends `set_group_chain_pause` with `opts.wallet` as payer and default authority: sets
    * one or both direction flags of a chain record; an omitted direction keeps its flag.
    * @remarks The instruction writes both directions: with `executor: 'squads-v4'` give both
-   * (an omitted one is refused), and run `checkPoolGroupSnapshot` before executing, which reports a
+   * (an omitted one is refused), and run `checkMultiTokenPoolSnapshot` before executing, which reports a
    * flag set by someone else meanwhile. Clearing a flag makes lanes live, so the op runs the lane check on every lane
    * it makes live (needs `getChain`, no attestations) and refuses an error finding; `goingLive` and
    * `findings` are returned. Re-reads merged and snapshotted state right before sending.
@@ -7858,6 +7878,66 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   ): Promise<ExecutePoolGroupPlanResult<PoolGroupLeaveStepName>> {
     return SOLANA_MULTI_TOKEN_POOL_PLANNERS.tokenRemoval.execute(this.chain, opts)
   }
+
+  /**
+   * Plans closing one token's lane to one chain (destructive): the lane leaves the pool group, the
+   * token's other lanes and its membership stay.
+   * @remarks The plan of {@link getMultiTokenPoolTokenRemovalPlan} with
+   * `solana.remoteChainSelectors: [remoteChainSelector]`: the lane waits (`blockedBy`) until the
+   * remote side stopped sending and the caller lists it in `solana.confirmInFlightDrained`. To batch
+   * tokens or chains, use the removal planner. Plans from chain state; builds nothing.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC, with the dotted
+   * path), or a step's op refuses the state; `reason` names the fix
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @example
+   * ```ts
+   * const { steps, blockedBy } = await sol.getMultiTokenPoolLaneClosurePlan({ poolGroupId, tokenAddress: mint, remoteChainSelector, getChain, payer: vault })
+   * ```
+   */
+  getMultiTokenPoolLaneClosurePlan(
+    opts: GenerateCloseMultiTokenPoolLaneParams,
+  ): Promise<PoolGroupPlan<PoolGroupLeaveStepName>> {
+    return SOLANA_MULTI_TOKEN_POOL_PLANNERS.laneClosure.plan(this.chain, opts)
+  }
+  /**
+   * Builds every ready step of closing one token's lane to one chain (destructive), each by its
+   * own op on current state, with every guard.
+   * @remarks Same plan as {@link getMultiTokenPoolLaneClosurePlan}. Ready steps commute (one Squads
+   * batch: map `ready` to `toPoolGroupSquadsBatch` as `{ id: step.id, transactions }`). Pass back
+   * `pendingStepHashes` and `landedStepIds`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC, with the dotted
+   * path), or a step's op refuses the state; `reason` names the fix
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @example
+   * ```ts
+   * const r = await sol.generateUnsignedCloseMultiTokenPoolLane({ poolGroupId, tokenAddress: mint, remoteChainSelector, getChain, payer: vault, landedStepIds })
+   * ```
+   */
+  generateUnsignedCloseMultiTokenPoolLane(
+    opts: GenerateCloseMultiTokenPoolLaneParams,
+  ): Promise<GeneratePoolGroupPlanResult<PoolGroupLeaveStepName>> {
+    return SOLANA_MULTI_TOKEN_POOL_PLANNERS.laneClosure.generate(this.chain, opts)
+  }
+  /**
+   * Closes one token's lane to one chain with `opts.wallet` (destructive): lands each ready step it
+   * is the actor of and re-plans, until done or blocked.
+   * @remarks Same plan as {@link getMultiTokenPoolLaneClosurePlan}. Stops at a step for another
+   * actor or a block (`blockedBy`); `onStep` and `signal` apply.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC, with the dotted
+   * path), or a step's op refuses the state; `reason` names the fix
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails (`context.executedSteps` lists the landed steps)
+   * @example
+   * ```ts
+   * const { steps, blockedBy } = await sol.closeMultiTokenPoolLane({ poolGroupId, tokenAddress: mint, remoteChainSelector, getChain, wallet })
+   * ```
+   */
+  closeMultiTokenPoolLane(
+    opts: ExecuteCloseMultiTokenPoolLaneParams,
+  ): Promise<ExecutePoolGroupPlanResult<PoolGroupLeaveStepName>> {
+    return SOLANA_MULTI_TOKEN_POOL_PLANNERS.laneClosure.execute(this.chain, opts)
+  }
   /**
    * Plans binding a RATE_LIMIT target's decimals (`set_rate_limit_decimals`: Begin, Prove waves, Finish). Builds nothing.
    * @remarks Lanes drawing RATE_LIMIT from the target with other decimals move to inline RATE_LIMIT first (fix-first; they must be at revision 1), with the record's limit they have now written into their inline buckets in the same transaction (`strandedLimits: 'scaled'` scales it to the mint's decimals; a loosening needs `confirmLooserStrandedLimits`); `force` strands them instead (they fail every transfer once Finish lands). The session freezes links, lane creations, joins, materializations and assignments touching the target until it finishes. A drifted lane total above the stored one is repaired by the owner at Finish (raise only); one below blocks.
@@ -8105,12 +8185,14 @@ export {
 export type * from './pool-group/types.ts'
 export {
   type ExecuteBindPoolGroupRateLimitDecimalsParams,
+  type ExecuteCloseMultiTokenPoolLaneParams,
   type ExecuteEnableMultiTokenPoolChainParams,
   type ExecuteMigratePoolGroupToParityParams,
   type ExecuteOnboardMultiTokenPoolTokensParams,
   type ExecutePoolGroupPlanResult,
   type ExecuteRemoveMultiTokenPoolTokenParams,
   type GenerateBindPoolGroupRateLimitDecimalsParams,
+  type GenerateCloseMultiTokenPoolLaneParams,
   type GenerateEnableMultiTokenPoolChainParams,
   type GenerateMigratePoolGroupToParityParams,
   type GenerateOnboardMultiTokenPoolTokensParams,
@@ -8132,6 +8214,8 @@ export {
   type PoolGroupReadyStep,
   type PoolGroupRunIds,
   type SolanaBindPoolGroupRateLimitDecimalsParams,
+  type SolanaCloseMultiTokenPoolLaneOptions,
+  type SolanaCloseMultiTokenPoolLaneParams,
   type SolanaEnableMultiTokenPoolChainParams,
   type SolanaMigratePoolGroupToParityParams,
   type SolanaMultiTokenPoolChainRemoteToken,

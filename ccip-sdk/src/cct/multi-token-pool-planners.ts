@@ -19,6 +19,7 @@ import type {
   MultiTokenPoolRateLimits,
   MultiTokenPoolRemotePool,
   MultiTokenPoolRemoteToken,
+  MultiTokenPoolSnapshotCheck,
   MultiTokenPoolTransferQuote,
   PoolDataFormat,
 } from './multi-token-pool.ts'
@@ -88,6 +89,10 @@ export type MultiTokenPoolPlannerBindings = {
   chainEnablement: MultiTokenPoolFlowBindings
   /** Token removal. */
   tokenRemoval: MultiTokenPoolFlowBindings
+  /** One token's lane to one chain closing (the token stays). */
+  laneClosure: MultiTokenPoolFlowBindings
+  /** The params of `checkMultiTokenPoolSnapshot` (the pool and the proposal's family shape). */
+  snapshotCheck: object
 }
 
 /**
@@ -169,6 +174,16 @@ export type RemoveMultiTokenPoolTokenInput<B extends MultiTokenPoolPlannerBindin
       tokenAddress: string
     } & MultiTokenPoolFamilyExtension<B['extensionKey'], B['tokenRemoval']['extension']>
 
+/** Input of `closeMultiTokenPoolLane`. @internal */
+export type CloseMultiTokenPoolLaneInput<B extends MultiTokenPoolPlannerBindings> =
+  MultiTokenPoolPlannerOptions &
+    B['laneClosure']['target'] & {
+      /** The token whose lane closes. */
+      tokenAddress: string
+      /** The remote chain whose lane closes. */
+      remoteChainSelector: bigint
+    } & MultiTokenPoolFamilyExtension<B['extensionKey'], B['laneClosure']['extension']>
+
 /**
  * Each family's planner bindings, keyed by `ChainFamily` (as core's family-keyed `UnsignedTx` map).
  * The cross-family test (addendum §5.1, X1) pins both entries against their managers.
@@ -231,4 +246,17 @@ export interface MultiTokenPoolPlanners<F extends MultiTokenPoolFamily> {
   removeMultiTokenPoolToken(
     opts: RemoveMultiTokenPoolTokenInput<BindingsOf<F>> & BindingsOf<F>['signedSigner'],
   ): Promise<BindingsOf<F>['tokenRemoval']['executed']>
+  getMultiTokenPoolLaneClosurePlan(
+    opts: CloseMultiTokenPoolLaneInput<BindingsOf<F>> & BindingsOf<F>['unsignedSigner'],
+  ): Promise<BindingsOf<F>['laneClosure']['plan']>
+  generateUnsignedCloseMultiTokenPoolLane(
+    opts: CloseMultiTokenPoolLaneInput<BindingsOf<F>> & BindingsOf<F>['unsignedSigner'],
+  ): Promise<BindingsOf<F>['laneClosure']['generated']>
+  closeMultiTokenPoolLane(
+    opts: CloseMultiTokenPoolLaneInput<BindingsOf<F>> & BindingsOf<F>['signedSigner'],
+  ): Promise<BindingsOf<F>['laneClosure']['executed']>
+  /** Re-reads what a proposal's snapshot recorded and reports what moved (shared read). */
+  checkMultiTokenPoolSnapshot(
+    opts: BindingsOf<F>['snapshotCheck'],
+  ): Promise<MultiTokenPoolSnapshotCheck>
 }

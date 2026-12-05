@@ -22,6 +22,7 @@ import type {
 } from '../../../multi-token-pool.ts'
 import type { PolicyName } from '../../pool-config-manager/contracts.ts'
 import type { MultiTokenPoolTokenProfile } from '../../pool-config-manager/operations/apply-multi-token-pool-token-profile-updates.ts'
+import type { CheckMultiTokenPoolSnapshotParams } from '../../pool-config-manager/operations/check-multi-token-pool-snapshot.ts'
 import type {
   InlineRemotePoolConfig,
   MultiTokenPoolDestOverheadConfig,
@@ -702,6 +703,16 @@ export type EVMMultiTokenPoolPlannerBindings = {
     generated: GenerateMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>
     executed: ExecuteMultiTokenPoolPlanResult<MultiTokenPoolTokenRemovalStepName>
   }
+  laneClosure: {
+    target: { poolAddress: string }
+    policyField: {}
+    extension: EVMMultiTokenPoolPlannerExecutionOptions & EVMMultiTokenPoolCloseAttestations
+    tokenExtension: {}
+    plan: EVMMultiTokenPoolPlan<MultiTokenPoolLaneClosureStepName>
+    generated: GenerateMultiTokenPoolPlanResult<MultiTokenPoolLaneClosureStepName>
+    executed: ExecuteMultiTokenPoolPlanResult<MultiTokenPoolLaneClosureStepName>
+  }
+  snapshotCheck: CheckMultiTokenPoolSnapshotParams
 }
 
 /** The addresses of a stack, each once known. */
