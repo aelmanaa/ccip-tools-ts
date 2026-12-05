@@ -589,6 +589,8 @@ export type SolanaCloseMultiTokenPoolLaneOptions = SolanaMultiTokenPoolPlannerEx
  * Parameters of `closeMultiTokenPoolLane` (Solana): one token's lane to one chain leaves the pool
  * group, the token's other lanes and its membership stay. The same plan as
  * `removeMultiTokenPoolToken` with `solana.remoteChainSelectors: [remoteChainSelector]`. Destructive.
+ * The default `solana.mode` `'leave'` is signed by the token's pool owner; `'deregister'` is the
+ * EVM-like close by a group admin.
  */
 export type SolanaCloseMultiTokenPoolLaneParams = MultiTokenPoolPlanOptions &
   PoolGroupRef & {

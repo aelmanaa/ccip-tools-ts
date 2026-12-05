@@ -130,18 +130,18 @@ export type ParsedRemoval = {
 }
 
 /** Parses a list of lane keys at `param` into `<mint>:<selector>` keys. */
-function laneKeys(param: string, value: unknown): Set<string> {
+function laneKeys(operation: string, param: string, value: unknown): Set<string> {
   const out = new Set<string>()
   if (value === undefined) return out
-  if (!Array.isArray(value)) throw new CCTParamsInvalidError(NAME, param, 'must be an array')
+  if (!Array.isArray(value)) throw new CCTParamsInvalidError(operation, param, 'must be an array')
   for (const [i, l] of value.entries()) {
     const m = parsePublicKey(
-      NAME,
+      operation,
       `${param}[${i}].tokenAddress`,
       Reflect.get(Object(l), 'tokenAddress'),
     ).toBase58()
     const selector: unknown = Reflect.get(Object(l), 'remoteChainSelector')
-    validateBigInt(NAME, `${param}[${i}].remoteChainSelector`, selector, 1n, U64_MAX)
+    validateBigInt(operation, `${param}[${i}].remoteChainSelector`, selector, 1n, U64_MAX)
     out.add(laneKeyOf({ tokenAddress: m, remoteChainSelector: BigInt(String(selector)) }))
   }
   return out
@@ -152,25 +152,28 @@ function laneKeys(param: string, value: unknown): Set<string> {
  * @throws {@link CCTParamsInvalidError} with the dotted path of the bad field
  * @internal
  */
-export function parseRemoval(params: GenerateRemoveMultiTokenPoolTokenParams): {
+export function parseRemoval(
+  params: GenerateRemoveMultiTokenPoolTokenParams,
+  operation = NAME,
+): {
   ref: ReturnType<typeof parsePoolGroupRef>
   parsed: ParsedRemoval
 } {
-  const ref = parsePoolGroupRef(NAME, params)
-  const first = parsePublicKey(NAME, 'tokenAddress', params.tokenAddress).toBase58()
+  const ref = parsePoolGroupRef(operation, params)
+  const first = parsePublicKey(operation, 'tokenAddress', params.tokenAddress).toBase58()
   const solana = params.solana ?? {}
   const more: unknown = solana.tokenAddresses
   if (more !== undefined && !Array.isArray(more))
-    throw new CCTParamsInvalidError(NAME, 'solana.tokenAddresses', 'must be an array')
+    throw new CCTParamsInvalidError(operation, 'solana.tokenAddresses', 'must be an array')
   const mints = [
     first,
     ...(solana.tokenAddresses ?? []).map((t, i) =>
-      parsePublicKey(NAME, `solana.tokenAddresses[${i}]`, t).toBase58(),
+      parsePublicKey(operation, `solana.tokenAddresses[${i}]`, t).toBase58(),
     ),
   ]
   if (new Set(mints).size !== mints.length)
     throw new CCTParamsInvalidError(
-      NAME,
+      operation,
       'solana.tokenAddresses',
       'must name each token once (tokenAddress included)',
     )
@@ -178,17 +181,17 @@ export function parseRemoval(params: GenerateRemoveMultiTokenPoolTokenParams): {
   if (solana.remoteChainSelectors !== undefined) {
     if (!Array.isArray(solana.remoteChainSelectors) || !solana.remoteChainSelectors.length)
       throw new CCTParamsInvalidError(
-        NAME,
+        operation,
         'solana.remoteChainSelectors',
         'must be a non-empty array',
       )
     selectors = solana.remoteChainSelectors.map((s, i) => {
-      validateBigInt(NAME, `solana.remoteChainSelectors[${i}]`, s, 1n, U64_MAX)
+      validateBigInt(operation, `solana.remoteChainSelectors[${i}]`, s, 1n, U64_MAX)
       return s
     })
     if (new Set(selectors).size !== selectors.length)
       throw new CCTParamsInvalidError(
-        NAME,
+        operation,
         'solana.remoteChainSelectors',
         'must list each chain once',
       )
@@ -199,21 +202,30 @@ export function parseRemoval(params: GenerateRemoveMultiTokenPoolTokenParams): {
       mints,
       ...(selectors && { selectors }),
       remoteStopped: laneKeys(
+        operation,
         'solana.confirmRemoteOutboundStopped',
         solana.confirmRemoteOutboundStopped,
       ),
-      confirmed: laneKeys('solana.confirmInFlightDrained', solana.confirmInFlightDrained),
-      mode: parseMode(solana.mode),
-      outboundDrained: laneKeys('solana.confirmOutboundDrained', solana.confirmOutboundDrained),
+      confirmed: laneKeys(
+        operation,
+        'solana.confirmInFlightDrained',
+        solana.confirmInFlightDrained,
+      ),
+      mode: parseMode(operation, solana.mode),
+      outboundDrained: laneKeys(
+        operation,
+        'solana.confirmOutboundDrained',
+        solana.confirmOutboundDrained,
+      ),
     },
   }
 }
 
 /** The removal mode (S9 revision 2): `'leave'` by default. */
-function parseMode(value: unknown): 'leave' | 'deregister' {
+function parseMode(operation: string, value: unknown): 'leave' | 'deregister' {
   if (value === undefined || value === 'leave') return 'leave'
   if (value === 'deregister') return 'deregister'
-  throw new CCTParamsInvalidError(NAME, 'solana.mode', "must be 'leave' or 'deregister'")
+  throw new CCTParamsInvalidError(operation, 'solana.mode', "must be 'leave' or 'deregister'")
 }
 
 /** One lane that leaves. @internal */
@@ -330,7 +342,7 @@ export async function readRemovalInputs(
   const members = new Map((await membersAmong(ctx, parsed.mints)).map((m) => [m.tokenAddress, m]))
   const inScope = (s: bigint) => !parsed.selectors || parsed.selectors.includes(s)
   const pools = await readPoolStates(
-    NAME,
+    ctx.operation,
     ctx.chain,
     ctx.ref.program,
     parsed.mints.map((m) => new PublicKey(m)),
@@ -365,7 +377,7 @@ export async function readRemovalInputs(
       if (!s) continue
       if (isUnread(s))
         throw new CCTParamsInvalidError(
-          NAME,
+          ctx.operation,
           i === 0 ? 'tokenAddress' : `solana.tokenAddresses[${i - 1}]`,
           `the lane of ${m} toward ${chains[j]} cannot be read: ${s.reason}`,
         )
@@ -480,7 +492,7 @@ async function exitHistoryOf(
   recordOf: (selector: bigint) => Promise<GetPoolGroupChainResult>,
   inScope: (selector: bigint) => boolean,
 ): Promise<bigint[]> {
-  const unlinked = (await listMintLanes(NAME, ctx.chain, ctx.ref.program, mint))
+  const unlinked = (await listMintLanes(ctx.operation, ctx.chain, ctx.ref.program, mint))
     .filter((l) => !l.ext)
     .map((l) => l.remoteChainSelector)
   const admitting: bigint[] = []
@@ -727,7 +739,7 @@ export function expandRemovalFrom(
           )
           .map((sp) => sp.step.id),
       })
-  if (leave) blocks.push(...exitBlocks(inputs, specs))
+  if (leave) blocks.push(...exitBlocks(inputs, specs, ctx.operation))
   const table = leaveTable(ctx, inputs, specs)
   const blockedBy = mergeBlocks(blocks)
   return {
@@ -749,6 +761,7 @@ export function expandRemovalFrom(
 export function exitBlocks(
   inputs: RemovalInputs,
   specs: readonly StepSpec<Name>[],
+  operation = NAME,
 ): MultiTokenPoolPlanBlock[] {
   const blocks: MultiTokenPoolPlanBlock[] = []
   const idsOf = (name: Name, key: string) =>
@@ -774,7 +787,7 @@ export function exitBlocks(
       const steps = idsOf('dropAndUnlink', keys.member(t.mint))
       if (steps.length)
         blocks.push({
-          reason: `exitTooLarge: ${t.mint} leaves ${t.lanes.length} lane(s) in one owner transaction (dropAndUnlink), which takes ${t.exit.locks} account locks, above ${t.exit.maxLocks} even with a lookup table: a group admin removes it chain by chain (solana.mode 'deregister'), or the owner leaves in chain batches (solana.remoteChainSelectors: each batch is one owner transaction, and its lanes stop as it lands)`,
+          reason: `exitTooLarge: ${t.mint} leaves ${t.lanes.length} lane(s) in one owner transaction (dropAndUnlink), which takes ${t.exit.locks} account locks, above ${t.exit.maxLocks} even with a lookup table: ${operation === 'closeMultiTokenPoolLane' ? "a group admin closes the lane instead (solana.mode 'deregister')" : "a group admin removes it chain by chain (solana.mode 'deregister'), or the owner leaves in chain batches (solana.remoteChainSelectors: each batch is one owner transaction, and its lanes stop as it lands)"}`,
           steps,
         })
     }
@@ -969,9 +982,9 @@ export function pauseFlowSpecs(
               const signer = wallet.publicKey.toBase58()
               if (signer !== pauserAddress)
                 throw new CCTParamsInvalidError(
-                  NAME,
+                  ctx.operation,
                   'wallet',
-                  `the unlink of ${chunk.join(', ')} toward ${c} lifts the group's lane pause in the same transaction, which the group's pauser ${pauserAddress} (its owner or UNPAUSER_ROLE) and the token owner ${owner} both sign; the signed run signs with one wallet (${signer}): build it with generateUnsignedRemoveMultiTokenPoolToken and have both sign the transaction, or run with a wallet that is both`,
+                  `the unlink of ${chunk.join(', ')} toward ${c} lifts the group's lane pause in the same transaction, which the group's pauser ${pauserAddress} (its owner or UNPAUSER_ROLE) and the token owner ${owner} both sign; the signed run signs with one wallet (${signer}): build it with ${ctx.operation === 'closeMultiTokenPoolLane' ? 'generateUnsignedCloseMultiTokenPoolLane' : 'generateUnsignedRemoveMultiTokenPoolToken'} and have both sign the transaction, or run with a wallet that is both`,
                 )
               return await run.execute(wallet, computeUnits)
             },

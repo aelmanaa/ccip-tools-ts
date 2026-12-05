@@ -485,6 +485,26 @@ describe('§4.1 runtime refusals (Solana)', () => {
       () => laneClosureAsRemoval({ ...ref, tokenAddress, remoteChainSelector: 0n, payer: PAYER }),
       isParam('remoteChainSelector'),
     )
+    // the removal's refusals name the lane close
+    assert.throws(
+      () =>
+        parseRemoval(
+          laneClosureAsRemoval({
+            ...ref,
+            tokenAddress,
+            remoteChainSelector: SEPOLIA,
+            payer: PAYER,
+            solana: {
+              confirmInFlightDrained: [{ tokenAddress: 'bad', remoteChainSelector: SEPOLIA }],
+            },
+          }),
+          'closeMultiTokenPoolLane',
+        ),
+      (e: unknown) =>
+        isParam('solana.confirmInFlightDrained[0].tokenAddress')(e) &&
+        e instanceof CCTParamsInvalidError &&
+        e.context.operation === 'closeMultiTokenPoolLane',
+    )
     // a JS caller's removal-only fields (the type has none)
     for (const field of ['tokenAddresses', 'remoteChainSelectors']) {
       const solana: SolanaCloseMultiTokenPoolLaneOptions = {}

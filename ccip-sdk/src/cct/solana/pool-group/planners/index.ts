@@ -189,7 +189,7 @@ export function laneClosureAsRemoval(
 const laneClosure: Flow<PoolGroupLeaveStepName, GenerateCloseMultiTokenPoolLaneParams> = {
   name: 'closeMultiTokenPoolLane',
   prepare(chain, params, payer) {
-    const { ref, parsed } = parseRemoval(laneClosureAsRemoval(params))
+    const { ref, parsed } = parseRemoval(laneClosureAsRemoval(params), this.name)
     const { ctx, options } = contextOf(this.name, chain, ref, params, payer)
     return { ctx, options, expand: () => expandRemoval(ctx, parsed) }
   },
