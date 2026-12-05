@@ -658,6 +658,24 @@ describe('Solana simulateLockOrBurn: a policy engine the pool calls (live 2h F2)
       })
   })
 
+  it('S10b review m2: a throwing resolver keeps the original error; null opts out of the built-in table', async () => {
+    const original = engineError(ENGINE, 6000)
+    for (const policyEngineErrors of [
+      () => {
+        throw new Error('resolver bug')
+      },
+      () => null,
+    ])
+      await assert.rejects(
+        simulate(original, { ...baseOpts, policyEngineErrors }),
+        (err: unknown) => {
+          assert.ok(!(err instanceof CCIPSourcePoolRevertError))
+          assert.deepEqual((err as { logs?: string[] }).logs, original.logs)
+          return true
+        },
+      )
+  })
+
   it('the built-in table is the test engine IDL errors, keyed by its Devnet id', () => {
     assert.deepEqual([...KNOWN_SOLANA_POLICY_ENGINE_ERRORS.keys()], [ENGINE.toBase58()])
     const table = KNOWN_SOLANA_POLICY_ENGINE_ERRORS.get(ENGINE.toBase58()) ?? []

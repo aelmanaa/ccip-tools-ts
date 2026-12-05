@@ -27,13 +27,19 @@ export type SolanaProgramError = {
 }
 
 /**
- * Resolves a policy engine's errors by its program id (base58): its error table, or `undefined`
- * for a program it does not know. Pass an IDL's `errors` for the engine your pools attach, with
- * `verdict: true` on the errors that judge the transfer.
+ * Resolves a policy engine's errors by its program id (base58): its error table, `undefined` for a
+ * program it does not know (the SDK's built-in engines are then consulted), or `null` for a program
+ * that is not an engine (the built-in table is skipped). Pass an IDL's `errors` for the engine your
+ * pools attach, with `verdict: true` on the errors that judge the transfer.
+ *
+ * It must match on `programId` and return a table only for your engine's exact id: every Anchor
+ * program numbers its errors from 6000, so a resolver that ignores the id would name any program
+ * the pool calls as your engine. A resolver that throws is ignored: the simulation's own error is
+ * rethrown.
  */
 export type SolanaPolicyEngineErrorResolver = (
   programId: string,
-) => readonly SolanaProgramError[] | undefined
+) => readonly SolanaProgramError[] | null | undefined
 
 /**
  * The engines the SDK names without a resolver, by program id. The one entry is the Devnet test
@@ -109,12 +115,20 @@ export const KNOWN_SOLANA_POLICY_ENGINE_ERRORS: ReadonlyMap<string, readonly Sol
 
 /**
  * The error table of engine `programId`: the caller's `resolver` first, then
- * {@link KNOWN_SOLANA_POLICY_ENGINE_ERRORS}; `undefined` for an engine neither knows.
+ * {@link KNOWN_SOLANA_POLICY_ENGINE_ERRORS} unless the resolver answers `null`; `undefined` for an
+ * engine neither knows, or when the resolver throws (the caller then keeps its original error).
  * @internal
  */
 export function policyEngineErrorsOf(
   programId: string,
   resolver?: SolanaPolicyEngineErrorResolver,
 ): readonly SolanaProgramError[] | undefined {
-  return resolver?.(programId) ?? KNOWN_SOLANA_POLICY_ENGINE_ERRORS.get(programId)
+  let resolved: readonly SolanaProgramError[] | null | undefined
+  try {
+    resolved = resolver?.(programId)
+  } catch {
+    return undefined
+  }
+  if (resolved === null) return undefined
+  return resolved ?? KNOWN_SOLANA_POLICY_ENGINE_ERRORS.get(programId)
 }
