@@ -676,6 +676,45 @@ describe('Solana simulateLockOrBurn: a policy engine the pool calls (live 2h F2)
       )
   })
 
+  it('S10b review m4: resolver precedence, never transient, a token program failing inside the engine', async () => {
+    // (a) the caller's table for the built-in engine wins over the built-in one
+    const renamed = (id: string) =>
+      id === ENGINE.toBase58() ? [{ code: 6000, name: 'Blocked', verdict: true }] : undefined
+    await assert.rejects(
+      simulate(engineError(ENGINE, 6000), { ...baseOpts, policyEngineErrors: renamed }),
+      (err: unknown) => err instanceof CCIPSourcePoolRevertError && err.context.error === 'Blocked',
+    )
+    // (b) an engine verdict is never transient, even under the pool's rate-limit error name
+    const rateLimited = (id: string) =>
+      id === OTHER_ENGINE.toBase58()
+        ? [{ code: 6018, name: 'RLRateLimitReached', verdict: true }]
+        : undefined
+    await assert.rejects(
+      simulate(engineError(OTHER_ENGINE, 6018), { ...baseOpts, policyEngineErrors: rateLimited }),
+      (err: unknown) =>
+        err instanceof CCIPSourcePoolRevertError &&
+        err.context.error === 'RLRateLimitReached' &&
+        err.isTransient === false,
+    )
+    // (c) the token program fails inside the engine's call: the innermost failure is not the
+    // engine's verdict, so it is rethrown raw
+    const nested = {
+      err: { InstructionError: [2, { Custom: 6000 }] },
+      logs: [
+        `Program ${POOL.toBase58()} invoke [1]`,
+        `Program ${ENGINE.toBase58()} invoke [2]`,
+        `Program ${TOKEN_PROGRAM_ID.toBase58()} invoke [3]`,
+        `Program ${TOKEN_PROGRAM_ID.toBase58()} failed: custom program error: 0x1770`,
+        `Program ${ENGINE.toBase58()} failed: custom program error: 0x1770`,
+        `Program ${POOL.toBase58()} failed: custom program error: 0x1770`,
+      ],
+    }
+    await assert.rejects(simulate(nested), (err: unknown) => {
+      assert.ok(!(err instanceof CCIPSourcePoolRevertError))
+      return true
+    })
+  })
+
   it('the built-in table is the test engine IDL errors, keyed by its Devnet id', () => {
     assert.deepEqual([...KNOWN_SOLANA_POLICY_ENGINE_ERRORS.keys()], [ENGINE.toBase58()])
     const table = KNOWN_SOLANA_POLICY_ENGINE_ERRORS.get(ENGINE.toBase58()) ?? []
