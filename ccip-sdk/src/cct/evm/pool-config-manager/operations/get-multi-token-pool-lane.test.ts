@@ -156,6 +156,12 @@ describe('GetMultiTokenPoolLane (cct/evm pool-config-manager)', () => {
     })
     assert.deepEqual(nested, legacy)
     assert.deepEqual(asked, [ROUTER, ROUTER])
+    // the same address in another spelling agrees
+    await new GetMultiTokenPoolLane().query(chain, {
+      ...key,
+      evm: { registryAddress: ROUTER },
+      registryAddress: ROUTER.toLowerCase(),
+    })
     // both spellings must agree; the other family's block is refused
     const OTHER_ROUTER = getAddress('0x' + 'd6'.repeat(20))
     await assert.rejects(

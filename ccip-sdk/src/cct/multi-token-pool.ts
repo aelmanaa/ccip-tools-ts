@@ -141,6 +141,11 @@ export type MultiTokenPoolLaneParams = {
    * pool.
    */
   poolAddress?: string
+  /**
+   * EVM only: TAR, or a Router/OnRamp/OffRamp to resolve it from, when `poolAddress` is omitted.
+   * @deprecated Use `evm.registryAddress` (EVM only); refused on Solana.
+   */
+  registryAddress?: string
 }
 
 /** The EVM-only fields of a lane read, under `evm`. */

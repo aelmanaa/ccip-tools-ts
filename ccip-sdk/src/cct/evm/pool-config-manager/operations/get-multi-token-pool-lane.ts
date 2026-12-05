@@ -95,7 +95,12 @@ function laneRegistry(
 ): { param: string; address: string } | undefined {
   const nested = params.evm?.registryAddress
   const legacy = params.registryAddress
-  if (nested !== undefined && legacy !== undefined && nested !== legacy)
+  if (nested !== undefined && legacy !== undefined) {
+    validateNonZeroAddress(operation, 'evm.registryAddress', nested)
+    validateNonZeroAddress(operation, 'registryAddress', legacy)
+  }
+  // the same address in any spelling (checksum or lowercase) agrees
+  if (nested !== undefined && legacy !== undefined && getAddress(nested) !== getAddress(legacy))
     throw new CCTParamsInvalidError(
       operation,
       'registryAddress',
