@@ -6,7 +6,7 @@
  */
 
 import assert from 'node:assert/strict'
-import { describe, it } from 'node:test'
+import { type TestContext, describe, it } from 'node:test'
 
 import { type VersionedTransaction, Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 
@@ -149,6 +149,17 @@ function linkedChain(
       owner: PROGRAM,
     })
   return chainWith(accounts, { getProgramAccounts: async () => [] })
+}
+
+/**
+ * Freezes `Date` at the current whole second for the rest of test `t` (restored when it ends), and
+ * returns that second. A bucket a fixture stamps with it is read at that same second however long
+ * the build runs, so no refill creeps in when a run crosses a second boundary (audit F5).
+ */
+function freezeClock(t: TestContext): number {
+  const now = Math.floor(Date.now() / 1000)
+  t.mock.timers.enable({ apis: ['Date'], now: now * 1000 })
+  return now
 }
 
 /** An FTF override (not group-governed) whose two buckets carry these configs. */
@@ -412,7 +423,9 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     assert.deepEqual(r.transactions, [])
   })
 
-  it('review X3, X4: only a write equal in both directions is skipped, and it warns', async () => {
+  it('review X3, X4: only a write equal in both directions is skipped, and it warns', async (t) => {
+    // the low override bucket below is stamped now and must still read 5 when the build reads it
+    freezeClock(t)
     const { inboundRateLimit, outboundRateLimit } = decodeTokenPoolChainConfig(
       chainConfigData(LANE_LINKED_MARKER),
     )
@@ -479,9 +492,9 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     )
   })
 
-  it('live PX-S1 on 2h (G17): equal configs build nothing, over a low bucket or a full one', async () => {
+  it('live PX-S1 on 2h (G17): equal configs build nothing, over a low bucket or a full one', async (t) => {
     const outbound = { enabled: true, capacity: 1_000, rate: 1 }
-    const now = Math.floor(Date.now() / 1000)
+    const now = freezeClock(t)
     const ccWith = (tokens: number) =>
       chainConfigData(
         LANE_LINKED_MARKER,
@@ -522,9 +535,9 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     assert.equal(await built(1_000), 0)
   })
 
-  it('live PX-S1: moving RATE_LIMIT to inline warns when a bucket comes out below its capacity', async () => {
+  it('live PX-S1: moving RATE_LIMIT to inline warns when a bucket comes out below its capacity', async (t) => {
     const assign = POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies
-    const now = Math.floor(Date.now() / 1000)
+    const now = freezeClock(t)
     const warningsFor = async (
       tokens: number,
       rateLimit: 'inline' | 'default',
@@ -566,8 +579,8 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     }
     const low = await warningsFor(10, 'inline')
     assert.equal(low.length, 1)
-    // 10 held at `now`, refilling 1/s while the build runs
-    assert.match(low[0]!, /outbound bucket holds 1\d of 1000/)
+    // 10 held at `now`, read at that same second (the clock is frozen)
+    assert.match(low[0]!, /outbound bucket holds 10 of 1000/)
     assert.match(low[0]!, /setPoolGroupMemberLaneInline, rateLimitBucket/)
     // the carried tokens are capped by the old (record) config too: 1,000 stored is 100 after
     assert.match((await warningsFor(1_000, 'inline'))[0]!, /holds 100 of 1000/)
@@ -578,9 +591,9 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     assert.deepEqual(await warningsFor(10, 'default'), [])
   })
 
-  it('review S2, S3, M6, M9: disabled old configs, the new capacity, inbound and the FTF override', async () => {
+  it('review S2, S3, M6, M9: disabled old configs, the new capacity, inbound and the FTF override', async (t) => {
     const assign = POOL_GROUP_POLICY_OPERATIONS.assignPoolGroupLanePolicies
-    const now = Math.floor(Date.now() / 1000)
+    const now = freezeClock(t)
     const run = async (opts: {
       from: 0 | 1
       to: 'inline' | 'default'
