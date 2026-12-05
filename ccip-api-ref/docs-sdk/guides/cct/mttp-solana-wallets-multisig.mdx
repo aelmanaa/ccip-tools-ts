@@ -280,8 +280,8 @@ Measured on a Devnet fork, on a fresh group with 48 EVM chains, every transactio
 
 Table notes:
 
-- Note 1: the packer refuses it before any send: 58 inner account locks, above the 56 it allows inside a vault message (it reserves 7 execute accounts and the table). The error is the packer's generic one ("does not fit a transaction alone"), without the engine fixes. Attach on a named policy with fewer records, or use an engine with fewer static accounts.
-- Note 2: the op refuses it before any send: 66 locks with the 5 Squads execute accounts (the program would count 61). The error names the fixes; see [Swapping engines and the 64-lock limit](./mttp-solana-pool-groups#swapping-engines-and-the-64-lock-limit).
+- Note 1: the op refuses it before any send: 58 inner account locks, above the 56 a vault message leaves (64, less the 7 execute accounts and the table). The error (param `engine`) names the fixes: pass fewer of the engine's static accounts, write the engine on a named policy with fewer records, or send it outside Squads.
+- Note 2: the op refuses it before any send: 60 inner account locks, above the same 56 (the program would count 61). The error (param `skipDetach`) names the fixes; see [Swapping engines and the 64-lock limit](./mttp-solana-pool-groups#swapping-engines-and-the-64-lock-limit).
 
 The Squads locks include the member, the Squads program and its accounts, the table and the compute budget. Dropping all 48 chains from a member is one transaction too. A bound member with 10 driven lanes left in one transaction, after a lookup table of its accounts (`createExitLookupTable`).
 
