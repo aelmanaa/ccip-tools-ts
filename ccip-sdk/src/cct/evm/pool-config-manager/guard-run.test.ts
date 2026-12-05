@@ -9,10 +9,14 @@ import { getAddress, isError, makeError } from 'ethers'
 
 import { sealMultiTokenPoolSnapshot } from '../../canonical.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
-import type { MultiTokenPoolRemoteAttestation } from '../../multi-token-pool.ts'
-import { MAX_ATTESTATION_SECONDS, attestationRefusal, remoteChainOf } from './guard-facts.ts'
 import {
+  MAX_ATTESTATION_SECONDS,
   assertSnapshotHolds,
+  attestationRefusal,
+  remoteChainOf,
+} from '../../multi-token-pool-guard-core.ts'
+import type { MultiTokenPoolRemoteAttestation } from '../../multi-token-pool.ts'
+import {
   guardOptionsOf,
   isPauseOn,
   noPolicyEngine,

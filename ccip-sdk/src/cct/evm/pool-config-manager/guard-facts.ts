@@ -22,6 +22,7 @@ import {
   CCTContractVersionUnsupportedError,
   CCTOperationUnsupportedError,
 } from '../../errors.ts'
+import { attestationRefusal, remoteChainOf } from '../../multi-token-pool-guard-core.ts'
 import { type MultiTokenPoolRemoteAttestation, abiWord } from '../../multi-token-pool.ts'
 import { decodeRemoteAddress, laneFamilyOf } from '../../remote-address.ts'
 import { readAllAuthorizedCallers } from '../advanced-pool-hooks/contracts.ts'
@@ -57,9 +58,6 @@ import {
   readRegistryPool,
 } from './serving-pools.ts'
 
-/** Longest an attestation may be valid for. @internal */
-export const MAX_ATTESTATION_SECONDS = 24n * 60n * 60n
-
 /** Inputs of {@link readMultiTokenPoolGuardFacts}. @internal */
 export type ReadMultiTokenPoolGuardFactsInput = {
   /** The local chain. */
@@ -94,11 +92,6 @@ export type ReadMultiTokenPoolGuardFactsInput = {
   /** The provider each token stores now, from the state already read (others are read). */
   storedProviders?: ReadonlyMap<string, string | null>
 }
-
-/** A remote family the SDK reads the remote side of (attestations are refused for it). */
-const READABLE_FAMILIES: ReadonlySet<string> = new Set([ChainFamily.EVM, ChainFamily.Solana])
-/** Families that always need `getChain`, readable or not yet: attestations never stand in for them. */
-const GET_CHAIN_FAMILIES: ReadonlySet<string> = new Set([ChainFamily.EVM, ChainFamily.Solana])
 
 /**
  * Reads every fact `requests` lists, at `blockTag` on the local chain (remote chains at their latest
@@ -392,39 +385,6 @@ async function readLocalAcceptance(
 }
 
 /**
- * Resolves the remote chain, or explains why it cannot be read; a `getChain` rejection is kept as the
- * fact's `cause`.
- * @internal
- */
-export async function remoteChainOf(
-  { getChain }: Pick<ReadMultiTokenPoolGuardFactsInput, 'getChain'>,
-  remoteChainSelector: bigint,
-): Promise<Chain | { status: 'unknown'; reason: string; cause?: unknown }> {
-  const family = laneFamilyOf(remoteChainSelector)
-  if (family === undefined)
-    return {
-      status: 'unknown',
-      reason: `remote chain selector ${remoteChainSelector} is not a known CCIP chain`,
-    }
-  if (!READABLE_FAMILIES.has(family))
-    return {
-      status: 'unknown',
-      reason: `the SDK cannot read the remote side of a ${family} lane yet${GET_CHAIN_FAMILIES.has(family) ? '' : '; supply a remoteAttestations entry'}`,
-    }
-  if (!getChain)
-    return {
-      status: 'unknown',
-      reason: `pass getChain to read the remote ${family} side of the lane`,
-    }
-  // a getter that cannot serve the chain leaves the side unread: fail closed, as with no getter
-  return getChain(remoteChainSelector).catch((err: unknown) => ({
-    status: 'unknown' as const,
-    reason: `getChain could not serve ${family} chain ${remoteChainSelector}: ${err instanceof Error ? err.message : String(err)}`,
-    cause: err,
-  }))
-}
-
-/**
  * The remote facts an accepted attestation stands for. The reverse mapping needs a read: a legacy lane
  * relies on it and fails closed without one, while a long lane names its source token in the data.
  * @internal
@@ -440,21 +400,6 @@ export function attestedRemoteFacts(
     mapsBack: lane.connection.poolDataFormat !== 'legacy',
     attestation,
   }
-}
-
-/** Checks an attestation against the attestation rules; returns why it is refused, or `undefined`. */
-export function attestationRefusal(
-  a: MultiTokenPoolRemoteAttestation,
-  { now, makesLive }: { now: bigint; makesLive?: boolean },
-): string | undefined {
-  const family = laneFamilyOf(a.remoteChainSelector)
-  if (makesLive) return 'a check that makes lanes live always reads the remote side'
-  if (family !== undefined && GET_CHAIN_FAMILIES.has(family))
-    return `${family} remotes are read with getChain; an attestation never stands in for them`
-  if (now > a.validUntil) return `it expired at ${a.validUntil}`
-  if (a.validUntil - a.attestedAt > MAX_ATTESTATION_SECONDS) return 'its validity exceeds 24 hours'
-  if (a.attestedAt > now) return 'it is attested in the future'
-  return undefined
 }
 
 async function readRemoteLane(

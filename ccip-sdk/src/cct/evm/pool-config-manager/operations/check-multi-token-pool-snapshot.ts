@@ -10,6 +10,7 @@ import { getAddress, isAddress, keccak256 } from 'ethers'
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
+import { snapshotChanges } from '../../../multi-token-pool-guard-core.ts'
 import {
   type MultiTokenPoolRemoteCheckOptions,
   type MultiTokenPoolSnapshot,
@@ -32,12 +33,7 @@ import { SetPool } from '../../token-admin-registry/operations/set-pool.ts'
 import { validateNonZeroAddress } from '../../validate.ts'
 import { decodeMultiTokenPoolWrite } from '../calldata.ts'
 import { resolvePoolConfigManagerTarget } from '../contracts.ts'
-import {
-  GUARD_OPTIONS_PATH,
-  GUARD_POOL_PATH,
-  runMultiTokenPoolGuards,
-  snapshotChanges,
-} from '../guard-run.ts'
+import { GUARD_OPTIONS_PATH, GUARD_POOL_PATH, runMultiTokenPoolGuards } from '../guard-run.ts'
 import { type MultiTokenPoolGuardOptions, validateMultiTokenPoolGuardOptions } from '../guards.ts'
 import type { PoolConfigManagerWriteOperation } from '../write-operation.ts'
 import { ApplyMultiTokenPoolConnectionPolicyConfigUpdates } from './apply-multi-token-pool-connection-policy-config-updates.ts'

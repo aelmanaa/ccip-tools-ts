@@ -27,6 +27,7 @@ import { selectSendLane } from '../../../solana/send-v2.ts'
 import { SIMULATION_PAYER } from '../../../solana/utils.ts'
 import { scaleDecimals } from '../../../utils.ts'
 import type { readRemoteMultiTokenPoolSide } from '../../evm/pool-config-manager/guard-facts.ts'
+import { attestationRefusal, remoteChainOf } from '../../multi-token-pool-guard-core.ts'
 import {
   type CheckMultiTokenPoolLaneParams,
   type MultiTokenPoolFact,
@@ -296,8 +297,6 @@ async function readRemoteSide(
   read: SolanaMultiTokenPoolLaneRead,
   localSelector: bigint,
 ): Promise<SolanaLaneRemoteSide> {
-  const { remoteChainOf, attestationRefusal } =
-    await import('../../evm/pool-config-manager/guard-facts.ts')
   const { lane } = read
   const family = laneFamilyOf(lane.remoteChainSelector)
   if (!lane.remotePools.length)

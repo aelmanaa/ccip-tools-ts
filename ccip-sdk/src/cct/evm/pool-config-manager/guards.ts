@@ -25,7 +25,6 @@ import {
   DEFAULT_MIN_DEST_GAS_OVERHEAD,
   HOOK_DEST_GAS_OVERHEAD,
   LEGACY_POOL_DATA_BYTES,
-  effectiveRateLimit,
   isLaneStopped,
   longPoolDataBytes,
   minDestGasOverheadFor,
@@ -1498,31 +1497,6 @@ export function multiTokenPoolPcmLaneCheck(
         reason: `the lane resolves no ${type} record, and the PoolConfigManager checks every record after this write (_checkLane), so it reverts: write the ${type} record first (inline or through a policy)`,
       }),
     ),
-  )
-}
-
-/**
- * Whether a write loosens a lane's rate limits: the limit any transfer consumes (each direction, each
- * finality, through {@link effectiveRateLimit}: a disabled fast-finality bucket falls back to the
- * default one) is no longer enforced, or has more capacity or rate (lifting a stop included). A lane
- * gaining its record counts, and so does a lane left with none (its transfers would revert:
- * `RECORD_MISSING` must be judged). Enforcing a limit that was not, lowering one, or stopping does
- * not loosen.
- * @internal
- */
-export function loosensRateLimits(
-  before: MultiTokenPoolRateLimits | null,
-  after: MultiTokenPoolRateLimits | null,
-): boolean {
-  if (!after || !before) return before !== after
-  return TRANSFER_DIRECTIONS.some((direction) =>
-    [false, true].some((fastFinality) => {
-      const b = effectiveRateLimit(before, direction, fastFinality)
-      const a = effectiveRateLimit(after, direction, fastFinality)
-      if (!a.enabled) return b.enabled
-      if (!b.enabled) return false
-      return a.capacity > b.capacity || a.rate > b.rate
-    }),
   )
 }
 

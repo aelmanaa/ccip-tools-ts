@@ -17,13 +17,9 @@ import { LOCK_OR_BURN_FLAVORS, decodeLaneConnection } from '../../../evm/multi-t
 import { resultToObject } from '../../../evm/types.ts'
 import { ChainFamily } from '../../../networks.ts'
 import { canonicalHash, sealMultiTokenPoolSnapshot } from '../../canonical.ts'
-import {
-  type CCTStateChange,
-  CCTDataDecodeError,
-  CCTParamsInvalidError,
-  CCTStateChangedError,
-} from '../../errors.ts'
+import { type CCTStateChange, CCTDataDecodeError, CCTParamsInvalidError } from '../../errors.ts'
 import { assertDropsConfirmed, sealConfirmDropped } from '../../multi-token-pool-drops.ts'
+import { assertSnapshotHolds, loosensRateLimits } from '../../multi-token-pool-guard-core.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolRateLimits,
@@ -60,7 +56,6 @@ import {
   RATE_LIMIT_BUCKETS,
   evaluateMultiTokenPoolGuards,
   guardLaneKey,
-  loosensRateLimits,
   multiTokenPoolAffectedLanes,
   multiTokenPoolCandidateLanes,
   multiTokenPoolChainLanes,
@@ -689,63 +684,6 @@ function hashGuardInputs(
       localAcceptsLegacy: sorted(facts.localAcceptsLegacy ?? new Map()),
     },
   })
-}
-
-/**
- * What moved between a snapshot and the state now: each kept value whose canonical form differs, and
- * the guard inputs. Non-throwing; the snapshot check reports it, {@link assertSnapshotHolds} throws.
- * @internal
- */
-export function snapshotChanges(
-  snapshot: MultiTokenPoolSnapshot,
-  current: { guardInputsHash: string; expected: Record<string, unknown> },
-  tolerate?: (change: CCTStateChange) => boolean,
-): CCTStateChange[] {
-  const changed: CCTStateChange[] = []
-  const paths = new Set([...Object.keys(snapshot.expected), ...Object.keys(current.expected)])
-  for (const path of [...paths].sort())
-    if (canonicalHash([snapshot.expected[path]]) !== canonicalHash([current.expected[path]]))
-      changed.push({ path, expected: snapshot.expected[path], actual: current.expected[path] })
-  if (snapshot.guardInputsHash !== current.guardInputsHash)
-    changed.push({
-      path: 'guardInputsHash',
-      expected: snapshot.guardInputsHash,
-      actual: current.guardInputsHash,
-    })
-  return tolerate ? changed.filter((c) => !tolerate(c)) : changed
-}
-
-/**
- * Refuses a snapshot that another op built, that covers other calldata, or whose guard inputs or
- * kept values have moved.
- * @throws {@link CCTStateChangedError} listing what moved
- * @internal
- */
-export function assertSnapshotHolds(
-  operation: string,
-  snapshot: MultiTokenPoolSnapshot,
-  current: { calldataHash: string; guardInputsHash: string; expected: Record<string, unknown> },
-  tolerate?: (change: CCTStateChange) => boolean,
-): void {
-  if (snapshot.operation !== operation)
-    throw new CCTParamsInvalidError(
-      operation,
-      'expectedSnapshot',
-      `was built by ${snapshot.operation}, not ${operation}: pass the snapshot this op returned`,
-    )
-  if (snapshot.calldataHash !== current.calldataHash)
-    throw new CCTParamsInvalidError(
-      operation,
-      'expectedSnapshot',
-      'covers other calldata: pass the snapshot built with these exact params',
-    )
-  const changed = snapshotChanges(snapshot, current, tolerate)
-  if (changed.length)
-    throw new CCTStateChangedError(
-      operation,
-      `${changed.map((c) => c.path).join(', ')} moved since block ${snapshot.observedAt}`,
-      { context: { changed } },
-    )
 }
 
 /**
