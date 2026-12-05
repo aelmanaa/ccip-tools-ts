@@ -126,7 +126,10 @@ export type MultiTokenPoolRemotePool = {
   allowLegacyPoolData: boolean
 }
 
-/** Parameters shared by the cross-family lane reads, identical on both managers. */
+/**
+ * Parameters shared by the cross-family lane reads, identical on both managers. Each family adds
+ * its own block: {@link EVMMultiTokenPoolLaneExtension} (`evm`), {@link SolanaMultiTokenPoolLaneExtension}.
+ */
 export type MultiTokenPoolLaneParams = {
   /** Local token (EVM address; Solana mint). */
   tokenAddress: string
@@ -134,11 +137,37 @@ export type MultiTokenPoolLaneParams = {
   remoteChainSelector: bigint
   /**
    * EVM: the multi-token pool; when omitted, resolved as `TAR.getPool(token)` through
-   * `registryAddress`. Solana: the pool program; when omitted, the program that owns the mint's pool.
+   * `evm.registryAddress`. Solana: the pool program; when omitted, the program that owns the mint's
+   * pool.
    */
   poolAddress?: string
-  /** EVM only: TAR, or a Router/OnRamp/OffRamp to resolve it from, when `poolAddress` is omitted. */
+}
+
+/** The EVM-only fields of a lane read, under `evm`. */
+export type EVMMultiTokenPoolLaneOptions = {
+  /** TAR, or a Router/OnRamp/OffRamp to resolve it from, when `poolAddress` is omitted. */
   registryAddress?: string
+}
+
+/** The family block of an EVM lane read (`getMultiTokenPoolLane`, the lane check, the quote). */
+export type EVMMultiTokenPoolLaneExtension = {
+  /** EVM-only fields. */
+  evm?: EVMMultiTokenPoolLaneOptions
+  /** Not on EVM. */
+  solana?: never
+  /**
+   * TAR, or a Router/OnRamp/OffRamp to resolve it from, when `poolAddress` is omitted.
+   * @deprecated Use `evm.registryAddress`; both given must name the same address.
+   */
+  registryAddress?: string
+}
+
+/** The family block of a Solana lane read: none (`poolAddress` is the pool program). */
+export type SolanaMultiTokenPoolLaneExtension = {
+  /** Not on Solana. */
+  evm?: never
+  /** Not on Solana (EVM only). */
+  registryAddress?: never
 }
 
 /**
@@ -561,6 +590,24 @@ export type GetMultiTokenPoolTransferQuoteParams = MultiTokenPoolLaneParams & {
   feeToken?: string
 }
 
+/** EVM params of `getMultiTokenPoolLane`. */
+export type EVMMultiTokenPoolLaneParams = MultiTokenPoolLaneParams & EVMMultiTokenPoolLaneExtension
+/** EVM params of `checkMultiTokenPoolLane`. */
+export type EVMCheckMultiTokenPoolLaneParams = CheckMultiTokenPoolLaneParams &
+  EVMMultiTokenPoolLaneExtension
+/** EVM params of `getMultiTokenPoolTransferQuote`. */
+export type EVMGetMultiTokenPoolTransferQuoteParams = GetMultiTokenPoolTransferQuoteParams &
+  EVMMultiTokenPoolLaneExtension
+/** Solana params of `getMultiTokenPoolLane`. */
+export type SolanaMultiTokenPoolLaneParams = MultiTokenPoolLaneParams &
+  SolanaMultiTokenPoolLaneExtension
+/** Solana params of `checkMultiTokenPoolLane`. */
+export type SolanaCheckMultiTokenPoolLaneParams = CheckMultiTokenPoolLaneParams &
+  SolanaMultiTokenPoolLaneExtension
+/** Solana params of `getMultiTokenPoolTransferQuote`. */
+export type SolanaGetMultiTokenPoolTransferQuoteParams = GetMultiTokenPoolTransferQuoteParams &
+  SolanaMultiTokenPoolLaneExtension
+
 /** A transfer quote with the pool's basis-point token fee, which the Router's `getFee` leaves out. */
 export type MultiTokenPoolTransferQuote = {
   /** Token transfer fee in USD cents the Router charges for this tier. */
@@ -786,13 +833,33 @@ export type MultiTokenPoolStepSigner = {
   on?: string
   /**
    * Roles that pass the gate, by the {@link MULTI_TOKEN_POOL_ROLES} names on both families (A26);
-   * `A+B` is one signer holding both roles.
+   * `A+B` is one signer holding both roles. The same alternatives, typed, are in `roleSets`.
    */
   anyOf?: string[]
+  /**
+   * `anyOf`, typed: each entry is one alternative that passes the gate, and one signer must hold
+   * every role in it (`A+B` is `['A', 'B']`). Set on every planned step whose signer has `anyOf`.
+   */
+  roleSets?: MultiTokenPoolRole[][]
   /** The token the gate is about, for per-token actors (token admin, role admin, pool owner). */
   tokenAddress?: string
   /** The resolved signer. */
   address?: string
+}
+
+/** Whether `value` is one of the {@link MULTI_TOKEN_POOL_ROLES}. */
+export const isMultiTokenPoolRole = (value: unknown): value is MultiTokenPoolRole =>
+  MULTI_TOKEN_POOL_ROLES.some((r) => r === value)
+
+/**
+ * The typed form of a signer's `anyOf`: each `A+B` entry split into its roles. An entry with a part
+ * that is not a {@link MULTI_TOKEN_POOL_ROLES} name is left out (no planner emits one).
+ */
+export function multiTokenPoolRoleSets(anyOf: readonly string[]): MultiTokenPoolRole[][] {
+  return anyOf.flatMap((entry) => {
+    const parts = entry.split('+')
+    return parts.every(isMultiTokenPoolRole) ? [parts] : []
+  })
 }
 
 /** One actor entry: the first entry whose given fields all match a step's signer supplies its address. */
@@ -801,8 +868,13 @@ export type MultiTokenPoolActorMatcher = {
   kind: MultiTokenPoolStepSignerKind
   /** Matches only steps gated on this contract, PCM, pool group or list. */
   on?: string
-  /** Matches when the step's `anyOf` contains this role. */
+  /** Matches when the step's `anyOf` contains this role (an `A+B` entry only as that exact string). */
   role?: string
+  /**
+   * Matches when one of the step's `roleSets` holds exactly these roles, in any order (the typed
+   * form of `role: 'A+B'`).
+   */
+  roles?: MultiTokenPoolRole[]
   /** Matches only steps about this token. */
   tokenAddress?: string
   /** The signer to use for matching steps. */

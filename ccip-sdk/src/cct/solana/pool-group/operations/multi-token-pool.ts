@@ -50,16 +50,18 @@ const DIRECTIONS: readonly unknown[] = ['outbound', 'inbound']
 
 /**
  * Parses the shared lane params on Solana: the mint, the selector and the optional pool program
- * (`poolAddress`). `registryAddress` is EVM-only.
+ * (`poolAddress`). `evm` (`evm.registryAddress`) is EVM-only.
  * @throws {@link CCTParamsInvalidError} if a param is invalid
  */
 function parseLaneKey(operation: string, params: MultiTokenPoolLaneParams): ParsedSolanaLaneKey {
-  if (params.registryAddress !== undefined)
-    throw new CCTParamsInvalidError(
-      operation,
-      'registryAddress',
-      "is EVM-only: on Solana pass poolAddress (the pool program), or omit it to use the program of the mint's pool",
-    )
+  // the EVM block and its deprecated top-level field, from a JS caller (the type has neither)
+  for (const param of ['evm', 'registryAddress'])
+    if (Reflect.get(params, param) !== undefined)
+      throw new CCTParamsInvalidError(
+        operation,
+        param,
+        "is EVM-only: on Solana pass poolAddress (the pool program), or omit it to use the program of the mint's pool",
+      )
   const program = parseOptionalPublicKey(operation, 'poolAddress', params.poolAddress)
   return {
     ...(program && { program }),

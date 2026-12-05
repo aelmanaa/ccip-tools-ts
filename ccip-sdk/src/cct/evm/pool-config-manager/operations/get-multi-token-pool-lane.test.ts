@@ -132,4 +132,45 @@ describe('GetMultiTokenPoolLane (cct/evm pool-config-manager)', () => {
       )
     assert.deepEqual(calls, [])
   })
+
+  it('resolves the pool through evm.registryAddress, or its deprecated top-level spelling', async () => {
+    const ROUTER = getAddress('0x' + 'd4'.repeat(20))
+    const TAR = getAddress('0x' + 'd5'.repeat(20))
+    const key = { tokenAddress: TOKEN, remoteChainSelector: CHAIN }
+    const { chain } = stackChain(laneStack())
+    const asked: string[] = []
+    Object.assign(chain, {
+      getTokenAdminRegistryFor: async (address: string) => (asked.push(address), TAR),
+      getRegistryTokenConfig: async (registry: string, token: string) => ({
+        administrator: ZeroAddress,
+        tokenPool: registry === TAR && token === TOKEN ? POOL : undefined,
+      }),
+    })
+    const nested = await new GetMultiTokenPoolLane().query(chain, {
+      ...key,
+      evm: { registryAddress: ROUTER },
+    })
+    const legacy = await new GetMultiTokenPoolLane().query(chain, {
+      ...key,
+      registryAddress: ROUTER,
+    })
+    assert.deepEqual(nested, legacy)
+    assert.deepEqual(asked, [ROUTER, ROUTER])
+    // both spellings must agree; the other family's block is refused
+    const OTHER_ROUTER = getAddress('0x' + 'd6'.repeat(20))
+    await assert.rejects(
+      new GetMultiTokenPoolLane().query(chain, {
+        ...key,
+        evm: { registryAddress: ROUTER },
+        registryAddress: OTHER_ROUTER,
+      }),
+      (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'registryAddress',
+    )
+    const solana: { poolAddress: string } = { poolAddress: POOL }
+    Reflect.set(solana, 'solana', {})
+    await assert.rejects(
+      new GetMultiTokenPoolLane().query(chain, { ...key, ...solana }),
+      (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'solana',
+    )
+  })
 })

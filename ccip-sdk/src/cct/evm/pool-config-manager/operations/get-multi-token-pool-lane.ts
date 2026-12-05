@@ -13,9 +13,9 @@ import { resultToObject } from '../../../../evm/types.ts'
 import { ChainFamily } from '../../../../networks.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import {
+  type EVMMultiTokenPoolLaneParams,
   type MultiTokenPoolConfigSource,
   type MultiTokenPoolLane,
-  type MultiTokenPoolLaneParams,
   type MultiTokenPoolRateLimits,
   isLaneStopped,
 } from '../../../multi-token-pool.ts'
@@ -68,36 +68,65 @@ function sourceOf(
 export async function resolveLanePool(
   operation: string,
   chain: EVMChain,
-  { poolAddress, registryAddress, tokenAddress }: MultiTokenPoolLaneParams,
+  params: EVMMultiTokenPoolLaneParams,
 ): Promise<string> {
+  const { poolAddress, tokenAddress } = params
   if (poolAddress !== undefined) return getAddress(poolAddress)
-  const registry = await chain.getTokenAdminRegistryFor(registryAddress!)
+  const { param, address } = laneRegistry(operation, params)!
+  const registry = await chain.getTokenAdminRegistryFor(address)
   const { tokenPool } = await chain.getRegistryTokenConfig(registry, tokenAddress)
   if (!tokenPool)
     throw new CCTParamsInvalidError(
       operation,
-      'registryAddress',
+      param,
       `the registry names no pool for ${tokenAddress}: pass poolAddress`,
     )
   return getAddress(tokenPool)
 }
 
 /**
- * Validates the shared lane params: the token, the selector, and `poolAddress` or `registryAddress`.
+ * The registry of a lane read: `evm.registryAddress`, or the deprecated top-level
+ * `registryAddress`, with the param path it came from.
+ * @throws {@link CCTParamsInvalidError} if both are given and differ
+ */
+function laneRegistry(
+  operation: string,
+  params: EVMMultiTokenPoolLaneParams,
+): { param: string; address: string } | undefined {
+  const nested = params.evm?.registryAddress
+  const legacy = params.registryAddress
+  if (nested !== undefined && legacy !== undefined && nested !== legacy)
+    throw new CCTParamsInvalidError(
+      operation,
+      'registryAddress',
+      'is deprecated and differs from evm.registryAddress: pass evm.registryAddress only',
+    )
+  if (nested !== undefined) return { param: 'evm.registryAddress', address: nested }
+  if (legacy !== undefined) return { param: 'registryAddress', address: legacy }
+  return undefined
+}
+
+/**
+ * Validates the shared lane params: the token, the selector, and `poolAddress` or
+ * `evm.registryAddress` (or its deprecated top-level spelling).
  * @internal
  */
-export function validateLaneParams(operation: string, params: MultiTokenPoolLaneParams): void {
+export function validateLaneParams(operation: string, params: EVMMultiTokenPoolLaneParams): void {
   validateAddress(operation, 'tokenAddress', params.tokenAddress)
   validateUint64(operation, 'remoteChainSelector', params.remoteChainSelector)
+  // the other family's block, from a JS caller (the type has `solana?: never`)
+  const solana: unknown = Reflect.get(params, 'solana')
+  if (solana !== undefined)
+    throw new CCTParamsInvalidError(operation, 'solana', 'is Solana-only: pass evm, or neither')
+  const registry = laneRegistry(operation, params)
   if (params.poolAddress !== undefined)
     validateNonZeroAddress(operation, 'poolAddress', params.poolAddress)
-  else if (params.registryAddress !== undefined)
-    validateNonZeroAddress(operation, 'registryAddress', params.registryAddress)
+  else if (registry) validateNonZeroAddress(operation, registry.param, registry.address)
   else
     throw new CCTParamsInvalidError(
       operation,
       'poolAddress',
-      'pass poolAddress, or registryAddress to resolve the pool from the registry',
+      'pass poolAddress, or evm.registryAddress to resolve the pool from the registry',
     )
 }
 
@@ -192,18 +221,21 @@ export async function readMultiTokenPoolLane(
  * @throws {@link CCTContractTypeInvalidError} if the pool is not a multi-token pool
  * @throws {@link CCTContractVersionUnsupportedError} if a version is unknown
  */
-export class GetMultiTokenPoolLane extends EVMQuery<MultiTokenPoolLaneParams, MultiTokenPoolLane> {
+export class GetMultiTokenPoolLane extends EVMQuery<
+  EVMMultiTokenPoolLaneParams,
+  MultiTokenPoolLane
+> {
   readonly name = 'getMultiTokenPoolLane'
   readonly #reads = laneViewReads()
 
-  protected prepare(params: MultiTokenPoolLaneParams): MultiTokenPoolLaneParams {
+  protected prepare(params: EVMMultiTokenPoolLaneParams): EVMMultiTokenPoolLaneParams {
     validateLaneParams(this.name, params)
     return params
   }
 
   protected async read(
     chain: EVMChain,
-    params: MultiTokenPoolLaneParams,
+    params: EVMMultiTokenPoolLaneParams,
   ): Promise<MultiTokenPoolLane> {
     const poolAddress = await resolveLanePool(this.name, chain, params)
     const pcm = await resolvePoolConfigManagerTarget(chain, { poolAddress })

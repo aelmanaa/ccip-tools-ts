@@ -276,11 +276,18 @@ describe('getMultiTokenPoolLane (Solana)', () => {
     assert.deepEqual(none.outboundStatus, { status: 'incomplete', missing: ['connection'] })
   })
 
-  it('refuses the EVM-only registryAddress', async () => {
-    await assert.rejects(
-      new GetMultiTokenPoolLane().query(setup(), { ...KEY, registryAddress: EVM_POOL }),
-      CCTParamsInvalidError,
-    )
+  it('refuses the EVM-only evm block and registryAddress (a JS caller: the type has neither)', async () => {
+    for (const [param, value] of [
+      ['registryAddress', EVM_POOL],
+      ['evm', { registryAddress: EVM_POOL }],
+    ] as const) {
+      const params = { ...KEY }
+      Reflect.set(params, param, value)
+      await assert.rejects(
+        new GetMultiTokenPoolLane().query(setup(), params),
+        (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === param,
+      )
+    }
   })
 })
 

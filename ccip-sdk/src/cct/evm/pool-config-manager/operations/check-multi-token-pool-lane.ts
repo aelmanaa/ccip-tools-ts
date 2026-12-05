@@ -14,7 +14,7 @@ import { resultToObject } from '../../../../evm/types.ts'
 import { scaleDecimals } from '../../../../utils.ts'
 import { CCTContractTypeInvalidError, CCTContractVersionUnsupportedError } from '../../../errors.ts'
 import {
-  type CheckMultiTokenPoolLaneParams,
+  type EVMCheckMultiTokenPoolLaneParams,
   type MultiTokenPoolFact,
   type MultiTokenPoolLaneCheckResult,
   type MultiTokenPoolLaneFinding,
@@ -61,7 +61,7 @@ const DIRECTIONS = TRANSFER_DIRECTIONS
  * @throws {@link CCTContractTypeInvalidError} if the pool is not a multi-token pool
  */
 export class CheckMultiTokenPoolLane extends EVMQuery<
-  CheckMultiTokenPoolLaneParams,
+  EVMCheckMultiTokenPoolLaneParams,
   MultiTokenPoolLaneCheckResult
 > {
   readonly name = 'checkMultiTokenPoolLane'
@@ -69,7 +69,7 @@ export class CheckMultiTokenPoolLane extends EVMQuery<
   readonly #isMinter = new IsMinter()
   readonly #isBurner = new IsBurner()
 
-  protected prepare(params: CheckMultiTokenPoolLaneParams): CheckMultiTokenPoolLaneParams {
+  protected prepare(params: EVMCheckMultiTokenPoolLaneParams): EVMCheckMultiTokenPoolLaneParams {
     validateLaneParams(this.name, params)
     if (params.expectOpen !== undefined) {
       validateArray(this.name, 'expectOpen', params.expectOpen)
@@ -87,7 +87,7 @@ export class CheckMultiTokenPoolLane extends EVMQuery<
 
   protected async read(
     chain: EVMChain,
-    params: CheckMultiTokenPoolLaneParams,
+    params: EVMCheckMultiTokenPoolLaneParams,
   ): Promise<MultiTokenPoolLaneCheckResult> {
     const poolAddress = await resolveLanePool(this.name, chain, params)
     const pcm = await resolvePoolConfigManagerTarget(chain, { poolAddress })
@@ -101,7 +101,7 @@ export class CheckMultiTokenPoolLane extends EVMQuery<
    */
   async checkWith(
     chain: EVMChain,
-    params: CheckMultiTokenPoolLaneParams,
+    params: EVMCheckMultiTokenPoolLaneParams,
     poolAddress: string,
     pcm: { address: string; version: MultiTokenPoolVersion },
   ): Promise<MultiTokenPoolLaneCheckResult> {

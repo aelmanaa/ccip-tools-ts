@@ -14,13 +14,13 @@ import { ChainFamily } from '../../networks.ts'
 import type { SolanaChain } from '../../solana/index.ts'
 import type { UnsignedSolanaTx } from '../../solana/types.ts'
 import type {
-  CheckMultiTokenPoolLaneParams,
-  GetMultiTokenPoolTransferQuoteParams,
   MultiTokenPoolLane,
   MultiTokenPoolLaneCheckResult,
-  MultiTokenPoolLaneParams,
   MultiTokenPoolSnapshotCheck,
   MultiTokenPoolTransferQuote,
+  SolanaCheckMultiTokenPoolLaneParams,
+  SolanaGetMultiTokenPoolTransferQuoteParams,
+  SolanaMultiTokenPoolLaneParams,
 } from '../multi-token-pool.ts'
 import { TokenManager } from '../token-manager.ts'
 import {
@@ -8100,7 +8100,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * const result = await cct.getMultiTokenPoolLane({ tokenAddress: mint, remoteChainSelector })
    * ```
    */
-  getMultiTokenPoolLane(opts: MultiTokenPoolLaneParams): Promise<MultiTokenPoolLane> {
+  getMultiTokenPoolLane(opts: SolanaMultiTokenPoolLaneParams): Promise<MultiTokenPoolLane> {
     return this.#getMultiTokenPoolLane.query(this.chain, opts)
   }
 
@@ -8122,7 +8122,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```
    */
   checkMultiTokenPoolLane(
-    opts: CheckMultiTokenPoolLaneParams,
+    opts: SolanaCheckMultiTokenPoolLaneParams,
   ): Promise<MultiTokenPoolLaneCheckResult> {
     return this.#checkMultiTokenPoolLane.query(this.chain, opts)
   }
@@ -8145,7 +8145,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```
    */
   getMultiTokenPoolTransferQuote(
-    opts: GetMultiTokenPoolTransferQuoteParams,
+    opts: SolanaGetMultiTokenPoolTransferQuoteParams,
   ): Promise<MultiTokenPoolTransferQuote> {
     return this.#getMultiTokenPoolTransferQuote.query(this.chain, opts)
   }

@@ -7,10 +7,12 @@ import { describe, it } from 'node:test'
 
 import {
   planStep,
+  resolveActor,
   selectReady,
   stableChunks,
   unpauseDecision,
 } from './multi-token-pool-plan-engine.ts'
+import { multiTokenPoolRoleSets } from './multi-token-pool.ts'
 
 const step = (
   id: string,
@@ -142,6 +144,70 @@ describe('engine: the unpause rule', () => {
     assert.equal(
       unpauseDecision({ ...base, pausePlanned: [], landed: new Set(['p', 'u']) }).lift,
       false,
+    )
+  })
+})
+
+describe('engine: typed role sets (S10a F7)', () => {
+  const anyOf = ['CONFIG_ROLE', 'CONNECTION_ROLE+REMOTE_POOL_ROLE']
+  const signer = { kind: 'pool-group-role' as const, anyOf }
+
+  it('planStep adds roleSets, the typed anyOf; anyOf stays as it was', () => {
+    const s = planStep({
+      id: 'a',
+      name: 'x',
+      operation: 'op',
+      summary: 'a',
+      inputs: {},
+      writeSet: [],
+      guardReads: [],
+      signer,
+    })
+    assert.deepEqual(s.signer.anyOf, anyOf)
+    assert.deepEqual(s.signer.roleSets, [['CONFIG_ROLE'], ['CONNECTION_ROLE', 'REMOTE_POOL_ROLE']])
+    // a signer without anyOf gets none
+    assert.equal(step('b').signer.roleSets, undefined)
+  })
+
+  it('an entry with a part that is no MTTP role is left out', () => {
+    assert.deepEqual(multiTokenPoolRoleSets(['CONFIG_ROLE+OWNER', 'PAUSER_ROLE']), [
+      ['PAUSER_ROLE'],
+    ])
+  })
+
+  it('an actor matcher with roles matches a role set exactly, in any order', () => {
+    const typed = { ...signer, roleSets: multiTokenPoolRoleSets(anyOf) }
+    const pick = (roles: Parameters<typeof resolveActor>[0]) =>
+      resolveActor(roles, typed, 'fallback')
+    assert.equal(
+      pick([
+        {
+          kind: 'pool-group-role',
+          roles: ['REMOTE_POOL_ROLE', 'CONNECTION_ROLE'],
+          address: 'pair',
+        },
+      ]),
+      'pair',
+    )
+    assert.equal(
+      pick([{ kind: 'pool-group-role', roles: ['CONNECTION_ROLE'], address: 'one' }]),
+      'fallback',
+    )
+    assert.equal(pick([{ kind: 'pool-group-role', roles: ['CONFIG_ROLE'], address: 'cfg' }]), 'cfg')
+    // a signer built before roleSets existed is matched through its anyOf
+    assert.equal(
+      resolveActor(
+        [
+          {
+            kind: 'pool-group-role',
+            roles: ['REMOTE_POOL_ROLE', 'CONNECTION_ROLE'],
+            address: 'pair',
+          },
+        ],
+        signer,
+        'fallback',
+      ),
+      'pair',
     )
   })
 })

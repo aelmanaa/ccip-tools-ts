@@ -20,6 +20,7 @@ import type {
   MultiTokenPoolRemoteToken,
   MultiTokenPoolSnapshot,
   PoolDataFormat,
+  SolanaMultiTokenPoolLaneExtension,
 } from '../../../multi-token-pool.ts'
 import type {
   CheckPoolGroupSnapshotParams,
@@ -1187,6 +1188,7 @@ export type SolanaMultiTokenPoolPlannerBindings = {
   unsignedSigner: { payer: string; authority?: string }
   signedSigner: { wallet: unknown; computeUnits?: number; authority?: string }
   policy: number
+  laneExtension: SolanaMultiTokenPoolLaneExtension
   chainValues: {
     remotePool: MultiTokenPoolRemotePool
     poolDataFormat: PoolDataFormat

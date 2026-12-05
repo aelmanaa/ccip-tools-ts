@@ -13,11 +13,11 @@ import { EVMChain } from '../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../evm/types.ts'
 import { ChainFamily } from '../../networks.ts'
 import type {
-  CheckMultiTokenPoolLaneParams,
-  GetMultiTokenPoolTransferQuoteParams,
+  EVMCheckMultiTokenPoolLaneParams,
+  EVMGetMultiTokenPoolTransferQuoteParams,
+  EVMMultiTokenPoolLaneParams,
   MultiTokenPoolLane,
   MultiTokenPoolLaneCheckResult,
-  MultiTokenPoolLaneParams,
   MultiTokenPoolSnapshotCheck,
   MultiTokenPoolTransferQuote,
 } from '../multi-token-pool.ts'
@@ -5525,7 +5525,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    *   console.log('outbound held:', lane.outboundStatus, lane.stopped)
    * ```
    */
-  getMultiTokenPoolLane(opts: MultiTokenPoolLaneParams): Promise<MultiTokenPoolLane> {
+  getMultiTokenPoolLane(opts: EVMMultiTokenPoolLaneParams): Promise<MultiTokenPoolLane> {
     return this.#getMultiTokenPoolLane.query(this.chain, opts)
   }
 
@@ -5557,7 +5557,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * ```
    */
   checkMultiTokenPoolLane(
-    opts: CheckMultiTokenPoolLaneParams,
+    opts: EVMCheckMultiTokenPoolLaneParams,
   ): Promise<MultiTokenPoolLaneCheckResult> {
     return this.#checkMultiTokenPoolLane.query(this.chain, opts)
   }
@@ -5584,7 +5584,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * ```
    */
   getMultiTokenPoolTransferQuote(
-    opts: GetMultiTokenPoolTransferQuoteParams,
+    opts: EVMGetMultiTokenPoolTransferQuoteParams,
   ): Promise<MultiTokenPoolTransferQuote> {
     return this.#getMultiTokenPoolTransferQuote.query(this.chain, opts)
   }

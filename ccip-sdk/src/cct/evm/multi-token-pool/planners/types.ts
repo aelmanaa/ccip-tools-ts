@@ -8,6 +8,7 @@
 import type { LaneRecordType, TokenTransferFeeConfig } from '../../../../chain.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
 import type {
+  EVMMultiTokenPoolLaneExtension,
   MultiTokenPoolChainRemoteToken,
   MultiTokenPoolExecutedStep,
   MultiTokenPoolLaneFinding,
@@ -676,6 +677,7 @@ export type EVMMultiTokenPoolPlannerBindings = {
   signedSigner: { wallet: unknown }
   policy: PolicyName
   chainValues: EVMChainValues
+  laneExtension: EVMMultiTokenPoolLaneExtension
   onboarding: {
     target: { poolAddress: string; registryAddress: string }
     policyField: {}

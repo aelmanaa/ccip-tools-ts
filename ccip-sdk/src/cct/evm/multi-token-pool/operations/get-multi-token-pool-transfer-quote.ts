@@ -11,7 +11,7 @@ import type { EVMChain } from '../../../../evm/index.ts'
 import { bpsFeeDeducted } from '../../../../evm/multi-token-pool.ts'
 import { encodeFinality } from '../../../../extra-args.ts'
 import type {
-  GetMultiTokenPoolTransferQuoteParams,
+  EVMGetMultiTokenPoolTransferQuoteParams,
   MultiTokenPoolTransferQuote,
 } from '../../../multi-token-pool.ts'
 import {
@@ -29,14 +29,14 @@ import { readMultiTokenPoolFee, resolveMultiTokenPoolFor } from '../pool-reads.t
  * @throws {@link CCTContractTypeInvalidError} if the pool is not a multi-token pool
  */
 export class GetMultiTokenPoolTransferQuote extends EVMQuery<
-  GetMultiTokenPoolTransferQuoteParams,
+  EVMGetMultiTokenPoolTransferQuoteParams,
   MultiTokenPoolTransferQuote
 > {
   readonly name = 'getMultiTokenPoolTransferQuote'
 
   protected prepare(
-    params: GetMultiTokenPoolTransferQuoteParams,
-  ): GetMultiTokenPoolTransferQuoteParams {
+    params: EVMGetMultiTokenPoolTransferQuoteParams,
+  ): EVMGetMultiTokenPoolTransferQuoteParams {
     validateLaneParams(this.name, params)
     validateUint256(this.name, 'amount', params.amount)
     if (params.finality !== undefined)
@@ -47,7 +47,7 @@ export class GetMultiTokenPoolTransferQuote extends EVMQuery<
 
   protected async read(
     chain: EVMChain,
-    params: GetMultiTokenPoolTransferQuoteParams,
+    params: EVMGetMultiTokenPoolTransferQuoteParams,
   ): Promise<MultiTokenPoolTransferQuote> {
     const poolAddress = await resolveLanePool(this.name, chain, params)
     const pool = await resolveMultiTokenPoolFor(chain, poolAddress, params.tokenAddress)

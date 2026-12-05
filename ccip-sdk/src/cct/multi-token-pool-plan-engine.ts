@@ -15,15 +15,16 @@ import { CCIPError } from '../errors/index.ts'
 import { sleep } from '../utils.ts'
 import { canonicalHash } from './canonical.ts'
 import { CCTParamsInvalidError } from './errors.ts'
-import type {
-  MultiTokenPoolActors,
-  MultiTokenPoolExecutedStep,
-  MultiTokenPoolLaneFinding,
-  MultiTokenPoolPlan,
-  MultiTokenPoolPlanBlock,
-  MultiTokenPoolPlanStep,
-  MultiTokenPoolStalePendingStep,
-  MultiTokenPoolStepSigner,
+import {
+  type MultiTokenPoolActors,
+  type MultiTokenPoolExecutedStep,
+  type MultiTokenPoolLaneFinding,
+  type MultiTokenPoolPlan,
+  type MultiTokenPoolPlanBlock,
+  type MultiTokenPoolPlanStep,
+  type MultiTokenPoolStalePendingStep,
+  type MultiTokenPoolStepSigner,
+  multiTokenPoolRoleSets,
 } from './multi-token-pool.ts'
 
 /** The fields a planner gives for one step; `inputsHash` is computed. @internal */
@@ -45,8 +46,10 @@ export type PlannedStepFields<Name extends string> = Omit<
 export function planStep<Name extends string>(
   fields: PlannedStepFields<Name>,
 ): MultiTokenPoolPlanStep<Name> {
+  const { signer } = fields
   return {
     ...fields,
+    ...(signer.anyOf && { signer: { ...signer, roleSets: multiTokenPoolRoleSets(signer.anyOf) } }),
     dependsOn: [...new Set(fields.dependsOn ?? [])],
     inputsHash: canonicalHash(fields.inputs),
     progress: fields.progress ?? 1,
@@ -143,6 +146,14 @@ export function planHashOf(
   return canonicalHash({ observedAt, steps: steps.map((s) => [s.id, s.inputsHash]) })
 }
 
+/** Whether one of the signer's role sets is exactly `roles` (any order). */
+function holdsRoleSet(signer: MultiTokenPoolStepSigner, roles: readonly string[]): boolean {
+  const want = [...new Set(roles)].sort().join('+')
+  return (signer.roleSets ?? multiTokenPoolRoleSets(signer.anyOf ?? [])).some(
+    (set) => [...new Set(set)].sort().join('+') === want,
+  )
+}
+
 /**
  * The actor of a step: the first matching `actors` entry (record, matcher list or resolver), else
  * `fallback` (the wallet on the signed path, `authority` on the unsigned one).
@@ -161,6 +172,7 @@ export function resolveActor(
         a.kind === signer.kind &&
         (a.on === undefined || a.on === signer.on) &&
         (a.role === undefined || (signer.anyOf ?? []).includes(a.role)) &&
+        (a.roles === undefined || holdsRoleSet(signer, a.roles)) &&
         (a.tokenAddress === undefined || a.tokenAddress === signer.tokenAddress),
     )
     return hit?.address ?? fallback

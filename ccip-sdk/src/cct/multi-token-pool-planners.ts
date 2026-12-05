@@ -83,6 +83,8 @@ export type MultiTokenPoolPlannerBindings = {
   policy: string | number
   /** The chain-level value types. */
   chainValues: MultiTokenPoolChainValueTypes
+  /** The family block of the shared lane reads (`evm.registryAddress` on EVM). */
+  laneExtension: object
   /** Token onboarding. */
   onboarding: MultiTokenPoolFlowBindings
   /** Remote chain enablement. */
@@ -210,14 +212,16 @@ type BindingsOf<F extends MultiTokenPoolFamily> = MultiTokenPoolPlannerBindingsB
 export interface MultiTokenPoolPlanners<F extends MultiTokenPoolFamily> {
   readonly family: F
   /** One lane's resolved view (shared read, §2.4). */
-  getMultiTokenPoolLane(opts: MultiTokenPoolLaneParams): Promise<MultiTokenPoolLane>
+  getMultiTokenPoolLane(
+    opts: MultiTokenPoolLaneParams & BindingsOf<F>['laneExtension'],
+  ): Promise<MultiTokenPoolLane>
   /** The lane check every planner's check step runs (shared read, §2.4; §5.1 calls it). */
   checkMultiTokenPoolLane(
-    opts: CheckMultiTokenPoolLaneParams,
+    opts: CheckMultiTokenPoolLaneParams & BindingsOf<F>['laneExtension'],
   ): Promise<MultiTokenPoolLaneCheckResult>
   /** The transfer quote of a lane (shared read, §2.4). */
   getMultiTokenPoolTransferQuote(
-    opts: GetMultiTokenPoolTransferQuoteParams,
+    opts: GetMultiTokenPoolTransferQuoteParams & BindingsOf<F>['laneExtension'],
   ): Promise<MultiTokenPoolTransferQuote>
   getMultiTokenPoolTokenOnboardingPlan(
     opts: OnboardMultiTokenPoolTokensInput<BindingsOf<F>> & BindingsOf<F>['unsignedSigner'],
