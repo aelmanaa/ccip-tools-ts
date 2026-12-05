@@ -10,6 +10,8 @@
  * name the member's pool on interface 2 (every group lane would refuse its transfers:
  * `TokenNotOnPoolInterfaceV2`), or that drops an OffRamp the old Router lists for one of the group's
  * chains (pending inbound messages would no longer execute), as EVM refuses a Router dropping one.
+ * The Router is also the OnRamp: a chain the current Router has a 2.0 lane to and the new one does
+ * not closes that lane outbound, refused unless the caller lists it in `confirmClosing` (as EVM).
  *
  * Program of record: chainlink-ccip-solana-2h 5c03c42,
  * `burnmint-token-pool/src/instructions/token_pool_management/admin_update.rs` and
@@ -21,6 +23,7 @@
 import { type TransactionInstruction, PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
+import { destChainStateV2Pda } from '../../../../solana/send-v2.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
@@ -33,7 +36,8 @@ import { parsePublicKey } from '../../validate.ts'
 import { decodePoolGroupIdlAccount, decodePoolGroupMember, poolGroupPdas } from '../accounts.ts'
 import { isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
-import { readRegistry, registryOf } from '../remote-lane.ts'
+import { notTransient, readRegistry, registryOf } from '../remote-lane.ts'
+import type { PoolGroupLaneKey } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
 import type {
   PoolGroupGuardOptions,
@@ -47,7 +51,10 @@ import {
   decodeOne,
   keyField,
   parseGroupWrite,
+  parseLaneKeys,
   proposalBase,
+  sealLanes,
+  unsealLanes,
 } from './write-common.ts'
 
 /** Which `State.config` field the op writes, and its instruction. */
@@ -66,6 +73,8 @@ type ParsedMemberAdmin = ParsedGroupWrite & {
   mints: PublicKey[]
   /** The new Router or RMN Remote. */
   value: PublicKey
+  /** Lanes whose outbound the caller confirms the new Router closes (Router only). */
+  confirmClosing: PoolGroupLaneKey[]
 }
 
 /**
@@ -134,13 +143,16 @@ abstract class MemberStateAdminWrite<
   /** The field's current value on a member's `State`. */
   protected abstract current(state: { router: PublicKey; rmnRemote: PublicKey }): PublicKey
 
-  /** Refusals specific to the field (the Router's registry and OffRamps). */
+  /**
+   * Refusals specific to the field (the Router's registry, OffRamps and lanes); returns the values
+   * it read, sealed in the snapshot.
+   */
   protected abstract review(
     chain: SolanaChain,
     parsed: ParsedMemberAdmin,
     states: { mint: PublicKey; address: PublicKey; router: PublicKey }[],
     chainSelectors: readonly bigint[],
-  ): Promise<void>
+  ): Promise<Record<string, unknown>>
 
   /**
    * Parses the ref, the mints and the new key, before any RPC.
@@ -158,6 +170,11 @@ abstract class MemberStateAdminWrite<
       ...parseGroupWrite(this.name, params),
       mints: parseMints(this.name, params.tokenAddresses),
       value,
+      confirmClosing: parseLaneKeys(
+        this.name,
+        'confirmClosing',
+        Reflect.get(params, 'confirmClosing'),
+      ),
     }
   }
 
@@ -213,7 +230,7 @@ abstract class MemberStateAdminWrite<
           `is the ${param} of ${mints[i]!.toBase58()} already; setting it again changes nothing (drop it from tokenAddresses)`,
         )
     })
-    await this.review(
+    const reviewed = await this.review(
       chain,
       parsed,
       pools.map((p, i) => ({ mint: mints[i]!, address: p.address, router: p.state.router })),
@@ -238,6 +255,8 @@ abstract class MemberStateAdminWrite<
             })
             .instruction(),
         ],
+        // the vocabulary has no upgrade-authority role: the signer acts as the pool's owner, which
+        // the program requires it to be as well
         signerRoles: { [authority.toBase58()]: 'pool-owner' as const },
       })),
     )
@@ -254,6 +273,8 @@ abstract class MemberStateAdminWrite<
             [`member.${mints[i]!.toBase58()}.${param}`, this.current(state).toBase58()],
           ]),
         ),
+        ...reviewed,
+        ...(parsed.confirmClosing.length && sealLanes('confirmClosing', parsed.confirmClosing)),
       },
       extra: {},
     }
@@ -277,6 +298,7 @@ abstract class MemberStateAdminWrite<
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
   ): ParsedMemberAdmin {
     const ixs = decodeOne(this.name, instructions, [this.target.instruction], false)
     const values = ixs.map((d) => keyField(this.name, d.data, this.target.arg))
@@ -290,6 +312,7 @@ abstract class MemberStateAdminWrite<
       ...proposalBase(ref, ixs[0]!.ix.keys[2]!.pubkey, guardOptions),
       mints: ixs.map((d) => d.ix.keys[1]!.pubkey),
       value: values[0]!,
+      confirmClosing: unsealLanes(sealed, 'confirmClosing'),
     }
   }
 }
@@ -318,20 +341,37 @@ export class SolanaSetMultiTokenPoolRouter extends MemberStateAdminWrite<SolanaS
 
   /**
    * @throws {@link CCTParamsInvalidError} (param `router`) if the new Router is not a CCIP Router,
-   *   its registry does not name a member's pool on interface 2, or it drops an OffRamp the old
-   *   Router lists for one of the group's chains
+   *   its registry does not name a member's pool on interface 2 or above, it drops an OffRamp the
+   *   old Router lists for one of the group's chains, or an OffRamp list cannot be read; (param
+   *   `confirmClosing`) if it has no 2.0 lane to a chain the current Router serves and the lane is
+   *   not confirmed
    */
   protected async review(
     chain: SolanaChain,
-    { value: router }: ParsedMemberAdmin,
+    { value: router, confirmClosing }: ParsedMemberAdmin,
     states: { mint: PublicKey; address: PublicKey; router: PublicKey }[],
     chainSelectors: readonly bigint[],
-  ): Promise<void> {
-    const refuse = (reason: string): never => {
-      throw new CCTParamsInvalidError(this.name, 'router', reason)
+  ): Promise<Record<string, unknown>> {
+    const refuse = (reason: string, param = 'router'): never => {
+      throw new CCTParamsInvalidError(this.name, param, reason)
     }
+    const newRouter = router.toBase58()
+    // the account itself must be a Router: an OffRamp resolves to its Router's registry, and
+    // would be stored as the pool's Router (its OnRamp authority derived from the OffRamp)
+    const type = await chain.typeAndVersion(newRouter).then(
+      ([t]) => t,
+      (err: unknown) => {
+        if (notTransient(err)) return undefined
+        throw err
+      },
+    )
+    if (!type?.includes('Router'))
+      refuse(
+        `${newRouter} is not a CCIP Router (${type ? `it reports ${type}` : 'it reports no typeAndVersion'}): pass the Router program`,
+      )
     const registry = await registryOf(chain, router)
-    if (isUnread(registry)) refuse(`${router.toBase58()} is not a CCIP Router: ${registry.reason}`)
+    if (isUnread(registry) || !registry.equals(router))
+      refuse(`${newRouter} does not keep its own token admin registry, as a CCIP Router does`)
     else
       for (const { mint, address } of states) {
         const entry = await readRegistry(chain, registry, mint)
@@ -343,25 +383,59 @@ export class SolanaSetMultiTokenPoolRouter extends MemberStateAdminWrite<SolanaS
           refuse(
             `the new Router's registry names ${entry.registryPool?.toBase58() ?? 'no pool'} for ${mint.toBase58()}, not its pool State ${address.toBase58()}: register the pool with the new Router first (its transfers would not reach this pool)`,
           )
-        else if (entry.interfaceVersion !== 2)
+        else if ((entry.interfaceVersion ?? 0) < 2)
           refuse(
-            `the new Router's registry serves ${mint.toBase58()} on pool interface ${entry.interfaceVersion}, where every group lane refuses its transfers (TokenNotOnPoolInterfaceV2): set interface 2 there first`,
+            `the new Router's registry serves ${mint.toBase58()} on pool interface ${entry.interfaceVersion}, below 2, where every group lane refuses its transfers (TokenNotOnPoolInterfaceV2): set interface 2 there first`,
           )
       }
-    // pending inbound messages must still execute: every OffRamp the old Router lists stays
     const routers = [...new Set(states.map((s) => s.router.toBase58()))]
-    for (const selector of chainSelectors) {
-      const next = new Set(await chain.getOffRampsForRouter(router.toBase58(), selector))
-      for (const old of routers) {
-        const dropped = (await chain.getOffRampsForRouter(old, selector)).filter(
-          (o) => !next.has(o),
+    // pending inbound messages must still execute: every OffRamp the old Router lists stays
+    // (best effort: Solana discovers a Router's OffRamps from their marker accounts)
+    const offRamps = async (r: string, selector: bigint) => {
+      try {
+        return await chain.getOffRampsForRouter(r, selector)
+      } catch (err) {
+        if (!notTransient(err)) throw err
+        return refuse(
+          `the OffRamps of ${r === newRouter ? 'the new' : 'the current'} Router ${r} for chain ${selector} cannot be read: ${err instanceof Error ? err.message : String(err)}`,
         )
+      }
+    }
+    for (const selector of chainSelectors) {
+      const next = new Set(await offRamps(newRouter, selector))
+      for (const old of routers) {
+        const dropped = (await offRamps(old, selector)).filter((o) => !next.has(o))
         if (dropped.length)
           refuse(
             `the new Router does not list the OffRamp(s) ${dropped.join(', ')} that the old Router ${old} lists for chain ${selector}: messages in flight from that chain would no longer execute`,
           )
       }
     }
+    // outbound: on Solana the Router is the OnRamp; a chain the current Router sends to and the new
+    // one does not closes those lanes outbound (EVM: a dropped OnRamp, refused unless confirmed)
+    const served = async (r: PublicKey) => {
+      const infos = await getMultipleAccountsInfoPaged(
+        chain.connection,
+        chainSelectors.map((c) => destChainStateV2Pda(r, c)),
+      )
+      return chainSelectors.filter((_, i) => infos[i]?.owner.equals(r))
+    }
+    const nextServed = await served(router)
+    const confirmed = new Set(
+      confirmClosing.map((l) => `${l.tokenAddress}:${l.remoteChainSelector}`),
+    )
+    for (const { mint, router: old } of states) {
+      for (const selector of await served(old)) {
+        if (nextServed.includes(selector)) continue
+        const lane = `${mint.toBase58()}:${selector}`
+        if (!confirmed.has(lane))
+          refuse(
+            `the new Router has no 2.0 lane to chain ${selector}, which the current Router ${old.toBase58()} serves: it closes the outbound lane ${lane}; list it in confirmClosing to accept that`,
+            'confirmClosing',
+          )
+      }
+    }
+    return { [`router.${newRouter}.destChains`]: nextServed.map(String) }
   }
 }
 
@@ -383,9 +457,18 @@ export class SetPoolGroupMemberRmn extends MemberStateAdminWrite<SetPoolGroupMem
     return state.rmnRemote
   }
 
-  /** Nothing beyond the shared checks: the program reads the RMN Remote's curses on each transfer. */
-  protected review(): Promise<void> {
-    return Promise.resolve()
+  /**
+   * Nothing beyond the shared checks: the program reads the RMN Remote's curses on each transfer.
+   * @throws {@link CCTParamsInvalidError} (param `confirmClosing`) if given: a Router write field
+   */
+  protected review(_c: SolanaChain, parsed: ParsedMemberAdmin): Promise<Record<string, unknown>> {
+    if (parsed.confirmClosing.length)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'confirmClosing',
+        'is a setMultiTokenPoolRouter field',
+      )
+    return Promise.resolve({})
   }
 }
 

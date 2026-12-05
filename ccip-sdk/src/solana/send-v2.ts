@@ -81,7 +81,11 @@ export type SolanaSendLane =
     }
   | { version: typeof CCIPVersion.V1_6; message: AnyMessage }
 
-function destChainStateV2Pda(router: PublicKey, destChainSelector: bigint): PublicKey {
+/**
+ * The Router's CCIP 2.0 lane account toward `destChainSelector` (`dest_chain_state_v2` PDA); it
+ * exists, owned by the Router, while the Router has a 2.0 lane to that chain.
+ */
+export function destChainStateV2Pda(router: PublicKey, destChainSelector: bigint): PublicKey {
   return PublicKey.findProgramAddressSync(
     [Buffer.from('dest_chain_state_v2'), toLeArray(destChainSelector, 8)],
     router,

@@ -476,6 +476,11 @@ export type SolanaSetMultiTokenPoolRouterParams = PoolGroupWriteParams & {
   tokenAddresses: string[]
   /** The new Router program. */
   router: string
+  /**
+   * Lanes (member, chain) whose outbound the new Router closes: it has no 2.0 lane to a chain the
+   * current Router sends to. Each such lane must be listed, as EVM's `confirmClosing`.
+   */
+  confirmClosing?: MultiTokenPoolLaneKey[]
 }
 
 /** `set_rmn` on members' pool `State`s: Solana only (an EVM pool's RMN proxy is immutable). */

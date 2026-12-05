@@ -11,6 +11,9 @@ import { describe, it } from 'node:test'
 import { type VersionedTransaction, Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 
 import '../../../index.ts'
+import { CCIPErrorCode } from '../../../errors/codes.ts'
+import { CCIPError } from '../../../errors/index.ts'
+import { destChainStateV2Pda } from '../../../solana/send-v2.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { deriveTokenAdminRegistryPda } from '../programs/router.ts'
 import { deriveTokenPoolConfigPda, deriveTokenPoolProgramDataPda } from '../programs/token-pool.ts'
@@ -101,6 +104,8 @@ type Setup = {
   registry?: { interfaceVersion: number; pool: PublicKey } | null
   /** OffRamps by Router (base58). */
   offRamps?: Record<string, string[]>
+  /** Routers with a 2.0 lane (`dest_chain_state_v2`) to Sepolia. */
+  servesSepolia?: PublicKey[]
 }
 
 function setup(o: Setup = {}) {
@@ -143,6 +148,8 @@ function setup(o: Setup = {}) {
       owner: LUT_PROGRAM,
     })
   }
+  for (const r of o.servesSepolia ?? [])
+    accounts.set(destChainStateV2Pda(r, SEPOLIA).toBase58(), { data: Buffer.alloc(8), owner: r })
   const sent: VersionedTransaction[] = []
   const chain = chainWith(accounts, {
     features: 'none',
@@ -295,6 +302,82 @@ describe('setMultiTokenPoolRouter (Solana)', () => {
       OPS.setMultiTokenPoolRouter.generate(chain, { ...params, router: NEW_ROUTER.toBase58() }),
       isParam('router', /not a CCIP Router/),
     )
+  })
+
+  it('refuses an OffRamp passed as the Router (its registry resolves to its Router)', async () => {
+    const { chain } = setup()
+    Object.assign(chain, {
+      typeAndVersion: async () => ['CCIPOffRamp', '2.0.0', 'ccip-offramp 2.0.0'],
+    })
+    await assert.rejects(
+      OPS.setMultiTokenPoolRouter.generate(chain, { ...params, router: NEW_ROUTER.toBase58() }),
+      isParam('router', /reports CCIPOffRamp/),
+    )
+  })
+
+  it('accepts a registry on pool interface 2 or above, as the program does', async () => {
+    const { chain } = setup({ registry: { interfaceVersion: 3, pool: STATE } })
+    const r = await OPS.setMultiTokenPoolRouter.generate(chain, {
+      ...params,
+      router: NEW_ROUTER.toBase58(),
+    })
+    assert.equal(r.transactions.length, 1)
+  })
+
+  it('an OffRamp list that cannot be read is a typed refusal, a transport error propagates', async () => {
+    const { chain } = setup()
+    Object.assign(chain, {
+      getOffRampsForRouter: async () => {
+        throw new CCIPError(CCIPErrorCode.CONTRACT_TYPE_INVALID, 'not a router', {
+          isTransient: false,
+        })
+      },
+    })
+    await assert.rejects(
+      OPS.setMultiTokenPoolRouter.generate(chain, { ...params, router: NEW_ROUTER.toBase58() }),
+      isParam('router', /cannot be read/),
+    )
+    Object.assign(chain, {
+      getOffRampsForRouter: async () => {
+        throw new TypeError('fetch failed: 503')
+      },
+    })
+    await assert.rejects(
+      OPS.setMultiTokenPoolRouter.generate(chain, { ...params, router: NEW_ROUTER.toBase58() }),
+      TypeError,
+    )
+  })
+
+  it('refuses closing an outbound lane the current Router serves, unless confirmed; seals it', async () => {
+    const { chain } = setup({ servesSepolia: [ROUTER] })
+    await assert.rejects(
+      OPS.setMultiTokenPoolRouter.generate(chain, { ...params, router: NEW_ROUTER.toBase58() }),
+      isParam('confirmClosing', new RegExp(`${MINT.toBase58()}:${SEPOLIA}`)),
+    )
+    const lane = { tokenAddress: MINT.toBase58(), remoteChainSelector: SEPOLIA }
+    const r = await OPS.setMultiTokenPoolRouter.generate(chain, {
+      ...params,
+      router: NEW_ROUTER.toBase58(),
+      confirmClosing: [lane],
+    })
+    assert.deepEqual(r.snapshot!.expected[`router.${NEW_ROUTER.toBase58()}.destChains`], [])
+    // the re-check reads the confirmation back from the snapshot
+    const check = await new CheckPoolGroupSnapshot().query(chain, {
+      poolProgramAddress: PROGRAM.toBase58(),
+      poolGroupAddress: GROUP.toBase58(),
+      snapshot: r.snapshot!,
+      transactions: r.transactions,
+    })
+    assert.equal(check.ok, true)
+    // a new Router that also serves the chain closes nothing
+    const { chain: both } = setup({ servesSepolia: [ROUTER, NEW_ROUTER] })
+    const kept = await OPS.setMultiTokenPoolRouter.generate(both, {
+      ...params,
+      router: NEW_ROUTER.toBase58(),
+    })
+    assert.deepEqual(kept.snapshot!.expected[`router.${NEW_ROUTER.toBase58()}.destChains`], [
+      String(SEPOLIA),
+    ])
   })
 
   it("refuses a Router that drops an OffRamp the old one lists for the group's chains", async () => {

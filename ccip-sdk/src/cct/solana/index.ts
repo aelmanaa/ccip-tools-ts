@@ -4297,8 +4297,11 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * Builds the unsigned `set_router` transactions: points members' pool `State`s at a new Router.
    * @remarks A member's transfers go through its own `State.config.router`, so on Solana the
    * Router changes per member (`tokenAddresses`). Refused unless the new Router is a CCIP Router
-   * whose registry names each member's pool on interface 2, and it lists every OffRamp the old
-   * Router lists for the group's chains (pending messages must still execute). Takes effect at
+   * (not an OffRamp) whose registry names each member's pool on interface 2 or above, and it lists
+   * every OffRamp the old Router lists for the group's chains (pending messages must still execute;
+   * best effort: Solana discovers OffRamps from their marker accounts). The Router is the OnRamp:
+   * a chain the current Router has a 2.0 lane to and the new one does not closes that lane
+   * outbound, refused unless it is in `confirmClosing`. Takes effect at
    * once. Signer: the pool program's upgrade authority, owning each member's pool. Each
    * transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), a token is not a
