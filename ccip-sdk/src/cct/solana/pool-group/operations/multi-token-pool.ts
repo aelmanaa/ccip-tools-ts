@@ -222,6 +222,10 @@ const lazyRechecks = (names: readonly string[], load: () => Promise<RecheckTable
  */
 export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck> = new Map([
   ...lazyRechecks(
+    ['setMultiTokenPoolRouter', 'setPoolGroupMemberRmn'],
+    async () => (await import('./router-rmn.ts')).POOL_GROUP_MEMBER_STATE_OPERATIONS,
+  ),
+  ...lazyRechecks(
     [
       'createPoolGroup',
       'grantPoolGroupRole',

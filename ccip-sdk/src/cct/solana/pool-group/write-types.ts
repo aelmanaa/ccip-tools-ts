@@ -466,6 +466,26 @@ export type SetPoolGroupFeeRecipientParams = PoolGroupWriteParams & {
   feeRecipient: string
 }
 
+/**
+ * `set_router` on members' pool `State`s (EVM `setMultiTokenPoolRouter`). On Solana each member's
+ * `State` keeps its own Router, and the program lets only its upgrade authority change it, and only
+ * on pools that authority also owns (`allowed_admin_modify_token_pool`).
+ */
+export type SolanaSetMultiTokenPoolRouterParams = PoolGroupWriteParams & {
+  /** The members whose `State` points at the new Router; each a member of this pool group. */
+  tokenAddresses: string[]
+  /** The new Router program. */
+  router: string
+}
+
+/** `set_rmn` on members' pool `State`s: Solana only (an EVM pool's RMN proxy is immutable). */
+export type SetPoolGroupMemberRmnParams = PoolGroupWriteParams & {
+  /** The members whose `State` points at the new RMN Remote; each a member of this pool group. */
+  tokenAddresses: string[]
+  /** The new RMN Remote program. */
+  rmnRemote: string
+}
+
 /** `set_group_settings`. Owner. Always writes `maxBpsFee` and `openMembership`: merged, snapshotted. */
 export type SetPoolGroupSettingsParams = PoolGroupWriteParams & {
   /** The new fee cap; it can only go down, and not below a fee any chain record or the default charges. */
@@ -623,6 +643,29 @@ export type ExecuteSetPoolGroupFeeRecipientParams =
   SolanaExecuteParams<SetPoolGroupFeeRecipientParams>
 /** Signed result of `setPoolGroupFeeRecipient`. */
 export type ExecuteSetPoolGroupFeeRecipientResult = PoolGroupExecuteResult
+
+/** Unsigned params of `setMultiTokenPoolRouter` (Solana). */
+export type GenerateSetMultiTokenPoolRouterParams = SolanaGenerateParams<
+  SolanaSetMultiTokenPoolRouterParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `setMultiTokenPoolRouter` (Solana). */
+export type GenerateSetMultiTokenPoolRouterResult = PoolGroupUnsignedResult
+/** Signed params of `setMultiTokenPoolRouter` (Solana); durable nonces are refused here. */
+export type ExecuteSetMultiTokenPoolRouterParams =
+  SolanaExecuteParams<SolanaSetMultiTokenPoolRouterParams>
+/** Signed result of `setMultiTokenPoolRouter` (Solana). */
+export type ExecuteSetMultiTokenPoolRouterResult = PoolGroupExecuteResult
+
+/** Unsigned params of `setPoolGroupMemberRmn`. */
+export type GenerateSetPoolGroupMemberRmnParams = SolanaGenerateParams<
+  SetPoolGroupMemberRmnParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `setPoolGroupMemberRmn`. */
+export type GenerateSetPoolGroupMemberRmnResult = PoolGroupUnsignedResult
+/** Signed params of `setPoolGroupMemberRmn`; durable nonces are refused here. */
+export type ExecuteSetPoolGroupMemberRmnParams = SolanaExecuteParams<SetPoolGroupMemberRmnParams>
+/** Signed result of `setPoolGroupMemberRmn`. */
+export type ExecuteSetPoolGroupMemberRmnResult = PoolGroupExecuteResult
 
 /** Unsigned params of `cancelPoolGroupOwnershipTransfer`. */
 export type GenerateCancelPoolGroupOwnershipTransferParams = SolanaGenerateParams<

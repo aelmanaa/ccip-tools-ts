@@ -69,6 +69,7 @@ import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './pool-group/operations/member
 import { POOL_GROUP_MIGRATION_OPERATIONS } from './pool-group/operations/migration.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from './pool-group/operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './pool-group/operations/policies.ts'
+import { POOL_GROUP_MEMBER_STATE_OPERATIONS } from './pool-group/operations/router-rmn.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from './pool-group/operations/security.ts'
 import { POOL_GROUP_TOKEN_PAUSE_OPERATIONS } from './pool-group/operations/token-pause.ts'
 import {
@@ -207,6 +208,8 @@ import type {
   ExecuteRollbackPoolGroupAdminDelayResult,
   ExecuteSchedulePoolGroupCCVsParams,
   ExecuteSchedulePoolGroupCCVsResult,
+  ExecuteSetMultiTokenPoolRouterParams,
+  ExecuteSetMultiTokenPoolRouterResult,
   ExecuteSetPoolGroupAllowDroppingDefaultCCVsParams,
   ExecuteSetPoolGroupAllowDroppingDefaultCCVsResult,
   ExecuteSetPoolGroupChainLanesParams,
@@ -231,6 +234,8 @@ import type {
   ExecuteSetPoolGroupMemberLaneInlineResult,
   ExecuteSetPoolGroupMemberRemoteTokensParams,
   ExecuteSetPoolGroupMemberRemoteTokensResult,
+  ExecuteSetPoolGroupMemberRmnParams,
+  ExecuteSetPoolGroupMemberRmnResult,
   ExecuteSetPoolGroupParityCutoverParams,
   ExecuteSetPoolGroupParityCutoverResult,
   ExecuteSetPoolGroupPauseParams,
@@ -337,6 +342,8 @@ import type {
   GenerateRollbackPoolGroupAdminDelayResult,
   GenerateSchedulePoolGroupCCVsParams,
   GenerateSchedulePoolGroupCCVsResult,
+  GenerateSetMultiTokenPoolRouterParams,
+  GenerateSetMultiTokenPoolRouterResult,
   GenerateSetPoolGroupAllowDroppingDefaultCCVsParams,
   GenerateSetPoolGroupAllowDroppingDefaultCCVsResult,
   GenerateSetPoolGroupChainLanesParams,
@@ -361,6 +368,8 @@ import type {
   GenerateSetPoolGroupMemberLaneInlineResult,
   GenerateSetPoolGroupMemberRemoteTokensParams,
   GenerateSetPoolGroupMemberRemoteTokensResult,
+  GenerateSetPoolGroupMemberRmnParams,
+  GenerateSetPoolGroupMemberRmnResult,
   GenerateSetPoolGroupParityCutoverParams,
   GenerateSetPoolGroupParityCutoverResult,
   GenerateSetPoolGroupPauseParams,
@@ -4224,6 +4233,107 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     opts: ExecuteSetPoolGroupFeeRecipientParams,
   ): Promise<ExecuteSetPoolGroupFeeRecipientResult> {
     return POOL_GROUP_LIFECYCLE_OPERATIONS.setPoolGroupFeeRecipient.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds the unsigned `set_router` transactions: points members' pool `State`s at a new Router.
+   * @remarks A member's transfers go through its own `State.config.router`, so on Solana the
+   * Router changes per member (`tokenAddresses`). Refused unless the new Router is a CCIP Router
+   * whose registry names each member's pool on interface 2, and it lists every OffRamp the old
+   * Router lists for the group's chains (pending messages must still execute). Takes effect at
+   * once. Signer: the pool program's upgrade authority, owning each member's pool. Each
+   * transaction lists `requiredSigners` and carries its compute estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), a token is not a
+   * member of the pool group, `authority` is not both the pool program's upgrade authority and
+   * each member's pool owner (the program's only signer), or a guard refuses the state; `reason`
+   * names the fix
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions, snapshot } = await sol.generateUnsignedSetMultiTokenPoolRouter({
+   *   poolGroupId, tokenAddresses: [mint], router: newRouter,
+   *   payer: upgradeAuthority,
+   * })
+   * ```
+   */
+  generateUnsignedSetMultiTokenPoolRouter(
+    opts: GenerateSetMultiTokenPoolRouterParams,
+  ): Promise<GenerateSetMultiTokenPoolRouterResult> {
+    return POOL_GROUP_MEMBER_STATE_OPERATIONS.setMultiTokenPoolRouter.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `set_router` with `opts.wallet` as payer and default authority: points
+   * members' pool `State`s at a new Router.
+   * @remarks As {@link generateUnsignedSetMultiTokenPoolRouter}; re-reads the members right before
+   * sending.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), a token is not a
+   * member of the pool group, `authority` is not both the pool program's upgrade authority and
+   * each member's pool owner (the program's only signer), or a guard refuses the state; `reason`
+   * names the fix
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * await sol.setMultiTokenPoolRouter({ poolGroupId, tokenAddresses: [mint], router: newRouter, wallet })
+   * ```
+   */
+  setMultiTokenPoolRouter(
+    opts: ExecuteSetMultiTokenPoolRouterParams,
+  ): Promise<ExecuteSetMultiTokenPoolRouterResult> {
+    return POOL_GROUP_MEMBER_STATE_OPERATIONS.setMultiTokenPoolRouter.execute(this.chain, opts)
+  }
+
+  /**
+   * Builds the unsigned `set_rmn` transactions: points members' pool `State`s at a new RMN Remote.
+   * @remarks Solana only: an EVM pool's RMN proxy is immutable. Takes effect at once. Signer: the
+   * pool program's upgrade authority, owning each member's pool. Each transaction lists
+   * `requiredSigners` and carries its compute estimate.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), a token is not a
+   * member of the pool group, `authority` is not both the pool program's upgrade authority and
+   * each member's pool owner (the program's only signer), or a guard refuses the state; `reason`
+   * names the fix
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupMemberRmn({
+   *   poolGroupId, tokenAddresses: [mint], rmnRemote, payer: upgradeAuthority,
+   * })
+   * ```
+   */
+  generateUnsignedSetPoolGroupMemberRmn(
+    opts: GenerateSetPoolGroupMemberRmnParams,
+  ): Promise<GenerateSetPoolGroupMemberRmnResult> {
+    return POOL_GROUP_MEMBER_STATE_OPERATIONS.setPoolGroupMemberRmn.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `set_rmn` with `opts.wallet` as payer and default authority: points members'
+   * pool `State`s at a new RMN Remote.
+   * @remarks As {@link generateUnsignedSetPoolGroupMemberRmn}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), a token is not a
+   * member of the pool group, `authority` is not both the pool program's upgrade authority and
+   * each member's pool owner (the program's only signer), or a guard refuses the state; `reason`
+   * names the fix
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * await sol.setPoolGroupMemberRmn({ poolGroupId, tokenAddresses: [mint], rmnRemote, wallet })
+   * ```
+   */
+  setPoolGroupMemberRmn(
+    opts: ExecuteSetPoolGroupMemberRmnParams,
+  ): Promise<ExecuteSetPoolGroupMemberRmnResult> {
+    return POOL_GROUP_MEMBER_STATE_OPERATIONS.setPoolGroupMemberRmn.execute(this.chain, opts)
   }
 
   /**
