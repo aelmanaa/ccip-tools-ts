@@ -266,6 +266,12 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
 
   connection: Connection
   commitment: Commitment = 'confirmed'
+  /**
+   * Names the errors of the policy engines this chain's pools call, for every `lockOrBurn`
+   * simulation that does not pass its own: the pre-send check of `sendMessage`/`getFee`, and the
+   * pool-group provider sends. See {@link SolanaSimulateLockOrBurnOpts.policyEngineErrors}.
+   */
+  policyEngineErrors?: SolanaSimulateLockOrBurnOpts['policyEngineErrors']
 
   /**
    * Creates a new SolanaChain instance.
@@ -1861,8 +1867,8 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
      */
     prelude?: SolanaSimulateLockOrBurnOpts['prelude']
     /**
-     * Solana only: names a refusal by a policy engine the pool calls. See
-     * {@link SolanaSimulateLockOrBurnOpts.policyEngineErrors}.
+     * Solana only: names a refusal by a policy engine the pool calls (default: the chain's
+     * {@link SolanaChain.policyEngineErrors}). See {@link SolanaSimulateLockOrBurnOpts.policyEngineErrors}.
      */
     policyEngineErrors?: SolanaSimulateLockOrBurnOpts['policyEngineErrors']
   }): Promise<{
@@ -1892,7 +1898,9 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
       finality: opts.finality,
       tokenArgs: getDataBytes(opts.tokenArgs ?? '0x'),
       ...(opts.prelude && { prelude: opts.prelude }),
-      ...(opts.policyEngineErrors && { policyEngineErrors: opts.policyEngineErrors }),
+      ...((opts.policyEngineErrors ?? this.policyEngineErrors) && {
+        policyEngineErrors: opts.policyEngineErrors ?? this.policyEngineErrors,
+      }),
     })
     return {
       sourcePoolAddress: result.sourcePoolAddress.toBase58(),

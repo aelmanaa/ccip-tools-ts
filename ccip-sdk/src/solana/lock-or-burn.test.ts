@@ -798,6 +798,32 @@ describe('SolanaChain.simulateLockOrBurn', () => {
     )
   })
 
+  it("S10b review m1: the chain's policyEngineErrors names an engine when the call passes none", async () => {
+    const engine = Keypair.generate().publicKey
+    const { ctx } = mockConnection({
+      registry: registryData('NoResolution', 2),
+      lockOrBurn: () => ({
+        err: { InstructionError: [2, { Custom: 6001 }] },
+        logs: [
+          `Program ${engine.toBase58()} failed: custom program error: 0x1771`,
+          `Program ${POOL.toBase58()} failed: custom program error: 0x1771`,
+        ],
+      }),
+    })
+    const chain = chainFor(ctx.connection, '2.0.1', openLane)
+    chain.policyEngineErrors = (id) =>
+      id === engine.toBase58() ? [{ code: 6001, name: 'Capped', verdict: true }] : undefined
+    await assert.rejects(
+      chain.simulateLockOrBurn(opts),
+      (err: unknown) => err instanceof CCIPSourcePoolRevertError && err.context.error === 'Capped',
+    )
+    // a call's own resolver wins over the chain's
+    await assert.rejects(
+      chain.simulateLockOrBurn({ ...opts, policyEngineErrors: () => undefined }),
+      (err: unknown) => !(err instanceof CCIPSourcePoolRevertError),
+    )
+  })
+
   it('a tokenReceiver takes precedence over the receiver', async () => {
     const { ctx, calls } = mockConnection({
       registry: registryData('NoResolution', 2),

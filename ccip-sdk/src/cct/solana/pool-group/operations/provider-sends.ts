@@ -16,6 +16,7 @@ import {
 
 import { CCIPSourcePoolRevertError } from '../../../../errors/index.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
+import type { SolanaPolicyEngineErrorResolver } from '../../../../solana/policy-engine-errors.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import type { PoolGroupProviderSend } from '../write-types.ts'
 import { poolProgramRouter } from './fee-tokens.ts'
@@ -33,6 +34,8 @@ const SIMULATED_RECEIVER = `0x${'11'.repeat(20)}`
  * @param lanes - The provider lanes, in order.
  * @param prelude - The engine write's instructions (compute-budget ones are dropped) and tables.
  * @param sender - The simulated `originalSender` (a real key: a pool refusal is then a verdict).
+ * @param policyEngineErrors - Names the attached engine's errors, so its verdict is `refused` with
+ *   its name (default: the chain's `policyEngineErrors`, then the SDK's built-in engines).
  * @internal
  */
 export async function simulateProviderSends(
@@ -44,6 +47,7 @@ export async function simulateProviderSends(
     lookupTables?: AddressLookupTableAccount[]
   },
   sender: PublicKey,
+  policyEngineErrors?: SolanaPolicyEngineErrorResolver,
 ): Promise<PoolGroupProviderSend[]> {
   // a failed read is an error outcome naming the failure, never the verdict "no Router" (S9e review m2)
   let router: PublicKey | undefined
@@ -75,6 +79,7 @@ export async function simulateProviderSends(
         amount: 1n,
         originalSender: sender.toBase58(),
         receiver: SIMULATED_RECEIVER,
+        ...(policyEngineErrors && { policyEngineErrors }),
         prelude: {
           instructions,
           ...(prelude.lookupTables?.length && { lookupTables: prelude.lookupTables }),
