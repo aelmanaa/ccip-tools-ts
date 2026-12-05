@@ -22,13 +22,16 @@ import {
 } from '@solana/web3.js'
 import BN from 'bn.js'
 
-import { CCIPSourcePoolRevertError } from '../errors/index.ts'
+import { IDL as TEST_ENGINE_IDL } from '../cct/solana/pool-group/__tests__/test-policy-engine-idl.ts'
 import '../evm/index.ts' // registers the EVM family, the destination of these transfers
+import { TEST_POLICY_ENGINE } from '../cct/solana/pool-group/__tests__/test-policy-engine.ts'
+import { CCIPSourcePoolRevertError } from '../errors/index.ts'
 import { networkInfo } from '../networks.ts'
 import { toLeArray } from '../utils.ts'
 import { sighash, sizedCoder } from './coder.ts'
 import { IDL as BURN_MINT_TOKEN_POOL_V2_IDL } from './idl/2.0.0/BURN_MINT_TOKEN_POOL.ts'
 import { type SolanaSimulateLockOrBurnOpts, simulateLockOrBurn } from './lock-or-burn.ts'
+import { KNOWN_SOLANA_POLICY_ENGINE_ERRORS } from './policy-engine-errors.ts'
 import type { DestChainV2Observation } from './send-v2.ts'
 import { SolanaChain } from './index.ts'
 
@@ -568,6 +571,94 @@ describe('Solana simulateLockOrBurn', () => {
         return true
       })
     }
+  })
+})
+
+describe('Solana simulateLockOrBurn: a policy engine the pool calls (live 2h F2)', () => {
+  const ENGINE = TEST_POLICY_ENGINE
+  const OTHER_ENGINE = Keypair.generate().publicKey
+  /** The engine `engine` fails inside the pool's `lockOrBurn` (logged innermost first). */
+  const engineError = (engine: PublicKey, code: number, anchorName?: string) => ({
+    err: { InstructionError: [2, { Custom: code }] },
+    logs: [
+      `Program ${POOL.toBase58()} invoke [1]`,
+      `Program ${engine.toBase58()} invoke [2]`,
+      ...(anchorName
+        ? [
+            `Program log: AnchorError occurred. Error Code: ${anchorName}. Error Number: ${code}. Error Message: From the log.`,
+          ]
+        : []),
+      `Program ${engine.toBase58()} failed: custom program error: 0x${code.toString(16)}`,
+      `Program ${POOL.toBase58()} failed: custom program error: 0x${code.toString(16)}`,
+    ],
+  })
+  const simulate = (outcome: Outcome, opts: SolanaSimulateLockOrBurnOpts = baseOpts) => {
+    const { ctx } = mockConnection({
+      registry: registryData('NoResolution', 2),
+      lockOrBurn: () => outcome,
+    })
+    return simulateLockOrBurn(ctx, opts)
+  }
+
+  it("the built-in test engine's refusal is the pool's verdict, named, with the engine", async () => {
+    for (const [code, name] of [
+      [6000, 'Denied'],
+      [6001, 'AmountCapExceeded'],
+    ] as const)
+      await assert.rejects(simulate(engineError(ENGINE, code)), (err: unknown) => {
+        assert.ok(err instanceof CCIPSourcePoolRevertError)
+        assert.match(
+          err.message,
+          new RegExp(`policy engine ${ENGINE.toBase58()}: ${name} \\(${code}\\)`),
+        )
+        assert.equal(err.context.error, name)
+        assert.equal(err.context.revert, code)
+        assert.equal(err.context.policyEngine, ENGINE.toBase58())
+        assert.equal(err.context.tokenPool, POOL_CONFIG.toBase58())
+        assert.equal(err.isTransient, false)
+        return true
+      })
+  })
+
+  it("a caller's resolver names another engine; the built-in table still applies after it", async () => {
+    const policyEngineErrors = (id: string) =>
+      id === OTHER_ENGINE.toBase58() ? [{ code: 6003, name: 'Frozen' }] : undefined
+    await assert.rejects(
+      simulate(engineError(OTHER_ENGINE, 6003), { ...baseOpts, policyEngineErrors }),
+      (err: unknown) =>
+        err instanceof CCIPSourcePoolRevertError &&
+        err.context.error === 'Frozen' &&
+        err.context.policyEngine === OTHER_ENGINE.toBase58(),
+    )
+    await assert.rejects(
+      simulate(engineError(ENGINE, 6000), { ...baseOpts, policyEngineErrors }),
+      (err: unknown) => err instanceof CCIPSourcePoolRevertError && err.context.error === 'Denied',
+    )
+    // a known engine's code its table lacks: the engine's own log names it
+    await assert.rejects(
+      simulate(engineError(OTHER_ENGINE, 6100, 'Custom'), { ...baseOpts, policyEngineErrors }),
+      (err: unknown) => err instanceof CCIPSourcePoolRevertError && err.context.error === 'Custom',
+    )
+  })
+
+  it('an unknown program, a framework error or an unknown sender is not a verdict', async () => {
+    for (const [outcome, opts] of [
+      [engineError(OTHER_ENGINE, 6000, 'Denied'), baseOpts],
+      [engineError(ENGINE, 3012), baseOpts],
+      [engineError(ENGINE, 6000), { ...baseOpts, originalSender: undefined }],
+    ] as const)
+      await assert.rejects(simulate(outcome, opts), (err: unknown) => {
+        assert.ok(!(err instanceof CCIPSourcePoolRevertError))
+        return true
+      })
+  })
+
+  it('the built-in table is the test engine IDL errors, keyed by its Devnet id', () => {
+    assert.deepEqual([...KNOWN_SOLANA_POLICY_ENGINE_ERRORS.keys()], [ENGINE.toBase58()])
+    assert.deepEqual(
+      KNOWN_SOLANA_POLICY_ENGINE_ERRORS.get(ENGINE.toBase58()),
+      TEST_ENGINE_IDL.errors,
+    )
   })
 })
 

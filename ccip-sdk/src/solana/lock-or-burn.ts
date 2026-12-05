@@ -31,6 +31,10 @@ import type { WithLogger } from '../types.ts'
 import { bytesToBuffer, toLeArray } from '../utils.ts'
 import { sighash, sizedCoder } from './coder.ts'
 import { IDL as BURN_MINT_TOKEN_POOL_V2_IDL } from './idl/2.0.0/BURN_MINT_TOKEN_POOL.ts'
+import {
+  type SolanaPolicyEngineErrorResolver,
+  policyEngineErrorsOf,
+} from './policy-engine-errors.ts'
 import { getTokenAdminRegistryConfig } from './token-admin-registry.ts'
 import {
   deriveTokenPoolChainConfigOverridePda,
@@ -114,6 +118,13 @@ export type SolanaSimulateLockOrBurnOpts = {
     instructions: TransactionInstruction[]
     lookupTables?: AddressLookupTableAccount[]
   }
+  /**
+   * Names the errors of a policy engine the pool calls (a pool group's attached engine): a refusal
+   * from an engine it knows is the pool's verdict, thrown as {@link CCIPSourcePoolRevertError} with
+   * the engine's error name. The SDK's `KNOWN_SOLANA_POLICY_ENGINE_ERRORS` is consulted after it; a
+   * failure in any other program the pool calls is rethrown raw.
+   */
+  policyEngineErrors?: SolanaPolicyEngineErrorResolver
 }
 
 /** Result of {@link simulateLockOrBurn}: the pool's `LockOrBurnOut`, plus where it came from. */
@@ -144,13 +155,16 @@ export type SolanaLockOrBurnSimResult = {
  *
  * The simulation also runs the pool's own checks (rate limits, finality, allowlist, curses), so a
  * revert there is the verdict the real send would get, thrown as {@link CCIPSourcePoolRevertError}.
+ * So is a refusal by a policy engine the pool calls, when the engine is known (see
+ * {@link SolanaSimulateLockOrBurnOpts.policyEngineErrors}): its error is named, with the engine's id.
  * Everything else, such as a failed balance setup or a token program error, says nothing about the
  * real send, and is rethrown raw.
  *
  * @param ctx - Context with the Solana connection and logger.
  * @param opts - {@link SolanaSimulateLockOrBurnOpts}
  * @returns The pool's `LockOrBurnOut`, with the pool interface used and the source pool address.
- * @throws {@link CCIPSourcePoolRevertError} if the pool itself rejects the transfer
+ * @throws {@link CCIPSourcePoolRevertError} if the pool itself, or a known policy engine it calls,
+ *   rejects the transfer
  * @throws {@link CCIPTokenNotConfiguredError} if the token has no pool lookup table
  * @throws {@link CCIPSolanaLookupTableNotFoundError} if the token's lookup table is missing or short
  */
@@ -557,8 +571,8 @@ async function fundPoolIx(
 
 /**
  * Turns a failed `lockOrBurn` simulation into a {@link CCIPSourcePoolRevertError} when the pool
- * program itself rejected the transfer, at the `lockOrBurn` instruction, for a known sender.
- * Returns any other error unchanged.
+ * program itself, or a known policy engine it calls, rejected the transfer, at the `lockOrBurn`
+ * instruction, for a known sender. Returns any other error unchanged.
  */
 function asPoolRevert(
   err: unknown,
@@ -579,20 +593,36 @@ function asPoolRevert(
   const failedProgram = logs
     .map((log) => /^Program (\w+) failed: /.exec(log)?.[1])
     .find((program) => program != null)
-  if (failedProgram !== opts.poolProgram.toBase58()) return err
   const anchorError = logs
     .map((log) => /Error Code: (\w+)\. Error Number: (\d+)\. Error Message: (.*?)\.?$/.exec(log))
     .find((match) => match != null)
-  const detail = anchorError
-    ? `${anchorError[1]} (${anchorError[2]}): ${anchorError[3]}`
-    : `custom program error ${code}`
+  let named: { name: string; msg?: string } | undefined = anchorError?.[1]
+    ? { name: anchorError[1], msg: anchorError[3] }
+    : undefined
+  let policyEngine: string | undefined
+  if (failedProgram !== opts.poolProgram.toBase58()) {
+    // a program the pool called failed first: a verdict only from a policy engine it knows (a
+    // token program's failure is the balance setup's shortfall)
+    const engineErrors =
+      failedProgram != null
+        ? policyEngineErrorsOf(failedProgram, opts.policyEngineErrors)
+        : undefined
+    if (!engineErrors) return err
+    policyEngine = failedProgram
+    named = engineErrors.find((e) => e.code === code) ?? named
+  }
+  const source = policyEngine ? `policy engine ${policyEngine}: ` : ''
+  const detail = named
+    ? `${source}${named.name} (${code})${named.msg ? `: ${named.msg}` : ''}`
+    : `${source}custom program error ${code}`
   return new CCIPSourcePoolRevertError(detail, {
     cause: err instanceof Error ? err : undefined,
     // a drained bucket refills; a capacity below the amount doesn't
-    isTransient: anchorError?.[1] === 'RLRateLimitReached',
+    isTransient: !policyEngine && named?.name === 'RLRateLimitReached',
     context: {
       revert: code,
-      ...(anchorError && { error: anchorError[1] }),
+      ...(named && { error: named.name }),
+      ...(policyEngine && { policyEngine }),
       tokenPool: opts.poolConfig.toBase58(),
       poolProgram: opts.poolProgram.toBase58(),
       token: opts.mint.toBase58(),

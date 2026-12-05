@@ -1843,7 +1843,7 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
    * on a lane that takes CCIP 2.0 messages (see {@link SolanaChain.getFee}), `lock_or_burn_tokens`
    * otherwise. See {@link simulateLockOrBurnSolana} for how the router's signer and transfer are
    * stood in for. Without `originalSender`, a pool revert isn't a verdict and is thrown raw.
-   * @throws {@link CCIPSourcePoolRevertError} if the pool itself rejects the transfer
+   * @throws {@link CCIPSourcePoolRevertError} if the pool itself, or a known policy engine it calls, rejects the transfer
    */
   override async simulateLockOrBurn(opts: {
     onRamp: string
@@ -1860,6 +1860,11 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
      * send should see without landing it). See {@link SolanaSimulateLockOrBurnOpts.prelude}.
      */
     prelude?: SolanaSimulateLockOrBurnOpts['prelude']
+    /**
+     * Solana only: names a refusal by a policy engine the pool calls. See
+     * {@link SolanaSimulateLockOrBurnOpts.policyEngineErrors}.
+     */
+    policyEngineErrors?: SolanaSimulateLockOrBurnOpts['policyEngineErrors']
   }): Promise<{
     sourcePoolAddress: string
     destTokenAddress: string
@@ -1887,6 +1892,7 @@ export class SolanaChain extends Chain<typeof ChainFamily.Solana> {
       finality: opts.finality,
       tokenArgs: getDataBytes(opts.tokenArgs ?? '0x'),
       ...(opts.prelude && { prelude: opts.prelude }),
+      ...(opts.policyEngineErrors && { policyEngineErrors: opts.policyEngineErrors }),
     })
     return {
       sourcePoolAddress: result.sourcePoolAddress.toBase58(),
