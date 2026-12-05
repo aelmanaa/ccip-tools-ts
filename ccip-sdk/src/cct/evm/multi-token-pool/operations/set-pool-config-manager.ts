@@ -93,7 +93,7 @@ export class SetPoolConfigManager extends MultiTokenPoolOwnedWriteOperation<
 > {
   readonly name = 'setPoolConfigManager'
   protected readonly kind = 'pool'
-  protected readonly sealing = SEALED_OWNED_WRITE
+  readonly sealing = SEALED_OWNED_WRITE
   readonly #laneCheck = new CheckMultiTokenPoolLane()
 
   protected override prepare(params: SetPoolConfigManagerParams): SetPoolConfigManagerParams {

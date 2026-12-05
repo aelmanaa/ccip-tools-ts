@@ -149,9 +149,10 @@ export abstract class MultiTokenPoolOwnedWriteOperation<
   /**
    * Whether the write seals a snapshot, and its result shape: {@link SEALED_OWNED_WRITE} (with
    * {@link readFacts} and {@link paramsFromCalldata}, re-checked through {@link recheck}) or
-   * {@link UNSEALED_OWNED_WRITE}.
+   * {@link UNSEALED_OWNED_WRITE}. Public for the snapshot-check registry test.
+   * @internal
    */
-  protected abstract readonly sealing: MultiTokenPoolOwnedSealing<Tx>
+  abstract readonly sealing: MultiTokenPoolOwnedSealing<Tx>
 
   /**
    * The chain facts a sealed write is judged on, read at `ctx.blockTag`: sealed, and re-read through

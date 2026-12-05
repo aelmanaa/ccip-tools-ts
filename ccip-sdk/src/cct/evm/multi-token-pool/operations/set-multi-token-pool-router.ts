@@ -125,7 +125,7 @@ export class SetMultiTokenPoolRouter extends MultiTokenPoolOwnedWriteOperation<
 > {
   readonly name = 'setMultiTokenPoolRouter'
   protected readonly kind = 'pool'
-  protected readonly sealing = SEALED_OWNED_WRITE
+  readonly sealing = SEALED_OWNED_WRITE
   readonly #laneCheck = new CheckMultiTokenPoolLane()
 
   /** Validates the Router as main's `setDynamicConfig` (non-zero), and the confirmed lanes. */

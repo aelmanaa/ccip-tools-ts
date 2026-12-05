@@ -119,7 +119,7 @@ export class UpdatePolicyStoreAuthorizedCallers extends MultiTokenPoolOwnedWrite
 > {
   readonly name = 'updatePolicyStoreAuthorizedCallers'
   protected readonly kind = 'policyStore'
-  protected readonly sealing = SEALED_OWNED_WRITE
+  readonly sealing = SEALED_OWNED_WRITE
 
   /** Validates the lists as main's `updateAdvancedPoolHooksAuthorizedCallers`, before any RPC. */
   protected override prepare(params: UpdatePolicyStoreAuthorizedCallersParams): Parsed {

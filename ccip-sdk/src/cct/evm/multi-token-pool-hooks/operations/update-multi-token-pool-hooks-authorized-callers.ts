@@ -83,7 +83,7 @@ export class UpdateMultiTokenPoolHooksAuthorizedCallers extends MultiTokenPoolOw
 > {
   readonly name = 'updateMultiTokenPoolHooksAuthorizedCallers'
   protected readonly kind = 'hooks'
-  protected readonly sealing = SEALED_OWNED_WRITE
+  readonly sealing = SEALED_OWNED_WRITE
 
   /** Validates the lists as main's authorized-callers op, the PCMs, and the confirmed lanes. */
   protected override prepare(params: UpdateMultiTokenPoolHooksAuthorizedCallersParams): Parsed {

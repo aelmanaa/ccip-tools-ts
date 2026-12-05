@@ -86,7 +86,7 @@ abstract class TransferOwnedTargetOwnership<
     | 'transferMultiTokenPoolOwnership'
     | 'transferPolicyStoreOwnership'
     | 'transferMultiTokenPoolHooksOwnership'
-  protected readonly sealing = UNSEALED_OWNED_WRITE
+  readonly sealing = UNSEALED_OWNED_WRITE
 
   /**
    * Validates both addresses and, when `sender` is known, refuses a self-transfer, as main's
@@ -132,7 +132,7 @@ abstract class AcceptOwnedTargetOwnership<
     | 'acceptPolicyStoreOwnership'
     | 'acceptMultiTokenPoolHooksOwnership'
   protected override readonly signer = 'pendingOwner'
-  protected readonly sealing = UNSEALED_OWNED_WRITE
+  readonly sealing = UNSEALED_OWNED_WRITE
 
   protected encode(_chain: EVMChain, _params: P, ctx: MultiTokenPoolOwnedWriteContext): string {
     return ownedTargetInterface(ctx).encodeFunctionData(multiTokenPoolFunctionOf(this.name), [])
