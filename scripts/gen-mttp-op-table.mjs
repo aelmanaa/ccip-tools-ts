@@ -47,10 +47,9 @@ function readMethods({ file, className }) {
       if (m.modifiers?.some((x) => x.kind === ts.SyntaxKind.PrivateKeyword)) continue
       const doc = ts.getJSDocCommentsAndTags(m).findLast(ts.isJSDoc)
       const raw = doc?.getText(sf) ?? ''
-      const see = [...raw.matchAll(/@see \{@link (\w+)\.(\w+)\}/g)].map(([, cls, name]) => ({
-        cls,
-        name,
-      }))
+      const see = [...raw.matchAll(/@see \{@link (\w+)\.(\w+)\}(?: \(([^)]*)\))?/g)].map(
+        ([, cls, name, label]) => ({ cls, name, shapeDiffers: /shape differs/.test(label ?? '') }),
+      )
       methods.push({
         name: m.name.text,
         summary: summaryOf(ts.getTextOfJSDocComment(doc?.comment) ?? ''),
@@ -67,10 +66,12 @@ function summaryOf(text) {
   const flat = text.replace(/\s+/g, ' ').trim()
   const end = flat.search(/\.(\s|$)/)
   const sentence = end < 0 ? flat : flat.slice(0, end + 1)
-  // a write's summary names how it is sent, then what it does: keep what it does
-  const intent = sentence.match(
-    /^(?:Signs and (?:sends|submits)|Builds (?:the|an) unsigned)[^:]*: (.+)$/,
-  )
+  // a write's summary names how it is sent, then what it does: keep what it does (a `, which …`
+  // clause first, since what it does may hold a colon itself)
+  const sent = /^(?:Signs and (?:sends|submits)|Builds (?:the|an) unsigned)/
+  const intent = sent.test(sentence)
+    ? (sentence.match(/^[^:]*?, which (.+)$/) ?? sentence.match(/^[^:]*: (.+)$/))
+    : null
   const what = intent ? `${intent[1][0].toUpperCase()}${intent[1].slice(1)}` : sentence
   return what
     .replace(/\{@link (?:\w+\.)?(\w+)\}/g, '`$1`')
@@ -93,7 +94,10 @@ function ops(methods, family, otherClass) {
       const links = [m, ...(unsigned ? [unsigned] : [])].flatMap((x) =>
         x.see.filter((s) => s.cls === otherClass).map((s) => signedName(s.name)),
       )
-      return { ...m, unsigned: !!unsigned, counterparts: [...new Set(links)] }
+      const shapeDiffers = [m, ...(unsigned ? [unsigned] : [])].some((x) =>
+        x.see.some((s) => s.cls === otherClass && s.shapeDiffers),
+      )
+      return { ...m, unsigned: !!unsigned, counterparts: [...new Set(links)], shapeDiffers }
     })
 }
 
@@ -119,7 +123,7 @@ const code = (names) => names.map((n) => `\`${n}\``).join(', ')
 const form = (op) => (op.unsigned ? ' ✓' : '')
 const rows = evmOps.map((op) => {
   const same = op.counterparts.includes(op.name) ? 'yes' : ''
-  return `| ${code([op.name])}${form(op)} | ${op.counterparts.length ? code(op.counterparts) : '—'} | ${same} | ${op.summary} |`
+  return `| ${code([op.name])}${form(op)} | ${op.counterparts.length ? `${code(op.counterparts)}${op.shapeDiffers ? ' (shape differs)' : ''}` : '—'} | ${same} | ${op.summary} |`
 })
 const solanaOnly = solOps
   .filter((o) => !o.counterparts.length)
@@ -142,6 +146,7 @@ sidebar_label: EVM ↔ Solana operations
 This table maps each multi-token pool operation of \`EVMTokenManager\` to its counterpart on \`SolanaTokenManager\`, where the same model is a [pool group](../mttp-solana-pool-groups). It is built from the \`@see\` links in each method's documentation.
 
 - ✓ marks an operation that also has a \`generateUnsigned…\` form, which builds the transactions without signing them.
+- A counterpart marked (shape differs) reaches the same intent by another mechanism, for example a pause flag where EVM stops a lane with its rate limit.
 - A counterpart can differ in shape: the Solana program stores records per pool group and member, so some EVM operations map to one Solana operation with other parameters, or to several.
 - An operation with no counterpart exists on one chain only. The second table lists the Solana-only ones.
 
