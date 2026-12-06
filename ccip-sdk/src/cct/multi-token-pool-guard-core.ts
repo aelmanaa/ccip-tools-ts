@@ -7,7 +7,7 @@
  * @packageDocumentation
  */
 
-import type { Chain, ChainGetter } from '../chain.ts'
+import type { Chain, ChainGetter, TransferDirection } from '../chain.ts'
 import { ChainFamily } from '../networks.ts'
 import { canonicalHash } from './canonical.ts'
 import { type CCTStateChange, CCTParamsInvalidError, CCTStateChangedError } from './errors.ts'
@@ -18,6 +18,16 @@ import {
   effectiveRateLimit,
 } from './multi-token-pool.ts'
 import { laneFamilyOf } from './remote-address.ts'
+
+/**
+ * Both transfer directions, outbound first: also `IPoolV2.MessageDirection` on chain (`Outbound` is 0,
+ * `Inbound` is 1), so an index here is the ABI value.
+ * @internal
+ */
+export const TRANSFER_DIRECTIONS = [
+  'outbound',
+  'inbound',
+] as const satisfies readonly TransferDirection[]
 
 /** Longest an attestation may be valid for. @internal */
 export const MAX_ATTESTATION_SECONDS = 24n * 60n * 60n
@@ -149,7 +159,7 @@ export function loosensRateLimits(
   after: MultiTokenPoolRateLimits | null,
 ): boolean {
   if (!after || !before) return before !== after
-  return (['outbound', 'inbound'] as const).some((direction) =>
+  return TRANSFER_DIRECTIONS.some((direction) =>
     [false, true].some((fastFinality) => {
       const b = effectiveRateLimit(before, direction, fastFinality)
       const a = effectiveRateLimit(after, direction, fastFinality)
