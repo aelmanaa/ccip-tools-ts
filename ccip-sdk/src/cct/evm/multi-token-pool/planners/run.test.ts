@@ -344,7 +344,11 @@ describe('step binders forward the run options to the op (confirm-timeout review
       generate: async () => ({ family: 'EVM', transactions: [] }) as never,
       execute: async (_c: EVMChain, params: Record<string, unknown>) => {
         seen.push(params)
-        return { hash: '0x' + 'e5'.repeat(32), contractAddress: '0x' + '11'.repeat(20) }
+        return {
+          hash: '0x' + 'e5'.repeat(32),
+          contractAddress: '0x' + '11'.repeat(20),
+          verification: { contract: 'C', encodedConstructorArgs: '0x' },
+        }
       },
     }
     return { seen, op }

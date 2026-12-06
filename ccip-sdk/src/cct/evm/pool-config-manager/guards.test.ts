@@ -8,6 +8,7 @@ import { describe, it } from 'node:test'
 import { ZeroAddress, getAddress } from 'ethers'
 
 import type { CCTParamsInvalidError } from '../../errors.ts'
+import { loosensRateLimits } from '../../multi-token-pool-guard-core.ts'
 import {
   type MultiTokenPoolRateLimits,
   effectiveRateLimit,
@@ -27,7 +28,6 @@ import {
   evaluateMultiTokenPoolGuards,
   guardLaneKey,
   guardPoolKey,
-  loosensRateLimits,
   multiTokenPoolAffectedLanes,
   multiTokenPoolChainLanes,
   multiTokenPoolDroppedPools,

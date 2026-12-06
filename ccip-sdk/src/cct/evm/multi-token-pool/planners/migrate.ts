@@ -27,6 +27,7 @@ import { ZeroAddress, getAddress } from 'ethers'
 
 import { EVMChain } from '../../../../evm/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
+import { remoteChainOf } from '../../../multi-token-pool-guard-core.ts'
 import {
   type MultiTokenPoolLaneFinding,
   type MultiTokenPoolPlanBlock,
@@ -41,7 +42,6 @@ import {
   SetThresholdAmount,
   UpdateAdvancedPoolHooksAuthorizedCallers,
 } from '../../advanced-pool-hooks/operations/index.ts'
-import { remoteChainOf } from '../../pool-config-manager/guard-facts.ts'
 import { tokenRecordsOf } from '../../pool-config-manager/projection.ts'
 import type {
   MultiTokenPoolFeeConfig,

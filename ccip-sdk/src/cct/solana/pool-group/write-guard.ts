@@ -36,6 +36,11 @@ import {
   droppedRemotePools,
   sealConfirmDropped,
 } from '../../multi-token-pool-drops.ts'
+import {
+  assertSnapshotHolds,
+  loosensRateLimits,
+  snapshotChanges,
+} from '../../multi-token-pool-guard-core.ts'
 import type {
   MultiTokenPoolInlineRemotePoolDrop,
   MultiTokenPoolLaneCheckResult,
@@ -851,10 +856,7 @@ export async function judgePoolGroupWrite(
   const { requests, statesBefore, statesAfter } = read
   const severity = input.failsClosedSeverity ?? 'error'
   const unreadableSeverity = input.unreadableSeverity ?? severity
-  const loosens =
-    input.scope === 'loosened'
-      ? (await import('../../evm/pool-config-manager/guards.ts')).loosensRateLimits
-      : undefined
+  const loosens = input.scope === 'loosened' ? loosensRateLimits : undefined
   const rateLimitsOf = (s: PoolGroupLaneState | null | Unread) => {
     if (!s || isUnread(s)) return null
     const sections = laneSectionsFor(s, 'rateLimit')
@@ -1232,8 +1234,6 @@ export async function sealPoolGroupSnapshot(input: {
 }): Promise<MultiTokenPoolSnapshot> {
   const expected = { ...input.expected, [POOL_GROUP_GUARD_OPTIONS_PATH]: input.guardOptions }
   if (input.expectedSnapshot) {
-    const { assertSnapshotHolds, snapshotChanges } =
-      await import('../../evm/pool-config-manager/guard-run.ts')
     // a merged write's instructions differ once the state it merged moved: report the move, not
     // the instructions
     const changed =

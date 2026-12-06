@@ -10,6 +10,7 @@ import { getAddress, isAddress, keccak256 } from 'ethers'
 import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
+import { snapshotChanges } from '../../../multi-token-pool-guard-core.ts'
 import {
   type MultiTokenPoolRemoteCheckOptions,
   type MultiTokenPoolSnapshot,
@@ -32,12 +33,7 @@ import { SetPool } from '../../token-admin-registry/operations/set-pool.ts'
 import { validateNonZeroAddress } from '../../validate.ts'
 import { decodeMultiTokenPoolWrite } from '../calldata.ts'
 import { resolvePoolConfigManagerTarget } from '../contracts.ts'
-import {
-  GUARD_OPTIONS_PATH,
-  GUARD_POOL_PATH,
-  runMultiTokenPoolGuards,
-  snapshotChanges,
-} from '../guard-run.ts'
+import { GUARD_OPTIONS_PATH, GUARD_POOL_PATH, runMultiTokenPoolGuards } from '../guard-run.ts'
 import { type MultiTokenPoolGuardOptions, validateMultiTokenPoolGuardOptions } from '../guards.ts'
 import type { PoolConfigManagerWriteOperation } from '../write-operation.ts'
 import { ApplyMultiTokenPoolConnectionPolicyConfigUpdates } from './apply-multi-token-pool-connection-policy-config-updates.ts'
@@ -97,13 +93,26 @@ export type CheckMultiTokenPoolSnapshotParams = MultiTokenPoolRemoteCheckOptions
 }
 
 /**
+ * What the snapshot check calls on a PCM write, whatever its params: its name, `recheck` (a
+ * record-free write), `freshSealed` (a record write), and `generate` (the tests build through it).
+ * @internal
+ */
+export type RecheckedPcmOp = Pick<
+  PoolConfigManagerWriteOperation<never>,
+  'name' | 'recheck' | 'freshSealed' | 'generate'
+>
+
+/** What the snapshot check calls on a sealed owned write: its `recheck`. @internal */
+export type OwnedSealedOp = Pick<MultiTokenPoolOwnedWriteOperation<never, never>, 'recheck'>
+
+/**
  * Every record-free PCM write (roles, the default admin, fee withdrawal), by op name. Their sealed
  * facts lie outside every lane, so the guard's input hash never covers them: each is re-checked by
  * its own op ({@link PoolConfigManagerWriteOperation.recheck}). A unit test keeps this list equal to
  * the record-free PCM functions.
  * @internal
  */
-export const RECORD_FREE_OPS: ReadonlyMap<string, PoolConfigManagerWriteOperation<never>> = new Map(
+export const RECORD_FREE_OPS: ReadonlyMap<string, RecheckedPcmOp> = new Map(
   [
     new GrantMultiTokenPoolRole(),
     new RevokeMultiTokenPoolRole(),
@@ -115,7 +124,7 @@ export const RECORD_FREE_OPS: ReadonlyMap<string, PoolConfigManagerWriteOperatio
     new ChangeMultiTokenPoolDefaultAdminDelay(),
     new RollbackMultiTokenPoolDefaultAdminDelay(),
     new WithdrawMultiTokenPoolFeeTokens(),
-  ].map((op) => [op.name, op as unknown as PoolConfigManagerWriteOperation<never>]),
+  ].map((op): [string, RecheckedPcmOp] => [op.name, op]),
 )
 
 /**
@@ -124,19 +133,13 @@ export const RECORD_FREE_OPS: ReadonlyMap<string, PoolConfigManagerWriteOperatio
  * (`recheck`, over its `readFacts`). A unit test keeps this list equal to the sealed owned ops.
  * @internal
  */
-export const OWNED_SEALED_OPS: ReadonlyMap<
-  string,
-  { recheck: MultiTokenPoolOwnedWriteOperation<never, never>['recheck'] }
-> = new Map(
+export const OWNED_SEALED_OPS: ReadonlyMap<string, OwnedSealedOp> = new Map(
   [
     new UpdatePolicyStoreAuthorizedCallers(),
     new UpdateMultiTokenPoolHooksAuthorizedCallers(),
     new SetMultiTokenPoolRouter(),
     new SetPoolConfigManager(),
-  ].map((op) => [
-    op.name,
-    op as unknown as { recheck: MultiTokenPoolOwnedWriteOperation<never, never>['recheck'] },
-  ]),
+  ].map((op): [string, OwnedSealedOp] => [op.name, op]),
 )
 
 /**
@@ -155,10 +158,7 @@ export const REGISTRY_SEALED_OPS: ReadonlyMap<string, Pick<SetPool, 'recheck'>> 
  * record-changing PCM ops.
  * @internal
  */
-export const RECORD_WRITE_OPS: ReadonlyMap<
-  string,
-  PoolConfigManagerWriteOperation<never>
-> = new Map(
+export const RECORD_WRITE_OPS: ReadonlyMap<string, RecheckedPcmOp> = new Map(
   [
     new ApplyMultiTokenPoolConnectionPolicyConfigUpdates(),
     new ApplyMultiTokenPoolDestOverheadPolicyConfigUpdates(),
@@ -186,7 +186,7 @@ export const RECORD_WRITE_OPS: ReadonlyMap<
     new UnpauseMultiTokenPoolChains(),
     new StopMultiTokenPoolLanes(),
     new LiftMultiTokenPoolLaneStops(),
-  ].map((op) => [op.name, op as unknown as PoolConfigManagerWriteOperation<never>]),
+  ].map((op): [string, RecheckedPcmOp] => [op.name, op]),
 )
 
 /**

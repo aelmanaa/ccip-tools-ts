@@ -23,6 +23,7 @@ import { PublicKey } from '@solana/web3.js'
 import type { ChainGetter, LaneRecordType } from '../../../../chain.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
+import { attestationRefusal, remoteChainOf } from '../../../multi-token-pool-guard-core.ts'
 import type {
   MultiTokenPoolInlineRemotePoolDrop,
   MultiTokenPoolLaneFinding,
@@ -195,7 +196,7 @@ export async function requireLegacyTowardStandardPools(
   now: bigint = BigInt(Math.floor(Date.now() / 1000)),
 ): Promise<void> {
   const [
-    { remoteChainOf, locateRemoteRegistry },
+    { locateRemoteRegistry },
     { readRegistryPool },
     { readContractTypeOrNull },
     { reportsMultiTokenPool },
@@ -205,7 +206,6 @@ export async function requireLegacyTowardStandardPools(
     import('../../../evm/query.ts'),
     import('../../../evm/multi-token-pool/contracts.ts'),
   ])
-  const { attestationRefusal } = await import('../../../evm/pool-config-manager/guard-facts.ts')
   const refusal = (reason: string) => new CCTParamsInvalidError(operation, 'poolDataFormat', reason)
   const remote = await remoteChainOf({ getChain }, remoteChainSelector)
   // a family the SDK cannot read: an attestation per lane, if valid, that its pool takes no long data

@@ -138,6 +138,24 @@ describe('S9e: simulateProviderSends', () => {
     }
   })
 
+  it("S10b review m1: the caller's policyEngineErrors reaches every lane's simulation", async () => {
+    const policyEngineErrors = () => undefined
+    const seen: unknown[] = []
+    const { chain } = chainFor(ROUTER, (opts) => {
+      seen.push((opts as { policyEngineErrors?: unknown }).policyEngineErrors)
+      return { destPoolData: '0x' }
+    })
+    await simulateProviderSends(
+      chain,
+      PROGRAM,
+      [lane(1), lane(2)],
+      { instructions: [write] },
+      PROGRAM,
+      policyEngineErrors,
+    )
+    assert.deepEqual(seen, [policyEngineErrors, policyEngineErrors])
+  })
+
   it('a pool program without a PoolConfig gives an error per lane, never a throw', async () => {
     const { chain, calls } = chainFor(null, () => ({ destPoolData: '0x' }))
     const out = await simulateProviderSends(

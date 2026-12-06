@@ -14,6 +14,7 @@ import type { SolanaChain } from '../../../solana/index.ts'
 import { isWallet } from '../../../solana/types.ts'
 import { canonicalHash } from '../../canonical.ts'
 import { type CCTStateChange, CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
+import { snapshotChanges } from '../../multi-token-pool-guard-core.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolSnapshot,
@@ -728,7 +729,6 @@ export abstract class PoolGroupWriteOperation<
       if (!(err instanceof CCTParamsInvalidError)) throw err
       return { ok: false, changed: await refusalChanges(chain, ref, snapshot, err), findings: [] }
     }
-    const { snapshotChanges } = await import('../../evm/pool-config-manager/guard-run.ts')
     const changed = snapshotChanges(snapshot, {
       guardInputsHash: judgement?.guardInputsHash ?? 'none',
       expected: { ...expectedOf(plan), [POOL_GROUP_GUARD_OPTIONS_PATH]: guardOptions },

@@ -14,9 +14,10 @@ import type { UnsignedEVMTx } from '../../../evm/types.ts'
 import { ChainFamily } from '../../../networks.ts'
 import { canonicalHash, sealMultiTokenPoolSnapshot } from '../../canonical.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
+import { assertSnapshotHolds } from '../../multi-token-pool-guard-core.ts'
 import type { MultiTokenPoolSnapshot, MultiTokenPoolSnapshotCheck } from '../../multi-token-pool.ts'
 import { latestBlock } from '../mined-block.ts'
-import { assertSnapshotHolds, revertRefusal } from '../pool-config-manager/guard-run.ts'
+import { revertRefusal } from '../pool-config-manager/guard-run.ts'
 import { simulateEVMTx } from '../simulate.ts'
 import { validateNonZeroAddress } from '../validate.ts'
 import {
@@ -35,6 +36,7 @@ import {
 } from './contracts.ts'
 import {
   type MultiTokenPoolUnsealedUnsignedTx,
+  type MultiTokenPoolUnsignedTx,
   type MultiTokenPoolWriteImpact,
   MultiTokenPoolWriteOperation,
   recheckSealedFacts,
@@ -91,6 +93,40 @@ export type MultiTokenPoolOwnedWriteImpact = Omit<
 > & { snapshot?: MultiTokenPoolSnapshot }
 
 /**
+ * Whether an owned write seals a snapshot, and how its build becomes its unsigned result `Tx`.
+ * {@link UNSEALED_OWNED_WRITE} and {@link SEALED_OWNED_WRITE} are the two; each op names its own.
+ * @internal
+ */
+export type MultiTokenPoolOwnedSealing<Tx> = {
+  /**
+   * Whether the write seals a snapshot (it is judged on chain state no calldata shows: a store's
+   * callers, the pools a PCM serves). A sealed op implements `readFacts` and `paramsFromCalldata`, and
+   * `checkMultiTokenPoolSnapshot` re-checks it through `recheck`.
+   */
+  readonly seals: boolean
+  /**
+   * Seals through `seal` now when the write seals (so a stale `expectedSnapshot` throws before the
+   * `sender` simulation), and returns how the built transaction becomes the result.
+   */
+  finish(seal: () => MultiTokenPoolSnapshot): (built: MultiTokenPoolUnsealedUnsignedTx) => Tx
+}
+
+/** An owned write that seals no snapshot: its result is the build. @internal */
+export const UNSEALED_OWNED_WRITE: MultiTokenPoolOwnedSealing<MultiTokenPoolUnsealedUnsignedTx> = {
+  seals: false,
+  finish: () => (built) => built,
+}
+
+/** An owned write that seals a snapshot: its result carries it. @internal */
+export const SEALED_OWNED_WRITE: MultiTokenPoolOwnedSealing<MultiTokenPoolUnsignedTx> = {
+  seals: true,
+  finish: (seal) => {
+    const snapshot = seal()
+    return (built) => ({ ...built, snapshot })
+  },
+}
+
+/**
  * Base of every owner-gated MTTP write. Subclasses name the target kind, encode the calldata, and may
  * judge the write (lanes, follow-ups, a snapshot); the base resolves the target, pre-flights `sender`
  * against `owner()` (or the pending owner), and simulates the write from `sender` at the same block.
@@ -111,11 +147,12 @@ export abstract class MultiTokenPoolOwnedWriteOperation<
   /** Who may send it: the owner (default), or the pending owner (an accept). */
   protected readonly signer: 'owner' | 'pendingOwner' = 'owner'
   /**
-   * Whether the write seals a snapshot (it is judged on chain state no calldata shows: a store's
-   * callers, the pools a PCM serves). A sealed op implements {@link readFacts} and
-   * {@link paramsFromCalldata}, and `checkMultiTokenPoolSnapshot` re-checks it through {@link recheck}.
+   * Whether the write seals a snapshot, and its result shape: {@link SEALED_OWNED_WRITE} (with
+   * {@link readFacts} and {@link paramsFromCalldata}, re-checked through {@link recheck}) or
+   * {@link UNSEALED_OWNED_WRITE}. Public for the snapshot-check registry test.
+   * @internal
    */
-  protected readonly seals: boolean = false
+  abstract readonly sealing: MultiTokenPoolOwnedSealing<Tx>
 
   /**
    * The chain facts a sealed write is judged on, read at `ctx.blockTag`: sealed, and re-read through
@@ -266,11 +303,11 @@ export abstract class MultiTokenPoolOwnedWriteOperation<
     if (params.sender !== undefined) this.assertSigner(params, base, getAddress(params.sender))
     const ctx: MultiTokenPoolOwnedWriteContext = {
       ...base,
-      facts: this.seals ? await this.readFacts(chain, params, base) : {},
+      facts: this.sealing.seals ? await this.readFacts(chain, params, base) : {},
     }
     const data = await this.encode(chain, params, ctx)
     const impact = await this.judge(chain, params, ctx, data)
-    const snapshot = this.seals ? this.seal(params, ctx, data) : undefined
+    const finish = this.sealing.finish(() => this.seal(params, ctx, data))
     if (params.sender !== undefined) {
       const sim = await simulateEVMTx(
         chain,
@@ -286,15 +323,14 @@ export abstract class MultiTokenPoolOwnedWriteOperation<
           'sender',
         )
     }
-    return {
+    return finish({
       family: ChainFamily.EVM,
       // `generate` sets `from` to the sender
       transactions: [{ to: address, data }],
       projectionVerified: false,
       simulatedFrom: params.sender !== undefined ? 'sender' : 'none',
       ...impact,
-      ...(snapshot && { snapshot }),
-    } as unknown as Tx
+    })
   }
 
   /**

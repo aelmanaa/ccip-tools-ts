@@ -11,6 +11,7 @@ import type { TransactionReceipt } from 'ethers'
 import type { EVMChain } from '../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../evm/types.ts'
 import { type CCTStateChange, CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
+import { snapshotChanges } from '../../multi-token-pool-guard-core.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolSnapshot,
@@ -23,10 +24,7 @@ import type {
   MultiTokenPoolLaneDirections,
   MultiTokenPoolLaneKey,
 } from '../pool-config-manager/contracts.ts'
-import {
-  type MultiTokenPoolSimulatedFrom,
-  snapshotChanges,
-} from '../pool-config-manager/guard-run.ts'
+import type { MultiTokenPoolSimulatedFrom } from '../pool-config-manager/guard-run.ts'
 import { submit } from '../submit.ts'
 
 /** A write that must follow another one (e.g. a stale PCM authorization after a PCM swap). */
@@ -216,7 +214,7 @@ export abstract class MultiTokenPoolWriteOperation<
       throw new CCTStateChangedError(
         this.name,
         `${changed.map((c) => c.path).join(', ')} moved between the build and the send`,
-        { context: { ...this.errorContext(params as unknown as Parsed), changed } },
+        { context: { ...this.errorContext(this.prepare(params)), changed } },
       )
     return unsigned
   }

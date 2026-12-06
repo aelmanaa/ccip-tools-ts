@@ -10,6 +10,7 @@ import { PublicKey } from '@solana/web3.js'
 
 import type { RateLimiterState } from '../../../../chain.ts'
 import { ChainFamily } from '../../../../networks.ts'
+import { remoteChainOf } from '../../../multi-token-pool-guard-core.ts'
 import {
   type MultiTokenPoolLane,
   type MultiTokenPoolPlanBlock,
@@ -51,7 +52,6 @@ export async function readRemoteStop(
   ctx: PlannerContext,
   key: PoolGroupLaneKey,
 ): Promise<RemoteStop> {
-  const { remoteChainOf } = await import('../../../evm/pool-config-manager/guard-facts.ts')
   const selector = key.remoteChainSelector
   const remote = await remoteChainOf({ ...(ctx.getChain && { getChain: ctx.getChain }) }, selector)
   if ('status' in remote)

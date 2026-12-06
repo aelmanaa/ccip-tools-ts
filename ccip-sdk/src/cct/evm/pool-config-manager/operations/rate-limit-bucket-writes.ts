@@ -17,7 +17,11 @@ import {
 import { parseRateLimitConfig, toAbiRateLimitConfig } from '../../token-pool/rate-limit.ts'
 import { assertUnique, validateArray, validateBoolean, validateOneOf } from '../../validate.ts'
 import type { DecodedMultiTokenPoolWrite } from '../calldata.ts'
-import { type MultiTokenPoolRecordState, TRANSFER_DIRECTIONS } from '../projection.ts'
+import {
+  type MultiTokenPoolRecordChange,
+  type MultiTokenPoolRecordState,
+  TRANSFER_DIRECTIONS,
+} from '../projection.ts'
 import type { MultiTokenPoolRateLimits } from '../records.ts'
 import {
   type MultiTokenPoolWriteGuards,
@@ -49,11 +53,12 @@ export type RateLimitBucketWriteParams<U extends RateLimitBucketUpdate> =
 
 /**
  * A bucket write: validates and dedupes the updates, refuses a missing record, encodes them, and
- * seals each bucket it replaces. A subclass names its record side.
+ * seals each bucket it replaces. A subclass names its record side: its key `K` and update `U`.
  * @internal
  */
 export abstract class RateLimitBucketWriteOperation<
-  U extends RateLimitBucketUpdate,
+  K extends object,
+  U extends RateLimitBucketUpdate & K,
 > extends PoolConfigManagerWriteOperation<RateLimitBucketWriteParams<U>> {
   /** The op; its PCM function comes from the op map. */
   abstract override readonly name: MultiTokenPoolSingleFunctionOperation
@@ -63,12 +68,14 @@ export abstract class RateLimitBucketWriteOperation<
   /** Validates the record key of one update at `at`, before any RPC. */
   protected abstract validateKey(update: U, at: string): void
   /** The record's canonical key (unique per record). */
-  protected abstract keyOf(update: U): string
+  protected abstract keyOf(key: K): string
   /** The record's buckets in the state, or `undefined` when the record does not exist. */
   protected abstract rateLimitsOf(
     state: MultiTokenPoolRecordState,
-    update: U,
+    key: K,
   ): MultiTokenPoolRateLimits | undefined
+  /** The record key of a decoded bucket change of this op's side; `undefined` for any other change. */
+  protected abstract changeKey(change: MultiTokenPoolRecordChange): K | undefined
   /** Why a missing record is refused (the store's error, and the op that sets the whole record). */
   protected abstract missingRecord(update: U): string
   /** The record key fields of the ABI struct. */
@@ -136,8 +143,8 @@ export abstract class RateLimitBucketWriteOperation<
       changes.flatMap((c) => {
         if (c.kind !== 'setInlineRateLimitBucket' && c.kind !== 'setPolicyRateLimitBucket')
           return []
-        // the hooks read only the record key, which the decoded change carries
-        const key = c as unknown as U
+        const key = this.changeKey(c)
+        if (key === undefined) return []
         return [
           [
             `${this.pathPrefix}.${this.keyOf(key)}.${c.bucket}`,

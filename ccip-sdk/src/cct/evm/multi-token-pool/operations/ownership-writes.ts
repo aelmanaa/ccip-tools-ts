@@ -20,6 +20,7 @@ import {
   type MultiTokenPoolOwnedTargetParam,
   type MultiTokenPoolOwnedWriteContext,
   MultiTokenPoolOwnedWriteOperation,
+  UNSEALED_OWNED_WRITE,
   ownedTargetInterface,
   ownedTargetLabel,
 } from '../owned-write-operation.ts'
@@ -85,6 +86,7 @@ abstract class TransferOwnedTargetOwnership<
     | 'transferMultiTokenPoolOwnership'
     | 'transferPolicyStoreOwnership'
     | 'transferMultiTokenPoolHooksOwnership'
+  readonly sealing = UNSEALED_OWNED_WRITE
 
   /**
    * Validates both addresses and, when `sender` is known, refuses a self-transfer, as main's
@@ -130,6 +132,7 @@ abstract class AcceptOwnedTargetOwnership<
     | 'acceptPolicyStoreOwnership'
     | 'acceptMultiTokenPoolHooksOwnership'
   protected override readonly signer = 'pendingOwner'
+  readonly sealing = UNSEALED_OWNED_WRITE
 
   protected encode(_chain: EVMChain, _params: P, ctx: MultiTokenPoolOwnedWriteContext): string {
     return ownedTargetInterface(ctx).encodeFunctionData(multiTokenPoolFunctionOf(this.name), [])

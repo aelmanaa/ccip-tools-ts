@@ -166,6 +166,10 @@ export {
 } from './evm/messageCodec.ts'
 import { SolanaChain } from './solana/index.ts'
 export type { SolanaSentSlice, SolanaSplitMode, UnsignedSolanaTx } from './solana/index.ts'
+export type {
+  SolanaPolicyEngineErrorResolver,
+  SolanaProgramError,
+} from './solana/policy-engine-errors.ts'
 import { SuiChain } from './sui/index.ts'
 export type { UnsignedSuiTx } from './sui/index.ts'
 export type { SuiClientLike } from './sui/client.ts'

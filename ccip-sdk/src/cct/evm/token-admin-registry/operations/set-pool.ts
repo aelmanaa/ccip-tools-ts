@@ -39,6 +39,7 @@ import type { EVMChain } from '../../../../evm/index.ts'
 import type { UnsignedEVMTx } from '../../../../evm/types.ts'
 import { canonicalHash, sealMultiTokenPoolSnapshot } from '../../../canonical.ts'
 import { CCTParamsInvalidError, CCTStateChangedError } from '../../../errors.ts'
+import { snapshotChanges } from '../../../multi-token-pool-guard-core.ts'
 import type {
   MultiTokenPoolLaneFinding,
   MultiTokenPoolLaneKey,
@@ -52,7 +53,6 @@ import { reportsMultiTokenPool, resolveMultiTokenPool } from '../../multi-token-
 import { recheckSealedFacts, refusedRecheck } from '../../multi-token-pool/write-operation.ts'
 import { type EVMExecuteParams, EVMOperation, callTx } from '../../operation.ts'
 import { resolvePoolConfigManagerTarget } from '../../pool-config-manager/contracts.ts'
-import { snapshotChanges } from '../../pool-config-manager/guard-run.ts'
 import { validateMultiTokenPoolGuardOptions } from '../../pool-config-manager/guards.ts'
 import { CheckMultiTokenPoolLane } from '../../pool-config-manager/operations/check-multi-token-pool-lane.ts'
 import {
