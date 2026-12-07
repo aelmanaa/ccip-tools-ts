@@ -158,7 +158,20 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
     ExitTokenStateMissing:
       "pass the token's pool State with the opt-out close (the SDK does, from a 2i-aware release)",
     LaneGroupDriven:
-      'a group-driven lane keeps SECURITY on its home record (2i): close the lane, or change the group record',
+      'a group-driven lane keeps SECURITY on its home record (2i), and takes no per-lane assignment (b1): assign the member (assignPoolGroupMemberPolicies), then resync its lanes (resyncPoolGroupMemberLanes); or hand-link the lane',
+    // 2i b1, matched by name
+    TokenHasConfig:
+      "remove the member from its current connection source's subset lists first (setPoolGroupPolicyChainLanes or setPoolGroupChainLanes, the member passed), then assign it",
+    TokenNotInPolicy:
+      'assign the member to this connection policy first (assignPoolGroupMemberPolicies), then add it to the subset',
+    ReassignTooManyChains:
+      'a reassignment reads at most 48 chain records per transaction: the group owner moves it (exempt from the notice), or wait for paged sessions (b2)',
+    LaneAssignmentStale:
+      "resync the member's lanes first (resyncPoolGroupMemberLanes, permissionless), or the token owner or the group owner closes the lane",
+    PolicyHasMembers:
+      'move every member off the policy first (assignPoolGroupMemberPolicies to another source)',
+    MemberPolicyMissing:
+      'pass every named Policy the leaving member is assigned (the SDK does, from a b1-aware release)',
   }
 
 /** Anchor's `AccountDidNotDeserialize`. */

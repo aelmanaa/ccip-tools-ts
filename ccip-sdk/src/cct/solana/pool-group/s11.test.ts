@@ -11,8 +11,8 @@ import { BN, BorshAccountsCoder } from '@coral-xyz/anchor'
 import { Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import { sighash, sizedCoder } from '../../../solana/coder.ts'
-import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-6b40498/BASE_TOKEN_POOL.ts'
-import { IDL as BM_2I } from '../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-15f978b/BASE_TOKEN_POOL.ts'
+import { IDL as BM_2I } from '../../../solana/idl/pool-groups-15f978b/BURN_MINT_TOKEN_POOL.ts'
 import {
   CCTDataDecodeError,
   CCTOperationUnsupportedError,
@@ -133,7 +133,7 @@ describe('S11: the vendored 2i IDL (6b40498) against 2h (7b2843b)', () => {
     assert.ok(checked > 100)
   })
 
-  it('the instructions 2i adds (P-L, P-H, P-T, P-G)', () => {
+  it('the instructions 2i adds (P-L, P-H, P-T, P-G, b1)', () => {
     const had = new Set<string>(BM_2H.instructions.map((i) => i.name))
     assert.deepEqual(
       BM_2I.instructions
@@ -141,6 +141,7 @@ describe('S11: the vendored 2i IDL (6b40498) against 2h (7b2843b)', () => {
         .filter((n) => !had.has(n))
         .sort(),
       [
+        'assignMemberPolicies',
         'getGovernanceDelays',
         'groupExit',
         'observeGroupRoleHolders',
@@ -859,6 +860,8 @@ describe('S11: governance and policy rules (P-G, P-H, P-T)', () => {
       ccvInlineLockedUntil: 0n,
       feeBps10000: false,
       needsFtfBuckets,
+      memberTypes: 0,
+      driver: false,
     })
     const steps = runbookSteps(
       [

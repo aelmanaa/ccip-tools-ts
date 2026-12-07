@@ -415,16 +415,22 @@ const PROBE_TAGS = [
   'observe_group_role',
   'bind_group_member', // `parity2h` since S9a (Q1)
   'set_group_providers', // `parity2i` (2i P-H), S11
+  'assign_member_policies', // `parity2iB1` (2i b1), S11 phase 2
 ].map((n) => sighash('global', n))
 const PARITY_2H_PROBE = 5
 const PARITY_2I_PROBE = 6
+const PARITY_2I_B1_PROBE = 7
 
 /**
  * A `simulateTransaction` answer for a feature probe (`AccountNotInitialized`: present), or
  * `undefined` when the transaction is no probe: its last instruction carries a probe tag and its
  * first account (the fresh group) is not among `accounts`.
  */
-function probeAnswer(accounts: Accounts, tx: VersionedTransaction, features: 'all' | '2g' | '2i') {
+function probeAnswer(
+  accounts: Accounts,
+  tx: VersionedTransaction,
+  features: 'all' | '2g' | '2i' | '2i-b1',
+) {
   const ixs = tx.message.compiledInstructions
   const ix = ixs[ixs.length - 1]
   if (!ix) return undefined
@@ -433,9 +439,13 @@ function probeAnswer(accounts: Accounts, tx: VersionedTransaction, features: 'al
   const first = tx.message.staticAccountKeys[ix.accountKeyIndexes[0] ?? -1]
   if (at < 0 || !first || accounts.has(first.toBase58())) return undefined
   // a 2g program (61671e4) answers the parity2h probe with InstructionFallbackNotFound, a 2h one
-  // (the default, `'all'`) the parity2i probe; a 2i program answers every probe
+  // (the default, `'all'`) the parity2i probe, a 2i one before b1 (6b40498) the parity2iB1 probe;
+  // a 2i program with b1 (15f978b) answers every probe
+  const is2i = features === '2i' || features === '2i-b1'
   const absent =
-    (at === PARITY_2I_PROBE && features !== '2i') || (at === PARITY_2H_PROBE && features === '2g')
+    (at === PARITY_2I_B1_PROBE && features !== '2i-b1') ||
+    (at === PARITY_2I_PROBE && !is2i) ||
+    (at === PARITY_2H_PROBE && features === '2g')
   const code = absent ? 101 : 3012
   return {
     context: { slot: 100 },
@@ -467,11 +477,12 @@ export function chainWith(
     calls?: { multi: number }
     /**
      * What the feature probes of `PROGRAM` answer: a 2h program (default, every feature but
-     * `parity2i`), a 2i program (`'2i'`: every feature), a 2g program (no `parity2h`), or `'none'`:
-     * no program data and no probe answers (the test mocks them itself). A test that puts
+     * `parity2i` and `parity2iB1`), a 2i program before b1 (`'2i'`: all but `parity2iB1`), a 2i
+     * program with b1 (`'2i-b1'`: every feature), a 2g program (no `parity2h`), or `'none'`: no
+     * program data and no probe answers (the test mocks them itself). A test that puts
      * `PROGRAM`'s program data in `accounts` probes on its own too.
      */
-    features?: 'all' | '2g' | '2i' | 'none'
+    features?: 'all' | '2g' | '2i' | '2i-b1' | 'none'
   } = {},
 ): SolanaChain {
   const programData = deriveTokenPoolProgramDataPda(PROGRAM).toBase58()

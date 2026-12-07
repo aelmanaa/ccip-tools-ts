@@ -56,6 +56,7 @@ import { parseOptionalPublicKey, parsePublicKey } from '../../validate.ts'
 import {
   type PoolGroupStateTail,
   decodePoolGroupChainConfigV2,
+  decodePoolGroupMember,
   poolGroupPdas,
   poolGroupRecordView,
 } from '../accounts.ts'
@@ -540,12 +541,27 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
       parsed.typeSource[POLICY_TYPE_INDEX.remotePool] === SOURCE.default
         ? recordPools(gcp, selector)
         : [...new Set(lanes.flatMap((l) => l.ownPools))]
+    // b1 (note 33 open item 2): a hand-linked lane of an assigned member reads the group default
+    // as its member's policy, and starts stale until resynced
+    const assigned = stageAtLeast(parsed.programStage, '2i-b1')
+      ? await assignedMembers(chain, ref.program, ref.group, mints)
+      : []
     return {
       group: ref.group,
       items,
       judge: { failsClosedSeverity: 'error' },
       judgeEach: true,
       ...(findings.length && { findings }),
+      ...(assigned.length && {
+        followUps: () => [
+          {
+            operation: 'resyncPoolGroupMemberLanes',
+            reason:
+              'these members were assigned policies: their new lanes stay stale (fail closed) until resynced (permissionless)',
+            inputs: { tokenAddresses: assigned, remoteChainSelectors: [selector] },
+          },
+        ],
+      }),
       expected: {
         'group.owner': group.owner.toBase58(),
         'group.openMembership': group.openMembership,
@@ -1552,4 +1568,27 @@ export function unlinkLanesStart(
   let start = 6 + records
   while (keys[start] && !keys[start]!.isWritable) start++
   return start
+}
+
+/** The mints among `mints` whose `GroupMember` (of `group`) has an assignment epoch (b1). @internal */
+async function assignedMembers(
+  chain: SolanaChain,
+  program: PublicKey,
+  group: PublicKey,
+  mints: readonly PublicKey[],
+): Promise<string[]> {
+  const addresses = mints.map((m) => poolGroupPdas.groupMember(program, m))
+  const infos = await getMultipleAccountsInfoPaged(chain.connection, addresses)
+  return mints.flatMap((m, i) => {
+    const info = infos[i]
+    if (!info?.owner.equals(program)) return []
+    try {
+      const member = decodePoolGroupMember(info.data, addresses[i]!.toBase58())
+      return member.poolGroupAddress === group.toBase58() && member.assignmentEpoch !== 0
+        ? [m.toBase58()]
+        : []
+    } catch {
+      return []
+    }
+  })
 }

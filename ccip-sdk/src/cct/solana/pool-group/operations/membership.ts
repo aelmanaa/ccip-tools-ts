@@ -136,7 +136,6 @@ import {
   type ParsedGroupWrite,
   decodeOne,
   eventAccounts,
-  everyLane,
   field,
   fittedItems,
   keyField,
@@ -1341,7 +1340,10 @@ export async function closeLanesInstructions(
   const client = createPoolGroupProgram(chain, ref.program, payer)
   const out: TransactionInstruction[] = []
   for (const [selector, lanes] of bySelector) {
-    const records = [...new Set(lanes.flatMap((l) => l.refs))].map((r) =>
+    const b1 = stageAtLeast(stage, '2i-b1')
+      ? await closeLanesB1Extras(chain, ref, selector, lanes)
+      : { records: [], extras: [] }
+    const records = [...new Set([...lanes.flatMap((l) => l.refs), ...b1.records])].map((r) =>
       meta(new PublicKey(r), true),
     )
     out.push(
@@ -1358,7 +1360,11 @@ export async function closeLanesInstructions(
         .remainingAccounts([
           ...records,
           meta(rentOwnerOf(groupOwner, authority), true),
-          ...(stageAtLeast(stage, '2i') ? await closeLanes2iZone(chain, ref, lanes) : []),
+          ...(stageAtLeast(stage, '2i-b1')
+            ? [...(await closeLanes2iZone(chain, ref, lanes, false)), ...b1.extras]
+            : stageAtLeast(stage, '2i')
+              ? await closeLanes2iZone(chain, ref, lanes, true)
+              : []),
           ...lanes.flatMap((l) => l.metas),
         ])
         .instruction(),
@@ -1377,6 +1383,7 @@ async function closeLanes2iZone(
   chain: SolanaChain,
   ref: ParsedPoolGroupRef,
   lanes: readonly CloseLaneEntry[],
+  groupProviderConfig: boolean,
 ): Promise<AccountMeta[]> {
   const mints = uniqueKeys(lanes.map((l) => l.mint))
   const notices = await readExitNotices(chain, ref.program, ref.group, mints)
@@ -1387,10 +1394,47 @@ async function closeLanes2iZone(
       `${notices.size} of these tokens have exit notices; one close passes at most ${MAX_EXIT_NOTICES}: close fewer tokens' lanes at once`,
     )
   return [
-    meta(poolGroupPdas.providerConfig(ref.program, ref.group, PublicKey.default), false),
+    // 2i before b1: the group-scope config leads the zone; b1 moves it among the extras
+    ...(groupProviderConfig
+      ? [meta(poolGroupPdas.providerConfig(ref.program, ref.group, PublicKey.default), false)]
+      : []),
     ...mints.map((m) => meta(deriveTokenPoolConfigPda(ref.program, m), false)),
     ...[...notices.values()].map((n) => meta(new PublicKey(n.address), false)),
   ]
+}
+
+/** b1's close extras after the exit zone: at most `len % 6` = 5 (`CLOSE_LANE_ACCOUNTS` = 6). */
+const MAX_CLOSE_EXTRAS = 5
+
+/**
+ * b1's `close_group_lanes` additions on one chain: each lane's connection scope `ProviderConfig`
+ * (the group's, or its member's named policy's; created or not), and the member's named CONNECTION
+ * record of a lane that follows it: among the records when it exists, else its PDA among the
+ * extras as an absent-record proof (note 33 §8, FR3).
+ * @throws {@link CCTParamsInvalidError} if more than five extras would be passed
+ */
+async function closeLanesB1Extras(
+  chain: SolanaChain,
+  ref: ParsedPoolGroupRef,
+  selector: bigint,
+  lanes: readonly CloseLaneEntry[],
+): Promise<{ records: string[]; extras: AccountMeta[] }> {
+  const scopes = uniqueKeys(lanes.map((l) => l.connectionPolicy ?? PublicKey.default))
+  const named = uniqueKeys(lanes.flatMap((l) => (l.connectionPolicy ? [l.connectionPolicy] : [])))
+  const recordKeys = named.map((p) => poolGroupPdas.policyChain(ref.program, p, selector))
+  const infos = await getMultipleAccountsInfoPaged(chain.connection, recordKeys)
+  const records = recordKeys.filter((_, i) => !!infos[i]).map((r) => r.toBase58())
+  const extras = [
+    ...scopes.map((s) => meta(poolGroupPdas.providerConfig(ref.program, ref.group, s), false)),
+    ...recordKeys.filter((_, i) => !infos[i]).map((r) => meta(r, false)),
+  ]
+  if (extras.length > MAX_CLOSE_EXTRAS)
+    throw new CCTParamsInvalidError(
+      'closePoolGroupLanes',
+      'tokenAddresses',
+      `the lanes toward ${selector} need ${extras.length} scope configs and absent-record proofs; one close passes at most ${MAX_CLOSE_EXTRAS}: close the lanes of fewer connection policies at once`,
+    )
+  return { records, extras }
 }
 
 // ─── close_group_members ─────────────────────────────────────────────────────────────────────
@@ -1549,8 +1593,20 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
         )
     })
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
+    // b1: a leaving member's named policies trail the members (`MemberPolicyMissing` otherwise)
+    const memberPolicies = (m: (typeof members)[number]) =>
+      stageAtLeast(parsed.programStage, '2i-b1')
+        ? [...new Set(m.policyIds.filter((id): id is number => id !== null))].map((id) =>
+            poolGroupPdas.policy(ref.program, ref.group, id).toBase58(),
+          )
+        : []
+    const stride = CLOSE_MEMBER_ACCOUNTS + 4 * listed.length
+    const policiesOf = (chunk: readonly { policies: string[] }[]) => [
+      ...new Set(chunk.flatMap((e) => e.policies)),
+    ]
     const entries = members.map((m, i) => ({
       mint: mints[i]!,
+      policies: memberPolicies(m),
       notice: noticeOf.get(i) ?? [],
       metas: [
         meta(addresses[i]!, true),
@@ -1591,11 +1647,15 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
             meta(rentOwnerOf(group.owner, authority), true),
             ...chunk.flatMap((e) => e.notice),
             ...chunk.flatMap((e) => e.metas),
+            ...policiesOf(chunk).map((p) => meta(new PublicKey(p), true)),
           ])
           .instruction(),
       {
         signerRoles: { [authority.toBase58()]: admin ? 'pool-group-role' : 'pool-owner' },
-        admits: (chunk) => chunk.filter((e) => e.notice.length).length <= MAX_EXIT_NOTICES,
+        // the policy suffix is read as `len % stride` (review 33-A Nit-1): fewer than a member's
+        admits: (chunk) =>
+          chunk.filter((e) => e.notice.length).length <= MAX_EXIT_NOTICES &&
+          policiesOf(chunk).length < stride,
         tokenAddressesOf: (chunk) => chunk.map((e) => e.mint.toBase58()),
         describe: (e) =>
           `the member ${e.mint.toBase58()}${listed.length ? ` (8 + 4 accounts per each of the ${listed.length} listed fee token(s); pass budget.lookupTableAddresses with a table holding the group, its registry, the fee mints, their token programs, the member's vaults and the fee recipient's token accounts)` : ''}`,
@@ -1677,9 +1737,15 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
     // 2i a1: sealed notices (each with its payer) follow the wallet
     const sealedNotices = sealed['exit.notices']
     const notices = new Set(Array.isArray(sealedNotices) ? sealedNotices.map(String) : [])
-    const members = ixs.flatMap((d) =>
-      everyLane([d], leaveMembersStart(d.ix.keys, notices), stride),
-    )
+    const members = ixs.flatMap((d) => {
+      const keys = d.ix.keys.slice(leaveMembersStart(d.ix.keys, notices))
+      // b1: the trailing `Policy` suffix (fewer than a member's accounts) is not a member
+      const whole = keys.length - (keys.length % stride)
+      return keys
+        .slice(0, whole)
+        .filter((_, i) => i % stride === 0)
+        .map((k) => k.pubkey)
+    })
     return {
       ...proposalBase(ref, ixs[0]!.ix.keys[3]!.pubkey, guardOptions),
       lanes: { members },

@@ -15,6 +15,7 @@ import { SolanaQuery } from '../../query.ts'
 import { parsePublicKey } from '../../validate.ts'
 import {
   GROUP_EXT_2I_REVISION,
+  LANE_FLAG_DRIVER,
   LANE_FLAG_RATE_LIMIT_SYNCED,
   groupExt2i,
   poolGroupPdas,
@@ -30,6 +31,7 @@ import {
 } from '../operations/common.ts'
 import { readPoolGroupLaneStates } from '../operations/lane.ts'
 import { GROUP_HAS_REMOTE_TOKEN_SOURCE } from '../operations/providers.ts'
+import { poolGroupLaneStale } from '../operations/resync.ts'
 import { poolGroupProgramStage } from '../program.ts'
 import type {
   GetPoolGroup2iStateParams,
@@ -167,7 +169,7 @@ export async function readPoolGroup2iState(
 
 /** One linked lane's 2i facts. @internal */
 export function lane2iState(
-  s: Pick<PoolGroupLaneState, 'mint' | 'selector' | 'ext' | 'v2' | 'ftfOverride'>,
+  s: Pick<PoolGroupLaneState, 'mint' | 'selector' | 'ext' | 'v2' | 'ftfOverride' | 'token'>,
 ): PoolGroupLane2iState {
   const ext = s.ext!
   const fee = s.v2?.lane.fee
@@ -183,6 +185,9 @@ export function lane2iState(
       (s.ftfOverride === 'missing' || s.ftfOverride === 'standard'),
     feeBps10000:
       !!fee && (fee.finalityTransferFeeBps >= 10_000 || fee.fastFinalityTransferFeeBps >= 10_000),
+    memberTypes: ext.memberTypes,
+    driver: (ext.laneFlags & LANE_FLAG_DRIVER) !== 0,
+    ...(s.token && { stale: poolGroupLaneStale(ext, s.token.slot) }),
   }
 }
 

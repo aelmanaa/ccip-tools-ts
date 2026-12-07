@@ -1,6 +1,6 @@
 /**
  * Decoders and PDA derivations for the accounts of the Solana pool-groups program (the
- * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-6b40498`, stage 2h).
+ * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-15f978b`, stage 2h).
  *
  * The IDL accounts decode with the vendored IDL coder. `GroupMember`, `GroupRegistry`, the
  * `ChainConfigV2` tail and the `State` pause tail are not IDL accounts and are decoded by hand, with
@@ -25,7 +25,7 @@ import { sizedCoder } from '../../../solana/coder.ts'
 import {
   type BurnmintTokenPoolGroups,
   IDL as POOL_GROUPS_BURN_MINT_IDL,
-} from '../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
+} from '../../../solana/idl/pool-groups-15f978b/BURN_MINT_TOKEN_POOL.ts'
 import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-group-hook.ts'
 import { toLeArray } from '../../../utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
@@ -52,6 +52,11 @@ export { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-gro
 const CHAIN_CONFIG_INIT_SPACE = 4 + 4 + 64 + 1 + 2 * (8 + 8 + 17)
 /** Bytes of a `GroupChainPolicy` before its subset bitmap (`GROUP_CHAIN_POLICY_FIXED_LEN`). @internal */
 export const GROUP_CHAIN_POLICY_FIXED_LEN = 2074
+/**
+ * `POLICY_CHAIN_RECORD_FIXED_LEN` (b1): a named policy's chain record's subset bitmap starts here.
+ * @internal
+ */
+export const POLICY_CHAIN_RECORD_FIXED_LEN = 2117
 
 // `GroupMember` and `GroupRegistry` are not IDL accounts; their discriminators are Anchor's
 const GROUP_MEMBER_DISCRIMINATOR = BorshAccountsCoder.accountDiscriminator('GroupMember')
@@ -194,7 +199,20 @@ export type PoolGroupMemberAccount = {
   rentReceiver: string
   remoteTokens: { remoteChainSelectors: bigint[]; token: Buffer; decimals: number }[]
   lanePayers: { remoteChainSelector: bigint; payer: string }[]
+  /**
+   * 2i b1 (`MemberExt2i`, version 2): the member's source per policy type, in `PolicyType` order
+   * (CONNECTION, FEE, RATE_LIMIT, SECURITY, REMOTE_POOL, DEST_OVERHEAD): `null` for the group's
+   * own records, else the named policy id (stored as `id + 1`). All `null` on version 1.
+   */
+  policyIds: (number | null)[]
+  /** b1: the member's assignment epoch (0: never assigned). */
+  assignmentEpoch: number
+  /** b1: an upper bound of its CONNECTION policy's records whose subset holds its bit. */
+  connectionSubsetCount: number
 }
+
+/** `MemberExt2i::LEN`. @internal */
+export const MEMBER_EXT_2I_LEN = 32
 
 /** A decoded `GroupRegistry` (version 1, 82 bytes; or version 2, 211 bytes with the fee tokens). @internal */
 export type PoolGroupRegistryAccount = {
@@ -613,8 +631,15 @@ export function decodePoolGroupMember(data: Buffer, account: string): PoolGroupM
     decimals: c.u8(),
   }))
   const lanePayers = c.vec(() => ({ remoteChainSelector: c.u64(), payer: c.pubkey() }))
+  // 2i b1: version 2 appends `MemberExt2i` (policy refs, the epoch, the subset count)
+  const refs = version >= 2 ? Array.from({ length: 6 }, () => c.u32()) : [0, 0, 0, 0, 0, 0]
+  const assignmentEpoch = version >= 2 ? c.u32() : 0
+  const connectionSubsetCount = version >= 2 ? c.u32() : 0
   c.end()
   return {
+    policyIds: refs.map((r) => (r === 0 ? null : r - 1)),
+    assignmentEpoch,
+    connectionSubsetCount,
     version,
     poolGroupAddress,
     mint,

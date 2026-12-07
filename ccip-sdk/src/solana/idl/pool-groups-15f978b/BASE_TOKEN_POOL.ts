@@ -1,11 +1,12 @@
 /**
  * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2i groups P-L,
- * P-H, P-T and P-G merged): the shared types, events and errors of the pool-groups burn-mint
+ * P-H, P-T, P-G and b1 merged): the shared types, events and errors of the pool-groups burn-mint
  * program. Has no instructions.
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@6b40498 (branch
- * solana-groups-2i), contracts/target/idl/base_token_pool.json. Error codes and events are a
- * superset of `pool-groups-7b2843b` (2h): every 2h code keeps its name.
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@15f978b (branch
+ * solana-groups-2i: 6b40498 + b1), contracts/target/idl/base_token_pool.json.
+ * Error codes and events are a superset of `pool-groups-7b2843b` (2h): every 2h code keeps its
+ * name.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * event discriminator checked against the IDL's; regenerate rather than edit. Newtypes are inlined
@@ -571,6 +572,25 @@ export type BaseTokenPoolGroups = {
           { name: 'RemotePool'; fields: [{ defined: 'RemotePoolSection' }] },
           { name: 'FeeType'; fields: [{ defined: 'FeeTypeSection' }] },
           { name: 'DestOverhead'; fields: [{ defined: 'DestOverheadSection' }] },
+        ]
+      }
+    },
+    {
+      name: 'PolicyType'
+      docs: [
+        'The six EVM policy types (increment 2h, G10), each assignable on its own. Storage does not',
+        'move: the types are field views of [`PolicySections`] (see [`PolicyType::class`]). The index is',
+        'the bit in `classes` and `inherits_default` masks; bits 0-3 are the [`PolicyClass`] bits.',
+      ]
+      type: {
+        kind: 'enum'
+        variants: [
+          { name: 'Connection' },
+          { name: 'Fee' },
+          { name: 'RateLimit' },
+          { name: 'Security' },
+          { name: 'RemotePool' },
+          { name: 'DestOverhead' },
         ]
       }
     },
@@ -1539,6 +1559,22 @@ export type BaseTokenPoolGroups = {
       ]
     },
     {
+      name: 'MemberPoliciesAssigned'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'policyType'; type: { defined: 'PolicyType' }; index: false },
+        {
+          name: 'policy'
+          docs: ["`None`: the group's own records."]
+          type: { option: 'publicKey' }
+          index: false
+        },
+        { name: 'previousPolicy'; type: { option: 'publicKey' }; index: false },
+        { name: 'mints'; type: { vec: 'publicKey' }; index: false },
+        { name: 'assignmentEpoch'; type: 'u32'; index: false },
+      ]
+    },
+    {
       name: 'MintAuthorityTransferred'
       fields: [
         { name: 'mint'; type: 'publicKey'; index: false },
@@ -1599,6 +1635,19 @@ export type BaseTokenPoolGroups = {
       ]
     },
     { name: 'ParityCutoverSet'; fields: [{ name: 'group'; type: 'publicKey'; index: false }] },
+    {
+      name: 'PolicyChainLanesSet'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'policy'; type: 'publicKey'; index: false },
+        { name: 'remoteChainSelector'; type: 'u64'; index: false },
+        { name: 'previousMode'; type: { defined: 'GroupLaneMode' }; index: false },
+        { name: 'mode'; type: { defined: 'GroupLaneMode' }; index: false },
+        { name: 'drivenLanesPaused'; type: 'bool'; index: false },
+        { name: 'removed'; type: { vec: 'u32' }; index: false },
+        { name: 'added'; type: { vec: 'u32' }; index: false },
+      ]
+    },
     {
       name: 'PolicyChainRecordAdded'
       fields: [
@@ -2638,6 +2687,32 @@ export type BaseTokenPoolGroups = {
       name: 'ExitTokenStateMissing'
       msg: "An opt-out close of a lane the group still admits needs the mint's State"
     },
+    {
+      code: 6197
+      name: 'TokenHasConfig'
+      msg: 'The token is in a subset list of its current connection source: remove it there first (EVM TokenHasConfig)'
+    },
+    {
+      code: 6198
+      name: 'TokenNotInPolicy'
+      msg: 'Only a member assigned to this connection policy can join its subset (EVM TokenNotInPolicy); bulk bitmap writes are refused on named records'
+    },
+    {
+      code: 6199
+      name: 'ReassignTooManyChains'
+      msg: 'A member reassignment checks at most 48 chain records in one transaction'
+    },
+    {
+      code: 6200
+      name: 'LaneAssignmentStale'
+      msg: "The lane does not follow its member's current policy assignment: resync it (assign_lane_policies with follow_member)"
+    },
+    { code: 6201; name: 'PolicyHasMembers'; msg: 'Members are still assigned to this policy' },
+    {
+      code: 6202
+      name: 'MemberPolicyMissing'
+      msg: 'A policy the leaving member is assigned was not passed (pass every assigned Policy after the members)'
+    },
   ]
 }
 
@@ -3204,6 +3279,25 @@ export const IDL: BaseTokenPoolGroups = {
           { name: 'RemotePool', fields: [{ defined: 'RemotePoolSection' }] },
           { name: 'FeeType', fields: [{ defined: 'FeeTypeSection' }] },
           { name: 'DestOverhead', fields: [{ defined: 'DestOverheadSection' }] },
+        ],
+      },
+    },
+    {
+      name: 'PolicyType',
+      docs: [
+        'The six EVM policy types (increment 2h, G10), each assignable on its own. Storage does not',
+        'move: the types are field views of [`PolicySections`] (see [`PolicyType::class`]). The index is',
+        'the bit in `classes` and `inherits_default` masks; bits 0-3 are the [`PolicyClass`] bits.',
+      ],
+      type: {
+        kind: 'enum',
+        variants: [
+          { name: 'Connection' },
+          { name: 'Fee' },
+          { name: 'RateLimit' },
+          { name: 'Security' },
+          { name: 'RemotePool' },
+          { name: 'DestOverhead' },
         ],
       },
     },
@@ -4177,6 +4271,22 @@ export const IDL: BaseTokenPoolGroups = {
       ],
     },
     {
+      name: 'MemberPoliciesAssigned',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'policyType', type: { defined: 'PolicyType' }, index: false },
+        {
+          name: 'policy',
+          docs: ["`None`: the group's own records."],
+          type: { option: 'publicKey' },
+          index: false,
+        },
+        { name: 'previousPolicy', type: { option: 'publicKey' }, index: false },
+        { name: 'mints', type: { vec: 'publicKey' }, index: false },
+        { name: 'assignmentEpoch', type: 'u32', index: false },
+      ],
+    },
+    {
       name: 'MintAuthorityTransferred',
       fields: [
         { name: 'mint', type: 'publicKey', index: false },
@@ -4237,6 +4347,19 @@ export const IDL: BaseTokenPoolGroups = {
       ],
     },
     { name: 'ParityCutoverSet', fields: [{ name: 'group', type: 'publicKey', index: false }] },
+    {
+      name: 'PolicyChainLanesSet',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'policy', type: 'publicKey', index: false },
+        { name: 'remoteChainSelector', type: 'u64', index: false },
+        { name: 'previousMode', type: { defined: 'GroupLaneMode' }, index: false },
+        { name: 'mode', type: { defined: 'GroupLaneMode' }, index: false },
+        { name: 'drivenLanesPaused', type: 'bool', index: false },
+        { name: 'removed', type: { vec: 'u32' }, index: false },
+        { name: 'added', type: { vec: 'u32' }, index: false },
+      ],
+    },
     {
       name: 'PolicyChainRecordAdded',
       fields: [
@@ -5275,6 +5398,32 @@ export const IDL: BaseTokenPoolGroups = {
       code: 6196,
       name: 'ExitTokenStateMissing',
       msg: "An opt-out close of a lane the group still admits needs the mint's State",
+    },
+    {
+      code: 6197,
+      name: 'TokenHasConfig',
+      msg: 'The token is in a subset list of its current connection source: remove it there first (EVM TokenHasConfig)',
+    },
+    {
+      code: 6198,
+      name: 'TokenNotInPolicy',
+      msg: 'Only a member assigned to this connection policy can join its subset (EVM TokenNotInPolicy); bulk bitmap writes are refused on named records',
+    },
+    {
+      code: 6199,
+      name: 'ReassignTooManyChains',
+      msg: 'A member reassignment checks at most 48 chain records in one transaction',
+    },
+    {
+      code: 6200,
+      name: 'LaneAssignmentStale',
+      msg: "The lane does not follow its member's current policy assignment: resync it (assign_lane_policies with follow_member)",
+    },
+    { code: 6201, name: 'PolicyHasMembers', msg: 'Members are still assigned to this policy' },
+    {
+      code: 6202,
+      name: 'MemberPolicyMissing',
+      msg: 'A policy the leaving member is assigned was not passed (pass every assigned Policy after the members)',
     },
   ],
 }

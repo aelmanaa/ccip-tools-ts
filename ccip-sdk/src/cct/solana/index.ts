@@ -70,6 +70,7 @@ import {
   runPoolGroupMigrationRunbook,
 } from './pool-group/operations/lifecycle.ts'
 import { POOL_GROUP_MEMBER_ADMIN_OPERATIONS } from './pool-group/operations/member-admin.ts'
+import { POOL_GROUP_MEMBER_POLICY_OPERATIONS } from './pool-group/operations/member-policies.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './pool-group/operations/membership.ts'
 import { POOL_GROUP_MIGRATION_OPERATIONS } from './pool-group/operations/migration.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from './pool-group/operations/pauses.ts'
@@ -163,6 +164,8 @@ import type {
   ExecuteApplyPoolGroupListUpdatesResult,
   ExecuteAssignPoolGroupLanePoliciesParams,
   ExecuteAssignPoolGroupLanePoliciesResult,
+  ExecuteAssignPoolGroupMemberPoliciesParams,
+  ExecuteAssignPoolGroupMemberPoliciesResult,
   ExecuteBindPoolGroupMembersParams,
   ExecuteBindPoolGroupMembersResult,
   ExecuteCancelPoolGroupOwnershipTransferParams,
@@ -233,6 +236,8 @@ import type {
   ExecuteResetPoolGroupLaneBucketsResult,
   ExecuteResetPoolGroupPolicySecurityParams,
   ExecuteResetPoolGroupPolicySecurityResult,
+  ExecuteResyncPoolGroupMemberLanesParams,
+  ExecuteResyncPoolGroupMemberLanesResult,
   ExecuteRevokePoolGroupRoleParams,
   ExecuteRevokePoolGroupRoleResult,
   ExecuteRollbackPoolGroupAdminDelayParams,
@@ -271,6 +276,8 @@ import type {
   ExecuteSetPoolGroupParityCutoverResult,
   ExecuteSetPoolGroupPauseParams,
   ExecuteSetPoolGroupPauseResult,
+  ExecuteSetPoolGroupPolicyChainLanesParams,
+  ExecuteSetPoolGroupPolicyChainLanesResult,
   ExecuteSetPoolGroupPolicyDefaultParams,
   ExecuteSetPoolGroupPolicyDefaultResult,
   ExecuteSetPoolGroupPolicyEngineParams,
@@ -315,6 +322,8 @@ import type {
   GenerateApplyPoolGroupListUpdatesResult,
   GenerateAssignPoolGroupLanePoliciesParams,
   GenerateAssignPoolGroupLanePoliciesResult,
+  GenerateAssignPoolGroupMemberPoliciesParams,
+  GenerateAssignPoolGroupMemberPoliciesResult,
   GenerateBindPoolGroupMembersParams,
   GenerateBindPoolGroupMembersResult,
   GenerateCancelPoolGroupOwnershipTransferParams,
@@ -385,6 +394,8 @@ import type {
   GenerateResetPoolGroupLaneBucketsResult,
   GenerateResetPoolGroupPolicySecurityParams,
   GenerateResetPoolGroupPolicySecurityResult,
+  GenerateResyncPoolGroupMemberLanesParams,
+  GenerateResyncPoolGroupMemberLanesResult,
   GenerateRevokePoolGroupRoleParams,
   GenerateRevokePoolGroupRoleResult,
   GenerateRollbackPoolGroupAdminDelayParams,
@@ -423,6 +434,8 @@ import type {
   GenerateSetPoolGroupParityCutoverResult,
   GenerateSetPoolGroupPauseParams,
   GenerateSetPoolGroupPauseResult,
+  GenerateSetPoolGroupPolicyChainLanesParams,
+  GenerateSetPoolGroupPolicyChainLanesResult,
   GenerateSetPoolGroupPolicyDefaultParams,
   GenerateSetPoolGroupPolicyDefaultResult,
   GenerateSetPoolGroupPolicyEngineParams,
@@ -6489,6 +6502,144 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     opts: ExecuteSetPoolGroupSendBudgetParams,
   ): Promise<ExecuteSetPoolGroupSendBudgetResult> {
     return POOL_GROUP_RECORD_OPERATIONS.setPoolGroupSendBudget.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `assign_member_policies`: assigns one policy type of a batch of members to a named policy or to the group's own records (2i b1, EVM `applyTokenPolicyUpdates` per token), then resyncs their lanes.
+   * @remarks Needs a 2i pool program with b1. Signer: `CONFIG_ROLE`, `TOKEN_MANAGER_ROLE` or the type's role; CONNECTION needs `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE`. The members must share their current source. Each transaction resyncs its members' lanes right after the assignment where it fits; lanes left stale are reported (`LANE_ASSIGNMENT_STALE`). Members per transaction: ⌊(64 − 8 − records − grants) / 2⌋, the records (CONNECTION subset proof, SECURITY under a notice) in a lookup table. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is before b1 (feature
+   * `parity2iB1` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedAssignPoolGroupMemberPolicies({ poolGroupId, policyType: 'connection', policyId: 3, tokenAddresses: [mint], payer })
+   * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolTokenPolicyUpdates} (EVM; shape differs)
+   */
+  generateUnsignedAssignPoolGroupMemberPolicies(
+    opts: GenerateAssignPoolGroupMemberPoliciesParams,
+  ): Promise<GenerateAssignPoolGroupMemberPoliciesResult> {
+    return POOL_GROUP_MEMBER_POLICY_OPERATIONS.assignPoolGroupMemberPolicies.generate(
+      this.chain,
+      opts,
+    )
+  }
+  /**
+   * Signs and sends `assign_member_policies`: assigns one policy type of a batch of members to a named policy or to the group's own records (2i b1, EVM `applyTokenPolicyUpdates` per token), then resyncs their lanes.
+   * @remarks As {@link SolanaTokenManager.generateUnsignedAssignPoolGroupMemberPolicies}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is before b1
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.assignPoolGroupMemberPolicies({ poolGroupId, policyType: 'connection', policyId: 3, tokenAddresses: [mint], wallet })
+   * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolTokenPolicyUpdates} (EVM; shape differs)
+   */
+  assignPoolGroupMemberPolicies(
+    opts: ExecuteAssignPoolGroupMemberPoliciesParams,
+  ): Promise<ExecuteAssignPoolGroupMemberPoliciesResult> {
+    return POOL_GROUP_MEMBER_POLICY_OPERATIONS.assignPoolGroupMemberPolicies.execute(
+      this.chain,
+      opts,
+    )
+  }
+  /**
+   * Builds the unsigned `assign_lane_policies` with `follow_member`: resyncs members' lanes to their current policy assignment (2i b1, permissionless).
+   * @remarks Needs a 2i pool program with b1. Permissionless: the payer signs and pays any growth. One instruction per chain; lanes whose record is missing are reported (`LANE_ASSIGNMENT_STALE`), not resynced. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is before b1 (feature
+   * `parity2iB1` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedResyncPoolGroupMemberLanes({ poolGroupId, tokenAddresses: [mint], payer })
+   * ```
+   */
+  generateUnsignedResyncPoolGroupMemberLanes(
+    opts: GenerateResyncPoolGroupMemberLanesParams,
+  ): Promise<GenerateResyncPoolGroupMemberLanesResult> {
+    return POOL_GROUP_MEMBER_POLICY_OPERATIONS.resyncPoolGroupMemberLanes.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `assign_lane_policies` with `follow_member`: resyncs members' lanes to their current policy assignment (2i b1, permissionless).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedResyncPoolGroupMemberLanes}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is before b1
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.resyncPoolGroupMemberLanes({ poolGroupId, tokenAddresses: [mint], wallet })
+   * ```
+   */
+  resyncPoolGroupMemberLanes(
+    opts: ExecuteResyncPoolGroupMemberLanesParams,
+  ): Promise<ExecuteResyncPoolGroupMemberLanesResult> {
+    return POOL_GROUP_MEMBER_POLICY_OPERATIONS.resyncPoolGroupMemberLanes.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `set_group_chain_lanes` with `policy_id`: sets the lane mode, driven pause and subset of a named connection policy's chain record (2i b1, EVM `applySubsetTokenUpdates` per policy).
+   * @remarks Needs a 2i pool program with b1. Signer: `CONFIG_ROLE`, `POLICY_ROLE` or `CONNECTION_ROLE` for lane changes; a pause role for the pause. An added member must be assigned this connection policy (`TokenNotInPolicy`); a removed one is passed so its subset count stays exact. Enabling from `'off'` starts paused. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is before b1 (feature
+   * `parity2iB1` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupPolicyChainLanes({ poolGroupId, policyId: 3, remoteChainSelector, laneMode: 'subset', addTokens: [mint], payer })
+   * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolSubsetTokenUpdates} (EVM; shape differs)
+   */
+  generateUnsignedSetPoolGroupPolicyChainLanes(
+    opts: GenerateSetPoolGroupPolicyChainLanesParams,
+  ): Promise<GenerateSetPoolGroupPolicyChainLanesResult> {
+    return POOL_GROUP_MEMBER_POLICY_OPERATIONS.setPoolGroupPolicyChainLanes.generate(
+      this.chain,
+      opts,
+    )
+  }
+  /**
+   * Signs and sends `set_group_chain_lanes` with `policy_id`: sets the lane mode, driven pause and subset of a named connection policy's chain record (2i b1, EVM `applySubsetTokenUpdates` per policy).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSetPoolGroupPolicyChainLanes}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is before b1
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.setPoolGroupPolicyChainLanes({ poolGroupId, policyId: 3, remoteChainSelector, laneMode: 'subset', addTokens: [mint], wallet })
+   * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolSubsetTokenUpdates} (EVM; shape differs)
+   */
+  setPoolGroupPolicyChainLanes(
+    opts: ExecuteSetPoolGroupPolicyChainLanesParams,
+  ): Promise<ExecuteSetPoolGroupPolicyChainLanesResult> {
+    return POOL_GROUP_MEMBER_POLICY_OPERATIONS.setPoolGroupPolicyChainLanes.execute(
+      this.chain,
+      opts,
+    )
   }
   /**
    * Builds the unsigned `set_policy_engine` flip: every SECURITY section of the pool group that uses one policy-engine instance unscoped is set to its scoped signer, in one transaction (2i P-H a13, recheck N-1).

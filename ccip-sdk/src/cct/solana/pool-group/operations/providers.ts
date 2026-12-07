@@ -16,13 +16,13 @@ import {
   SystemProgram,
 } from '@solana/web3.js'
 
-import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-15f978b/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
 import { toLeArray } from '../../../../utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
-import { parsePublicKey } from '../../validate.ts'
+import { parsePublicKey, validateInteger } from '../../validate.ts'
 import { type GroupAccount, groupExt2i, poolGroupPdas, poolGroupsCoder } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
@@ -44,8 +44,9 @@ import type {
   ProvePoolGroupLaneUidParams,
   SetPoolGroupProvidersParams,
 } from '../write-types.ts'
-import { type ParsedPoolGroupRef, readPoolGroup, validateSelector } from './common.ts'
+import { type ParsedPoolGroupRef, decodeOwned, readPoolGroup, validateSelector } from './common.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
+import { requireCarried } from './policies.ts'
 import {
   type ParsedGroupWrite,
   type PoolGroupBuild,
@@ -75,6 +76,8 @@ export type GroupProvidersRequest =
   | {
       /** a11: where materialize reads a member's remote token. */
       kind: 'remoteTokenSource'
+      /** b1 (row 21): the named connection policy whose scope the source sets; omitted: the group's. */
+      policyId?: number
       source:
         | { kind: 'memberList' }
         | { kind: 'memberUniform' }
@@ -113,24 +116,30 @@ export async function setGroupProvidersInstruction(
   let rest: AccountMeta[]
   if (request.kind === 'remoteTokenSource') {
     const s = request.source
-    update = {
-      remoteTokenSource: {
-        source:
-          s.kind === 'memberList'
-            ? { memberList: {} }
-            : s.kind === 'memberUniform'
-              ? { memberUniform: {} }
-              : {
-                  provider: {
-                    0: {
-                      program: s.program,
-                      staticAccounts: s.staticAccounts,
-                      perMintEntry: s.perMintEntry,
-                    },
-                  },
+    const source =
+      s.kind === 'memberList'
+        ? { memberList: {} }
+        : s.kind === 'memberUniform'
+          ? { memberUniform: {} }
+          : {
+              provider: {
+                0: {
+                  program: s.program,
+                  staticAccounts: s.staticAccounts,
+                  perMintEntry: s.perMintEntry,
                 },
-      },
-    }
+              },
+            }
+    const policyId = request.policyId
+    if (policyId !== undefined) {
+      // b1 `PolicyRemoteTokenSource`: `[ProviderConfig(group, Policy) (w), system, Policy (w),
+      // provider?]`
+      requireStage(b.stage, '2i-b1', b.program, b.operation, "a named policy's remote-token source")
+      const policy = poolGroupPdas.policy(b.program, group, policyId)
+      lead.splice(0, 1, meta(poolGroupPdas.providerConfig(b.program, group, policy), true))
+      lead.push(meta(policy, true))
+      update = { policyRemoteTokenSource: { policyId, source } }
+    } else update = { remoteTokenSource: { source } }
     rest = s.kind === 'provider' ? [meta(s.program, false)] : []
   } else {
     const f = request.factory
@@ -320,11 +329,15 @@ export class SetPoolGroupProviders extends PoolGroupWriteOperation<
         'give exactly one of remoteTokenSource and uidFactory',
       )
     if (src !== undefined) {
+      const policyId = params.policyId
+      if (policyId !== undefined) validateInteger(this.name, 'policyId', policyId, 0, 0xffff_fffe)
+      const scope = policyId !== undefined ? { policyId } : {}
       if (src.kind === 'provider')
         return {
           ...base,
           update: {
             kind: 'remoteTokenSource',
+            ...scope,
             source: {
               kind: 'provider',
               program: parsePublicKey(this.name, 'remoteTokenSource.program', src.program),
@@ -345,7 +358,7 @@ export class SetPoolGroupProviders extends PoolGroupWriteOperation<
           'remoteTokenSource.kind',
           "must be 'memberList', 'memberUniform' or 'provider'",
         )
-      return { ...base, update: { kind: 'remoteTokenSource', source: { kind } } }
+      return { ...base, update: { kind: 'remoteTokenSource', ...scope, source: { kind } } }
     }
     const f = params.uidFactory
     return {
@@ -380,6 +393,23 @@ export class SetPoolGroupProviders extends PoolGroupWriteOperation<
         ? ({ kind: 'policy', needed: { all: roleBit('CONNECTION_ROLE') } } as const)
         : ({ kind: 'token', needed: { any: 0 } } as const)
     requireGate(this.name, group, authority, gate, this.name)
+    // b1 (row 21): a named scope's policy must carry CONNECTION
+    if (update.kind === 'remoteTokenSource' && update.policyId !== undefined) {
+      const address = poolGroupPdas.policy(ref.program, ref.group, update.policyId)
+      const info = await chain.connection.getAccountInfo(address)
+      if (!info)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'policyId',
+          `policy ${update.policyId} does not exist`,
+        )
+      requireCarried(
+        this.name,
+        decodeOwned('policy', info, address, ref.program),
+        'connection',
+        update.policyId,
+      )
+    }
     const selectors = group.chainSelectors.map(toBigInt)
     const ix = await setGroupProvidersInstruction(
       buildOf(chain, parsed, this.name),
@@ -437,12 +467,16 @@ export class SetPoolGroupProviders extends PoolGroupWriteOperation<
                 },
         },
       }
-    const source = field(update, 'remoteTokenSource', 'source')
+    const named = field(update, 'policyRemoteTokenSource')
+    const source =
+      named !== undefined ? field(named, 'source') : field(update, 'remoteTokenSource', 'source')
     const provider = field(source, 'provider', '0')
+    const policyId = named !== undefined ? bigField(field(named, 'policyId')) : undefined
     return {
       ...base,
       update: {
         kind: 'remoteTokenSource',
+        ...(policyId !== undefined && { policyId: Number(policyId) }),
         source: provider
           ? {
               kind: 'provider',

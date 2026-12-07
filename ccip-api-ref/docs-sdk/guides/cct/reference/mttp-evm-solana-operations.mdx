@@ -45,7 +45,7 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `getMultiTokenPoolTransferQuote` | `getMultiTokenPoolTransferQuote` | yes | Quotes a transfer from the pool's own `getFee`, adding the basis-point token fee the Router's quote leaves out: `feeDeducted` and the `netAmount` the receiver gets. |
 | `applyMultiTokenPoolInlineConnectionConfigUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Sets and removes inline connection records (the remote token of one lane). |
 | `applyMultiTokenPoolConnectionPolicyConfigUpdates` ✓ | `setPoolGroupChainPolicy`, `editPoolGroupPolicyChainRecord` |  | Sets and removes connection policy records, and removes whole connection policies. |
-| `applyMultiTokenPoolSubsetTokenUpdates` ✓ | `setPoolGroupChainLanes` |  | Adds tokens to, and removes them from, the subset lists of connection policy records with `onlySubsetTokens`. |
+| `applyMultiTokenPoolSubsetTokenUpdates` ✓ | `setPoolGroupChainLanes`, `setPoolGroupPolicyChainLanes` (shape differs) |  | Adds tokens to, and removes them from, the subset lists of connection policy records with `onlySubsetTokens`. |
 | `applyMultiTokenPoolRemoteTokenAddressProviderUpdates` ✓ | `setPoolGroupMemberRemoteTokens`, `setPoolGroupProviders` (shape differs) |  | Sets or clears the remote token address provider of connection policies. |
 | `applyMultiTokenPoolInlineRemotePoolConfigUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Sets and removes inline remote pool records (the pools a lane trusts, the data format it sends, and whether it also trusts its policy's pools). |
 | `applyMultiTokenPoolRemotePoolPolicyConfigUpdates` ✓ | `setPoolGroupChainPolicy`, `editPoolGroupPolicyChainRecord`, `setPoolGroupPolicyRemotePoolEntry` |  | Sets and removes remote pool policy records, and removes whole remote pool policies. |
@@ -112,7 +112,7 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `transferMultiTokenPoolHooksOwnership` ✓ | `transferPoolGroupListAdmin` |  | Proposes a new hooks owner. |
 | `acceptMultiTokenPoolHooksOwnership` ✓ | `acceptPoolGroupListAdmin` |  | Accepts hooks ownership. |
 | `applyMultiTokenPoolTokenProfileUpdates` ✓ | `joinPoolGroup`, `closePoolGroupMembers` |  | Registers, updates and deregisters tokens on a PoolConfigManager. |
-| `applyMultiTokenPoolTokenPolicyUpdates` ✓ | `assignPoolGroupLanePolicies` |  | Assigns tokens to a policy of that record type, or clears the assignment. |
+| `applyMultiTokenPoolTokenPolicyUpdates` ✓ | `assignPoolGroupLanePolicies`, `assignPoolGroupMemberPolicies` (shape differs) |  | Assigns tokens to a policy of that record type, or clears the assignment. |
 | `checkMultiTokenPoolSnapshot` | `checkMultiTokenPoolSnapshot` | yes | Re-reads the state a snapshot recorded and re-runs the full post-state guard for the exact calldata from the executing account. |
 | `getMultiTokenPoolHooksState` | `getPoolGroupHooks`, `getPoolGroupListEntries` |  | Reads a hook contract: allowlist, engine, blocklist, callers, owner and pending owner. |
 | `getMultiTokenPoolProvider` | — |  | Reads a provider: its type, a UID provider's factory and a token's additional pool data, or a SameAddress provider's answer. |
@@ -159,6 +159,7 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `releasePoolGroupLeftSlot` ✓ | The token owner frees the slot of a group its token left (2i P-G a2). |
 | `provePoolGroupLaneUid` ✓ | Proves a linked lane's UID against the pool group's factory (2i P-H a17). |
 | `setPoolGroupSendBudget` ✓ | Sets a chain record's send-budget mode, or the owner's recount of its wide lanes (2i P-L §8A). |
+| `resyncPoolGroupMemberLanes` ✓ | Resyncs members' lanes to their current policy assignment (2i b1, permissionless). |
 | `flipPoolGroupEngineScope` ✓ | Every SECURITY section of the pool group that uses one policy-engine instance unscoped is set to its scoped signer, in one transaction (2i P-H a13, recheck N-1). |
 | `setPoolGroupParityCutover` ✓ | Sets the pool group owner's one-way 2h cutover. |
 | `clearPoolGroupRecordLegacyPools` ✓ | Clears the legacy flags a record's remote pools carry from 2g, after the cutover. |

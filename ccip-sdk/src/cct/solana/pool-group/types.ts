@@ -29,7 +29,9 @@ import type { PoolGroupFollowUp } from './write-types.ts'
  * `parity2h`, except the pause ops. `parity2i` (increment 2i groups P-L, P-H, P-T and P-G: role
  * grants, pool entries, send budgets, providers, the rate-limit stamp crank and exits; probed with
  * `set_group_providers`) selects the 2i encodings: an SDK write sends a 2i-only encoding only to a
- * program with it (see `poolGroupProgramStage`).
+ * program with it (see `poolGroupProgramStage`). `parity2iB1` (2i group b1: lane modes on named
+ * policies, member assignment and the lane resync; probed with `assign_member_policies`) selects
+ * b1's encodings and account orders (review 33-B m-6: a program before b1 misreads them).
  */
 export const POOL_GROUP_FEATURES = [
   'groups',
@@ -39,16 +41,17 @@ export const POOL_GROUP_FEATURES = [
   'roles',
   'parity2h',
   'parity2i',
+  'parity2iB1',
 ] as const
 /** One pool-group feature. */
 export type PoolGroupFeature = (typeof POOL_GROUP_FEATURES)[number]
 
 /**
- * The stages of a pool-groups program, oldest first: `2g`, `2h` (`parity2h`) and `2i` (`parity2i`).
- * The SDK picks its encodings by the stage the program answers; a later 2i group adds its stage
- * at the end.
+ * The stages of a pool-groups program, oldest first: `2g`, `2h` (`parity2h`), `2i` (`parity2i`: P-L,
+ * P-H, P-T, P-G) and `2i-b1` (`parity2iB1`: b1 on 2i). The SDK picks its encodings by the stage the
+ * program answers; a later 2i group adds its stage at the end.
  */
-export const POOL_GROUP_PROGRAM_STAGES = ['2g', '2h', '2i'] as const
+export const POOL_GROUP_PROGRAM_STAGES = ['2g', '2h', '2i', '2i-b1'] as const
 /** One pool-groups program stage. */
 export type PoolGroupProgramStage = (typeof POOL_GROUP_PROGRAM_STAGES)[number]
 
@@ -1092,6 +1095,15 @@ export type PoolGroupLane2iState = PoolGroupLaneKey & {
    * `initPoolGroupLaneFtfBuckets` (after `migratePoolGroupRecords`) gives it one.
    */
   needsFtfBuckets: boolean
+  /**
+   * 2i b1: the lane does not follow its member's current policy assignment (`LaneAssignmentStale`
+   * until `resyncPoolGroupMemberLanes`); `undefined` when the mint's `State` was not read.
+   */
+  stale?: boolean
+  /** 2i b1: the lane's `member_types` (the types a resync made follow the member, `PolicyType` bits). */
+  memberTypes: number
+  /** 2i b1: `LANE_FLAG_DRIVER`: a driven lane admitted by its member's named CONNECTION record. */
+  driver: boolean
 }
 /** Result of `getPoolGroup2iState`: where a pool group stands between 2h and 2i. */
 export type GetPoolGroup2iStateResult = {

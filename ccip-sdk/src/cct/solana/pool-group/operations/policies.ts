@@ -41,6 +41,8 @@ import {
   decodePoolGroupIdlAccount,
   poolGroupPdas,
   poolGroupRecordView,
+  poolStateAllowListLen,
+  readStateGroupTail,
 } from '../accounts.ts'
 import {
   POLICY_TYPE_INDEX,
@@ -63,6 +65,7 @@ import {
   ALL_CLASS_ROLES,
   FINALITY_WRITE,
   finalityDiffers,
+  isGroupOwner,
   policyRole,
   policyTypes,
   requireGate,
@@ -128,6 +131,7 @@ import {
   fittedItems,
   keyField,
   laneItems,
+  minCCVActivationDelayOf,
   mintsOfPoolStates,
   parseGroupWrite,
   poolGroupTrustOf,
@@ -138,6 +142,8 @@ import {
 
 /** `MAX_NAMED_POLICY_SLOTS` (groups.rs:50). */
 const MAX_NAMED_POLICY_SLOTS = 4
+/** `Policy.provider_flags` bit 0 (b1 `POLICY_HAS_PROVIDER_CONFIG`): a named-scope `ProviderConfig` exists. */
+const POLICY_HAS_PROVIDER_CONFIG = 1 << 0
 /** `CLASS_SOURCE_*` (groups.rs:107-111). */
 const SOURCE_INLINE = 0
 const SOURCE_DEFAULT = 1
@@ -374,6 +380,14 @@ export class ClosePoolGroupPolicy extends PoolGroupWriteOperation<
         'policyId',
         `policy ${policyId} still has records for chains ${chains.join(', ')} (PolicyHasRecords): close them with closePoolGroupPolicyChainRecord first`,
       )
+    // b1: no member may stay assigned; a named-scope ProviderConfig closes with the policy
+    if (policy.memberRefCount > 0)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'policyId',
+        `${policy.memberRefCount} member assignment(s) still name policy ${policyId} (PolicyHasMembers): move them off with assignPoolGroupMemberPolicies first`,
+      )
+    const hasProviderConfig = (policy.providerFlags & POLICY_HAS_PROVIDER_CONFIG) !== 0
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.closePolicy({ policyId })
       .accountsStrict({
@@ -383,6 +397,17 @@ export class ClosePoolGroupPolicy extends PoolGroupWriteOperation<
         rentReceiver: group.owner,
         ...eventAccounts(ref.program),
       })
+      .remainingAccounts(
+        hasProviderConfig
+          ? [
+              {
+                pubkey: poolGroupPdas.providerConfig(ref.program, ref.group, address),
+                isSigner: false,
+                isWritable: true,
+              },
+            ]
+          : [],
+      )
       .instruction()
     return {
       group: ref.group,
@@ -1286,6 +1311,7 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
     const { ref, authority, selector } = parsed
     const {
       group,
+      now,
       extras: [gcpInfo],
     } = await readPoolGroup(this.name, chain, ref, [
       poolGroupPdas.groupChain(ref.program, ref.group, selector),
@@ -1494,6 +1520,32 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       // per-lane move elsewhere fails `LaneGroupDriven` for every signer, the owner included
       if (stageAtLeast(parsed.programStage, '2i'))
         requireDrivenSecurityHome(this.name, where, ext, after)
+      // b1: a driven lane takes no per-lane assignment: its sources follow its member
+      if (stageAtLeast(parsed.programStage, '2i-b1') && ext.groupDriven)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'tokenAddresses',
+          `${where} is group-driven: on b1 its sources follow its member (LaneGroupDriven): assign the member (assignPoolGroupMemberPolicies), its lanes resync; or hand-link the lane`,
+        )
+      // b1 RB.2-1 (FR3.3 re-homing): under the CCV notice, a role cannot move a hand-linked lane's
+      // SECURITY back to the group default once its member was ever assigned; it pins the member's
+      // named SECURITY policy explicitly, or the group owner acts
+      if (
+        stageAtLeast(parsed.programStage, '2i-b1') &&
+        after.typeSource.security.kind === 'default' &&
+        ext.typeSource.security.kind !== 'default' &&
+        !isGroupOwner(group, authority) &&
+        minCCVActivationDelayOf(group, now) > 0n &&
+        info
+      ) {
+        const tail = readStateGroupTail(info.data, poolStateAllowListLen(info.data))
+        if (tail.layout === 'group64' && tail.assignmentEpoch !== 0)
+          throw new CCTParamsInvalidError(
+            this.name,
+            'typeSource.security',
+            `${where}: under the CCV notice a role cannot move SECURITY back to the group default once the member was assigned (CcvChangeNeedsNotice): pin the member's named SECURITY policy explicitly, or the group owner moves it`,
+          )
+      }
       requireTargetRefsUnchanged(
         this.name,
         'typeSource',
@@ -1620,6 +1672,8 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
           trustedPoolsSource: sources.trust,
           // slots 4-5 (2i a15) are b1's: trailing bytes a 2h program ignores, empty on 2i
           extraPolicySlots: [PublicKey.default, PublicKey.default],
+          // b1: a per-lane assignment (the resync is `resyncPoolGroupMemberLanes`)
+          followMember: false,
         })
         .accountsStrict({
           group: ref.group,

@@ -26,6 +26,7 @@ import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
+import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import {
   deriveTokenPoolChainConfigPda,
@@ -35,6 +36,7 @@ import {
   type GroupChainPolicyAccount,
   type PoolGroupMemberAccount,
   GROUP_CHAIN_POLICY_FIXED_LEN,
+  POLICY_CHAIN_RECORD_FIXED_LEN,
   decodePoolGroupMember,
   decodePoolGroupRegistry,
   poolGroupChainAdmits,
@@ -42,7 +44,7 @@ import {
   poolGroupRecordView,
   poolStateDecimals,
 } from '../accounts.ts'
-import { decodeSections } from '../decode.ts'
+import { POLICY_TYPE_INDEX, decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
 import { requirePausedExit } from '../exits.ts'
 import { type PoolGroupLaneState, type PoolGroupTokenPause, isUnread } from '../lane.ts'
@@ -74,6 +76,7 @@ import {
 import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
 import { readPausedExits } from './group-exit.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
+import { meta } from './lanes.ts'
 import {
   type CloseLaneEntry,
   chainRunsDriven,
@@ -94,6 +97,7 @@ import {
 } from './paused-lanes.ts'
 import { requirePauseGate } from './pauses.ts'
 import { materializeProviderPrefix } from './providers.ts'
+import { memberResyncLanes, poolGroupLaneStale, resyncInstruction } from './resync.ts'
 import { existingRegistry } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
@@ -110,6 +114,7 @@ import {
   proposalBase,
   sealLanes,
   signerRole,
+  uniqueKeys,
   unsealLanes,
 } from './write-common.ts'
 
@@ -159,10 +164,10 @@ export async function bitmapChunks(
 const LANE_MODES: readonly PoolGroupLaneMode[] = ['off', 'all-members', 'subset']
 
 /** A lane mode as the IDL enum value. */
-const idlMode = (mode: PoolGroupLaneMode) =>
+export const idlMode = (mode: PoolGroupLaneMode) =>
   mode === 'all-members' ? { allMembers: {} } : mode === 'subset' ? { subset: {} } : { off: {} }
 
-const modeOf = (record: Pick<GroupChainPolicyAccount, 'laneMode'>): PoolGroupLaneMode =>
+export const modeOf = (record: Pick<GroupChainPolicyAccount, 'laneMode'>): PoolGroupLaneMode =>
   'allMembers' in record.laneMode ? 'all-members' : 'subset' in record.laneMode ? 'subset' : 'off'
 
 /** The record's subset bitmap. */
@@ -183,7 +188,7 @@ async function membersByMint(
 }
 
 /** The members of `mints`, each a member of the group. */
-async function namedMembers(
+export async function namedMembers(
   operation: string,
   chain: SolanaChain,
   ref: ParsedPoolGroupRef,
@@ -557,6 +562,8 @@ export class SetPoolGroupChainLanes extends PoolGroupWriteOperation<
           bitmapWrite: args.bitmapWrite,
           remove: args.remove,
           add: args.add,
+          // b1: the group's own record (a named record is `setPoolGroupPolicyChainLanes`)
+          policyId: null,
         })
         .accountsStrict({
           group: ref.group,
@@ -835,6 +842,51 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
         'resync',
         "a re-sync applies only while the chain's driven lanes are paused (the program skips it silently otherwise): pause them with setPoolGroupChainLanes drivenLanesPaused, then re-sync",
       )
+    // b1: a member on a named connection policy is admitted by that policy's record on the chain,
+    // passed read-only after the provider prefix (`materialize_group_lanes`, 27 §3.4)
+    const b1 = stageAtLeast(parsed.programStage, '2i-b1')
+    const connectionId = (m: PoolGroupMemberAccount) =>
+      b1 ? (m.policyIds[POLICY_TYPE_INDEX.connection] ?? null) : null
+    const namedIds = [...new Set(members.flatMap((m) => connectionId(m) ?? []))]
+    const namedPolicies = namedIds.map((id) => poolGroupPdas.policy(ref.program, ref.group, id))
+    const namedKeys = namedPolicies.map((p) => poolGroupPdas.policyChain(ref.program, p, selector))
+    const [namedInfos, namedPolicyInfos] = await Promise.all([
+      getMultipleAccountsInfoPaged(chain.connection, namedKeys),
+      getMultipleAccountsInfoPaged(chain.connection, namedPolicies),
+    ])
+    const namedRecords = new Map(
+      namedIds.map((id, i) => {
+        const info = namedInfos[i]
+        const policyInfo = namedPolicyInfos[i]
+        return [
+          id,
+          {
+            address: namedKeys[i]!,
+            info,
+            record: info
+              ? decodeOwned('policyChainRecord', info, namedKeys[i]!, ref.program)
+              : null,
+            // a named scope's ProviderConfig serves only its lanes (not built by this release)
+            scoped: policyInfo
+              ? (decodeOwned('policy', policyInfo, namedPolicies[i]!, ref.program).providerFlags &
+                  1) !==
+                0
+              : false,
+          },
+        ] as const
+      }),
+    )
+    const admitsOf = (m: PoolGroupMemberAccount): boolean => {
+      const id = connectionId(m)
+      if (id === null) return poolGroupChainAdmits(record, data, m.memberIndex)
+      const named = namedRecords.get(id)
+      if (!named?.record || !named.info) return false
+      const mode = modeOf(named.record)
+      if (mode === 'all-members') return true
+      if (mode !== 'subset') return false
+      const byte = named.info.data[POLICY_CHAIN_RECORD_FIXED_LEN + Math.floor(m.memberIndex / 8)]
+      return byte !== undefined && ((byte >> (m.memberIndex % 8)) & 1) === 1
+    }
     const lanes: {
       mint: PublicKey
       member: PoolGroupMemberAccount
@@ -844,12 +896,21 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
     }[] = []
     const skipped: { tokenAddress: string; reason: string }[] = []
     members.forEach((m, i) => {
+      const id = connectionId(m)
+      if (id !== null && namedRecords.get(id)?.scoped) {
+        const reason = `${m.mint} is on connection policy ${id}, whose own remote-token scope (a named ProviderConfig) this SDK release does not build materializations for`
+        if (!explicit) {
+          skipped.push({ tokenAddress: m.mint, reason })
+          return
+        }
+        throw new CCTParamsInvalidError(this.name, 'tokenAddresses', reason)
+      }
       if (excluded.has(m.mint)) return
       const mint = new PublicKey(m.mint)
       const where = `the driven lane of ${m.mint} toward ${selector}`
       const s = states[i]
       const listed = memberChainsOf(m).get(selector)
-      const admitted = poolGroupChainAdmits(record, data, m.memberIndex)
+      const admitted = admitsOf(m)
       const paid = m.lanePayers.some((p) => p.remoteChainSelector === selector)
       if (!s) {
         // a new lane: admitted, listed, and no payer entry left behind (InvalidGroupMember)
@@ -911,7 +972,10 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
     // G2: a new driven lane takes RATE_LIMIT from the chain record, which must be bound to the
     // mint's decimals (members.rs:801-813); a crank leaves a mismatched member out with a warning
     const binding = poolGroupRecordView(record).rateLimitDecimals
-    const created = lanes.filter((l) => l.created)
+    // b1: a member with any named ref is checked at its resync instead (the named record's binding)
+    const created = lanes.filter(
+      (l) => l.created && !(b1 && l.member.policyIds.some((id) => id !== null)),
+    )
     if (created.length) {
       const stateInfos = await getMultipleAccountsInfoPaged(
         chain.connection,
@@ -979,12 +1043,41 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
             systemProgram: SystemProgram.programId,
             ...eventAccounts(ref.program),
           })
-          .remainingAccounts([...provider.prefix, ...chunk.flatMap((l) => l.metas)])
+          .remainingAccounts([
+            ...provider.prefix,
+            // b1: the named CONNECTION records of the chunk's members on a connection policy
+            ...[...new Set(chunk.flatMap((l) => connectionId(l.member) ?? []))].flatMap((id) => {
+              const named = namedRecords.get(id)
+              return named?.info ? [meta(named.address, false)] : []
+            }),
+            ...chunk.flatMap((l) => l.metas),
+          ])
           .instruction(),
       {
         signerRoles: { [parsed.authority.toBase58()]: 'payer' },
         tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
         describe: (l) => `the lane of ${l.mint.toBase58()}`,
+        // b1: a new lane of a member with a named ref is stale until resynced: bundled after
+        ...(b1 && {
+          postludeOf: async (chunk) => {
+            const named = chunk.filter((l) => l.member.policyIds.some((id) => id !== null))
+            if (!named.length) return []
+            return [
+              await resyncInstruction(
+                chain,
+                ref,
+                parsed.payer,
+                selector,
+                named.map((l) => ({
+                  key: { tokenAddress: l.mint.toBase58(), remoteChainSelector: selector },
+                  mint: l.mint,
+                  selector,
+                  records: resyncRecordsOfNewLane(ref, selector, l.member.policyIds),
+                })),
+              ),
+            ]
+          },
+        }),
       },
     )
     return {
@@ -1266,6 +1359,38 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
     }
     const extra = { byGroupRole: parsed.asGroupRole }
     if (!lanes.length) return { group: ref.group, items: [], judge: null, expected, extra }
+    // b1 (FR3.3 "resync before closing"): a stale lane is resynced first, in the same transaction,
+    // so a role's or a crank's close is not refused (`LaneAssignmentStale`, or off home under a
+    // notice); a lane no resync can fix is left to the token owner's or the group owner's close
+    const resyncs = new Map<string, TransactionInstruction>()
+    const staleFindings: MultiTokenPoolLaneFinding[] = []
+    if (stageAtLeast(parsed.programStage, '2i-b1'))
+      for (const { entry, state } of lanes) {
+        const ext = state.ext
+        const slot = state.token?.slot
+        if (!ext || !poolGroupLaneStale(ext, slot)) continue
+        const member = members.find((m) => m.mint === entry.mint.toBase58())
+        if (!member) continue
+        const { lanes: ok, unresyncable } = await memberResyncLanes(
+          chain,
+          ref,
+          [selector],
+          [{ mint: entry.mint, policyIds: member.policyIds }],
+        )
+        if (ok[0])
+          resyncs.set(
+            entry.mint.toBase58(),
+            await resyncInstruction(chain, ref, parsed.payer, selector, [ok[0]]),
+          )
+        for (const u of unresyncable)
+          staleFindings.push({
+            check: 'LANE_ASSIGNMENT_STALE',
+            severity: 'warning',
+            tokenAddress: u.lane.tokenAddress,
+            remoteChainSelector: u.lane.remoteChainSelector,
+            reason: `${u.reason}; only the token owner's signed close or the group owner's passes it`,
+          })
+      }
     const items = await fittedItems(
       this.name,
       chain,
@@ -1289,11 +1414,16 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
         },
         tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
         describe: (l) => `the lane of ${l.mint.toBase58()}`,
+        ...(resyncs.size && {
+          preludeOf: (chunk: CloseLaneEntry[]) =>
+            chunk.flatMap((l) => resyncs.get(l.mint.toBase58()) ?? []),
+        }),
       },
     )
     return {
       group: ref.group,
       items,
+      ...(staleFindings.length && { findings: staleFindings }),
       judge: { failsClosedSeverity: 'error', drainConfirmed: lanes.map((l) => l.entry.key) },
       judgeEach: true,
       expected: { ...expected, ...(parsed.asGroupRole && { 'close.asGroupRole': true }) },
@@ -1367,4 +1497,28 @@ export function optOutPause(
     (token.outbound || token.inbound)
     ? 'the token pause'
     : null
+}
+
+/**
+ * The records a fresh driven lane's resync passes: every type of a new lane reads the group default
+ * (it follows its member), so the member's named records on the chain. @internal
+ */
+function resyncRecordsOfNewLane(
+  ref: Pick<ParsedPoolGroupRef, 'program' | 'group'>,
+  selector: bigint,
+  policyIds: readonly (number | null)[],
+): PublicKey[] {
+  return uniqueKeys(
+    policyIds.flatMap((id) =>
+      id === null
+        ? []
+        : [
+            poolGroupPdas.policyChain(
+              ref.program,
+              poolGroupPdas.policy(ref.program, ref.group, id),
+              selector,
+            ),
+          ],
+    ),
+  )
 }

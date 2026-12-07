@@ -1,12 +1,12 @@
 /**
  * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2i groups
- * P-L, P-H, P-T and P-G merged: layouts and role grants, hooks and providers, the transfer path and
- * rate-limit events, governance and exits).
+ * P-L, P-H, P-T, P-G and b1 merged: layouts and role grants, hooks and providers, the transfer path
+ * and rate-limit events, governance and exits, lane modes on named policies and member assignment).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@6b40498 (branch
- * solana-groups-2i), contracts/target/idl/burnmint_token_pool.json. Codes and encodings are a
- * superset of `pool-groups-7b2843b` (2h): errors and events are appended, new instruction arguments
- * are trailing bytes a 2h program ignores.
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@15f978b (branch
+ * solana-groups-2i: 6b40498 + b1), contracts/target/idl/burnmint_token_pool.json.
+ * Codes and encodings are a superset of `pool-groups-7b2843b` (2h): errors and events are
+ * appended, new instruction arguments are trailing bytes a 2h program ignores.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * instruction and account discriminator checked against the IDL's; regenerate rather than edit.
@@ -154,6 +154,21 @@ export type BurnmintTokenPoolGroups = {
         { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'params'; type: { defined: 'AssignLanePoliciesParams' } }]
+    },
+    {
+      name: 'assignMemberPolicies'
+      docs: [
+        "b1: assigns one policy type of a batch of members to a named policy or to the group's",
+        "records (EVM `applyToken*PolicyUpdates`; `TokenHasConfig`, the a4 notice). The members'",
+        'lanes follow after `assign_lane_policies` with `follow_member` (same transaction or later).',
+      ]
+      accounts: [
+        { name: 'group'; isMut: true; isSigner: false },
+        { name: 'authority'; isMut: false; isSigner: true; docs: ['Checked by the handler.'] },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'params'; type: { defined: 'AssignMemberPoliciesParams' } }]
     },
     {
       name: 'bindGroupMember'
@@ -2645,7 +2660,14 @@ export type BurnmintTokenPoolGroups = {
             ]
             type: 'u32'
           },
-          { name: 'reserved'; type: { array: ['u8', 54] } },
+          {
+            name: 'providerFlags'
+            docs: [
+              'b1 (row 21): [`POLICY_HAS_PROVIDER_CONFIG`]. Carved from `reserved` (54 -> 53).',
+            ]
+            type: 'u8'
+          },
+          { name: 'reserved'; type: { array: ['u8', 53] } },
           {
             name: 'chainSelectors'
             docs: [
@@ -2857,6 +2879,49 @@ export type BurnmintTokenPoolGroups = {
               '(a 2h program ignores these bytes; this program needs them).',
             ]
             type: { array: ['publicKey', 2] }
+          },
+          {
+            name: 'followMember'
+            docs: [
+              "Increment 2i (b1, 27 §3.3 `resync_lane_policies`, merged here): `true` rewrites each lane's",
+              "member-following types from its member's assignment (`type_source`, `policy_slots`,",
+              '`extra_policy_slots` and `trusted_pools_source` are then ignored). Permissionless; each lane',
+              'takes its `GroupMember` as a fifth account. Appended after `extra_policy_slots`, so the 2h',
+              'and P-L encodings are prefixes (`false`).',
+            ]
+            type: 'bool'
+          },
+        ]
+      }
+    },
+    {
+      name: 'AssignMemberPoliciesParams'
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'policyType'; type: { defined: 'PolicyType' } },
+          {
+            name: 'policyId'
+            docs: [
+              "The new source: a named policy of the group, or `None` for the group's own records.",
+            ]
+            type: { option: 'u32' }
+          },
+          {
+            name: 'previousPolicyId'
+            docs: ["The batch's current source (every member must have it)."]
+            type: { option: 'u32' }
+          },
+          {
+            name: 'recordCount'
+            docs: [
+              'Chain records (read only) after the policies. CONNECTION off a named policy: none while',
+              "every member's `connection_subset_count` is 0, else all of the old policy's records (bounded",
+              "by the transaction's account limit, about 55 with one member; b2 pages above). SECURITY by",
+              "a non-owner under a notice: all of the old source's records, then all of the new source's",
+              '(either may have none), at most 48 in all. Otherwise none.',
+            ]
+            type: 'u8'
           },
         ]
       }
@@ -3982,6 +4047,13 @@ export type BurnmintTokenPoolGroups = {
             name: 'UidFactory'
             fields: [{ name: 'factory'; type: { option: { defined: 'UidFactoryConfig' } } }]
           },
+          {
+            name: 'PolicyRemoteTokenSource'
+            fields: [
+              { name: 'policyId'; type: 'u32' },
+              { name: 'source'; type: { defined: 'RemoteTokenSource' } },
+            ]
+          },
         ]
       }
     },
@@ -4574,7 +4646,17 @@ export type BurnmintTokenPoolGroups = {
         fields: [
           { name: 'policyRefs'; type: { array: ['u32', 6] } },
           { name: 'assignmentEpoch'; type: 'u32' },
-          { name: 'reserved'; type: { array: ['u8', 4] } },
+          {
+            name: 'connectionSubsetCount'
+            docs: [
+              "b1 fix round 1 (review 33-A MJ-3): an upper bound of the chain records of the member's",
+              'CONNECTION policy whose subset bitmap holds its bit (every 0 → 1 flip passes the member and',
+              'counts; a 1 → 0 flip counts down only when the member is passed). 0 = no subset entry, so',
+              '`TokenHasConfig` needs no record (O(1)); above 0 the records prove it. Carved from',
+              '`reserved: [u8; 4]`.',
+            ]
+            type: 'u32'
+          },
         ]
       }
     },
@@ -4856,7 +4938,14 @@ export type BurnmintTokenPoolGroups = {
             ]
             type: 'u32'
           },
-          { name: 'reserved'; type: { array: ['u8', 54] } },
+          {
+            name: 'providerFlags'
+            docs: [
+              'b1 (row 21): [`POLICY_HAS_PROVIDER_CONFIG`]. Carved from `reserved` (54 -> 53).',
+            ]
+            type: 'u8'
+          },
+          { name: 'reserved'; type: { array: ['u8', 53] } },
           {
             name: 'chainSelectors'
             docs: [
@@ -5672,6 +5761,19 @@ export type BurnmintTokenPoolGroups = {
             type: { vec: 'u32' }
           },
           { name: 'add'; type: { vec: 'u32' } },
+          {
+            name: 'policyId'
+            docs: [
+              'Increment 2i (b1, EVM `applyConnectionPolicyConfigUpdates` / `applySubsetTokenUpdates` on a',
+              "named connection policy): `Some(id)` writes the named policy `id`'s chain record (the first",
+              'remaining account, writable) instead of the group record, which stays the positional',
+              'account (read only by this path). Each added index takes its `GroupMember` (read only,',
+              'after the record, in `add` order), which must be assigned this CONNECTION policy',
+              '(`TokenNotInPolicy`); a bulk `bitmap_write` is refused there. Appended: the 2h encoding is',
+              'a prefix (`None`).',
+            ]
+            type: { option: 'u32' }
+          },
         ]
       }
     },
@@ -6271,6 +6373,21 @@ export const IDL: BurnmintTokenPoolGroups = {
         { name: 'program', isMut: false, isSigner: false },
       ],
       args: [{ name: 'params', type: { defined: 'AssignLanePoliciesParams' } }],
+    },
+    {
+      name: 'assignMemberPolicies',
+      docs: [
+        "b1: assigns one policy type of a batch of members to a named policy or to the group's",
+        "records (EVM `applyToken*PolicyUpdates`; `TokenHasConfig`, the a4 notice). The members'",
+        'lanes follow after `assign_lane_policies` with `follow_member` (same transaction or later).',
+      ],
+      accounts: [
+        { name: 'group', isMut: true, isSigner: false },
+        { name: 'authority', isMut: false, isSigner: true, docs: ['Checked by the handler.'] },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'params', type: { defined: 'AssignMemberPoliciesParams' } }],
     },
     {
       name: 'bindGroupMember',
@@ -8791,7 +8908,14 @@ export const IDL: BurnmintTokenPoolGroups = {
             ],
             type: 'u32',
           },
-          { name: 'reserved', type: { array: ['u8', 54] } },
+          {
+            name: 'providerFlags',
+            docs: [
+              'b1 (row 21): [`POLICY_HAS_PROVIDER_CONFIG`]. Carved from `reserved` (54 -> 53).',
+            ],
+            type: 'u8',
+          },
+          { name: 'reserved', type: { array: ['u8', 53] } },
           {
             name: 'chainSelectors',
             docs: [
@@ -9003,6 +9127,49 @@ export const IDL: BurnmintTokenPoolGroups = {
               '(a 2h program ignores these bytes; this program needs them).',
             ],
             type: { array: ['publicKey', 2] },
+          },
+          {
+            name: 'followMember',
+            docs: [
+              "Increment 2i (b1, 27 §3.3 `resync_lane_policies`, merged here): `true` rewrites each lane's",
+              "member-following types from its member's assignment (`type_source`, `policy_slots`,",
+              '`extra_policy_slots` and `trusted_pools_source` are then ignored). Permissionless; each lane',
+              'takes its `GroupMember` as a fifth account. Appended after `extra_policy_slots`, so the 2h',
+              'and P-L encodings are prefixes (`false`).',
+            ],
+            type: 'bool',
+          },
+        ],
+      },
+    },
+    {
+      name: 'AssignMemberPoliciesParams',
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'policyType', type: { defined: 'PolicyType' } },
+          {
+            name: 'policyId',
+            docs: [
+              "The new source: a named policy of the group, or `None` for the group's own records.",
+            ],
+            type: { option: 'u32' },
+          },
+          {
+            name: 'previousPolicyId',
+            docs: ["The batch's current source (every member must have it)."],
+            type: { option: 'u32' },
+          },
+          {
+            name: 'recordCount',
+            docs: [
+              'Chain records (read only) after the policies. CONNECTION off a named policy: none while',
+              "every member's `connection_subset_count` is 0, else all of the old policy's records (bounded",
+              "by the transaction's account limit, about 55 with one member; b2 pages above). SECURITY by",
+              "a non-owner under a notice: all of the old source's records, then all of the new source's",
+              '(either may have none), at most 48 in all. Otherwise none.',
+            ],
+            type: 'u8',
           },
         ],
       },
@@ -10139,6 +10306,13 @@ export const IDL: BurnmintTokenPoolGroups = {
             name: 'UidFactory',
             fields: [{ name: 'factory', type: { option: { defined: 'UidFactoryConfig' } } }],
           },
+          {
+            name: 'PolicyRemoteTokenSource',
+            fields: [
+              { name: 'policyId', type: 'u32' },
+              { name: 'source', type: { defined: 'RemoteTokenSource' } },
+            ],
+          },
         ],
       },
     },
@@ -10736,7 +10910,17 @@ export const IDL: BurnmintTokenPoolGroups = {
         fields: [
           { name: 'policyRefs', type: { array: ['u32', 6] } },
           { name: 'assignmentEpoch', type: 'u32' },
-          { name: 'reserved', type: { array: ['u8', 4] } },
+          {
+            name: 'connectionSubsetCount',
+            docs: [
+              "b1 fix round 1 (review 33-A MJ-3): an upper bound of the chain records of the member's",
+              'CONNECTION policy whose subset bitmap holds its bit (every 0 → 1 flip passes the member and',
+              'counts; a 1 → 0 flip counts down only when the member is passed). 0 = no subset entry, so',
+              '`TokenHasConfig` needs no record (O(1)); above 0 the records prove it. Carved from',
+              '`reserved: [u8; 4]`.',
+            ],
+            type: 'u32',
+          },
         ],
       },
     },
@@ -11021,7 +11205,14 @@ export const IDL: BurnmintTokenPoolGroups = {
             ],
             type: 'u32',
           },
-          { name: 'reserved', type: { array: ['u8', 54] } },
+          {
+            name: 'providerFlags',
+            docs: [
+              'b1 (row 21): [`POLICY_HAS_PROVIDER_CONFIG`]. Carved from `reserved` (54 -> 53).',
+            ],
+            type: 'u8',
+          },
+          { name: 'reserved', type: { array: ['u8', 53] } },
           {
             name: 'chainSelectors',
             docs: [
@@ -11847,6 +12038,19 @@ export const IDL: BurnmintTokenPoolGroups = {
             type: { vec: 'u32' },
           },
           { name: 'add', type: { vec: 'u32' } },
+          {
+            name: 'policyId',
+            docs: [
+              'Increment 2i (b1, EVM `applyConnectionPolicyConfigUpdates` / `applySubsetTokenUpdates` on a',
+              "named connection policy): `Some(id)` writes the named policy `id`'s chain record (the first",
+              'remaining account, writable) instead of the group record, which stays the positional',
+              'account (read only by this path). Each added index takes its `GroupMember` (read only,',
+              'after the record, in `add` order), which must be assigned this CONNECTION policy',
+              '(`TokenNotInPolicy`); a bulk `bitmap_write` is refused there. Appended: the 2h encoding is',
+              'a prefix (`None`).',
+            ],
+            type: { option: 'u32' },
+          },
         ],
       },
     },

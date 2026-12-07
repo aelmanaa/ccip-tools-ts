@@ -17,6 +17,7 @@ const PROBES = {
   roles: sighash('global', 'observe_group_role'),
   parity2h: sighash('global', 'bind_group_member'),
   parity2i: sighash('global', 'set_group_providers'),
+  parity2iB1: sighash('global', 'assign_member_policies'),
 }
 type Feature = keyof typeof PROBES
 
@@ -115,7 +116,7 @@ describe('getPoolGroupProgramFeatures', () => {
     ])
   })
 
-  it('every probe builds with the vendored IDL (m11); parity2h probes bind_group_member (S9 Q1), parity2i set_group_providers (S11)', async () => {
+  it('every probe builds with the vendored IDL (m11); parity2h probes bind_group_member (S9 Q1), parity2i set_group_providers (S11), parity2iB1 assign_member_policies (S11 phase 2)', async () => {
     const { chain, calls } = chainAnswering({})
     await getPoolGroupProgramFeatures(chain, Keypair.generate().publicKey)
     assert.deepEqual(calls.sort(), (Object.keys(PROBES) as Feature[]).sort())
@@ -136,11 +137,11 @@ describe('getPoolGroupProgramFeatures', () => {
     await getPoolGroupProgramFeatures(chain, program)
     await getPoolGroupProgramFeatures(chain, program)
     // one probe per feature (groups, hooks, drivenLanes, drivenLanesV2Layout, roles, parity2h,
-    // parity2i)
-    assert.equal(calls.length, 7)
+    // parity2i, parity2iB1)
+    assert.equal(calls.length, 8)
     slot.value = 8n // an upgrade in place
     await getPoolGroupProgramFeatures(chain, program)
-    assert.equal(calls.length, 14)
+    assert.equal(calls.length, 16)
   })
 
   it('rethrows transport errors instead of reading them as an answer', async () => {

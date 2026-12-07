@@ -413,6 +413,8 @@ export type MultiTokenPoolLane = {
  * - `RATE_LIMIT_EVENT_MISSING`: a landed transfer on a lane linked to a 2i pool group carries no
  *   rate-limit event (`OutboundRateLimitConsumed` and the three others), which a 2i program always
  *   emits before it: an indexer cannot attribute it to its group.
+ * - `LANE_ASSIGNMENT_STALE`: a lane of a 2i (b1) pool group does not follow its member's current
+ *   policy assignment yet, or cannot (its new record is missing): it fails closed until resynced.
  */
 export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TOKEN_NOT_REGISTERED',
@@ -479,6 +481,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'STATE_LAYOUT_INVALID',
   'GROWTH_RENT',
   'RATE_LIMIT_EVENT_MISSING',
+  'LANE_ASSIGNMENT_STALE',
 ] as const
 
 /** One lane check code. */

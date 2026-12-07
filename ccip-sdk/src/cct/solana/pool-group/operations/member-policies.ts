@@ -1,0 +1,745 @@
+/**
+ * 2i b1: member assignment (`assign_member_policies`), the lane resync (`assign_lane_policies` with
+ * `follow_member`) and the lane modes of a named connection policy's chain records
+ * (`set_group_chain_lanes` with `policy_id`).
+ *
+ * A member's lanes follow its assignment only after a resync: until then a lane with a type that
+ * follows the member is stale (`LaneAssignmentStale`, fail closed). The assignment op therefore
+ * bundles the resync of each chain's lanes into the same transaction where it fits (review 33-B
+ * m-1, recheck N-2) and reports the lanes it could not bundle.
+ */
+
+import { BN } from '@coral-xyz/anchor'
+import { type TransactionInstruction, PublicKey, SystemProgram } from '@solana/web3.js'
+
+import type { LaneRecordType } from '../../../../chain.ts'
+import type { SolanaChain } from '../../../../solana/index.ts'
+import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
+import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
+import type { SolanaGenerateParams } from '../../operation.ts'
+import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { parsePublicKey, validateInteger } from '../../validate.ts'
+import {
+  type PoolGroupMemberAccount,
+  POLICY_CHAIN_RECORD_FIXED_LEN,
+  poolGroupPdas,
+  poolGroupRecordView,
+} from '../accounts.ts'
+import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, toBigInt } from '../decode.ts'
+import { createPoolGroupProgram, requireStage, withWritableKey } from '../program.ts'
+import { FINALITY_WRITE, isGroupOwner, requireGate, roleBit, typeRolesMask } from '../roles.ts'
+import type { PoolGroupLaneKey, PoolGroupLaneMode } from '../types.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
+import type {
+  AssignPoolGroupMemberPoliciesParams,
+  AssignPoolGroupMemberPoliciesResult,
+  PoolGroupGuardOptions,
+  ResyncPoolGroupMemberLanesParams,
+  ResyncPoolGroupMemberLanesResult,
+  SetPoolGroupPolicyChainLanesParams,
+} from '../write-types.ts'
+import {
+  type ParsedPoolGroupRef,
+  decodeOwned,
+  parseTokenAddresses,
+  readPoolGroup,
+  validateSelector,
+} from './common.ts'
+import { idlMode, modeOf, namedMembers } from './driven-lanes.ts'
+import { meta } from './lanes.ts'
+import { requireCarried } from './policies.ts'
+import { memberResyncLanes, resyncInstructions } from './resync.ts'
+import {
+  type ParsedGroupWrite,
+  bigField,
+  decodeOne,
+  eventAccounts,
+  field,
+  fittedItems,
+  idlPolicyType,
+  minCCVActivationDelayOf,
+  parseGroupWrite,
+  proposalBase,
+  readPoolStates,
+  signerRole,
+} from './write-common.ts'
+
+/** The account-lock budget of one transaction. */
+const MAX_LOCKS = 64
+/** `assign_member_policies`' fixed locks (8 with the compute budget program, note 33 FR3.3). */
+const ASSIGN_MEMBER_FIXED_LOCKS = 8
+/** Accounts per member of `assign_member_policies` (`GroupMember`, pool `State`). */
+const ASSIGN_MEMBER_ACCOUNTS = 2
+/** At most this many chain records under the a4 notice (`MAX_ATOMIC_GROUP_CHAINS`). */
+const MAX_NOTICE_RECORDS = 48
+
+/**
+ * Members one `assign_member_policies` takes, by the lock rule (note 33 FR3.3, RB.3): ⌊(64 − 8 −
+ * records − grants) / 2⌋ with the records in a lookup table: 4 members at 48 records, 3 with one
+ * grant account. @internal
+ */
+export const assignMembersPerTransaction = (records: number, grants: number): number =>
+  Math.max(
+    0,
+    Math.floor((MAX_LOCKS - ASSIGN_MEMBER_FIXED_LOCKS - records - grants) / ASSIGN_MEMBER_ACCOUNTS),
+  )
+
+const staleFinding = (lane: PoolGroupLaneKey, reason: string): MultiTokenPoolLaneFinding => ({
+  check: 'LANE_ASSIGNMENT_STALE',
+  severity: 'warning',
+  tokenAddress: lane.tokenAddress,
+  remoteChainSelector: lane.remoteChainSelector,
+  reason,
+})
+
+// ─── assign_member_policies ──────────────────────────────────────────────────────────────────
+
+type ParsedAssignMembers = ParsedGroupWrite & {
+  type: LaneRecordType
+  policyId: number | null
+  mints: PublicKey[]
+  resync: boolean
+}
+
+const parsePolicyId = (operation: string, value: unknown): number | null => {
+  if (value === null) return null
+  validateInteger(operation, 'policyId', value, 0, 0xffff_fffe)
+  return Number(value)
+}
+
+const parseType = (operation: string, value: unknown): LaneRecordType => {
+  const type = POOL_GROUP_POLICY_TYPES.find((t) => t === value)
+  if (!type)
+    throw new CCTParamsInvalidError(
+      operation,
+      'policyType',
+      `must be one of ${POOL_GROUP_POLICY_TYPES.join(', ')}`,
+    )
+  return type
+}
+
+/**
+ * Assigns one policy type of a batch of members to a named policy or to the group's own records
+ * (2i b1 `assign_member_policies`, EVM `applyToken*PolicyUpdates`), then resyncs their lanes.
+ */
+export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
+  AssignPoolGroupMemberPoliciesParams,
+  ParsedAssignMembers,
+  AssignPoolGroupMemberPoliciesResult
+> {
+  readonly name = 'assignPoolGroupMemberPolicies'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<AssignPoolGroupMemberPoliciesParams>,
+  ): ParsedAssignMembers {
+    const mints = parseTokenAddresses(this.name, params.tokenAddresses)
+    if (!mints?.length)
+      throw new CCTParamsInvalidError(this.name, 'tokenAddresses', 'must name at least one member')
+    if (params.resync !== undefined && typeof params.resync !== 'boolean')
+      throw new CCTParamsInvalidError(this.name, 'resync', 'must be a boolean')
+    return {
+      ...parseGroupWrite(this.name, params),
+      type: parseType(this.name, params.policyType),
+      policyId: parsePolicyId(this.name, params.policyId),
+      mints,
+      resync: params.resync ?? true,
+    }
+  }
+
+  /**
+   * `assign_member_policies`: `[system, Policy(new) (w)?, Policy(old) (w)?, records…, (GroupMember
+   * (w), State (w))…]`, the authority writable (it pays member growth). Records: CONNECTION off a
+   * named policy while a member may hold a subset bit (its `connection_subset_count`), the old
+   * policy's whole set (the `TokenHasConfig` proof); SECURITY by a non-owner under the a4 notice,
+   * the old source's whole set then the new one's (at most 48, equal chain sets); otherwise none.
+   * Members per transaction follow the lock rule ({@link assignMembersPerTransaction}); each
+   * transaction resyncs its members' lanes after the assignment where it fits.
+   * @throws {@link CCTParamsInvalidError} if a token is not a member, the members do not share their
+   *   current source, the source does not change, the policy does not carry the type, the signer
+   *   lacks the gate (CONNECTION needs CONFIG or TOKEN_MANAGER too), the notice's chain sets differ
+   *   (`CcvChangeNeedsNotice`) or exceed 48 records (`ReassignTooManyChains`)
+   * @throws {@link CCTOperationUnsupportedError} if the program is before b1
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: StagedPoolGroupWrite<ParsedAssignMembers>,
+  ): Promise<PoolGroupWritePlan<AssignPoolGroupMemberPoliciesResult>> {
+    requireStage(parsed.programStage, '2i-b1', parsed.ref.program, this.name, 'a member assignment')
+    const { ref, authority, type, policyId } = parsed
+    const { group, now } = await readPoolGroup(this.name, chain, ref)
+    const connection = type === 'connection'
+    requireGate(
+      this.name,
+      group,
+      authority,
+      {
+        kind: 'token',
+        needed: { all: typeRolesMask([type]) | (connection ? FINALITY_WRITE : 0) },
+      },
+      'assign_member_policies',
+    )
+    const members = await namedMembers(this.name, chain, ref, parsed.mints, 'tokenAddresses')
+    const index = POLICY_TYPE_INDEX[type]
+    const previous = members[0]!.policyIds[index] ?? null
+    const differing = members.filter((m) => (m.policyIds[index] ?? null) !== previous)
+    if (differing.length)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'tokenAddresses',
+        `the members do not share their current ${type} source (${members[0]!.mint}: ${previous ?? 'group'}; ${differing.map((m) => `${m.mint}: ${m.policyIds[index] ?? 'group'}`).join(', ')}): one assignment moves members from one source, so assign them separately`,
+      )
+    if (previous === policyId)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'policyId',
+        `the members' ${type} source is already ${policyId ?? 'the group'} (InvalidInputs)`,
+      )
+    // the policies: the new one must carry the type
+    const policyAt = (id: number) => poolGroupPdas.policy(ref.program, ref.group, id)
+    const ids = [policyId, previous].filter((id): id is number => id !== null)
+    const policyInfos = await getMultipleAccountsInfoPaged(chain.connection, ids.map(policyAt))
+    const policies = new Map(
+      ids.map((id, i) => {
+        const info = policyInfos[i]
+        if (!info)
+          throw new CCTParamsInvalidError(this.name, 'policyId', `policy ${id} does not exist`)
+        return [id, decodeOwned('policy', info, policyAt(id), ref.program)] as const
+      }),
+    )
+    if (policyId !== null) requireCarried(this.name, policies.get(policyId)!, type, policyId)
+    // a named RATE_LIMIT policy is bound to each member's decimals (G2, review 33-A mn-2)
+    if (policyId !== null && type === 'rateLimit') {
+      const binding = poolGroupRecordView(policies.get(policyId)!).rateLimitDecimals
+      const pools = await readPoolStates(this.name, chain, ref.program, parsed.mints)
+      pools.forEach((p, i) => {
+        if (binding !== p.state.decimals)
+          throw new CCTParamsInvalidError(
+            this.name,
+            `tokenAddresses[${i}]`,
+            `policy ${policyId} is bound to ${binding ?? 'no'} RATE_LIMIT decimals, ${parsed.mints[i]!.toBase58()} has ${p.state.decimals} (InvalidRateLimitPolicyDecimals)`,
+          )
+      })
+    }
+    const groupChains = group.chainSelectors.map(toBigInt)
+    const chainsOf = (id: number | null) =>
+      id === null ? groupChains : policies.get(id)!.chainSelectors.map(toBigInt)
+    const recordsOf = (id: number | null) =>
+      chainsOf(id).map((s) =>
+        id === null
+          ? poolGroupPdas.groupChain(ref.program, ref.group, s)
+          : poolGroupPdas.policyChain(ref.program, policyAt(id), s),
+      )
+    let records: PublicKey[] = []
+    const notice =
+      type === 'security' &&
+      !isGroupOwner(group, authority) &&
+      minCCVActivationDelayOf(group, now) > 0n
+    if (connection && previous !== null && members.some((m) => m.connectionSubsetCount > 0))
+      records = recordsOf(previous)
+    else if (notice) {
+      const [oldChains, newChains] = [chainsOf(previous), chainsOf(policyId)]
+      if (oldChains.length + newChains.length > MAX_NOTICE_RECORDS)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'policyId',
+          `under the CCV notice the move reads both sources' records (${oldChains.length} + ${newChains.length}), at most ${MAX_NOTICE_RECORDS} (ReassignTooManyChains): the group owner moves it (exempt), or wait for paged sessions`,
+        )
+      const same =
+        oldChains.length === newChains.length && oldChains.every((c) => newChains.includes(c))
+      if (!same)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'policyId',
+          `under the CCV notice a SECURITY move keeps the chain set (${oldChains.join(', ') || 'none'} → ${newChains.join(', ') || 'none'}) and each chain's CCV schedule (CcvChangeNeedsNotice): the group owner moves it, or wait out the notice`,
+        )
+      records = [...recordsOf(previous), ...recordsOf(policyId)]
+    }
+    const grants = parsed.signerGrants.size
+    const perTransaction = assignMembersPerTransaction(records.length, grants)
+    if (perTransaction < 1)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'policyId',
+        `${records.length} records and ${grants} grant account(s) leave no lock for a member`,
+      )
+    const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
+    const build = async (chunk: PoolGroupMemberAccount[]) =>
+      withWritableKey(
+        await client.methods
+          .assignMemberPolicies({
+            policyType: idlPolicyType(type),
+            policyId,
+            previousPolicyId: previous,
+            recordCount: records.length,
+          })
+          .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
+          .remainingAccounts([
+            meta(SystemProgram.programId, false),
+            ...(policyId !== null ? [meta(policyAt(policyId), true)] : []),
+            ...(previous !== null ? [meta(policyAt(previous), true)] : []),
+            ...records.map((r) => meta(r, false)),
+            ...chunk.flatMap((m) => [
+              meta(poolGroupPdas.groupMember(ref.program, new PublicKey(m.mint)), true),
+              meta(deriveTokenPoolConfigPda(ref.program, new PublicKey(m.mint)), true),
+            ]),
+          ])
+          .instruction(),
+        authority,
+      )
+    // the members' refs after the assignment, for the resync
+    const after = (m: PoolGroupMemberAccount) => ({
+      mint: new PublicKey(m.mint),
+      policyIds: m.policyIds.map((id, i) => (i === index ? policyId : id)),
+    })
+    const resync = parsed.resync
+      ? await memberResyncLanes(chain, ref, groupChains, members.map(after))
+      : { lanes: [], unresyncable: [] }
+    const lanesOf = (chunk: PoolGroupMemberAccount[]) =>
+      resync.lanes.filter((l) => chunk.some((m) => m.mint === l.mint.toBase58()))
+    const opts = {
+      signerRoles: { [authority.toBase58()]: signerRole(group.owner, authority) },
+      tokenAddressesOf: (chunk: PoolGroupMemberAccount[]) => chunk.map((m) => m.mint),
+      describe: (m: PoolGroupMemberAccount) =>
+        `the member ${m.mint}${records.length ? ` (with ${records.length} chain records: pass budget.lookupTableAddresses with a table holding them)` : ''}`,
+      admits: (chunk: readonly unknown[]) => chunk.length <= perTransaction,
+    }
+    // N-2: each transaction resyncs its members' lanes right after their assignment; when that does
+    // not fit, the resyncs follow in their own transactions and the lanes are stale in between
+    let items
+    let bundled = true
+    try {
+      items = await fittedItems(this.name, chain, parsed, members, build, {
+        ...opts,
+        ...(resync.lanes.length && {
+          postludeOf: (chunk: PoolGroupMemberAccount[]) =>
+            resyncInstructions(chain, ref, parsed.payer, lanesOf(chunk)),
+        }),
+      })
+    } catch (err) {
+      if (
+        !(err instanceof CCTParamsInvalidError) ||
+        err.context.param !== 'budget' ||
+        !resync.lanes.length
+      )
+        throw err
+      bundled = false
+      items = [
+        ...(await fittedItems(this.name, chain, parsed, members, build, opts)),
+        ...(await fittedItems(
+          this.name,
+          chain,
+          parsed,
+          resync.lanes,
+          async (chunk) => (await resyncInstructions(chain, ref, parsed.payer, chunk))[0]!,
+          {
+            signerRoles: { [parsed.payer.toBase58()]: 'payer' },
+            tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
+            describe: (l) => `the resync of the lane of ${l.mint.toBase58()} toward ${l.selector}`,
+            admits: (chunk) => chunk.every((l) => l.selector === chunk[0]!.selector),
+          },
+        )),
+      ]
+    }
+    const findings: MultiTokenPoolLaneFinding[] = [
+      ...resync.unresyncable.map((u) => staleFinding(u.lane, u.reason)),
+      ...(bundled
+        ? []
+        : resync.lanes.map((l) =>
+            staleFinding(
+              l.key,
+              'the resync of this lane does not fit the assignment transaction: it follows in its own, and the lane is stale (fails closed; a stranger may close it if not admitted) until it lands',
+            ),
+          )),
+      ...(parsed.resync
+        ? []
+        : members.map((m) => ({
+            check: 'LANE_ASSIGNMENT_STALE' as const,
+            severity: 'warning' as const,
+            tokenAddress: m.mint,
+            remoteChainSelector: 0n,
+            reason:
+              "resync: false: the member's lanes stay stale until resyncPoolGroupMemberLanes runs (permissionless)",
+          }))),
+    ]
+    return {
+      group: ref.group,
+      items,
+      judge: null,
+      findings,
+      expected: {
+        [`members.${type}`]: members.map((m) => [m.mint, m.policyIds[index] ?? null]),
+        'assign.mints': members.map((m) => m.mint),
+        'assign.records': records.map((r) => r.toBase58()),
+      },
+      expectedEvents: [
+        'MemberPoliciesAssigned',
+        ...(resync.lanes.length ? (['LanePoliciesAssigned'] as const) : []),
+      ],
+      extra: {
+        previousPolicyId: previous,
+        resynced: bundled ? resync.lanes.map((l) => l.key) : [],
+        stale: [
+          ...resync.unresyncable.map((u) => u.lane),
+          ...(bundled ? [] : resync.lanes.map((l) => l.key)),
+        ],
+      },
+    }
+  }
+
+  /** The type, policy and members a proposal assigns (the members as sealed). */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
+  ): ParsedAssignMembers {
+    const ixs = decodeOne(
+      this.name,
+      instructions,
+      ['assignMemberPolicies', 'assignLanePolicies'],
+      false,
+    )
+    const first = ixs.find((d) => d.name === 'assignMemberPolicies')
+    if (!first)
+      throw new CCTParamsInvalidError(this.name, 'transactions', 'holds no assign_member_policies')
+    const typeKey = Object.keys((field(first.data, 'params', 'policyType') ?? {}) as object)[0]
+    const type = POOL_GROUP_POLICY_TYPES.find((t) => t.toLowerCase() === typeKey?.toLowerCase())
+    if (!type) throw new CCTParamsInvalidError(this.name, 'transactions', 'unknown policy type')
+    const id = bigField(field(first.data, 'params', 'policyId'))
+    const mints = sealed['assign.mints']
+    return {
+      ...proposalBase(ref, first.ix.keys[1]!.pubkey, guardOptions),
+      type,
+      policyId: id === undefined ? null : Number(id),
+      mints: (Array.isArray(mints) ? mints : []).map((m) => new PublicKey(String(m))),
+      resync: ixs.some((d) => d.name === 'assignLanePolicies'),
+    }
+  }
+}
+
+// ─── resync (assign_lane_policies with follow_member) ──────────────────────────────────────────
+
+type ParsedResync = ParsedGroupWrite & { mints: PublicKey[]; selectors?: bigint[] }
+
+/** Resyncs members' lanes to their current assignment (permissionless). */
+export class ResyncPoolGroupMemberLanes extends PoolGroupWriteOperation<
+  ResyncPoolGroupMemberLanesParams,
+  ParsedResync,
+  ResyncPoolGroupMemberLanesResult
+> {
+  readonly name = 'resyncPoolGroupMemberLanes'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<ResyncPoolGroupMemberLanesParams>,
+  ): ParsedResync {
+    const mints = parseTokenAddresses(this.name, params.tokenAddresses)
+    if (!mints?.length)
+      throw new CCTParamsInvalidError(this.name, 'tokenAddresses', 'must name at least one member')
+    const selectors = params.remoteChainSelectors?.map((s, i) =>
+      validateSelector(this.name, `remoteChainSelectors[${i}]`, s),
+    )
+    return { ...parseGroupWrite(this.name, params), mints, ...(selectors && { selectors }) }
+  }
+
+  /**
+   * One `assign_lane_policies` with `follow_member` per chain, for the members' linked lanes that
+   * are stale (or every linked lane of theirs with `all`). Lanes whose member record is missing are
+   * reported, not resynced.
+   * @throws {@link CCTParamsInvalidError} if a token is not a member
+   * @throws {@link CCTOperationUnsupportedError} if the program is before b1
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: StagedPoolGroupWrite<ParsedResync>,
+  ): Promise<PoolGroupWritePlan<ResyncPoolGroupMemberLanesResult>> {
+    requireStage(parsed.programStage, '2i-b1', parsed.ref.program, this.name, 'a lane resync')
+    const { ref } = parsed
+    const { group } = await readPoolGroup(this.name, chain, ref)
+    const members = await namedMembers(this.name, chain, ref, parsed.mints, 'tokenAddresses')
+    const selectors = parsed.selectors ?? group.chainSelectors.map(toBigInt)
+    const { lanes, unresyncable } = await memberResyncLanes(
+      chain,
+      ref,
+      selectors,
+      members.map((m) => ({ mint: new PublicKey(m.mint), policyIds: m.policyIds })),
+    )
+    const items = await fittedItems(
+      this.name,
+      chain,
+      parsed,
+      lanes,
+      async (chunk) => (await resyncInstructions(chain, ref, parsed.payer, chunk))[0]!,
+      {
+        signerRoles: { [parsed.payer.toBase58()]: 'payer' },
+        tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
+        describe: (l) => `the resync of the lane of ${l.mint.toBase58()} toward ${l.selector}`,
+        // one chain per instruction
+        admits: (chunk) => chunk.every((l) => l.selector === chunk[0]!.selector),
+      },
+    )
+    return {
+      group: ref.group,
+      items,
+      judge: null,
+      findings: unresyncable.map((u) => staleFinding(u.lane, u.reason)),
+      expected: {
+        'resync.members': members.map((m) => [m.mint, m.assignmentEpoch]),
+      },
+      expectedEvents: lanes.length ? ['LanePoliciesAssigned'] : [],
+      extra: {
+        lanes: lanes.map((l) => l.key),
+        unresyncable: unresyncable.map((u) => ({ ...u.lane, reason: u.reason })),
+      },
+    }
+  }
+
+  /** The members a proposal resyncs (their `GroupMember`s' mints, as the lanes name them). */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
+  ): ParsedResync {
+    const ixs = decodeOne(this.name, instructions, ['assignLanePolicies'], false)
+    const sealedMembers = sealed['resync.members']
+    const mints = (Array.isArray(sealedMembers) ? sealedMembers : []).map(
+      (m) => new PublicKey(String(Array.isArray(m) ? m[0] : m)),
+    )
+    const selectors = [
+      ...new Set(ixs.map((d) => bigField(field(d.data, 'params', 'remoteChainSelector')) ?? 0n)),
+    ]
+    return {
+      ...proposalBase(ref, ixs[0]!.ix.keys[2]!.pubkey, guardOptions),
+      mints,
+      selectors,
+    }
+  }
+}
+
+// ─── set_group_chain_lanes on a named connection policy ────────────────────────────────────────
+
+type ParsedPolicyLanes = ParsedGroupWrite & {
+  policyId: number
+  selector: bigint
+  mode?: PoolGroupLaneMode
+  paused?: boolean
+  add: PublicKey[]
+  remove: PublicKey[]
+}
+
+const LANE_MODES: readonly PoolGroupLaneMode[] = ['off', 'all-members', 'subset']
+
+/** The lane mode, the driven pause and the subset of a named connection policy's chain record. */
+export class SetPoolGroupPolicyChainLanes extends PoolGroupWriteOperation<
+  SetPoolGroupPolicyChainLanesParams,
+  ParsedPolicyLanes
+> {
+  readonly name = 'setPoolGroupPolicyChainLanes'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<SetPoolGroupPolicyChainLanesParams>,
+  ): ParsedPolicyLanes {
+    validateInteger(this.name, 'policyId', params.policyId, 0, 0xffff_fffe)
+    const mode: unknown = params.laneMode
+    if (mode !== undefined && !LANE_MODES.some((m) => m === mode))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'laneMode',
+        `must be one of ${LANE_MODES.join(', ')}`,
+      )
+    const keys = (param: string, value: unknown) =>
+      value === undefined
+        ? []
+        : Array.isArray(value)
+          ? value.map((v: unknown, i) => parsePublicKey(this.name, `${param}[${i}]`, v))
+          : (() => {
+              throw new CCTParamsInvalidError(this.name, param, 'must be an array of mints')
+            })()
+    const add = keys('addTokens', params.addTokens)
+    const remove = keys('removeTokens', params.removeTokens)
+    const both = add.find((a) => remove.some((r) => r.equals(a)))
+    if (both)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'removeTokens',
+        `${both.toBase58()} is added and removed`,
+      )
+    if (params.drivenLanesPaused !== undefined && typeof params.drivenLanesPaused !== 'boolean')
+      throw new CCTParamsInvalidError(this.name, 'drivenLanesPaused', 'must be a boolean')
+    return {
+      ...parseGroupWrite(this.name, params),
+      policyId: Number(params.policyId),
+      selector: validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector),
+      ...(mode !== undefined && { mode: LANE_MODES.find((m) => m === mode)! }),
+      ...(params.drivenLanesPaused !== undefined && { paused: params.drivenLanesPaused }),
+      add,
+      remove,
+    }
+  }
+
+  /**
+   * `set_group_chain_lanes` with `policy_id`: `[PolicyChainRecord(p, chain) (w), GroupMember of
+   * each added member in add order (w), then of each removed member (w)]`; no bulk bitmap write. An
+   * added member must be assigned this policy for CONNECTION (`TokenNotInPolicy`); a removal passes
+   * its member, so its subset count stays exact (a 1 → 0 removal without it is refused). Enabling
+   * from `off` must start paused.
+   * @throws {@link CCTParamsInvalidError} if the record is missing, a token is not a member or not on
+   *   the policy, the signer lacks the gate, or an enable is not paused
+   * @throws {@link CCTOperationUnsupportedError} if the program is before b1 (a 2h program would
+   *   apply the write to the group's record: review 33-B m-6)
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: StagedPoolGroupWrite<ParsedPolicyLanes>,
+  ): Promise<PoolGroupWritePlan<object>> {
+    requireStage(
+      parsed.programStage,
+      '2i-b1',
+      parsed.ref.program,
+      this.name,
+      "a named policy's lane modes",
+    )
+    const { ref, authority, selector, policyId } = parsed
+    const policy = poolGroupPdas.policy(ref.program, ref.group, policyId)
+    const recordAddress = poolGroupPdas.policyChain(ref.program, policy, selector)
+    const {
+      group,
+      extras: [recordInfo],
+    } = await readPoolGroup(this.name, chain, ref, [recordAddress])
+    if (!recordInfo)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'remoteChainSelector',
+        `policy ${policyId} has no record for chain ${selector} (PolicyRecordMissing)`,
+      )
+    const record = decodeOwned('policyChainRecord', recordInfo, recordAddress, ref.program)
+    requireCarried(this.name, record, 'connection', policyId)
+    const previousMode = modeOf(record)
+    const mode = parsed.mode ?? previousMode
+    const paused = parsed.paused ?? record.drivenLanesPaused
+    const lanesChange = mode !== previousMode || parsed.add.length > 0 || parsed.remove.length > 0
+    if (lanesChange)
+      requireGate(
+        this.name,
+        group,
+        authority,
+        { kind: 'policy', needed: { any: roleBit('CONNECTION_ROLE') } },
+        'set_group_chain_lanes (named)',
+      )
+    if (previousMode === 'off' && mode !== 'off' && !paused)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'drivenLanesPaused',
+        'enabling lanes on a chain starts paused (GroupLanesMustStartPaused)',
+      )
+    const added = await namedMembers(this.name, chain, ref, parsed.add, 'addTokens')
+    const removed = await namedMembers(this.name, chain, ref, parsed.remove, 'removeTokens')
+    added.forEach((m, i) => {
+      if (m.policyIds[POLICY_TYPE_INDEX.connection] !== policyId)
+        throw new CCTParamsInvalidError(
+          this.name,
+          `addTokens[${i}]`,
+          `${m.mint} is not assigned connection policy ${policyId} (TokenNotInPolicy): assign it first (assignPoolGroupMemberPolicies)`,
+        )
+    })
+    const bitmap = recordInfo.data.subarray(POLICY_CHAIN_RECORD_FIXED_LEN)
+    const holds = (index: number) => ((bitmap[Math.floor(index / 8)] ?? 0) >> (index % 8)) & 1
+    const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
+      .methods.setGroupChainLanes(new BN(selector.toString()), {
+        mode: idlMode(mode),
+        drivenLanesPaused: paused,
+        bitmapWrite: null,
+        remove: removed.map((m) => m.memberIndex),
+        add: added.map((m) => m.memberIndex),
+        policyId,
+      })
+      .accountsStrict({
+        group: ref.group,
+        groupChainPolicy: poolGroupPdas.groupChain(ref.program, ref.group, selector),
+        groupRegistry: poolGroupPdas.groupRegistry(ref.program, ref.group),
+        authority,
+        systemProgram: SystemProgram.programId,
+        ...eventAccounts(ref.program),
+      })
+      .remainingAccounts([
+        meta(recordAddress, true),
+        ...[...added, ...removed].map((m) =>
+          meta(poolGroupPdas.groupMember(ref.program, new PublicKey(m.mint)), true),
+        ),
+      ])
+      .instruction()
+    return {
+      group: ref.group,
+      items: [
+        {
+          tokenAddresses: [...added, ...removed].map((m) => m.mint),
+          instructions: [withWritableKey(ix, authority)],
+          signerRoles: { [authority.toBase58()]: signerRole(group.owner, authority) },
+        },
+      ],
+      judge: null,
+      expected: {
+        [`policy.${policyId}.${selector}.lanes`]: [
+          previousMode,
+          record.drivenLanesPaused,
+          [...added, ...removed].map((m) => [m.mint, holds(m.memberIndex)]),
+        ],
+        'lanes.add': added.map((m) => m.mint),
+        'lanes.remove': removed.map((m) => m.mint),
+      },
+      expectedEvents: ['PolicyChainLanesSet'],
+      extra: {},
+    }
+  }
+
+  /** The record and members a proposal writes (members from the remaining accounts). */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
+  ): ParsedPolicyLanes {
+    const [d] = decodeOne(this.name, instructions, ['setGroupChainLanes'])
+    const policyId = bigField(field(d!.data, 'params', 'policyId'))
+    if (policyId === undefined)
+      throw new CCTParamsInvalidError(this.name, 'transactions', 'not a named policy write')
+    const mintsOf = (path: string) => {
+      const v = sealed[path]
+      return (Array.isArray(v) ? v : []).map((m) => new PublicKey(String(m)))
+    }
+    const modeValue = field(d!.data, 'params', 'mode')
+    const mode =
+      modeValue && typeof modeValue === 'object'
+        ? 'allMembers' in modeValue
+          ? 'all-members'
+          : 'subset' in modeValue
+            ? 'subset'
+            : 'off'
+        : undefined
+    const paused = field(d!.data, 'params', 'drivenLanesPaused')
+    return {
+      ...proposalBase(ref, d!.ix.keys[3]!.pubkey, guardOptions),
+      policyId: Number(policyId),
+      selector: bigField(field(d!.data, 'remoteChainSelector')) ?? 0n,
+      ...(mode && { mode }),
+      ...(typeof paused === 'boolean' && { paused }),
+      add: mintsOf('lanes.add'),
+      remove: mintsOf('lanes.remove'),
+    }
+  }
+}
+
+/** The b1 member-assignment ops. @internal */
+export const POOL_GROUP_MEMBER_POLICY_OPERATIONS = {
+  assignPoolGroupMemberPolicies: new AssignPoolGroupMemberPolicies(),
+  resyncPoolGroupMemberLanes: new ResyncPoolGroupMemberLanes(),
+  setPoolGroupPolicyChainLanes: new SetPoolGroupPolicyChainLanes(),
+} as const

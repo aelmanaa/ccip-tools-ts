@@ -2931,6 +2931,11 @@ export type ReleasePoolGroupLeftSlotParams = PoolGroupWriteParams & {
 }
 /** What `setPoolGroupProviders` sets: the remote-token source. */
 export type PoolGroupRemoteTokenSourceUpdate = {
+  /**
+   * 2i b1 (row 21): the remote-token source of a named connection policy's scope (its own
+   * `ProviderConfig`, serving only lanes of members on that policy); omitted: the group's.
+   */
+  policyId?: number
   /** Where materialize reads a member's remote token: its list, its uniform entry, or a provider program. */
   remoteTokenSource:
     | {
@@ -2971,6 +2976,8 @@ export type PoolGroupUidFactoryUpdate = {
   } | null
   /** Exactly one of the two per call. */
   remoteTokenSource?: never
+  /** A factory is the group's only. */
+  policyId?: never
 }
 /**
  * `set_group_providers` (2i P-H a11/a17): the pool group's remote-token source (CONNECTION's policy
@@ -3138,3 +3145,111 @@ export type ExecuteFlipPoolGroupEngineScopeParams =
 /** Signed result of `flipPoolGroupEngineScope`. */
 export type ExecuteFlipPoolGroupEngineScopeResult = PoolGroupExecuteResult &
   FlipPoolGroupEngineScopeResult
+
+// ─── 2i b1: member assignment, resync, named lane modes ───────────────────────────────────────
+
+/**
+ * `assign_member_policies` (2i b1, EVM `applyToken*PolicyUpdates`): one policy type of a batch of
+ * members moves to a named policy or to the group's own records. Gate: `CONFIG_ROLE`,
+ * `TOKEN_MANAGER_ROLE` or the type's role; CONNECTION needs `CONFIG_ROLE` or `TOKEN_MANAGER_ROLE`
+ * (it changes the lanes' allowed finality).
+ */
+export type AssignPoolGroupMemberPoliciesParams = PoolGroupWriteParams & {
+  /** The policy type to assign. */
+  policyType: LaneRecordType
+  /** The named policy, or `null` for the group's own records. */
+  policyId: number | null
+  /** The members, by mint; they must share their current source of the type. */
+  tokenAddresses: string[]
+  /**
+   * Resync the members' lanes after the assignment (`assign_lane_policies` with `follow_member`),
+   * in the same transaction where it fits; defaults to `true`. Without it the lanes stay stale
+   * (fail closed) until `resyncPoolGroupMemberLanes` runs.
+   */
+  resync?: boolean
+}
+/** Result fields of `assignPoolGroupMemberPolicies`. */
+export type AssignPoolGroupMemberPoliciesResult = {
+  /** The members' source before (`null`: the group's records). */
+  previousPolicyId: number | null
+  /** Lanes resynced in the assignment's transactions. */
+  resynced: PoolGroupLaneKey[]
+  /**
+   * Lanes left stale: resynced in later transactions (the bundle did not fit), or not resyncable
+   * (the record they would follow is missing). Findings `LANE_ASSIGNMENT_STALE` say which.
+   */
+  stale: PoolGroupLaneKey[]
+}
+/** Unsigned params of `assignPoolGroupMemberPolicies`. */
+export type GenerateAssignPoolGroupMemberPoliciesParams =
+  SolanaGenerateParams<AssignPoolGroupMemberPoliciesParams>
+/** Unsigned result of `assignPoolGroupMemberPolicies`. */
+export type GenerateAssignPoolGroupMemberPoliciesResult = PoolGroupUnsignedResult &
+  AssignPoolGroupMemberPoliciesResult
+/** Signed params of `assignPoolGroupMemberPolicies`. */
+export type ExecuteAssignPoolGroupMemberPoliciesParams =
+  SolanaExecuteParams<AssignPoolGroupMemberPoliciesParams>
+/** Signed result of `assignPoolGroupMemberPolicies`. */
+export type ExecuteAssignPoolGroupMemberPoliciesResult = PoolGroupExecuteResult &
+  AssignPoolGroupMemberPoliciesResult
+
+/** The lane resync (2i b1 `assign_lane_policies` with `follow_member`, permissionless). */
+export type ResyncPoolGroupMemberLanesParams = PoolGroupWriteParams & {
+  /** The members, by mint. */
+  tokenAddresses: string[]
+  /** The chains; defaults to every chain of the group. */
+  remoteChainSelectors?: bigint[]
+}
+/** Result fields of `resyncPoolGroupMemberLanes`. */
+export type ResyncPoolGroupMemberLanesResult = {
+  /** The lanes resynced. */
+  lanes: PoolGroupLaneKey[]
+  /** Lanes no resync can make current (the record they would follow is missing). */
+  unresyncable: (PoolGroupLaneKey & {
+    /** Why, and the way forward. */
+    reason: string
+  })[]
+}
+/** Unsigned params of `resyncPoolGroupMemberLanes`. */
+export type GenerateResyncPoolGroupMemberLanesParams =
+  SolanaGenerateParams<ResyncPoolGroupMemberLanesParams>
+/** Unsigned result of `resyncPoolGroupMemberLanes`. */
+export type GenerateResyncPoolGroupMemberLanesResult = PoolGroupUnsignedResult &
+  ResyncPoolGroupMemberLanesResult
+/** Signed params of `resyncPoolGroupMemberLanes`. */
+export type ExecuteResyncPoolGroupMemberLanesParams =
+  SolanaExecuteParams<ResyncPoolGroupMemberLanesParams>
+/** Signed result of `resyncPoolGroupMemberLanes`. */
+export type ExecuteResyncPoolGroupMemberLanesResult = PoolGroupExecuteResult &
+  ResyncPoolGroupMemberLanesResult
+
+/**
+ * `set_group_chain_lanes` on a named connection policy's chain record (2i b1, EVM
+ * `applySubsetTokenUpdates` per policy): its lane mode, driven pause and subset. CONFIG, POLICY or
+ * CONNECTION for lane changes; the pause roles for the pause (a connection writer sets it only when
+ * enabling, which starts paused).
+ */
+export type SetPoolGroupPolicyChainLanesParams = PoolGroupWriteParams & {
+  /** The named connection policy. */
+  policyId: number
+  /** The chain of its record. */
+  remoteChainSelector: bigint
+  /** The lane mode; defaults to the record's. */
+  laneMode?: PoolGroupLaneMode
+  /** The driven lanes' pause; defaults to the record's; required (`true`) when enabling from `'off'`. */
+  drivenLanesPaused?: boolean
+  /** Members to add to the subset, by mint; each must be assigned this connection policy. */
+  addTokens?: string[]
+  /** Members to remove from the subset, by mint (each passed, so its subset count stays exact). */
+  removeTokens?: string[]
+}
+/** Unsigned params of `setPoolGroupPolicyChainLanes`. */
+export type GenerateSetPoolGroupPolicyChainLanesParams =
+  SolanaGenerateParams<SetPoolGroupPolicyChainLanesParams>
+/** Unsigned result of `setPoolGroupPolicyChainLanes`. */
+export type GenerateSetPoolGroupPolicyChainLanesResult = PoolGroupUnsignedResult
+/** Signed params of `setPoolGroupPolicyChainLanes`. */
+export type ExecuteSetPoolGroupPolicyChainLanesParams =
+  SolanaExecuteParams<SetPoolGroupPolicyChainLanesParams>
+/** Signed result of `setPoolGroupPolicyChainLanes`. */
+export type ExecuteSetPoolGroupPolicyChainLanesResult = PoolGroupExecuteResult

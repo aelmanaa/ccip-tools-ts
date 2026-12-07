@@ -31,6 +31,7 @@ import {
   poolGroupChainAdmits,
   poolGroupPdas,
 } from '../accounts.ts'
+import { POLICY_TYPE_INDEX } from '../decode.ts'
 import type { PoolGroupLaneState } from '../lane.ts'
 import type { PoolGroupLaneKey, PoolGroupMemberRemoteToken } from '../types.ts'
 import { type ParsedPoolGroupRef, listPoolGroupMembers, validateSelector } from './common.ts'
@@ -356,6 +357,12 @@ export type CloseLaneEntry = {
   refs: string[]
   /** Member, ChainConfig, ChainConfigV2, FTF override, lane payer, rent receiver (all writable). */
   metas: AccountMeta[]
+  /**
+   * b1: the named connection policy whose record admits the lane (it follows its member's
+   * CONNECTION assignment), or `undefined` for the group's record: its scope's `ProviderConfig` and
+   * that record (or, missing, its PDA as an absent-record proof) go with a b1 close.
+   */
+  connectionPolicy?: PublicKey
 }
 
 /**
@@ -379,9 +386,25 @@ export function closeLaneEntry(
       'tokenAddresses',
       `the member ${member.mint} records no payer for its lane toward ${selector}, so the lane cannot be closed (InvalidGroupMember)`,
     )
+  // b1: a lane that follows its member's CONNECTION is judged by the member's source
+  const ext = state.ext
+  const connectionId = member.policyIds[POLICY_TYPE_INDEX.connection]
+  const follows =
+    !!ext &&
+    (((ext.memberTypes >> POLICY_TYPE_INDEX.connection) & 1) === 1 ||
+      ext.typeSource.connection.kind === 'default')
   return {
     mint,
     key: { tokenAddress: member.mint, remoteChainSelector: selector },
+    ...(follows &&
+      connectionId !== null &&
+      connectionId !== undefined && {
+        connectionPolicy: poolGroupPdas.policy(
+          program,
+          new PublicKey(member.poolGroupAddress),
+          connectionId,
+        ),
+      }),
     refs: (state.ext?.policySlots ?? []).flatMap((p) =>
       p ? [poolGroupPdas.policyChain(program, new PublicKey(p), selector).toBase58()] : [],
     ),

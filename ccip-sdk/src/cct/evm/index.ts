@@ -5858,6 +5858,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * console.log(unsigned.affectedLanes, unsigned.goingLive, unsigned.warnings)
    * ```
    * @see {@link SolanaTokenManager.generateUnsignedSetPoolGroupChainLanes} (Solana)
+   * @see {@link SolanaTokenManager.generateUnsignedSetPoolGroupPolicyChainLanes} (Solana; shape differs)
    */
   generateUnsignedApplyMultiTokenPoolSubsetTokenUpdates(
     opts: ApplyMultiTokenPoolSubsetTokenUpdatesParams,
@@ -5911,6 +5912,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * })
    * ```
    * @see {@link SolanaTokenManager.setPoolGroupChainLanes} (Solana)
+   * @see {@link SolanaTokenManager.setPoolGroupPolicyChainLanes} (Solana; shape differs)
    */
   applyMultiTokenPoolSubsetTokenUpdates(
     opts: EVMExecuteParams<ApplyMultiTokenPoolSubsetTokenUpdatesParams>,
@@ -10712,6 +10714,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * console.log(unsigned.affectedLanes, unsigned.goingLive, unsigned.warnings)
    * ```
    * @see {@link SolanaTokenManager.generateUnsignedAssignPoolGroupLanePolicies} (Solana)
+   * @see {@link SolanaTokenManager.generateUnsignedAssignPoolGroupMemberPolicies} (Solana; shape differs)
    */
   generateUnsignedApplyMultiTokenPoolTokenPolicyUpdates(
     opts: ApplyMultiTokenPoolTokenPolicyUpdatesParams,
@@ -10781,6 +10784,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * })
    * ```
    * @see {@link SolanaTokenManager.assignPoolGroupLanePolicies} (Solana)
+   * @see {@link SolanaTokenManager.assignPoolGroupMemberPolicies} (Solana; shape differs)
    */
   applyMultiTokenPoolTokenPolicyUpdates(
     opts: EVMExecuteParams<ApplyMultiTokenPoolTokenPolicyUpdatesParams>,
