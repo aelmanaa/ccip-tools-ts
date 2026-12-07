@@ -210,16 +210,18 @@ export type PoolGroupProviderConfig = {
 }
 
 /**
- * The group-scope `ProviderConfig` (`[providers, group, default key]`), or `null` while none was
- * written (the 2h `MemberList` behaviour).
+ * A `ProviderConfig` (`[providers, group, scope]`): the group's (default `scope`) or, on b1, a
+ * named connection policy's (`scope` = the `Policy`); `null` while none was written (the 2h
+ * `MemberList` behaviour).
  * @internal
  */
 export async function readPoolGroupProviderConfig(
   chain: SolanaChain,
   program: PublicKey,
   group: PublicKey,
+  scope: PublicKey = PublicKey.default,
 ): Promise<PoolGroupProviderConfig | null> {
-  const address = poolGroupPdas.providerConfig(program, group, PublicKey.default)
+  const address = poolGroupPdas.providerConfig(program, group, scope)
   const info = await chain.connection.getAccountInfo(address)
   if (!info || !info.owner.equals(program)) return null
   const c = poolGroupsCoder.types.decode<IdlTypes<BurnmintTokenPoolGroups>['ProviderConfig']>(
@@ -264,17 +266,21 @@ export async function materializeProviderPrefix(
   program: PublicKey,
   group: PublicKey,
   groupAccount: Pick<GroupAccount, 'ext'>,
+  scope?: { policy: PublicKey; hasConfig: boolean },
 ): Promise<{
   prefix: AccountMeta[]
   laneEntry: (mint: PublicKey, selector: bigint) => AccountMeta[]
 }> {
   const none = { prefix: [], laneEntry: () => [] }
-  if (
+  // b1: a named scope's created config serves the lanes of its policy's members only
+  if (scope) {
+    if (!stageAtLeast(stage, '2i-b1') || !scope.hasConfig) return none
+  } else if (
     !stageAtLeast(stage, '2i') ||
     !(groupExt2i(groupAccount).providerFlags & GROUP_HAS_REMOTE_TOKEN_SOURCE)
   )
     return none
-  const config = await readPoolGroupProviderConfig(chain, program, group)
+  const config = await readPoolGroupProviderConfig(chain, program, group, scope?.policy)
   if (!config) return none
   const s = config.source
   if (s.kind !== 'provider') return { prefix: [meta(config.address, false)], laneEntry: () => [] }

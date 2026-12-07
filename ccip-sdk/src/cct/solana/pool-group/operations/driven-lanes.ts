@@ -866,7 +866,7 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
             record: info
               ? decodeOwned('policyChainRecord', info, namedKeys[i]!, ref.program)
               : null,
-            // a named scope's ProviderConfig serves only its lanes (not built by this release)
+            // a named scope's ProviderConfig serves only its lanes (`ProviderPrefix.scope`)
             scoped: policyInfo
               ? (decodeOwned('policy', policyInfo, namedPolicies[i]!, ref.program).providerFlags &
                   1) !==
@@ -895,16 +895,25 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
       created: boolean
     }[] = []
     const skipped: { tokenAddress: string; reason: string }[] = []
-    members.forEach((m, i) => {
+    // b1: each lane's remote token resolves in its member's connection scope (the group's, or its
+    // named policy's); a prefix serves only its own scope's lanes, so instructions go per scope
+    const scopeKey = (m: PoolGroupMemberAccount) => {
       const id = connectionId(m)
-      if (id !== null && namedRecords.get(id)?.scoped) {
-        const reason = `${m.mint} is on connection policy ${id}, whose own remote-token scope (a named ProviderConfig) this SDK release does not build materializations for`
-        if (!explicit) {
-          skipped.push({ tokenAddress: m.mint, reason })
-          return
-        }
-        throw new CCTParamsInvalidError(this.name, 'tokenAddresses', reason)
-      }
+      return id === null ? 'group' : String(id)
+    }
+    const prefixes = new Map<string, Awaited<ReturnType<typeof materializeProviderPrefix>>>([
+      ['group', provider],
+    ])
+    for (const id of namedIds)
+      prefixes.set(
+        String(id),
+        await materializeProviderPrefix(chain, parsed.programStage, ref.program, ref.group, group, {
+          policy: poolGroupPdas.policy(ref.program, ref.group, id),
+          hasConfig: namedRecords.get(id)?.scoped ?? false,
+        }),
+      )
+    const prefixOf = (m: PoolGroupMemberAccount) => prefixes.get(scopeKey(m)) ?? provider
+    members.forEach((m, i) => {
       if (excluded.has(m.mint)) return
       const mint = new PublicKey(m.mint)
       const where = `the driven lane of ${m.mint} toward ${selector}`
@@ -964,7 +973,7 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
         member: m,
         metas: [
           ...materializeLaneMetas(ref.program, selector, mint),
-          ...provider.laneEntry(mint, selector),
+          ...prefixOf(m).laneEntry(mint, selector),
         ],
         created: !s,
       })
@@ -1027,59 +1036,68 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
     if (!lanes.length)
       return { group: ref.group, items: [], judge: null, expected, extra: {}, findings }
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
-    const items = await fittedItems(
-      this.name,
-      chain,
-      parsed,
-      lanes,
-      (chunk) =>
-        client.methods
-          .materializeGroupLanes(new BN(selector.toString()))
-          .accountsStrict({
-            group: ref.group,
-            groupChainPolicy: address,
-            groupRegistry: registry,
-            authority: parsed.authority,
-            systemProgram: SystemProgram.programId,
-            ...eventAccounts(ref.program),
-          })
-          .remainingAccounts([
-            ...provider.prefix,
-            // b1: the named CONNECTION records of the chunk's members on a connection policy
-            ...[...new Set(chunk.flatMap((l) => connectionId(l.member) ?? []))].flatMap((id) => {
-              const named = namedRecords.get(id)
-              return named?.info ? [meta(named.address, false)] : []
+    const byScope = new Map<string, typeof lanes>()
+    for (const l of lanes)
+      byScope.set(scopeKey(l.member), [...(byScope.get(scopeKey(l.member)) ?? []), l])
+    const items = []
+    for (const [scope, scopeLanes] of byScope)
+      items.push(
+        ...(await fittedItems(
+          this.name,
+          chain,
+          parsed,
+          scopeLanes,
+          (chunk) =>
+            client.methods
+              .materializeGroupLanes(new BN(selector.toString()))
+              .accountsStrict({
+                group: ref.group,
+                groupChainPolicy: address,
+                groupRegistry: registry,
+                authority: parsed.authority,
+                systemProgram: SystemProgram.programId,
+                ...eventAccounts(ref.program),
+              })
+              .remainingAccounts([
+                ...(prefixes.get(scope) ?? provider).prefix,
+                // b1: the named CONNECTION records of the chunk's members on a connection policy
+                ...[...new Set(chunk.flatMap((l) => connectionId(l.member) ?? []))].flatMap(
+                  (id) => {
+                    const named = namedRecords.get(id)
+                    return named?.info ? [meta(named.address, false)] : []
+                  },
+                ),
+                ...chunk.flatMap((l) => l.metas),
+              ])
+              .instruction(),
+          {
+            signerRoles: { [parsed.authority.toBase58()]: 'payer' },
+            tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
+            describe: (l) => `the lane of ${l.mint.toBase58()}`,
+            // b1: a new lane of a member with a named ref is stale until resynced: bundled after
+            ...(b1 && {
+              postludeOf: async (chunk) => {
+                const named = chunk.filter((l) => l.member.policyIds.some((id) => id !== null))
+                if (!named.length) return []
+                return [
+                  await resyncInstruction(
+                    chain,
+                    ref,
+                    parsed.payer,
+                    selector,
+                    named.map((l) => ({
+                      key: { tokenAddress: l.mint.toBase58(), remoteChainSelector: selector },
+                      mint: l.mint,
+                      selector,
+                      records: resyncRecordsOfNewLane(ref, selector, l.member.policyIds),
+                    })),
+                  ),
+                ]
+              },
             }),
-            ...chunk.flatMap((l) => l.metas),
-          ])
-          .instruction(),
-      {
-        signerRoles: { [parsed.authority.toBase58()]: 'payer' },
-        tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
-        describe: (l) => `the lane of ${l.mint.toBase58()}`,
-        // b1: a new lane of a member with a named ref is stale until resynced: bundled after
-        ...(b1 && {
-          postludeOf: async (chunk) => {
-            const named = chunk.filter((l) => l.member.policyIds.some((id) => id !== null))
-            if (!named.length) return []
-            return [
-              await resyncInstruction(
-                chain,
-                ref,
-                parsed.payer,
-                selector,
-                named.map((l) => ({
-                  key: { tokenAddress: l.mint.toBase58(), remoteChainSelector: selector },
-                  mint: l.mint,
-                  selector,
-                  records: resyncRecordsOfNewLane(ref, selector, l.member.policyIds),
-                })),
-              ),
-            ]
           },
-        }),
-      },
-    )
+        )),
+      )
     return {
       group: ref.group,
       items: items.map((item) => ({
@@ -1094,6 +1112,8 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
       })),
       judge: { failsClosedSeverity: 'error' },
       judgeEach: true,
+      // b1: a lane's creation and its resync are judged together, as built and as re-checked
+      ...(b1 && { judgeGroups: items.map((i) => i.instructions) }),
       expected,
       extra: {},
       findings,
@@ -1113,8 +1133,16 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
   ): ParsedMaterialize {
-    const ixs = decodeOne(this.name, instructions, ['materializeGroupLanes'], false)
-    const first = ixs[0]!
+    // b1: the new lanes' resync (`assign_lane_policies`) follows in the same transaction
+    const ixs = decodeOne(
+      this.name,
+      instructions,
+      ['materializeGroupLanes', 'assignLanePolicies'],
+      false,
+    ).filter((d) => d.name === 'materializeGroupLanes')
+    const first = ixs[0]
+    if (!first)
+      throw new CCTParamsInvalidError(this.name, 'transactions', 'holds no materialize_group_lanes')
     return {
       ...proposalBase(ref, first.ix.keys[3]!.pubkey, guardOptions),
       selector: bigField(field(first.data, 'remoteChainSelector')) ?? 0n,
@@ -1426,6 +1454,8 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
       ...(staleFindings.length && { findings: staleFindings }),
       judge: { failsClosedSeverity: 'error', drainConfirmed: lanes.map((l) => l.entry.key) },
       judgeEach: true,
+      // b1: a resync and its close are judged together, as built and as re-checked
+      ...(resyncs.size && { judgeGroups: items.map((i) => i.instructions) }),
       expected: { ...expected, ...(parsed.asGroupRole && { 'close.asGroupRole': true }) },
       expectedEvents: ['GroupLaneClosed'],
       extra,
@@ -1448,8 +1478,16 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
     guardOptions: PoolGroupGuardOptions,
     sealed: Readonly<Record<string, unknown>>,
   ): ParsedCloseLanes {
-    const ixs = decodeOne(this.name, instructions, ['closeGroupLanes'], false)
-    const first = ixs[0]!
+    // b1: a stale lane's resync (`assign_lane_policies`) precedes its close in the same transaction
+    const ixs = decodeOne(
+      this.name,
+      instructions,
+      ['closeGroupLanes', 'assignLanePolicies'],
+      false,
+    ).filter((d) => d.name === 'closeGroupLanes')
+    const first = ixs[0]
+    if (!first)
+      throw new CCTParamsInvalidError(this.name, 'transactions', 'holds no close_group_lanes')
     const members = ixs.flatMap((d) => {
       const records = Number(bigField(field(d.data, 'params', 'recordCount')) ?? 0)
       // 2i: the read-only zone after the wallet (ProviderConfig, States, notices) ends at the

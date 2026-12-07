@@ -19,17 +19,30 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { SolanaQuery } from '../../query.ts'
 import { parsePublicKey, validateInteger } from '../../validate.ts'
 import {
   type PoolGroupMemberAccount,
+  GROUP_CHAIN_POLICY_FIXED_LEN,
   POLICY_CHAIN_RECORD_FIXED_LEN,
   poolGroupPdas,
   poolGroupRecordView,
 } from '../accounts.ts'
 import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, toBigInt } from '../decode.ts'
-import { createPoolGroupProgram, requireStage, withWritableKey } from '../program.ts'
+import type { IdlPolicySections } from '../lane.ts'
+import {
+  createPoolGroupProgram,
+  poolGroupProgramStage,
+  requireStage,
+  withWritableKey,
+} from '../program.ts'
 import { FINALITY_WRITE, isGroupOwner, requireGate, roleBit, typeRolesMask } from '../roles.ts'
-import type { PoolGroupLaneKey, PoolGroupLaneMode } from '../types.ts'
+import type {
+  GetPoolGroupUnresyncableExitPlanParams,
+  GetPoolGroupUnresyncableExitPlanResult,
+  PoolGroupLaneKey,
+  PoolGroupLaneMode,
+} from '../types.ts'
 import {
   type PoolGroupWritePlan,
   type StagedPoolGroupWrite,
@@ -38,6 +51,7 @@ import {
 import type {
   AssignPoolGroupMemberPoliciesParams,
   AssignPoolGroupMemberPoliciesResult,
+  PoolGroupFollowUp,
   PoolGroupGuardOptions,
   ResyncPoolGroupMemberLanesParams,
   ResyncPoolGroupMemberLanesResult,
@@ -46,6 +60,7 @@ import type {
 import {
   type ParsedPoolGroupRef,
   decodeOwned,
+  parsePoolGroupRef,
   parseTokenAddresses,
   readPoolGroup,
   validateSelector,
@@ -96,6 +111,76 @@ const staleFinding = (lane: PoolGroupLaneKey, reason: string): MultiTokenPoolLan
   remoteChainSelector: lane.remoteChainSelector,
   reason,
 })
+
+// ─── the CCV schedule (the a4 notice rule) ─────────────────────────────────────────────────────
+
+/** A SECURITY section's CCV sets, as the IDL decodes them. */
+type IdlSecurity = IdlPolicySections['security']
+
+/**
+ * What a SECURITY section applies from `now` on (`SecurityPolicy::schedule_at`): the lists in force
+ * (the pending set once activated) and the upcoming set (lists and activation time). Epochs are
+ * left out: they come from a group-wide counter. @internal
+ */
+export function ccvScheduleAt(security: IdlSecurity, now: bigint) {
+  const pending = security.pending
+  const activatesAt = pending ? toBigInt(pending.activatesAt) : undefined
+  const active = pending && activatesAt !== undefined && now >= activatesAt
+  const keys = (list: readonly PublicKey[]) => list.map((k) => k.toBase58())
+  return {
+    outbound: keys(active ? pending.outbound : security.current.outbound),
+    inbound: keys(active ? pending.inbound : security.current.inbound),
+    upcoming:
+      pending && !active
+        ? {
+            outbound: keys(pending.outbound),
+            inbound: keys(pending.inbound),
+            activatesAt: activatesAt!,
+          }
+        : null,
+  }
+}
+
+/** `ccv_schedules_equal`: same keys in the same order, and the same upcoming set and time. @internal */
+export function ccvSchedulesEqual(
+  a: ReturnType<typeof ccvScheduleAt>,
+  b: ReturnType<typeof ccvScheduleAt>,
+): boolean {
+  const same = (x: readonly string[], y: readonly string[]) =>
+    x.length === y.length && x.every((k, i) => k === y[i])
+  if (!same(a.outbound, b.outbound) || !same(a.inbound, b.inbound)) return false
+  if (!a.upcoming || !b.upcoming) return !a.upcoming && !b.upcoming
+  return (
+    a.upcoming.activatesAt === b.upcoming.activatesAt &&
+    same(a.upcoming.outbound, b.upcoming.outbound) &&
+    same(a.upcoming.inbound, b.upcoming.inbound)
+  )
+}
+
+/**
+ * The members whose bit is set in the group's own subset list of each chain (`GroupChainPolicy`
+ * bitmap after `GROUP_CHAIN_POLICY_FIXED_LEN`), by chain. @internal
+ */
+export async function groupSubsetBits(
+  chain: SolanaChain,
+  ref: Pick<ParsedPoolGroupRef, 'program' | 'group'>,
+  selectors: readonly bigint[],
+  members: readonly Pick<PoolGroupMemberAccount, 'mint' | 'memberIndex'>[],
+): Promise<{ selector: bigint; mints: string[] }[]> {
+  const keys = selectors.map((s) => poolGroupPdas.groupChain(ref.program, ref.group, s))
+  const infos = await getMultipleAccountsInfoPaged(chain.connection, keys)
+  return selectors.flatMap((selector, i) => {
+    const data = infos[i]?.data
+    if (!data) return []
+    const mints = members
+      .filter((m) => {
+        const byte = data[GROUP_CHAIN_POLICY_FIXED_LEN + Math.floor(m.memberIndex / 8)]
+        return byte !== undefined && ((byte >> (m.memberIndex % 8)) & 1) === 1
+      })
+      .map((m) => m.mint)
+    return mints.length ? [{ selector, mints }] : []
+  })
+}
 
 // ─── assign_member_policies ──────────────────────────────────────────────────────────────────
 
@@ -259,7 +344,44 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
           `under the CCV notice a SECURITY move keeps the chain set (${oldChains.join(', ') || 'none'} → ${newChains.join(', ') || 'none'}) and each chain's CCV schedule (CcvChangeNeedsNotice): the group owner moves it, or wait out the notice`,
         )
       records = [...recordsOf(previous), ...recordsOf(policyId)]
+      // the program's `ccv_schedules_equal`: per chain, and between the sources' defaults (a later
+      // `init_policy_chain_record` copies the default)
+      const infos = await getMultipleAccountsInfoPaged(chain.connection, records)
+      const securityOf = (i: number, named: boolean) => {
+        const info = infos[i]
+        if (!info) return undefined
+        return named
+          ? decodeOwned('policyChainRecord', info, records[i]!, ref.program).sections.security
+          : decodeOwned('groupChainPolicy', info, records[i]!, ref.program).policy.security
+      }
+      const defaultOf = (id: number | null) =>
+        id === null ? group.defaultPolicy.security : policies.get(id)!.defaultPolicy.security
+      const differs: string[] = []
+      if (
+        !ccvSchedulesEqual(
+          ccvScheduleAt(defaultOf(previous), now),
+          ccvScheduleAt(defaultOf(policyId), now),
+        )
+      )
+        differs.push('the default')
+      oldChains.forEach((c, i) => {
+        const j = newChains.indexOf(c)
+        const a = securityOf(i, previous !== null)
+        const b = securityOf(oldChains.length + j, policyId !== null)
+        if (!a || !b || !ccvSchedulesEqual(ccvScheduleAt(a, now), ccvScheduleAt(b, now)))
+          differs.push(`chain ${c}`)
+      })
+      if (differs.length)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'policyId',
+          `under the CCV notice a non-owner SECURITY move keeps each CCV schedule (lists in force, upcoming lists and activation time); they differ on ${differs.join(', ')} (CcvChangeNeedsNotice): the group owner moves it, or wait out the notice`,
+        )
     }
+    // FR2.3 hygiene: before a CONNECTION move back to the group, the members' bits in the group's
+    // own subset lists (index-addressed, not checked by the program) are offered for clearing
+    const groupBits =
+      connection && policyId === null ? await groupSubsetBits(chain, ref, groupChains, members) : []
     const grants = parsed.signerGrants.size
     const perTransaction = assignMembersPerTransaction(records.length, grants)
     if (perTransaction < 1)
@@ -377,6 +499,14 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
         'assign.mints': members.map((m) => m.mint),
         'assign.records': records.map((r) => r.toBase58()),
       },
+      ...(groupBits.length && {
+        followUps: () =>
+          groupBits.map(({ selector, mints }) => ({
+            operation: 'setPoolGroupChainLanes',
+            reason: `the members back on the group's records are still listed in the group's subset for chain ${selector} from before: their lanes there are admitted as listed; remove them if that is not wanted (FR2.3)`,
+            inputs: { remoteChainSelector: selector, removeTokens: mints },
+          })),
+      }),
       expectedEvents: [
         'MemberPoliciesAssigned',
         ...(resync.lanes.length ? (['LanePoliciesAssigned'] as const) : []),
@@ -743,3 +873,96 @@ export const POOL_GROUP_MEMBER_POLICY_OPERATIONS = {
   resyncPoolGroupMemberLanes: new ResyncPoolGroupMemberLanes(),
   setPoolGroupPolicyChainLanes: new SetPoolGroupPolicyChainLanes(),
 } as const
+
+// ─── the unresyncable-lane exit ─────────────────────────────────────────────────────────────────
+
+type ParsedExitPlan = { ref: ParsedPoolGroupRef; mint: PublicKey; leave: boolean }
+
+/**
+ * The exit of a member whose lanes no resync can make current (b1 FR3 N-1: a following type's
+ * record is missing on the chain): the token owner drops those chains and closes their lanes in
+ * one signed write (`setPoolGroupMemberRemoteTokens` with `closeDroppedLanes`: a close the token
+ * owner signs is not refused as stale), then, with `leave`, the leave, which passes every
+ * `Policy` the member is assigned (`MemberPolicyMissing` otherwise). Read-only.
+ */
+export class GetPoolGroupUnresyncableExitPlan extends SolanaQuery<
+  GetPoolGroupUnresyncableExitPlanParams,
+  GetPoolGroupUnresyncableExitPlanResult,
+  ParsedExitPlan
+> {
+  readonly name = 'getPoolGroupUnresyncableExitPlan'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected prepare(params: GetPoolGroupUnresyncableExitPlanParams): ParsedExitPlan {
+    if (params.leave !== undefined && typeof params.leave !== 'boolean')
+      throw new CCTParamsInvalidError(this.name, 'leave', 'must be a boolean')
+    return {
+      ref: parsePoolGroupRef(this.name, params),
+      mint: parsePublicKey(this.name, 'tokenAddress', params.tokenAddress),
+      leave: params.leave ?? false,
+    }
+  }
+
+  /**
+   * Reads the member, its pool owner and its lanes on every chain of the group; lists the lanes no
+   * resync can fix and the steps that remove them.
+   * @throws {@link CCTParamsInvalidError} if the token is not a member
+   * @throws {@link CCTOperationUnsupportedError} if the program is before b1
+   */
+  protected async read(
+    chain: SolanaChain,
+    { ref, mint, leave }: ParsedExitPlan,
+  ): Promise<GetPoolGroupUnresyncableExitPlanResult> {
+    requireStage(
+      await poolGroupProgramStage(chain, ref.program),
+      '2i-b1',
+      ref.program,
+      this.name,
+      'the b1 exit plan',
+    )
+    const { group } = await readPoolGroup(this.name, chain, ref)
+    const [member] = await namedMembers(this.name, chain, ref, [mint], 'tokenAddress')
+    const [pool] = await readPoolStates(this.name, chain, ref.program, [mint])
+    const { unresyncable } = await memberResyncLanes(
+      chain,
+      ref,
+      group.chainSelectors.map(toBigInt),
+      [{ mint, policyIds: member!.policyIds }],
+    )
+    const lanes = unresyncable.map((u) => u.lane)
+    const owner = pool!.state.owner.toBase58()
+    const policies = member!.policyIds.filter((id): id is number => id !== null)
+    const steps: PoolGroupFollowUp[] = [
+      ...(lanes.length
+        ? [
+            {
+              operation: 'setPoolGroupMemberRemoteTokens',
+              reason: `the token owner ${owner} signs: it drops the chains of the lanes no resync can fix and closes them (a close the token owner signs is not refused as stale); confirm in-flight inbound messages drained first`,
+              inputs: {
+                payer: owner,
+                removeChains: lanes,
+                confirmDroppedLanes: lanes,
+                closeDroppedLanes: true,
+                confirmInFlightDrained: lanes,
+              },
+            },
+          ]
+        : []),
+      ...(leave
+        ? [
+            {
+              operation: 'closePoolGroupMembers',
+              reason: `the token owner leaves; the leave passes every Policy the member is assigned (${policies.length ? policies.join(', ') : 'none'}), as the SDK builds it. Any other driven lane must be closed first (or use removeMultiTokenPoolToken, which orders the pauses, drains, closes and the leave)`,
+              inputs: { payer: owner, tokenAddresses: [mint.toBase58()] },
+            },
+          ]
+        : []),
+    ]
+    return {
+      tokenOwner: owner,
+      unresyncable: unresyncable.map((u) => ({ ...u.lane, reason: u.reason })),
+      assignedPolicyIds: policies,
+      steps,
+    }
+  }
+}

@@ -133,6 +133,7 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `getPoolGroup2iState` | Reads where a pool group and its lanes stand between 2h and 2i (the program stage, the group's shape, the records, each lane's revision and stamp) and the runbook steps left, in order. |
 | `getPoolGroupGovernanceDelays` | Reads the exit and release delays the deployed pool program enforces (2i P-G `get_governance_delays`). |
 | `getPoolGroupTokenPausePlan` | Plans a token pause for the pool group over the token's one pause slot (2i P-G a3, a5): free, held by this group, or contested, with the ways forward (the token owner's co-signature, a join or bind, lane pauses, a left-slot release). |
+| `getPoolGroupUnresyncableExitPlan` | Plans the exit of a member whose lanes no resync can make current (2i b1: a record a following type would read is missing): the token owner drops those chains and closes their lanes in one signed write, then, with `leave`, leaves (the leave passes every assigned `Policy`). |
 | `getPoolGroupTransactionEvents` | Reads the pool-group events a landed transaction emitted, decoded with the vendored IDL (S9 §2.11): the self-CPI events and the log events (`LaneReleaseSaturated`, `MemberLaneCountSaturated`), in log order. |
 | `hasPoolGroupListEntry` | Reads whether an address is on a hook list (the entry PDA exists). |
 | `migratePoolGroup` ✓ | Migrates a pool group created before the role table to it, in place. |

@@ -1104,6 +1104,12 @@ export type PoolGroupLane2iState = PoolGroupLaneKey & {
   memberTypes: number
   /** 2i b1: `LANE_FLAG_DRIVER`: a driven lane admitted by its member's named CONNECTION record. */
   driver: boolean
+  /**
+   * 2i b1 (review 33-B m-2): a 2h-era driven lane with a type pinned to a named policy and never
+   * resynced: it keeps the group record's admission (not its member's connection policy) until it
+   * is closed and re-materialized. The runbook lists these.
+   */
+  pinnedDriven2h: boolean
 }
 /** Result of `getPoolGroup2iState`: where a pool group stands between 2h and 2i. */
 export type GetPoolGroup2iStateResult = {
@@ -1157,6 +1163,11 @@ export type GetPoolGroup2iStateResult = {
    * checks them too.
    */
   rollbackWindow: 'open' | 'closed' | 'unknown'
+  /**
+   * 2i b1: the lanes read that are 2h-era pinned driven lanes (`pinnedDriven2h`): close and
+   * re-materialize each so its member's connection policy admits it.
+   */
+  pinnedDrivenLanes: PoolGroupLaneKey[]
 }
 /** Params of `getPoolGroupGovernanceDelays`. */
 export type GetPoolGroupGovernanceDelaysParams = PoolGroupProgramRef
@@ -1227,4 +1238,26 @@ export type GetPoolGroupTokenPausePlanResult = {
     /** Inputs for the op. */
     inputs: Record<string, unknown>
   }[]
+}
+
+/** Params of `getPoolGroupUnresyncableExitPlan` (2i b1). */
+export type GetPoolGroupUnresyncableExitPlanParams = PoolGroupRef & {
+  /** The member. */
+  tokenAddress: string
+  /** Plan the leave too; defaults to `false` (only the lanes). */
+  leave?: boolean
+}
+/** Result of `getPoolGroupUnresyncableExitPlan`: the lanes no resync can fix and the steps out. */
+export type GetPoolGroupUnresyncableExitPlanResult = {
+  /** The token's pool owner, who signs the steps. */
+  tokenOwner: string
+  /** The member's lanes no resync can make current. */
+  unresyncable: (PoolGroupLaneKey & {
+    /** Why. */
+    reason: string
+  })[]
+  /** The named policies the member is assigned (the leave passes each). */
+  assignedPolicyIds: number[]
+  /** The steps, in order, with their inputs. */
+  steps: PoolGroupFollowUp[]
 }

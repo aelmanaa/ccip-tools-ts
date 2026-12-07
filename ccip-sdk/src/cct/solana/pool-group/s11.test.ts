@@ -862,6 +862,7 @@ describe('S11: governance and policy rules (P-G, P-H, P-T)', () => {
       needsFtfBuckets,
       memberTypes: 0,
       driver: false,
+      pinnedDriven2h: false,
     })
     const steps = runbookSteps(
       [

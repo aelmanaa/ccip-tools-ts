@@ -20,7 +20,7 @@ import {
   groupExt2i,
   poolGroupPdas,
 } from '../accounts.ts'
-import { toBigInt } from '../decode.ts'
+import { POOL_GROUP_POLICY_TYPES, toBigInt } from '../decode.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import {
   type ParsedPoolGroupRef,
@@ -164,6 +164,9 @@ export async function readPoolGroup2iState(
         : laneStates.length
           ? 'open'
           : 'unknown',
+    pinnedDrivenLanes: laneStates
+      .filter((l) => l.pinnedDriven2h)
+      .map((l) => ({ tokenAddress: l.tokenAddress, remoteChainSelector: l.remoteChainSelector })),
   }
 }
 
@@ -187,6 +190,10 @@ export function lane2iState(
       !!fee && (fee.finalityTransferFeeBps >= 10_000 || fee.fastFinalityTransferFeeBps >= 10_000),
     memberTypes: ext.memberTypes,
     driver: (ext.laneFlags & LANE_FLAG_DRIVER) !== 0,
+    pinnedDriven2h:
+      ext.groupDriven &&
+      ext.memberTypes === 0 &&
+      POOL_GROUP_POLICY_TYPES.some((type) => ext.typeSource[type].kind === 'policy'),
     ...(s.token && { stale: poolGroupLaneStale(ext, s.token.slot) }),
   }
 }

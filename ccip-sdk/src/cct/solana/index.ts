@@ -70,7 +70,10 @@ import {
   runPoolGroupMigrationRunbook,
 } from './pool-group/operations/lifecycle.ts'
 import { POOL_GROUP_MEMBER_ADMIN_OPERATIONS } from './pool-group/operations/member-admin.ts'
-import { POOL_GROUP_MEMBER_POLICY_OPERATIONS } from './pool-group/operations/member-policies.ts'
+import {
+  GetPoolGroupUnresyncableExitPlan,
+  POOL_GROUP_MEMBER_POLICY_OPERATIONS,
+} from './pool-group/operations/member-policies.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './pool-group/operations/membership.ts'
 import { POOL_GROUP_MIGRATION_OPERATIONS } from './pool-group/operations/migration.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from './pool-group/operations/pauses.ts'
@@ -146,6 +149,8 @@ import type {
   GetPoolGroupTokenPausePlanResult,
   GetPoolGroupTransactionEventsParams,
   GetPoolGroupTransactionEventsResult,
+  GetPoolGroupUnresyncableExitPlanParams,
+  GetPoolGroupUnresyncableExitPlanResult,
   GetTokenPoolGlobalConfigParams,
   GetTokenPoolGlobalConfigResult,
   HasPoolGroupListEntryParams,
@@ -760,6 +765,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   readonly #getPoolGroupGovernanceDelays = new GetPoolGroupGovernanceDelays()
   readonly #getPoolGroupRoleHolders = new GetPoolGroupRoleHolders()
   readonly #getPoolGroupTokenPausePlan = new GetPoolGroupTokenPausePlan()
+  readonly #getPoolGroupUnresyncableExitPlan = new GetPoolGroupUnresyncableExitPlan()
   readonly #checkPoolGroupSnapshot = new CheckPoolGroupSnapshot()
   readonly #getMultiTokenPoolLane = new GetMultiTokenPoolLane()
   readonly #checkMultiTokenPoolLane = new CheckMultiTokenPoolLane()
@@ -3764,6 +3770,23 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     opts: GetPoolGroupTokenPausePlanParams,
   ): Promise<GetPoolGroupTokenPausePlanResult> {
     return this.#getPoolGroupTokenPausePlan.query(this.chain, opts)
+  }
+
+  /**
+   * Plans the exit of a member whose lanes no resync can make current (2i b1: a record a following type would read is missing): the token owner drops those chains and closes their lanes in one signed write, then, with `leave`, leaves (the leave passes every assigned `Policy`).
+   * @remarks Read-only; needs a 2i pool program with b1. The steps are follow-ups by op name with their inputs; `removeMultiTokenPoolToken` orders the whole removal (pauses, drains, closes, the leave).
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or the token is not a member
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is before b1
+   * @example
+   * ```ts
+   * const { unresyncable, steps } = await cct.getPoolGroupUnresyncableExitPlan({ poolGroupId, tokenAddress, leave: true })
+   * ```
+   */
+  getPoolGroupUnresyncableExitPlan(
+    opts: GetPoolGroupUnresyncableExitPlanParams,
+  ): Promise<GetPoolGroupUnresyncableExitPlanResult> {
+    return this.#getPoolGroupUnresyncableExitPlan.query(this.chain, opts)
   }
 
   /**
