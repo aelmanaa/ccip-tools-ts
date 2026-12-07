@@ -134,6 +134,7 @@ export async function readPoolGroup2iState(
   const laneStates = states.flatMap((s): PoolGroupLane2iState[] =>
     s && !isUnread(s) && s.ext?.poolGroupAddress === ref.group.toBase58() ? [lane2iState(s)] : [],
   )
+  const v1PolicyIds = await v1NamedPolicies(chain, ref, group.nextPolicyId)
   return {
     programStage,
     groupShape: group.ext.extRevision === GROUP_EXT_2I_REVISION ? '2i' : '2h',
@@ -150,7 +151,7 @@ export async function readPoolGroup2iState(
     maxBpsFee10000: group.maxBpsFee >= 10_000,
     records: records.map(({ remotePoolEntryCount: _e, ...r }) => r),
     lanes: laneStates,
-    steps: runbookSteps(records, laneStates),
+    steps: runbookSteps(records, laneStates, v1PolicyIds),
     rollbackWindow:
       group.ext.extRevision === GROUP_EXT_2I_REVISION ||
       records.some(
@@ -158,7 +159,7 @@ export async function readPoolGroup2iState(
       ) ||
       laneStates.some((l) => l.synced || l.revision >= 2)
         ? 'closed'
-        : lanes.length
+        : laneStates.length
           ? 'open'
           : 'unknown',
   }
@@ -196,6 +197,7 @@ export function lane2iState(
 export function runbookSteps(
   records: readonly { remoteChainSelector: bigint; version: number }[],
   lanes: readonly PoolGroupLane2iState[],
+  v1PolicyIds: readonly number[] = [],
 ): PoolGroupFollowUp[] {
   const byChain = (
     operation: string,
@@ -212,13 +214,25 @@ export function runbookSteps(
           .map((l) => l.tokenAddress),
       },
     }))
-  const oldRecords = records.filter((r) => r.version < 2)
+  const oldRecords = records.filter((r) => r.version < 2).map((r) => r.remoteChainSelector)
+  // one follow-up in the op's own params (`group`, `policyIds`), recheck N5
+  const migrate: PoolGroupFollowUp[] =
+    oldRecords.length || v1PolicyIds.length
+      ? [
+          {
+            operation: 'migratePoolGroupRecords',
+            reason: `version-1 (2g-era) records the 2i stampers need migrated: ${[
+              ...(oldRecords.length
+                ? [`the group's chain records of ${oldRecords.join(', ')}`]
+                : []),
+              ...(v1PolicyIds.length ? [`named policies ${v1PolicyIds.join(', ')}`] : []),
+            ].join('; ')}`,
+            inputs: { group: oldRecords.length > 0, policyIds: [...v1PolicyIds] },
+          },
+        ]
+      : []
   return [
-    ...oldRecords.map((r) => ({
-      operation: 'migratePoolGroupRecords',
-      reason: `the chain record of ${r.remoteChainSelector} is at version 1 (2g-era): the 2i stampers need it migrated`,
-      inputs: { remoteChainSelectors: [r.remoteChainSelector] },
-    })),
+    ...migrate,
     ...byChain(
       'initPoolGroupLaneFtfBuckets',
       'these lanes take RATE_LIMIT from a record and have no governed FTF override',
@@ -269,4 +283,48 @@ export class GetPoolGroup2iState extends SolanaQuery<
   protected read(chain: SolanaChain, { ref, lanes }: ParsedStateRead) {
     return readPoolGroup2iState(chain, ref, lanes, this.name)
   }
+}
+
+/**
+ * The named policies with a version-1 `Policy` or chain record (what `migratePoolGroupRecords`
+ * migrates for them), by id.
+ * @internal
+ */
+async function v1NamedPolicies(
+  chain: SolanaChain,
+  ref: ParsedPoolGroupRef,
+  nextPolicyId: number,
+): Promise<number[]> {
+  if (!nextPolicyId) return []
+  const ids = Array.from({ length: nextPolicyId }, (_, i) => i)
+  const addresses = ids.map((id) => poolGroupPdas.policy(ref.program, ref.group, id))
+  const infos = await getMultipleAccountsInfoPaged(chain.connection, addresses)
+  const policies = ids.flatMap((id, i) => {
+    const info = infos[i]
+    return info
+      ? [
+          {
+            id,
+            address: addresses[i]!,
+            policy: decodeOwned('policy', info, addresses[i]!, ref.program),
+          },
+        ]
+      : []
+  })
+  const recordKeys = policies.flatMap((p) =>
+    p.policy.chainSelectors.map((s) => ({
+      id: p.id,
+      key: poolGroupPdas.policyChain(ref.program, p.address, toBigInt(s)),
+    })),
+  )
+  const recordInfos = await getMultipleAccountsInfoPaged(
+    chain.connection,
+    recordKeys.map((r) => r.key),
+  )
+  const v1 = new Set(policies.filter((p) => p.policy.version < 2).map((p) => p.id))
+  recordKeys.forEach((r, i) => {
+    const info = recordInfos[i]
+    if (info && decodeOwned('policyChainRecord', info, r.key, ref.program).version < 2) v1.add(r.id)
+  })
+  return [...v1].sort((a, b) => a - b)
 }

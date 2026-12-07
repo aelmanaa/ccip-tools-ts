@@ -1140,8 +1140,8 @@ export type GetPoolGroup2iStateResult = {
   /**
    * Whether a 2i write was found in what was read: `'closed'` (the group's 2i fields, a record's
    * remote pool entries, WIDE mode or UID generation, or a stamped or revision-2 lane read), `'open'`
-   * (nothing found, and `lanes` named every lane to check), `'unknown'` (nothing found, no lane
-   * read). Exit notices, governed FTF overrides and left slots are not read: a rollback decision
+   * (nothing found, for the linked lanes read: lanes not named are not judged), `'unknown'` (nothing
+   * found, no linked lane read). Exit notices, governed FTF overrides and left slots are not read: a rollback decision
    * checks them too.
    */
   rollbackWindow: 'open' | 'closed' | 'unknown'

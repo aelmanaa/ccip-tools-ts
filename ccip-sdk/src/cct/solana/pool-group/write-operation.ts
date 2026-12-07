@@ -38,7 +38,7 @@ import {
 import type { SolanaDurableNonce } from '../serialize.ts'
 import { parsePublicKey } from '../validate.ts'
 import { type PoolGroupEvent, landedPoolGroupEvents } from './events.ts'
-import type { ParsedPoolGroupRef } from './operations/common.ts'
+import { type ParsedPoolGroupRef, decodeOwned } from './operations/common.ts'
 import {
   type PoolGroupPackItem,
   executePoolGroupTransactions,
@@ -59,6 +59,7 @@ import {
   readRoleGrants,
   stripRoleGrants,
 } from './role-grants.ts'
+import { holdsRole, isGroupOwner } from './roles.ts'
 import { poolGroupTransactionsHash } from './snapshot.ts'
 import type { PoolGroupLaneKey } from './types.ts'
 import {
@@ -400,6 +401,11 @@ export abstract class PoolGroupWriteOperation<
    * is identical on both, so incident response works across the upgrade window (back-compat B).
    */
   protected readonly writesTo2g: boolean = false
+  /**
+   * A pause op (`PAUSER_ROLE` / `UNPAUSER_ROLE` or the owner): the emergency path must not depend on
+   * the stage probe when the signer's role is inline (recheck N6).
+   */
+  protected readonly pauseGated: boolean = false
 
   /** Plans the write from current chain state. */
   protected abstract plan(
@@ -413,10 +419,23 @@ export abstract class PoolGroupWriteOperation<
    * on a 2i program and for a write that names its group.
    */
   private async stage(chain: SolanaChain, parsed: Parsed): Promise<StagedPoolGroupWrite<Parsed>> {
-    // a pause works on every stage (back-compat B): an unknown stage reads as 2g there (no grants)
+    const ref = refOf(parsed)
+    // a pause whose signer holds its role inline needs no grant: no probe, no grant read, so an
+    // RPC that fails the probe cannot block an emergency pause (recheck N6)
+    const inline =
+      this.pauseGated && ref ? await inlinePauseSigner(chain, ref, parsed.authority) : 'none'
+    if (inline === 'all')
+      return {
+        ...parsed,
+        programStage: '2g',
+        signerGrants: new Map(),
+        ...(ref && { ref: { ...ref, signerGrants: new Map() } }),
+      }
+    // a pause works on every stage (back-compat B): an unknown stage reads as 2g there (no grants);
+    // with one pause role inline, a failed probe falls back to the inline roles
     const programStage = this.writesTo2g
       ? await poolGroupProgramStage(chain, parsed.program).catch((err: unknown) => {
-          if (err instanceof CCTOperationUnsupportedError) return '2g' as const
+          if (err instanceof CCTOperationUnsupportedError || inline === 'some') return '2g' as const
           throw err
         })
       : await poolGroupProgramStage(chain, parsed.program)
@@ -428,7 +447,6 @@ export abstract class PoolGroupWriteOperation<
         this.name,
         'every pool-group write but a pause',
       )
-    const ref = refOf(parsed)
     const signerGrants =
       stageAtLeast(programStage, '2i') && ref
         ? await readRoleGrants(chain, parsed.program, ref.group, [parsed.authority, parsed.payer])
@@ -915,3 +933,27 @@ const isPoolGroupRef = (v: unknown): v is ParsedPoolGroupRef =>
   v instanceof Object &&
   Reflect.get(v, 'group') instanceof PublicKey &&
   Reflect.get(v, 'program') instanceof PublicKey
+
+/**
+ * What a pause signer holds inline (no grant): `'all'` when it is the owner or holds both pause
+ * roles, `'some'` with one of them, `'none'` otherwise or when the group cannot be read here (the
+ * plan reports that).
+ */
+async function inlinePauseSigner(
+  chain: SolanaChain,
+  ref: ParsedPoolGroupRef,
+  authority: PublicKey,
+): Promise<'all' | 'some' | 'none'> {
+  let group
+  try {
+    const info = await chain.connection.getAccountInfo(ref.group)
+    if (!info) return 'none'
+    group = decodeOwned('group', info, ref.group, ref.program)
+  } catch {
+    return 'none'
+  }
+  if (isGroupOwner(group, authority)) return 'all'
+  const pauser = holdsRole(group, authority, 'PAUSER_ROLE')
+  const unpauser = holdsRole(group, authority, 'UNPAUSER_ROLE')
+  return pauser && unpauser ? 'all' : pauser || unpauser ? 'some' : 'none'
+}

@@ -65,6 +65,7 @@ import { type PoolGroupLaneState, isUnread, laneFormat, laneHasProvider } from '
 import type { PoolGroupPackItem } from '../packer.ts'
 import { createPoolGroupProgram, requireStage, stageAtLeast } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
+import { type PoolGroupRoleGrant, attachRoleGrants, readRoleGrants } from '../role-grants.ts'
 import { type SectionRoles, requireGate, roleBit } from '../roles.ts'
 import { requireInlineFeeConfig } from '../sections.ts'
 import {
@@ -1363,8 +1364,14 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
     // 2g lane_pool_data.rs: a linked lane's pool data is the group's token side (a UID change is
     // CONFIG_ROLE / TOKEN_MANAGER_ROLE's, a format change REMOTE_POOL_ROLE's); unlinked, the pool owner
     let signer: 'pool-owner' | 'pool-group-owner' | 'pool-group-role' = 'pool-owner'
+    // the op finds its group from the lane, so the write base read no grant: on 2i the signer's
+    // grant is read here, judged by the gate and attached (review recheck N1)
+    const signerGrants =
+      group && stageAtLeast(parsed.programStage, '2i')
+        ? await readRoleGrants(chain, program, group, [authority, parsed.payer])
+        : new Map<string, PoolGroupRoleGrant>()
     if (group) {
-      const { group: g } = await readPoolGroup(this.name, chain, { program, group })
+      const { group: g } = await readPoolGroup(this.name, chain, { program, group, signerGrants })
       const needed: SectionRoles =
         current.uid !== uidHex
           ? { any: 0 }
@@ -1446,12 +1453,13 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
       })
       .remainingAccounts(remaining)
       .instruction()
+    const withGrants = attachRoleGrants(program, signerGrants, [ix])[0]!
     return {
       group: bound,
       items: [
         {
           tokenAddresses: [mint.toBase58()],
-          instructions: [ix],
+          instructions: [withGrants],
           signerRoles: { [authority.toBase58()]: signer },
         },
       ],

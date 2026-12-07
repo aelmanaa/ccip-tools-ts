@@ -872,10 +872,10 @@ describe('S11: governance and policy rules (P-G, P-H, P-T)', () => {
       steps.map((s) => [
         s.operation,
         (s.inputs?.tokenAddresses as string[] | undefined)?.length ?? 0,
-        s.inputs?.remoteChainSelector ?? s.inputs?.remoteChainSelectors,
+        s.inputs?.remoteChainSelector ?? s.inputs?.group,
       ]),
       [
-        ['migratePoolGroupRecords', 0, [SEPOLIA]],
+        ['migratePoolGroupRecords', 0, true],
         ['initPoolGroupLaneFtfBuckets', 1, SEPOLIA],
         ['migratePoolGroupLanes', 1, SEPOLIA],
         ['stampPoolGroupLaneRateLimits', 2, SEPOLIA],

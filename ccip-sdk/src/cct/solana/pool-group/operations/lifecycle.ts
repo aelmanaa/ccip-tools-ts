@@ -43,6 +43,7 @@ import {
 } from '../../validate.ts'
 import {
   MAX_POOL_GROUP_CHAINS,
+  groupExt2i,
   legacyRolesOf,
   poolGroupPdas,
   poolGroupsCoder,
@@ -57,7 +58,7 @@ import {
   stageAtLeast,
   withWritableKey,
 } from '../program.ts'
-import { roleWriteGrantAccounts } from '../role-grants.ts'
+import { type PoolGroupRoleGrant, readRoleGrants, roleWriteGrantAccounts } from '../role-grants.ts'
 import {
   MAX_ROLE_HOLDERS,
   decodeAdminRules,
@@ -1489,7 +1490,10 @@ export class AcceptPoolGroupOwnership extends PoolGroupWriteOperation<
       const admin = decodeOwned(kind, info, new PublicKey(l), ref.program).admin
       return admin.toBase58() === previousOwner
     })
-    const roles = decodeRoleTable(group)
+    // every holder that keeps a role, grant holders included (recheck N2): a listing
+    const roles = decodeRoleTable(
+      await withAllRoleGrants(this.name, chain, ref.program, ref.group, group),
+    )
     const hookTable = keyOrNull(group.hookLookupTable)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.acceptGroupOwnership()
@@ -1774,7 +1778,16 @@ export async function runPoolGroupMigrationRunbook(
   const recipient = explicitRecipient ?? collector
   const followUps: PoolGroupFollowUp[] = []
   const all = postMigrationFollowUps(owner, legacy, collector)
-  if (!decodeRoleTable(group).FEE_COLLECTOR_ROLE.includes(collector)) {
+  // the collector may hold the role by a 2i grant (read by its PDA; nothing on an older group)
+  const groupRef = parsePoolGroupRef(name, rest)
+  const collectorGrants = groupExt2i(group).roleGrantCount
+    ? await readRoleGrants(chain, groupRef.program, groupRef.group, [new PublicKey(collector)])
+    : new Map<string, PoolGroupRoleGrant>()
+  const withCollector = {
+    ...group,
+    grants: new Map([...collectorGrants].map(([h, g]) => [h, g.roles])),
+  }
+  if (!decodeRoleTable(withCollector).FEE_COLLECTOR_ROLE.includes(collector)) {
     if (me === owner) {
       transactions.push(
         ...(
