@@ -254,6 +254,8 @@ import type {
   ExecuteSetPoolGroupSettingsResult,
   ExecuteSetPoolGroupTokenPauseParams,
   ExecuteSetPoolGroupTokenPauseResult,
+  ExecuteStampPoolGroupLaneRateLimitsParams,
+  ExecuteStampPoolGroupLaneRateLimitsResult,
   ExecuteSyncPoolGroupCCVsParams,
   ExecuteSyncPoolGroupCCVsResult,
   ExecuteSyncPoolGroupPolicyCCVsParams,
@@ -388,6 +390,8 @@ import type {
   GenerateSetPoolGroupSettingsResult,
   GenerateSetPoolGroupTokenPauseParams,
   GenerateSetPoolGroupTokenPauseResult,
+  GenerateStampPoolGroupLaneRateLimitsParams,
+  GenerateStampPoolGroupLaneRateLimitsResult,
   GenerateSyncPoolGroupCCVsParams,
   GenerateSyncPoolGroupCCVsResult,
   GenerateSyncPoolGroupPolicyCCVsParams,
@@ -6032,6 +6036,47 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     opts: ExecuteInitPoolGroupLaneFtfBucketsParams,
   ): Promise<ExecuteInitPoolGroupLaneFtfBucketsResult> {
     return POOL_GROUP_MIGRATION_OPERATIONS.initPoolGroupLaneFtfBuckets.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `stamp_lane_rate_limits` transactions: the 2i post-upgrade crank that stamps linked lanes written under 2h with the rate limits they apply (`RATE_LIMIT_SYNCED`), so a later record edit refills them on next use as on EVM.
+   * @remarks Permissionless; needs a 2i pool program. Stamped lanes are skipped; revision-0 lanes are left out (`notMigrated`, with a `migratePoolGroupLanes` follow-up). Each instruction passes the lanes' source records (migrated: run `migratePoolGroupRecords` first on a 2g-era group) and carries at most 19 lanes. Run it before any older client's `reset_lane_buckets`. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), a named lane is
+   * not linked to the group, or a source record is missing or not migrated; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i (feature
+   * `parity2i` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedStampPoolGroupLaneRateLimits({ poolGroupId, remoteChainSelector, payer: crank })
+   * ```
+   */
+  generateUnsignedStampPoolGroupLaneRateLimits(
+    opts: GenerateStampPoolGroupLaneRateLimitsParams,
+  ): Promise<GenerateStampPoolGroupLaneRateLimitsResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.stampPoolGroupLaneRateLimits.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `stamp_lane_rate_limits` with `opts.wallet` as payer: stamps 2h-written linked lanes with the rate limits they apply (the 2i crank).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedStampPoolGroupLaneRateLimits}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.stampPoolGroupLaneRateLimits({ poolGroupId, remoteChainSelector, wallet })
+   * ```
+   */
+  stampPoolGroupLaneRateLimits(
+    opts: ExecuteStampPoolGroupLaneRateLimitsParams,
+  ): Promise<ExecuteStampPoolGroupLaneRateLimitsResult> {
+    return POOL_GROUP_MIGRATION_OPERATIONS.stampPoolGroupLaneRateLimits.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `set_parity_cutover` transactions: sets the pool group owner's one-way 2h cutover.

@@ -10,12 +10,18 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
-import { type TransactionInstruction, Keypair, PublicKey, SystemProgram } from '@solana/web3.js'
+import {
+  type AccountMeta,
+  Keypair,
+  PublicKey,
+  SystemProgram,
+  TransactionInstruction,
+} from '@solana/web3.js'
 import { memoize } from 'micro-memoize'
 
 import { newProgram } from '../../../solana/coder.ts'
-import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-7b2843b/BASE_TOKEN_POOL.ts'
-import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-7b2843b/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-6b40498/BASE_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import {
   SIMULATION_PAYER,
@@ -28,6 +34,9 @@ import {
 import { CCTOperationUnsupportedError } from '../../errors.ts'
 import { deriveEventAuthorityPda, deriveTokenPoolProgramDataPda } from '../programs/token-pool.ts'
 import { type PoolGroupFeature, POOL_GROUP_FEATURES } from './types.ts'
+
+/** The program stage the SDK encodes pool-group writes for. @internal */
+export type PoolGroupProgramStage = '2h' | '2i'
 
 /** Base-pool types the burn-mint IDL does not repeat (event-only types since 2h, e.g. `LaneMigrationCase`). */
 const BASE_ONLY_TYPES = POOL_GROUPS_BASE_IDL.types.filter(
@@ -64,6 +73,23 @@ export function createPoolGroupProgram(
 ) {
   return newProgram(POOL_GROUPS_PROGRAM_IDL, poolProgram, simulationProvider(chain, payer))
 }
+
+/** `ix` rebuilt with `keys` (instructions are never mutated: a proposal may hold them). @internal */
+export const withInstructionKeys = (
+  ix: TransactionInstruction,
+  keys: readonly AccountMeta[],
+): TransactionInstruction =>
+  new TransactionInstruction({ programId: ix.programId, keys: [...keys], data: ix.data })
+
+/** `ix` with `key` writable: a signer that pays (a new grant, commitment or config, 2i). @internal */
+export const withWritableKey = (
+  ix: TransactionInstruction,
+  key: PublicKey,
+): TransactionInstruction =>
+  withInstructionKeys(
+    ix,
+    ix.keys.map((k) => (k.pubkey.equals(key) ? { ...k, isWritable: true } : k)),
+  )
 
 /** `InstructionFallbackNotFound`: the program has no such instruction. */
 const ABSENT = 101
@@ -140,6 +166,18 @@ async function probeInstruction(
           groupRegistry: Keypair.generate().publicKey,
           authority: SIMULATION_PAYER,
           systemProgram: SystemProgram.programId,
+          eventAuthority,
+          program: poolProgram,
+        })
+        .instruction()
+    case 'parity2i':
+      // `set_group_providers` (2i P-H, on `GroupWrite`): the group is its first account, so a 2i
+      // program answers AccountNotInitialized; a 2h program has no such instruction
+      return program.methods
+        .setGroupProviders({ uidFactory: { factory: null } })
+        .accountsStrict({
+          group,
+          authority: SIMULATION_PAYER,
           eventAuthority,
           program: poolProgram,
         })
@@ -267,6 +305,57 @@ export async function getPoolGroupProgramFeatures(
 export async function hasParity2h(chain: SolanaChain, poolProgram: PublicKey): Promise<boolean> {
   const slot = await lastDeploySlot(chain, poolProgram)
   return probeCache(chain)(chain, poolProgram.toBase58(), slot, 'parity2h')
+}
+
+/**
+ * The stage of a pool-groups program the SDK encodes its writes for: `'2i'` with `parity2i` (the
+ * merged 2i groups P-L, P-H, P-T, P-G), else `'2h'`. A later 2i group (b1, b2, b3a) adds its own
+ * feature and stage here, so every 2i-only encoding keys on what the program answers, never on the
+ * SDK version. Two probes at most, memoised per last-deploy slot (an upgrade in place re-probes).
+ *
+ * @param chain - The Solana chain.
+ * @param poolProgram - The pool program.
+ * @returns The stage; a program without `parity2h` is refused.
+ * @throws {@link CCTOperationUnsupportedError} if the program lacks `parity2h` (`operation` names
+ *   the write), or a probe answers neither present nor absent
+ * @throws the RPC's errors, unchanged
+ * @internal
+ */
+export async function poolGroupProgramStage(
+  chain: SolanaChain,
+  poolProgram: PublicKey,
+  operation = 'poolGroupProgramStage',
+): Promise<PoolGroupProgramStage> {
+  await requireParity2h(chain, poolProgram, operation)
+  const slot = await lastDeploySlot(chain, poolProgram)
+  return (await probeCache(chain)(chain, poolProgram.toBase58(), slot, 'parity2i')) ? '2i' : '2h'
+}
+
+/**
+ * Refuses an encoding only a 2i program decodes (a new instruction, a new variant, or an account
+ * list a 2h program reads otherwise) when `stage` is not 2i.
+ *
+ * @param stage - The program's stage ({@link poolGroupProgramStage}).
+ * @param poolProgram - The pool program, for the error.
+ * @param operation - The write, for the error.
+ * @param what - What needs 2i, for the error.
+ * @throws {@link CCTOperationUnsupportedError} (`missing`, feature `parity2i`) on a 2h program
+ * @internal
+ */
+export function requireStage2i(
+  stage: PoolGroupProgramStage,
+  poolProgram: PublicKey,
+  operation: string,
+  what: string,
+): void {
+  if (stage === '2i') return
+  throw new CCTOperationUnsupportedError(operation, 'missing', {
+    context: {
+      poolProgram: poolProgram.toBase58(),
+      feature: 'parity2i',
+      reason: `${what} needs the 2i pool program; this one is at stage 2h: upgrade it first`,
+    },
+  })
 }
 
 /**

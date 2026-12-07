@@ -96,7 +96,69 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
     EnginePoolDataMissing:
       "the SECURITY engine's return data is not a valid provider answer (from the engine itself, the 0x01 marker first, at most 512 bytes after it): fix the engine, or clear providesPoolData",
     EngineSwapTooManyAccounts:
-      'pass skipDetach: true, or remove the engine (engine: null) and then set the new one, pausing the affected lanes for the window without an engine',
+      'the group owner passes skipDetach: true (2i: owner only, or CONFIG once renounced); anyone else pauses the chain, removes the engine (engine: null), sets the new one, then unpauses',
+    // 2i (P-L, P-H, P-T, P-G), matched by name: their codes shift as later 2i groups merge
+    HookCostExceedsBudget:
+      "the hook's accounts exceed the lane's send budget (NARROW 9, WIDE 6 keys): use fewer engine statics or entries, or move the record to WIDE (setPoolGroupSendBudget)",
+    WideSecuritySourceRequired:
+      'a wide lane (named slots 4-5) needs a SECURITY source in WIDE send-budget mode',
+    SendBudgetModeInUse:
+      'the record is WIDE: set it NARROW first (setPoolGroupSendBudget), then close or remove it',
+    InvalidRoleGrant:
+      "the group has role grants: pass the holder's GroupRoleGrant (the SDK does, from a 2i-aware release); a grant of another group or a stale one is refused",
+    PolicyRemotePoolDuplicate: 'the remote pool is inline or an entry already: list it once',
+    PolicyRemotePoolEntryNeedsLong: 'remote pool entries are long-format only',
+    RecordHasPoolEntries: 'remove the remote pool entries of the record first',
+    InvalidPolicyRemotePoolEntry: "pass the record's own entry PDA for the address",
+    LaneCoolDownRunning:
+      "the lane's CCV cool-down (a4) runs: wait until it ends, or the group owner acts (exempt)",
+    StateSectionWrongGroup:
+      'a State section of another group or membership: the writer rewrites it',
+    RemoteTokenSourceInvalid:
+      'a provider must be an executable program, not a policy engine, with at most 2 static accounts',
+    RemoteTokenProviderAccountMismatch:
+      "pass the ProviderConfig's provider program and statics in its order",
+    RemoteTokenProviderAnswerInvalid: "the provider's answer does not decode: fix the provider",
+    RemoteTokenUnavailable:
+      'the provider has no remote token for this mint and chain: list it on the member, or exclude the chain',
+    ProviderConfigMissing:
+      "pass the group's ProviderConfig (the SDK passes it right after the owner wallet)",
+    ProviderConfigMismatch: "the ProviderConfig is not this group's",
+    ExternalBlocklistInvalid:
+      'the external list and program do not match the commitment (a list moved to another program is refused): set the blocklist again',
+    ExternalBlocklistAnswerInvalid:
+      "the external blocklist's answer does not decode: fix the list program",
+    ScopedEngineRequired:
+      'a new policy-engine attachment must use the scoped hook authority (2i a13); only an edit of the same unscoped instance stays unscoped',
+    UidFactoryInvalid: 'the UID factory must be an executable program with at most 2 statics',
+    UidFactoryAnswerInvalid: "the UID factory's answer does not decode: fix the factory",
+    UidNotFromFactory:
+      "the lane's UID is not the factory's UID of this mint: set the factory's UID",
+    UidNotVerified:
+      "the group requires factory-verified UIDs: prove the lane's UID (provePoolGroupLaneUid, permissionless)",
+    UidFactoryGenerationExhausted: 'the factory generation reached 255: no further factory change',
+    UnlinkLeavesLaneUnlimited:
+      "the unlink would leave a stamped lane without a rate limit (its record's default is disabled): pass ownLimits",
+    LaneRateLimitAlreadySynced: 'the lane is stamped already: leave it out of the crank',
+    ExitNoticeNoPause: 'file an exit notice only while a pause of the group covers the token',
+    ExitNoticeNotMatured: 'the exit notice has not matured yet (7 days after filing): wait',
+    ExitNoticeExpired: 'the exit notice expired: close it and file a new one',
+    GroupRenounceBeforeCutover:
+      'run the parity cutover before renouncing or transferring the group to the default key',
+    LeftSlotNotHeld: "the token's State holds no left slot to release",
+    LeftSlotReleaseTooEarly: 'the left slot is releasable 7 days after the leave: wait',
+    LeftSlotProofIncomplete:
+      "pass the token's lane PDA on every chain of the old group (absent or not linked to it)",
+    LeftSlotLaneStillLinked:
+      'a lane of the token is still linked to the old group: unlink or close it',
+    CcvChangeNeedsNotice:
+      "the group's CCV notice binds this move (a4): use a record with the same CCV set, wait for the cool-down, or the group owner acts; an off-home driven lane is closed by the token owner after it drops the chain, or by the group owner",
+    RecordHasSaturatedReleases:
+      'the record counted a saturating release (its accounting drifted): it cannot be removed; keep the chain',
+    ExitTokenStateMissing:
+      "pass the token's pool State with the opt-out close (the SDK does, from a 2i-aware release)",
+    LaneGroupDriven:
+      'a group-driven lane keeps SECURITY on its home record (2i): close the lane, or change the group record',
   }
 
 /** Anchor's `AccountDidNotDeserialize`. */

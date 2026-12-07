@@ -17,6 +17,7 @@ import { SolanaTokenManager } from '../index.ts'
 import {
   type PoolGroupClassSourceByte,
   type PoolGroupLaneExt,
+  LANE_EXT_2I_UNSET,
   poolGroupPdas,
   poolGroupRecordTableAddresses,
 } from './accounts.ts'
@@ -99,6 +100,7 @@ function ext(
     rateLimitProofSession: 0,
     ftfOverridePaidByLane: false,
     memberCounted: false,
+    ...LANE_EXT_2I_UNSET,
     inlineHook: null,
     poolGroupAddress: GROUP.toBase58(),
     classSource: { connection: inline, fee: inline, rateLimit: inline, security: inline },

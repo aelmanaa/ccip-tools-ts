@@ -277,6 +277,7 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
       'migratePoolGroupRecords',
       'migratePoolGroupLanes',
       'initPoolGroupLaneFtfBuckets',
+      'stampPoolGroupLaneRateLimits',
       'setPoolGroupParityCutover',
       'clearPoolGroupRecordLegacyPools',
     ],

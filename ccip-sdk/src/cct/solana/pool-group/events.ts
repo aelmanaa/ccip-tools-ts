@@ -11,7 +11,7 @@
 import { type IdlEvents, BorshEventCoder } from '@coral-xyz/anchor'
 import { type PublicKey, PublicKey as Key } from '@solana/web3.js'
 
-import type { BaseTokenPoolGroups } from '../../../solana/idl/pool-groups-7b2843b/BASE_TOKEN_POOL.ts'
+import type { BaseTokenPoolGroups } from '../../../solana/idl/pool-groups-6b40498/BASE_TOKEN_POOL.ts'
 import type { SolanaChain, SolanaTransaction } from '../../../solana/index.ts'
 import { withRetry } from '../../../utils.ts'
 import type { MultiTokenPoolLaneFinding } from '../../multi-token-pool.ts'
@@ -42,12 +42,74 @@ type PoolGroupEventBody = PoolGroupEvent extends infer E
     : never
   : never
 
-/** The events a transaction that worked emits as log lines (`emit!`), not as self-CPIs. */
+/**
+ * The events a transaction that worked emits as log lines (`emit!`), not as self-CPIs.
+ * `LaneRateLimitConsumed` is 2h only: a 2i program (P-T a16) emits the four
+ * {@link POOL_GROUP_RATE_LIMIT_EVENTS} by self-CPI instead, and keeps the struct for old slots.
+ */
 export const POOL_GROUP_LOG_EVENTS = [
   'LaneRateLimitConsumed',
   'LaneReleaseSaturated',
   'MemberLaneCountSaturated',
 ] as const
+
+/**
+ * The 2i rate-limit events (P-T a16, EVM's four `*RateLimitConsumed` plus the lane's `group`), one
+ * per linked transfer, emitted by self-CPI before its `LockedOrBurned` / `ReleasedOrMinted`.
+ */
+export const POOL_GROUP_RATE_LIMIT_EVENTS = [
+  'OutboundRateLimitConsumed',
+  'InboundRateLimitConsumed',
+  'FastFinalityOutboundRateLimitConsumed',
+  'FastFinalityInboundRateLimitConsumed',
+] as const
+
+/** One of {@link POOL_GROUP_RATE_LIMIT_EVENTS}. */
+type RateLimitEvent = Extract<
+  PoolGroupEvent,
+  { name: (typeof POOL_GROUP_RATE_LIMIT_EVENTS)[number] }
+>
+/** A transfer event a rate-limit event joins. */
+type TransferEvent = Extract<PoolGroupEvent, { name: 'LockedOrBurned' | 'ReleasedOrMinted' }>
+
+const isRateLimitEvent = (e: PoolGroupEvent): e is RateLimitEvent =>
+  (POOL_GROUP_RATE_LIMIT_EVENTS as readonly string[]).includes(e.name)
+
+/**
+ * The 2i join rule (design 25 §2.3): each rate-limit event pairs with the next `LockedOrBurned`
+ * (outbound) or `ReleasedOrMinted` (inbound) of the same program with the same mint and amount, so
+ * an indexer learns the group of a transfer whose own event has no group field (EVM's layout).
+ *
+ * @param events - The program's events of one transaction, in log order.
+ * @returns The pairs found, and the transfer events no rate-limit event preceded (a linked transfer
+ *   on a 2i program always has one; an unlinked lane or a 2h program has none).
+ * @internal
+ */
+export function joinPoolGroupRateLimitEvents(events: readonly PoolGroupEvent[]): {
+  pairs: { rateLimit: RateLimitEvent; transfer: TransferEvent }[]
+  unpaired: TransferEvent[]
+} {
+  const pairs: { rateLimit: RateLimitEvent; transfer: TransferEvent }[] = []
+  const unpaired: TransferEvent[] = []
+  let pending: RateLimitEvent | undefined
+  for (const e of events) {
+    if (isRateLimitEvent(e)) {
+      pending = e
+      continue
+    }
+    if (e.name !== 'LockedOrBurned' && e.name !== 'ReleasedOrMinted') continue
+    const outbound = e.name === 'LockedOrBurned'
+    const matches =
+      pending &&
+      pending.name.includes('Outbound') === outbound &&
+      pending.data.mint.equals(e.data.mint) &&
+      pending.data.amount.eq(e.data.amount)
+    if (pending && matches) pairs.push({ rateLimit: pending, transfer: e })
+    else unpaired.push(e)
+    pending = undefined
+  }
+  return { pairs, unpaired }
+}
 
 const eventCoder = new BorshEventCoder(POOL_GROUPS_PROGRAM_IDL)
 
@@ -113,6 +175,30 @@ export function poolGroupEventWarning(event: PoolGroupEvent): MultiTokenPoolLane
       tokenAddress: key(d.mint),
       remoteChainSelector: 0n,
       reason: `MemberLaneCountSaturated: the counted hand-linked lanes of ${key(d.mint)} in pool group ${key(d.group)} were released below zero and clamped; its membership accounting drifted: report it`,
+    }
+  }
+  if (event.name === 'RegistryCountSaturated') {
+    return {
+      check: 'LANE_COUNT_DRIFT',
+      severity: 'warning',
+      tokenAddress: '',
+      remoteChainSelector: 0n,
+      reason: `RegistryCountSaturated: the bound-member count of pool group ${key(event.data.group)} was already 0 when a member left, so it stayed 0; its membership accounting drifted: report it`,
+    }
+  }
+  if (event.name === 'PolicyEngineLeftAttached') {
+    const d = event.data
+    const where = d.policy
+      ? `named policy ${key(d.policy)}`
+      : d.remoteChainSelector
+        ? `chain ${d.remoteChainSelector.toString()} of pool group ${key(d.group)}`
+        : `the default of pool group ${key(d.group)}`
+    return {
+      check: 'HOOK_CHANGED',
+      severity: 'warning',
+      tokenAddress: '',
+      remoteChainSelector: d.remoteChainSelector ? BigInt(d.remoteChainSelector.toString()) : 0n,
+      reason: `PolicyEngineLeftAttached: the owner's skip_detach left policy engine ${key(d.engine.program)} attached for ${where}; detach it on the engine's side if it keeps state for the pool`,
     }
   }
   return null

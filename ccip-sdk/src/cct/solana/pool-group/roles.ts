@@ -17,7 +17,7 @@ import type { IdlTypes } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
 import type { LaneRecordType } from '../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-7b2843b/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import type { MultiTokenPoolStepSigner } from '../../multi-token-pool.ts'
 import { type GroupAccount, poolGroupsCoder } from './accounts.ts'
@@ -43,8 +43,14 @@ export const PARITY_GROUP_VERSION = 3
 /** `MAX_ROLE_HOLDERS`. @internal */
 export const MAX_ROLE_HOLDERS = 4
 
-/** The parts of a decoded `Group` the gates read. @internal */
-export type GroupRoleFacts = Pick<GroupAccount, 'version' | 'owner' | 'roles'>
+/**
+ * The parts of a decoded `Group` the gates read, with its 2i role grants (a15: holders beyond a
+ * role's four inline ones, by holder, as `GroupRole::bit` masks) when the group has any.
+ * @internal
+ */
+export type GroupRoleFacts = Pick<GroupAccount, 'version' | 'owner' | 'roles'> & {
+  grants?: ReadonlyMap<string, number>
+}
 
 /** `GroupRole::bit`. @internal */
 export const roleBit = (role: PoolGroupRole): number => 1 << POOL_GROUP_ROLES.indexOf(role)
@@ -115,7 +121,8 @@ export function rolesOf(group: GroupRoleFacts, key: PublicKey): number {
     if (set?.holders.slice(0, Math.min(set.count, MAX_ROLE_HOLDERS)).some((h) => h.equals(key)))
       mask |= roleBit(role)
   })
-  return mask
+  // 2i a15: `roles_of = inline_mask | grant.roles`
+  return mask | (group.grants?.get(key.toBase58()) ?? 0)
 }
 
 /** `Group::has_role`. @internal */
@@ -590,3 +597,33 @@ export function roleOfIdl(value: unknown): PoolGroupRole | undefined {
   const [key] = Object.keys(value)
   return POOL_GROUP_ROLES.find((r) => Object.keys(IDL_ROLES[r])[0] === key)
 }
+
+/**
+ * 2i P-G a6 (`require_skip_detach_allowed`): `skip_detach` (leaving the replaced engine attached) is
+ * the group owner's, or a `CONFIG_ROLE` holder's once the group is renounced (owner = the default
+ * key), as EVM's `onlyOwner`. A 2h program lets any engine writer skip.
+ * @throws {@link CCTParamsInvalidError} (param `skipDetach`) otherwise
+ * @internal
+ */
+export function requireSkipDetachAllowed(
+  operation: string,
+  stage: '2h' | '2i' | undefined,
+  group: GroupRoleFacts,
+  authority: PublicKey,
+): void {
+  if (stage !== '2i' || isGroupOwner(group, authority)) return
+  if (group.owner.equals(PublicKey.default) && holdsRole(group, authority, 'CONFIG_ROLE')) return
+  throw new CCTParamsInvalidError(
+    operation,
+    'skipDetach',
+    `skipDetach is the pool group owner's (${group.owner.toBase58()}), or CONFIG_ROLE's once renounced (2i a6): drop it, or pause the chain, remove the engine (engine: null), set the new one, then unpause`,
+  )
+}
+
+/**
+ * The gate of `activate_group_ccvs_now`: the group owner alone on a 2i program (P-G a4, the
+ * emergency path a CCV notice exempts); `policy_gate(SECURITY)` on 2h.
+ * @internal
+ */
+export const activateNowGate = (stage: '2h' | '2i' | undefined): PoolGroupGate =>
+  stage === '2i' ? { kind: 'owner' } : policyRole('SECURITY_ROLE')

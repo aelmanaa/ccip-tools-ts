@@ -16,6 +16,7 @@ const PROBES = {
   drivenLanesV2Layout: sighash('global', 'close_group_lanes'),
   roles: sighash('global', 'observe_group_role'),
   parity2h: sighash('global', 'bind_group_member'),
+  parity2i: sighash('global', 'set_group_providers'),
 }
 type Feature = keyof typeof PROBES
 
@@ -68,6 +69,7 @@ describe('getPoolGroupProgramFeatures', () => {
       drivenLanesV2Layout: 102,
       roles: 3012,
       parity2h: 3012,
+      parity2i: 3012,
     })
     assert.deepEqual(await getPoolGroupProgramFeatures(chain, program), [
       'groups',
@@ -75,6 +77,7 @@ describe('getPoolGroupProgramFeatures', () => {
       'drivenLanes',
       'roles',
       'parity2h',
+      'parity2i',
     ])
     const none = chainAnswering({})
     assert.deepEqual(await getPoolGroupProgramFeatures(none.chain, program), [])
@@ -112,7 +115,7 @@ describe('getPoolGroupProgramFeatures', () => {
     ])
   })
 
-  it('every probe builds with the vendored 7b2843b IDL (m11); parity2h probes bind_group_member (S9 Q1)', async () => {
+  it('every probe builds with the vendored IDL (m11); parity2h probes bind_group_member (S9 Q1), parity2i set_group_providers (S11)', async () => {
     const { chain, calls } = chainAnswering({})
     await getPoolGroupProgramFeatures(chain, Keypair.generate().publicKey)
     assert.deepEqual(calls.sort(), (Object.keys(PROBES) as Feature[]).sort())
@@ -132,11 +135,12 @@ describe('getPoolGroupProgramFeatures', () => {
     const { chain, calls } = chainAnswering({ groups: 3012 }, slot)
     await getPoolGroupProgramFeatures(chain, program)
     await getPoolGroupProgramFeatures(chain, program)
-    // one probe per feature (groups, hooks, drivenLanes, drivenLanesV2Layout, roles, parity2h)
-    assert.equal(calls.length, 6)
+    // one probe per feature (groups, hooks, drivenLanes, drivenLanesV2Layout, roles, parity2h,
+    // parity2i)
+    assert.equal(calls.length, 7)
     slot.value = 8n // an upgrade in place
     await getPoolGroupProgramFeatures(chain, program)
-    assert.equal(calls.length, 12)
+    assert.equal(calls.length, 14)
   })
 
   it('rethrows transport errors instead of reading them as an answer', async () => {

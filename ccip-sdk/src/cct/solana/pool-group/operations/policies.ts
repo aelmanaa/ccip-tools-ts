@@ -988,6 +988,35 @@ export const toIdlRateLimit = (c: {
   rate: new BN(c.rate.toString()),
 })
 
+/**
+ * `require_per_lane_security_write_allowed` (2i P-G `g/assign.rs`, `6b40498`): on a group-driven
+ * lane, a per-lane assignment may leave SECURITY where it is or bring it home (the group record),
+ * never move it elsewhere (inline or a named record). Hand-linked lanes are unrestricted. b1 makes
+ * the home the member's assigned SECURITY policy (`driven_security_home`).
+ * @throws {@link CCTParamsInvalidError} (`LaneGroupDriven`) otherwise
+ * @internal
+ */
+export function requireDrivenSecurityHome(
+  operation: string,
+  where: string,
+  before: Pick<PoolGroupLaneExt, 'groupDriven' | 'typeSource' | 'policySlots'>,
+  after: Pick<PoolGroupLaneExt, 'typeSource' | 'policySlots'>,
+): void {
+  if (!before.groupDriven) return
+  const home = (e: Pick<PoolGroupLaneExt, 'typeSource' | 'policySlots'>) => {
+    const s = e.typeSource.security
+    return s.kind === 'policy' ? `policy:${e.policySlots[s.slot]}` : s.kind
+  }
+  const was = home(before)
+  const next = home(after)
+  if (next === was || next === 'default') return
+  throw new CCTParamsInvalidError(
+    operation,
+    'typeSource.security',
+    `${where} is group-driven: its SECURITY stays on the group record (LaneGroupDriven, 2i); assign the group record's CCVs instead, or close the lane`,
+  )
+}
+
 /** Parses one source entry: inline, the group default or a policy id. */
 function parseSourceEntry(
   operation: string,
@@ -1451,6 +1480,9 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
           `${mint.toBase58()} has no pool State`,
         )
       const after = sourcesAfter(ext, sources)
+      // 2i P-G (MJ-1, N-2): a group-driven lane keeps SECURITY on its home, the group record; a
+      // per-lane move elsewhere fails `LaneGroupDriven` for every signer, the owner included
+      if (parsed.programStage === '2i') requireDrivenSecurityHome(this.name, where, ext, after)
       requireTargetRefsUnchanged(
         this.name,
         'typeSource',
@@ -1575,6 +1607,8 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
           policySlots: sources.policySlots,
           recordCount: own.length,
           trustedPoolsSource: sources.trust,
+          // slots 4-5 (2i a15) are b1's: trailing bytes a 2h program ignores, empty on 2i
+          extraPolicySlots: [PublicKey.default, PublicKey.default],
         })
         .accountsStrict({
           group: ref.group,
@@ -1939,7 +1973,9 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
           {
             pubkey: deriveTokenPoolChainConfigV2Pda(ref.program, selector, mint),
             isSigner: false,
-            isWritable: false,
+            // 2i P-T: the reset stamps an unsynced revision-1+ lane (`RATE_LIMIT_SYNCED`), so its
+            // ChainConfigV2 is written (a read-only one is refused, InvalidInputs)
+            isWritable: parsed.programStage === '2i',
           },
           {
             pubkey: deriveTokenPoolChainConfigOverridePda(ref.program, selector, mint),

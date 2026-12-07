@@ -1221,6 +1221,7 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
             parsed.authority,
             group.owner,
             chunk,
+            parsed.programStage,
           )
         )[0]!,
       {
@@ -1262,7 +1263,11 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
     const first = ixs[0]!
     const members = ixs.flatMap((d) => {
       const records = Number(bigField(field(d.data, 'params', 'recordCount')) ?? 0)
-      return everyLane([d], 7 + records + 1, 6)
+      // 2i: the read-only zone after the wallet (ProviderConfig, States, notices) ends at the
+      // first lane's writable GroupMember
+      let start = 7 + records + 1
+      while (d.ix.keys[start] && !d.ix.keys[start]!.isWritable) start++
+      return everyLane([d], start, 6)
     })
     return {
       ...proposalBase(ref, first.ix.keys[3]!.pubkey, guardOptions),

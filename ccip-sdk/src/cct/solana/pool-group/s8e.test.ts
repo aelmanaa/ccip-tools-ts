@@ -18,7 +18,11 @@ import { sha256, toUtf8Bytes } from 'ethers'
 
 import '../../../index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
-import type { PoolGroupClassSourceByte, PoolGroupLaneExt } from './accounts.ts'
+import {
+  type PoolGroupClassSourceByte,
+  type PoolGroupLaneExt,
+  LANE_EXT_2I_UNSET,
+} from './accounts.ts'
 import { GROUP, PROGRAM, SEPOLIA, hex } from './fixtures.test.helpers.ts'
 import { type PoolGroupLaneState, laneFailsClosed } from './lane.ts'
 import { overheadDriftReason, predictLaneConversion } from './operations/migration.ts'
@@ -54,6 +58,7 @@ function ext(over: Partial<PoolGroupLaneExt> = {}): PoolGroupLaneExt {
     rateLimitProofSession: 0,
     ftfOverridePaidByLane: false,
     memberCounted: false,
+    ...LANE_EXT_2I_UNSET,
     inlineHook: null,
     poolGroupAddress: GROUP.toBase58(),
     classSource: { connection: inline, fee: inline, rateLimit: inline, security: inline },

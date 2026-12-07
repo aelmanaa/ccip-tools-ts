@@ -26,7 +26,10 @@ import type { PoolGroupEvent } from './events.ts'
  * six EVM policy types, the decimals binding, the token pause and the parity cutover, with group 3's
  * membership and fee custody and group 4's pool-data providers and 48-chain caps: probed with
  * `bind_group_member`, so a group 1-2 build reads as not 2h). The SDK writes only to a program with
- * `parity2h`, except the pause ops.
+ * `parity2h`, except the pause ops. `parity2i` (increment 2i groups P-L, P-H, P-T and P-G: role
+ * grants, pool entries, send budgets, providers, the rate-limit stamp crank and exits; probed with
+ * `set_group_providers`) selects the 2i encodings: an SDK write sends a 2i-only encoding only to a
+ * program with it (see `poolGroupProgramStage`).
  */
 export const POOL_GROUP_FEATURES = [
   'groups',
@@ -35,6 +38,7 @@ export const POOL_GROUP_FEATURES = [
   'drivenLanesV2Layout',
   'roles',
   'parity2h',
+  'parity2i',
 ] as const
 /** One pool-group feature. */
 export type PoolGroupFeature = (typeof POOL_GROUP_FEATURES)[number]
@@ -145,6 +149,15 @@ export type PoolGroupPolicyEngine = {
    * engine written back keeps it.
    */
   providesPoolData?: boolean
+  /**
+   * 2i a13 (`writable_statics` bit 6, `ENGINE_SCOPED_AUTHORITY`): the engine is called with the
+   * scoped hook authority of (engine, policy scope, chain), so it tells the sections it serves apart
+   * by the signer. Reads set it only when on. On a write to a 2i program every new attachment is
+   * scoped whatever this says (`ScopedEngineRequired`); `true` also flips an engine attached before
+   * 2i (an edit of the same unscoped instance otherwise stays unscoped). Flip every section of one
+   * engine instance in one transaction: a latching engine refuses the 2h signer after the first flip.
+   */
+  scopedAuthority?: boolean
 }
 /** A decoded hook config. */
 export type PoolGroupHookConfig = {
@@ -518,10 +531,10 @@ export type PoolGroupRegistry = {
   /** Its group. */
   poolGroupAddress: string
   /**
-   * The account layout: 1 (82 bytes, every registry a join creates) or 2 (211 bytes: the group
-   * listed fee tokens with `set_group_fee_tokens`).
+   * The account layout: 1 (82 bytes, every registry a join creates), 2 (211 bytes: the group
+   * listed fee tokens with `set_group_fee_tokens`) or 3 (467 bytes, 2i a14: more than 4 fee tokens).
    */
-  version: 1 | 2
+  version: 1 | 2 | 3
   /** The next member index. */
   nextMemberIndex: number
   /** Current members. */
@@ -647,8 +660,8 @@ export type PoolGroupClassSource =
   | {
       /** A named policy's chain record. */
       kind: 'policy'
-      /** The tail's policy slot. */
-      slot: 0 | 1 | 2 | 3
+      /** The tail's policy slot (4 and 5: a revision-2 lane, 2i a15). */
+      slot: 0 | 1 | 2 | 3 | 4 | 5
       /** The `Policy`. */
       policyAddress: string
       /** Its id. */

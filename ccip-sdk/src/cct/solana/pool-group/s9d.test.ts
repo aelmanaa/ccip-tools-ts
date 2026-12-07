@@ -60,6 +60,9 @@ const slot = (
   left: !!s.left,
   memberIndex: 0,
   linkedLaneCount: s.linkedLaneCount ?? 0,
+  assignmentEpoch: 0,
+  leftAt: 0n,
+  suffixBytes: 0,
 })
 
 /** A membership read of `GROUP` with nothing in it. */

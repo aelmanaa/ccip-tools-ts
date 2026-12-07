@@ -1394,6 +1394,24 @@ export type SetPoolGroupHookConfigParams = PoolGroupWriteParams &
     allowlist?: string | null
     /** The blocklist. */
     blocklist?: string | null
+    /**
+     * 2i P-H a12: an external blocklist (EVM `MultiTokenPoolHooksExternalBlocklist`) instead of a
+     * pool blocklist: the list account `list`, owned by `program`, asked once per transfer
+     * (`is_blocked`). The record's blocklist becomes the commitment to (program, list), created if
+     * missing (the authority pays), so a list later handed to another program matches nothing
+     * (`ExternalBlocklistInvalid`). `entries`: per-party entry accounts under the list program;
+     * `rawEntry`: also the raw remote address's entry. Not with `blocklist`; needs a 2i program.
+     */
+    externalBlocklist?: {
+      /** The list program (asked through `is_blocked`). */
+      program: string
+      /** The list account, owned by `program`. */
+      list: string
+      /** Per-party entry accounts under the list program are passed (entries mode). */
+      entries?: boolean
+      /** The raw remote address's entry is passed too (entries mode). */
+      rawEntry?: boolean
+    }
   }
 /** `set_policy_engine`. */
 export type SetPoolGroupPolicyEngineParams = PoolGroupWriteParams &
@@ -1727,6 +1745,24 @@ export type UnlinkPoolGroupLanesParams = PoolGroupWriteParams & {
    * it standalone, or leaves it stopped).
    */
   leaving?: boolean
+  /**
+   * 2i P-T (`UnlinkLanesParams.own_limits`): the rate limits every unlinked lane keeps as its own
+   * (each bucket set to it, `LaneOwnLimitsSet`). The FTF pair is written only to lanes with an FTF
+   * override (the program requires it exactly there), so the SDK sends one unlink per kind of lane.
+   * Omitted: a lane already stamped (`RATE_LIMIT_SYNCED`) keeps the limits it last applied, and the
+   * program refuses one whose record source would leave it unlimited (`UnlinkLeavesLaneUnlimited`:
+   * pass this); an unstamped lane gets its pre-link limits back, as on 2h. Needs a 2i program.
+   */
+  ownLimits?: {
+    /** The inbound bucket config each lane keeps. */
+    inbound: RateLimitConfig
+    /** The outbound bucket config each lane keeps. */
+    outbound: RateLimitConfig
+    /** Required when a listed lane has an FTF override (written only to those lanes). */
+    ftfInbound?: RateLimitConfig
+    /** With `ftfInbound`: the FTF outbound bucket config. */
+    ftfOutbound?: RateLimitConfig
+  }
 }
 
 /** One lane to create in a pool group by hand. */
@@ -2642,6 +2678,40 @@ export type ExecuteInitPoolGroupLaneFtfBucketsParams =
 /** Signed result of `initPoolGroupLaneFtfBuckets`. */
 export type ExecuteInitPoolGroupLaneFtfBucketsResult = PoolGroupExecuteResult &
   InitPoolGroupLaneFtfBucketsResult
+
+/**
+ * `stamp_lane_rate_limits` (2i P-T, the post-upgrade crank): stamps linked lanes written under 2h
+ * with the rate-limit config they apply now (`RATE_LIMIT_SYNCED`), without a refill, so a later
+ * record edit refills them on next use as on EVM. Permissionless; needs a 2i program. Run it after
+ * `migratePoolGroupLanes` (revision-0 lanes are refused, `LaneNotMigrated`) and before any old
+ * client's `reset_lane_buckets` (refused on an unstamped lane).
+ */
+export type StampPoolGroupLaneRateLimitsParams = PoolGroupWriteParams & {
+  /** The lanes' chain. */
+  remoteChainSelector: bigint
+  /** The lanes' mints; omitted, every linked lane of the chain not yet stamped (`getProgramAccounts`). */
+  tokenAddresses?: string[]
+}
+/** What `stampPoolGroupLaneRateLimits` does. */
+export type StampPoolGroupLaneRateLimitsResult = {
+  /** The lanes stamped. */
+  lanes: PoolGroupLaneKey[]
+  /** Linked lanes at revision 0, left out: run `migratePoolGroupLanes` for them first. */
+  notMigrated: PoolGroupLaneKey[]
+}
+/** Unsigned params of `stampPoolGroupLaneRateLimits`. */
+export type GenerateStampPoolGroupLaneRateLimitsParams = SolanaGenerateParams<
+  StampPoolGroupLaneRateLimitsParams & PoolGroupGenerateBatchOptions
+>
+/** Unsigned result of `stampPoolGroupLaneRateLimits`. */
+export type GenerateStampPoolGroupLaneRateLimitsResult = PoolGroupUnsignedResult &
+  StampPoolGroupLaneRateLimitsResult
+/** Signed params of `stampPoolGroupLaneRateLimits`; durable nonces are refused here. */
+export type ExecuteStampPoolGroupLaneRateLimitsParams =
+  SolanaExecuteParams<StampPoolGroupLaneRateLimitsParams>
+/** Signed result of `stampPoolGroupLaneRateLimits`. */
+export type ExecuteStampPoolGroupLaneRateLimitsResult = PoolGroupExecuteResult &
+  StampPoolGroupLaneRateLimitsResult
 
 /** A RATE_LIMIT target: the group's chain records, or a named policy's. */
 export type PoolGroupRateLimitTarget =

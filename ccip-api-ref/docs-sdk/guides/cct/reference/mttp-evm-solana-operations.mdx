@@ -150,6 +150,7 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `migratePoolGroupRecords` ✓ | Migrates the pool group's version-1 chain records and named policies (with their records) to the 2h format (version 2) in place. |
 | `migratePoolGroupLanes` ✓ | Converts linked revision-0 lanes of one chain to the 2h lane tail (revision 1), keeping their receive outcomes and send format. |
 | `initPoolGroupLaneFtfBuckets` ✓ | Gives linked lanes whose RATE_LIMIT comes from a record their group-governed FTF override (the G1 repair). |
+| `stampPoolGroupLaneRateLimits` ✓ | Stamps 2h-written linked lanes with the rate limits they apply (the 2i crank). |
 | `setPoolGroupParityCutover` ✓ | Sets the pool group owner's one-way 2h cutover. |
 | `clearPoolGroupRecordLegacyPools` ✓ | Clears the legacy flags a record's remote pools carry from 2g, after the cutover. |
 | `setPoolGroupRateLimitDecimals` ✓ | Runs one step of a RATE_LIMIT decimals binding session (`begin`, `prove`, `finish`, `cancel`). |

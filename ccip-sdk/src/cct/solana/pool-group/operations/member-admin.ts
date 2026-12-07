@@ -54,7 +54,7 @@ import {
   poolGroupPdas,
   poolGroupRecordView,
 } from '../accounts.ts'
-import { ENGINE_PROVIDES_POOL_DATA } from '../decode.ts'
+import { ENGINE_PROVIDES_POOL_DATA, ENGINE_SCOPED_AUTHORITY } from '../decode.ts'
 import { isPoolGroupsProgram } from '../lane-gate.ts'
 import { type PoolGroupLaneState, OVERRIDE_GROUP_RATE_LIMITED, isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
@@ -65,6 +65,7 @@ import {
   feeConfigWriteRoles,
   finalityDiffers,
   requireGate,
+  requireSkipDetachAllowed,
   roleBit,
 } from '../roles.ts'
 import { requireInlineFeeConfig } from '../sections.ts'
@@ -86,6 +87,7 @@ import {
   parseEngine,
   requireEngineSwapFits,
   requireProviderLanesAcknowledged,
+  scopedEngineFor,
 } from './hook-writes.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { meta } from './lanes.ts'
@@ -1086,11 +1088,20 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
               staticAccounts: oldHook.staticAccounts.map((k) => new PublicKey(k)),
               writableStatics:
                 oldHook.writableStatics.reduce((m, i) => m | (1 << i), 0) |
-                (oldHook.providesPoolData ? ENGINE_PROVIDES_POOL_DATA : 0),
+                (oldHook.providesPoolData ? ENGINE_PROVIDES_POOL_DATA : 0) |
+                (oldHook.scopedAuthority ? ENGINE_SCOPED_AUTHORITY : 0),
               onSend: oldHook.onSend,
               onReceive: oldHook.onReceive,
             }
           : null
+        // 2i a13: a new attachment is scoped, signed for (the lane's ChainConfigV2, chain)
+        const nextEngine = scopedEngineFor(parsed.programStage, old, r.engine)
+        const scope = {
+          policy: deriveTokenPoolChainConfigV2Pda(ref.program, selector, mint),
+          chain: selector,
+        }
+        // 2i a6: skip_detach is the owner's
+        if (r.skipDetach) requireSkipDetachAllowed(this.name, parsed.programStage, group, authority)
         const engineKey = (e: IdlEngine | null) =>
           e
             ? [
@@ -1101,20 +1112,24 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
                 e.onReceive,
               ].join('|')
             : ''
-        unchanged = engineKey(old) === engineKey(r.engine)
+        unchanged = engineKey(old) === engineKey(nextEngine)
         // the fix round: a new config of the same engine instance is not detached
-        inlineSwap = { old, next: r.engine, detached: engineDetached(old, r.engine, r.skipDetach) }
+        inlineSwap = {
+          old,
+          next: nextEngine,
+          detached: engineDetached(old, nextEngine, r.skipDetach),
+        }
         const byKey = new Map<string, AccountMeta>()
         for (const m of [
-          ...(r.engine ? engineMetas(ref.program, ref.group, r.engine) : []),
-          ...(old && inlineSwap.detached ? engineMetas(ref.program, ref.group, old) : []),
+          ...(nextEngine ? engineMetas(ref.program, ref.group, nextEngine, scope) : []),
+          ...(old && inlineSwap.detached ? engineMetas(ref.program, ref.group, old, scope) : []),
         ]) {
           const k = m.pubkey.toBase58()
           byKey.set(k, { ...m, isWritable: m.isWritable || !!byKey.get(k)?.isWritable })
         }
         remaining.push(...byKey.values())
         expected[`${at}.inlineHook.engine`] = engineKey(old)
-        idl = { securityPolicyEngine: { engine: r.engine, skipDetach: r.skipDetach } }
+        idl = { securityPolicyEngine: { engine: nextEngine, skipDetach: r.skipDetach } }
       }
     } else {
       const current = await readTokenPoolChainConfigV2(chain, ref.program, mint, selector)

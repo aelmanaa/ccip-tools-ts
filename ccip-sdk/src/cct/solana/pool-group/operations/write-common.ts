@@ -52,7 +52,12 @@ import type {
   PoolGroupUnsignedResult,
   PoolGroupWriteParams,
 } from '../write-types.ts'
-import { type ParsedPoolGroupRef, isViewRefusal, parsePoolGroupRef } from './common.ts'
+import {
+  type ParsedPoolGroupRef,
+  decodeOwnedData,
+  isViewRefusal,
+  parsePoolGroupRef,
+} from './common.ts'
 
 /** The accounts every `#[event_cpi]` instruction ends with. @internal */
 export const eventAccounts = (program: PublicKey) => ({
@@ -221,6 +226,44 @@ export function requireRecordMigrated(
     )
 }
 
+/** `keys`, each once, in first-seen order. @internal */
+export const uniqueKeys = (keys: readonly PublicKey[]): PublicKey[] => [
+  ...new Map(keys.map((k) => [k.toBase58(), k])).values(),
+]
+
+/**
+ * Reads chain records (`GroupChainPolicy` / `PolicyChainRecord`) and refuses one that is missing
+ * or not migrated ({@link requireRecordMigrated}): the 2i stampers (`init_lane_ftf_buckets`,
+ * `stamp_lane_rate_limits`) load each source record with `require_migrated`, so a 2g-era group
+ * runs `migrate_records` first.
+ * @throws {@link CCTParamsInvalidError} naming the record and `migratePoolGroupRecords`
+ * @internal
+ */
+export async function requireMigratedRecords(
+  operation: string,
+  chain: SolanaChain,
+  program: PublicKey,
+  records: readonly PublicKey[],
+): Promise<void> {
+  const keys = uniqueKeys(records)
+  const infos = await getMultipleAccountsInfoPaged(chain.connection, keys)
+  keys.forEach((key, i) => {
+    const info = infos[i]
+    if (!info)
+      throw new CCTParamsInvalidError(
+        operation,
+        'remoteChainSelector',
+        `the chain record ${key.toBase58()} does not exist`,
+      )
+    const data = decodeOwnedData(info, key, program)
+    requireRecordMigrated(
+      operation,
+      { version: data[8] ?? 0 },
+      `the chain record ${key.toBase58()}`,
+    )
+  })
+}
+
 /**
  * Splits entries into instructions of as many entries as one transaction fits, each built by
  * `build`; every instruction is one item (judged alone: the entries are disjoint). Greedy by bytes,
@@ -246,6 +289,7 @@ export async function fittedItems<E>(
     postludeOf,
     splitPrelude,
     keptPreludeOf,
+    admits,
   }: {
     /** The signers' roles of every item. */
     signerRoles?: PoolGroupPackItem['signerRoles']
@@ -278,6 +322,11 @@ export async function fittedItems<E>(
      * withdrawals: nothing may dust the vault in between); only the rest goes first (S9b review m5).
      */
     keptPreludeOf?: (entry: E) => TransactionInstruction[]
+    /**
+     * Whether one instruction may carry `chunk` besides its fit (a program cap on the entries of one
+     * instruction, e.g. at most `MAX_EXIT_NOTICES` exit notices): a chunk it refuses is closed.
+     */
+    admits?: (chunk: E[]) => boolean
   },
 ): Promise<PoolGroupPackItem[]> {
   if (!entries.length) return []
@@ -322,7 +371,8 @@ export async function fittedItems<E>(
   const chunks: E[][] = []
   let current: E[] = []
   for (const entry of entries) {
-    if (await checks.fits([await itemOf([...current, entry])])) {
+    const next = [...current, entry]
+    if ((!current.length || !admits || admits(next)) && (await checks.fits([await itemOf(next)]))) {
       current.push(entry)
       continue
     }

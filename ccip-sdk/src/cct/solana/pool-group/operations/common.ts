@@ -39,9 +39,11 @@ import {
   POOL_GROUP_MEMBER_DISCRIMINATOR,
   decodePoolGroupIdlAccount,
   decodePoolGroupMember,
+  groupExt2i,
   poolGroupPdas,
 } from '../accounts.ts'
 import { type Unread, clockUnixTimestamp, isUnread } from '../lane.ts'
+import { GROUP_ROLE_GRANT_DISCRIMINATOR, decodePoolGroupRoleGrant } from '../role-grants.ts'
 import type { PoolGroupProgramRef, PoolGroupRef } from '../types.ts'
 
 /** The pool program of a read: `poolProgramAddress`, else the canonical burn-mint program. @internal */
@@ -135,7 +137,43 @@ export async function readPoolGroup(
       `the pool group is owned by ${decoded.owner.toBase58()}, not ${expectedOwner.toBase58()}`,
     )
   const now = orThrow(clockUnixTimestamp(clock), SYSVAR_CLOCK_PUBKEY.toBase58())
-  return { group: decoded, now, extras, account }
+  // 2i a15: a group with role grants answers the gates with them (one scan, only then)
+  const grants =
+    groupExt2i(decoded).roleGrantCount > 0
+      ? await listPoolGroupRoleGrants(operation, chain, program, group)
+      : undefined
+  return { group: Object.assign(decoded, grants && { grants }), now, extras, account }
+}
+
+/**
+ * The role grants of a pool group (2i a15), by holder as role masks: `getProgramAccounts` on
+ * `GroupRoleGrant`, memcmp on the group at offset 10 (P-L review B F9: a grant of another group is
+ * never passed).
+ * @throws {@link CCTParamsInvalidError} (param `connection`) if the RPC refuses the scan
+ * @internal
+ */
+export async function listPoolGroupRoleGrants(
+  operation: string,
+  chain: SolanaChain,
+  program: PublicKey,
+  group: PublicKey,
+): Promise<Map<string, number>> {
+  const accounts = await listProgramAccounts(
+    operation,
+    chain,
+    program,
+    [memcmp(0, GROUP_ROLE_GRANT_DISCRIMINATOR), memcmp(10, group.toBytes())],
+    {
+      param: 'connection',
+      fix: 'the pool group has role grants (holders beyond four per role), which the SDK lists with it: use an RPC that serves getProgramAccounts',
+    },
+  )
+  const out = new Map<string, number>()
+  for (const { pubkey, account } of accounts) {
+    const grant = decodePoolGroupRoleGrant(account.data, pubkey.toBase58())
+    if (grant && grant.roles) out.set(grant.holder, grant.roles)
+  }
+  return out
 }
 
 /**

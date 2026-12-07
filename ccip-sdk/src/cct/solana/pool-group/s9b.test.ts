@@ -317,6 +317,9 @@ const slot = (
   left: false,
   memberIndex: 0,
   linkedLaneCount: 0,
+  assignmentEpoch: 0,
+  leftAt: 0n,
+  suffixBytes: 0,
   ...o,
 })
 

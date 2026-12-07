@@ -32,7 +32,8 @@ const lane = (n: number) => ({
 describe('S9e: the IDL at 7b2843b', () => {
   it("6157 and 6158 are the IDL's, appended after 6156 with their messages and recovery rows", () => {
     const errors = POOL_GROUPS_PROGRAM_IDL.errors
-    const tail = errors.filter((e) => e.code >= 6156).map((e) => [e.code, e.name])
+    // 2i appends after them (by name in the SDK: codes shift as 2i groups merge)
+    const tail = errors.filter((e) => e.code >= 6156 && e.code <= 6158).map((e) => [e.code, e.name])
     assert.deepEqual(tail, [
       [6156, 'ProviderRequiresLongPoolData'],
       [6157, 'EnginePoolDataMissing'],
@@ -45,7 +46,7 @@ describe('S9e: the IDL at 7b2843b', () => {
     // the text is built from the IDL row and the recovery, no side table
     assert.match(
       poolGroupProgramError(6158).text,
-      /^EngineSwapTooManyAccounts \(This engine swap with detach exceeds 64 account locks.*\): pass skipDetach: true/,
+      /^EngineSwapTooManyAccounts \(This engine swap with detach exceeds 64 account locks.*\): the group owner passes skipDetach: true/,
     )
   })
 })

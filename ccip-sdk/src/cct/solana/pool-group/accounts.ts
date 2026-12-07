@@ -1,6 +1,6 @@
 /**
  * Decoders and PDA derivations for the accounts of the Solana pool-groups program (the
- * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-7b2843b`, stage 2h).
+ * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-6b40498`, stage 2h).
  *
  * The IDL accounts decode with the vendored IDL coder. `GroupMember`, `GroupRegistry`, the
  * `ChainConfigV2` tail and the `State` pause tail are not IDL accounts and are decoded by hand, with
@@ -16,21 +16,24 @@
 
 import { Buffer } from 'buffer'
 
-import { type IdlAccounts, BN, BorshAccountsCoder } from '@coral-xyz/anchor'
+import { type IdlAccounts, type IdlTypes, BN, BorshAccountsCoder } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
+import { getBytes, sha256 } from 'ethers'
 
 import type { LaneRecordType, TokenTransferFeeConfig } from '../../../chain.ts'
 import { sizedCoder } from '../../../solana/coder.ts'
 import {
   type BurnmintTokenPoolGroups,
   IDL as POOL_GROUPS_BURN_MINT_IDL,
-} from '../../../solana/idl/pool-groups-7b2843b/BURN_MINT_TOKEN_POOL.ts'
+} from '../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
 import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-group-hook.ts'
 import { toLeArray } from '../../../utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
 import type { PoolDataFormat } from '../../multi-token-pool.ts'
 import { decodeHookConfig, decodeTypeBits, deriveV1Inherits, expandV1Classes } from './decode.ts'
 import type { PoolGroupHookConfig, PoolGroupPolicyClass } from './types.ts'
+
+type Types = IdlTypes<BurnmintTokenPoolGroups>
 
 /** Borsh coder of the pool-groups program's IDL. @internal */
 export const poolGroupsCoder = sizedCoder(POOL_GROUPS_BURN_MINT_IDL)
@@ -54,6 +57,10 @@ export const GROUP_REGISTRY_V1_LEN = 8 + 1 + 1 + 32 + 4 + 4 + 4 + 28
 export const GROUP_REGISTRY_V2_LEN = GROUP_REGISTRY_V1_LEN + 1 + 4 * 32
 /** `MAX_GROUP_FEE_TOKENS` (`bm/state.rs`): fee tokens a group lists besides each member's own mint. @internal */
 export const MAX_POOL_GROUP_FEE_TOKENS = 4
+/** `MAX_GROUP_FEE_TOKENS` of a 2i program (a14): a version-3 registry lists up to 12. @internal */
+export const MAX_POOL_GROUP_FEE_TOKENS_2I = 12
+/** `GROUP_REGISTRY_V3_LEN` (2i a14, 467 B): version 1 plus 12 fee tokens. @internal */
+export const GROUP_REGISTRY_V3_LEN = GROUP_REGISTRY_V1_LEN + 1 + 12 * 32
 const CHAIN_CONFIG_V2_STANDARD = 1
 /** The mint's offset in a `ChainConfigV2` (discriminator, bump, version, selector): the memcmp of a mint's lanes. @internal */
 export const CHAIN_CONFIG_V2_MINT_AT = 8 + 1 + 1 + 8
@@ -66,7 +73,7 @@ export type PoolGroupClass = PoolGroupPolicyClass
 export type PoolGroupClassSourceByte =
   | { kind: 'inline' }
   | { kind: 'default' }
-  | { kind: 'policy'; slot: 0 | 1 | 2 | 3 }
+  | { kind: 'policy'; slot: 0 | 1 | 2 | 3 | 4 | 5 }
 
 /** The lane kind a `ChainConfig` marker declares. @internal */
 export type PoolGroupLaneMarker = 'standard' | 'linked' | 'driven'
@@ -104,11 +111,26 @@ export type PoolGroupLaneExt = {
   memberCounted: boolean
   /** Revision 1: the hooks of the lane's inline SECURITY (the trailer's `inline_hook`); `null` for none. */
   inlineHook: PoolGroupHookConfig | null
+  /** 2i (`assignment_epoch`, b1): the member assignment epoch the lane copied its slots under; 0 = none. */
+  assignmentEpoch: number
+  /** 2i `lane_flags` ({@link LANE_FLAG_RATE_LIMIT_SYNCED} and the others); 0 on every 2h lane. */
+  laneFlags: number
+  /** 2i P-H: the flags of the inline hook (`HOOK_FLAG_*`, the external blocklist bits). */
+  inlineHookFlags: number
+  /** 2i P-H a17: the UID factory generation the lane's UID was proved at; 0 = not verified. */
+  uidFactoryGeneration: number
+  /** 2i b1: bit `t` = policy type `t` follows the member's assignment. */
+  memberTypes: number
+  /**
+   * 2i P-G a4: until this unix time a non-owner cannot move SECURITY from inline back to a record
+   * (`ccv_inline_locked_until`, revision 2; 0 = no lock). Survives unlink.
+   */
+  ccvInlineLockedUntil: bigint
   /** The `Group` account, or `null` for a lane with only its own pool-data settings. */
   poolGroupAddress: string | null
   /** Per class, in `POOL_GROUP_POLICY_CLASSES` order. */
   classSource: Record<PoolGroupClass, PoolGroupClassSourceByte>
-  /** Named policy accounts by slot; `null` for an empty slot. */
+  /** Named policy accounts by slot (6 on a revision-2 lane, else 4); `null` for an empty slot. */
   policySlots: (string | null)[]
   pausedOutbound: boolean
   pausedInbound: boolean
@@ -121,6 +143,20 @@ export type PoolGroupLaneExt = {
   uid: string | null
   ccvPending: { outbound: string[]; inbound: string[]; epoch: bigint; activatesAt: bigint } | null
 }
+
+/**
+ * The 2i lane fields of a lane no 2i writer touched (zero on every 2h lane; the program's
+ * `LANE_EXT_2I_NONE` plus the zero carves): zero is the 2h behaviour.
+ * @internal
+ */
+export const LANE_EXT_2I_UNSET = {
+  assignmentEpoch: 0,
+  laneFlags: 0,
+  inlineHookFlags: 0,
+  uidFactoryGeneration: 0,
+  memberTypes: 0,
+  ccvInlineLockedUntil: 0n,
+} as const satisfies Partial<PoolGroupLaneExt>
 
 /** A decoded `ChainConfigV2` with its tail. @internal */
 export type PoolGroupChainConfigV2 = {
@@ -156,7 +192,8 @@ export type PoolGroupMemberAccount = {
 
 /** A decoded `GroupRegistry` (version 1, 82 bytes; or version 2, 211 bytes with the fee tokens). @internal */
 export type PoolGroupRegistryAccount = {
-  version: 1 | 2
+  /** 1, 2 (2h: 4 fee tokens) or 3 (2i a14: 12 fee tokens). */
+  version: 1 | 2 | 3
   poolGroupAddress: string
   nextMemberIndex: number
   memberCount: number
@@ -168,7 +205,7 @@ export type PoolGroupRegistryAccount = {
   boundMemberCount: number
   /**
    * The group's listed fee tokens in list order (`GroupRegistryFeeTokens::list`: the first
-   * `min(fee_token_count, 4)` entries); empty on version 1.
+   * `min(fee_token_count, 4)` entries, 12 on version 3); empty on version 1.
    */
   feeTokens: string[]
 }
@@ -232,11 +269,14 @@ export const POOL_GROUP_MAX_ACCOUNT_VERSION = {
   policyChainRecord: 2,
 } as const
 
-const POLICY_SLOTS = [0, 1, 2, 3] as const
+const POLICY_SLOTS = [0, 1, 2, 3, 4, 5] as const
+
+/** `FIXED_NAMED_POLICY_SLOTS`: the slots of every revision; 4 and 5 need revision 2 (2i a15). */
+const FIXED_POLICY_SLOTS = 4
 
 /**
- * A stored `ClassSource` byte (0 inline, 1 the group default, `2 + slot` a named slot), or
- * `undefined` when the program would refuse it.
+ * A stored `ClassSource` byte (0 inline, 1 the group default, `2 + slot` a named slot, slots 4-5 on
+ * a revision-2 lane only), or `undefined` when the program would refuse it.
  * @internal
  */
 export function classSourceByte(byte: number): PoolGroupClassSourceByte | undefined {
@@ -253,12 +293,27 @@ function classSourceOf(cursor: Cursor): PoolGroupClassSourceByte {
 
 /** `LANE_EXT_REVISION_2H`: the tail revision 2h writers and `migrate_lanes` write. */
 const LANE_EXT_REVISION_2H = 1
+/** `LANE_EXT_REVISION_2I`: the revision that adds `LaneExt2i` after the revision-1 trailer. */
+const LANE_EXT_REVISION_2I = 2
+
+/** `lane_flags` bit 0 (`LANE_FLAG_DRIVER`, b1): the lane's CONNECTION record admits it. @internal */
+export const LANE_FLAG_DRIVER = 1 << 0
+/** `lane_flags` bit 1 (`LANE_FLAG_CCV_FROM_MINT`, b3a). @internal */
+export const LANE_FLAG_CCV_FROM_MINT = 1 << 1
+/**
+ * `lane_flags` bit 2 (`LANE_FLAG_RATE_LIMIT_SYNCED`, 2i P-T a18): the lane's group buckets store the
+ * config they last applied and follow the EVM refill rule; clear = the 2h rule (no refill on a
+ * record edit) until `stamp_lane_rate_limits` stamps it. @internal
+ */
+export const LANE_FLAG_RATE_LIMIT_SYNCED = 1 << 2
 
 /**
  * Reads the fixed tail fields 2h carved from 2g's `reserved[27]` (`ChainConfigV2Ext`), in order:
  * `ext_revision`, `type_source_ext[2]`, `trusted_pools_source`, `own_pool_legacy`,
  * `rate_limit_proof_session`, `own_pool_copied`, `ftf_override_paid_by_lane`, group 3's
- * `member_counted`, then `reserved[9]` (`btp/groups.rs:1597-1650` at `7b2843b`).
+ * `member_counted`, then 2i's carves of `reserved[9]` (`assignment_epoch`, `lane_flags`,
+ * `inline_hook_flags`, `uid_factory_generation`, `member_types`, `reserved[1]`;
+ * `btp/groups.rs:1650-1715` at `6b40498`).
  */
 function laneTailCarved(c: Cursor) {
   const extRevision = c.u8()
@@ -271,8 +326,19 @@ function laneTailCarved(c: Cursor) {
   if (ftf > 1) c.fail(`invalid bool ${ftf} (ftf_override_paid_by_lane)`)
   const counted = c.u8()
   if (counted > 1) c.fail(`invalid bool ${counted} (member_counted)`)
+  // 2i carves (design 26 §8.5): zero on every 2h lane, and zero is the 2h behaviour
+  const assignmentEpoch = c.u32()
+  const laneFlags = c.u8()
+  const inlineHookFlags = c.u8()
+  const uidFactoryGeneration = c.u8()
+  const memberTypes = c.u8()
   c.bytes(LANE_TAIL_RESERVED)
   return {
+    assignmentEpoch,
+    laneFlags,
+    inlineHookFlags,
+    uidFactoryGeneration,
+    memberTypes,
     extRevision,
     typeSourceExt,
     trustedPoolsSource,
@@ -284,8 +350,8 @@ function laneTailCarved(c: Cursor) {
   }
 }
 
-/** `ChainConfigV2Ext.reserved` after the group 3 carve (`member_counted`). */
-const LANE_TAIL_RESERVED = 9
+/** `ChainConfigV2Ext.reserved` after the 2i carves (`assignment_epoch` .. `member_types`). */
+const LANE_TAIL_RESERVED = 1
 
 /** A Borsh `HookConfig` (the lane trailer's `inline_hook`), as the IDL decodes it. */
 function hookConfigOf(c: Cursor) {
@@ -433,16 +499,35 @@ export function decodePoolGroupChainConfigV2(
     activatesAt: c.i64(),
   }))
   // a revision this SDK does not know is a newer program's layout: never guess its fields
-  if (carved.extRevision > LANE_EXT_REVISION_2H)
+  if (carved.extRevision > LANE_EXT_REVISION_2I)
     c.fail(
-      `tail revision ${carved.extRevision} is newer than this SDK (revision ${LANE_EXT_REVISION_2H})`,
+      `tail revision ${carved.extRevision} is newer than this SDK (revision ${LANE_EXT_REVISION_2I})`,
     )
-  const revised = carved.extRevision === LANE_EXT_REVISION_2H
-  // the trailer follows only at revision 1 (`LaneConfigV2::decode`); a revision-0 lane ends here
+  const revised = carved.extRevision >= LANE_EXT_REVISION_2H
+  const is2i = carved.extRevision === LANE_EXT_REVISION_2I
+  // the trailer follows from revision 1 (`LaneConfigV2::decode`); a revision-0 lane ends here
   const inlineHook = revised ? c.option(() => hookConfigOf(c)) : null
+  // revision 2 (2i): `LaneExt2i` after the trailer (slots 4-5, the a4 lock, reserved[24])
+  const ext2i = is2i
+    ? (() => {
+        const extra = [c.pubkey(), c.pubkey()]
+        const lockedUntil = c.i64()
+        c.bytes(24)
+        return { extra, lockedUntil }
+      })()
+    : null
   c.end()
-  const extSource = (byte: number): PoolGroupClassSourceByte =>
-    classSourceByte(byte) ?? c.fail(`invalid type source ${byte}`)
+  // slots 4-5 exist only at revision 2 (`ClassSource::decode` then `type_source` refuses them below)
+  const usesExtraSlot = (b: PoolGroupClassSourceByte) =>
+    b.kind === 'policy' && b.slot >= FIXED_POLICY_SLOTS
+  if (!is2i && Object.values(classSource).some(usesExtraSlot))
+    c.fail(`named slot 4-5 on a revision-${carved.extRevision} lane (InvalidClassSource)`)
+  if (ext2i) policySlots.push(...ext2i.extra.map((key) => (key === DEFAULT_KEY ? null : key)))
+  const extSource = (byte: number): PoolGroupClassSourceByte => {
+    const source = classSourceByte(byte) ?? c.fail(`invalid type source ${byte}`)
+    if (!is2i && usesExtraSlot(source)) c.fail(`invalid type source ${byte} below revision 2`)
+    return source
+  }
   const typeSource: Record<LaneRecordType, PoolGroupClassSourceByte> = {
     ...classSource,
     remotePool: revised ? extSource(carved.typeSourceExt[0]) : classSource.connection,
@@ -486,6 +571,12 @@ export function decodePoolGroupChainConfigV2(
       ftfOverridePaidByLane: carved.ftfOverridePaidByLane,
       memberCounted: carved.memberCounted,
       inlineHook: inlineHook ? decodeHookConfig(inlineHook) : null,
+      assignmentEpoch: carved.assignmentEpoch,
+      laneFlags: carved.laneFlags,
+      inlineHookFlags: carved.inlineHookFlags,
+      uidFactoryGeneration: carved.uidFactoryGeneration,
+      memberTypes: carved.memberTypes,
+      ccvInlineLockedUntil: ext2i?.lockedUntil ?? 0n,
     },
   }
 }
@@ -545,8 +636,14 @@ export function decodePoolGroupRegistry(data: Buffer, account: string): PoolGrou
   const c = new Cursor(data, account, 0)
   if (!c.bytes(8).equals(GROUP_REGISTRY_DISCRIMINATOR)) c.fail('not a GroupRegistry account')
   const raw = c.u8()
-  const version = raw === 1 ? 1 : raw === 2 ? 2 : c.fail(`unknown GroupRegistry version ${raw}`)
-  const expected = version === 1 ? GROUP_REGISTRY_V1_LEN : GROUP_REGISTRY_V2_LEN
+  const version =
+    raw === 1 || raw === 2 || raw === 3 ? raw : c.fail(`unknown GroupRegistry version ${raw}`)
+  const expected =
+    version === 1
+      ? GROUP_REGISTRY_V1_LEN
+      : version === 2
+        ? GROUP_REGISTRY_V2_LEN
+        : GROUP_REGISTRY_V3_LEN
   if (data.length !== expected)
     c.fail(`length ${data.length}, expected ${expected} for version ${version}`)
   c.u8() // bump
@@ -556,9 +653,11 @@ export function decodePoolGroupRegistry(data: Buffer, account: string): PoolGrou
   const boundMemberCount = c.u32()
   c.bytes(28) // reserved
   let feeTokens: string[] = []
-  if (version === 2) {
-    const count = Math.min(c.u8(), MAX_POOL_GROUP_FEE_TOKENS)
-    feeTokens = Array.from({ length: MAX_POOL_GROUP_FEE_TOKENS }, c.pubkey).slice(0, count)
+  if (version >= 2) {
+    // version 3 (2i a14): 12 slots; version 2: 4
+    const slots = version === 3 ? MAX_POOL_GROUP_FEE_TOKENS_2I : MAX_POOL_GROUP_FEE_TOKENS
+    const count = Math.min(c.u8(), slots)
+    feeTokens = Array.from({ length: slots }, c.pubkey).slice(0, count)
   }
   c.end()
   return { version, poolGroupAddress, nextMemberIndex, memberCount, boundMemberCount, feeTokens }
@@ -613,7 +712,10 @@ const unsetParity = (): GroupAccount['parity'] => ({
   bindingTargetIsPolicy: false,
   bindingDecimals: 0,
   bindingForce: false,
-  reserved: Array.from({ length: 49 }, () => 0),
+  bindingFinishStarted: false,
+  bindingAcceptProved: false,
+  bindingFinished: 0,
+  reserved: Array.from({ length: 45 }, () => 0),
 })
 
 /** What a version-1 group reads for the fields it lacks: an empty role table, unset admin rules. */
@@ -629,6 +731,45 @@ function unsetRolesAndAdmin(): Pick<GroupAccount, 'roles' | 'admin'> {
       feeRecipient: PublicKey.default,
     },
   }
+}
+
+/** `Group.ext` (2i `GroupExt2i`), the 224 bytes 2h kept as the dead `legacy_roles`. @internal */
+export type GroupExt2iAccount = GroupAccount['ext']
+
+/** `GroupExt2i::default`: what a region 2i never wrote reads as. */
+const unsetGroupExt2i = (): GroupExt2iAccount => ({
+  extRevision: 0,
+  wideRecordCount: 0,
+  nextAssignmentEpoch: 0,
+  roleGrantCount: 0,
+  uidFactoryGeneration: 0,
+  providerFlags: 0,
+  reserved: Array.from({ length: 209 }, () => 0),
+})
+
+/** `GroupExt2i::REVISION`: the only revision whose fields the program trusts (`effective()`). */
+export const GROUP_EXT_2I_REVISION = 1
+
+/**
+ * `GroupExt2i::effective`: the 2i fields of a group, trusted only at `ext_revision == 1`; any other
+ * byte pattern (a 2h group, or a version-1 group whose region still holds its 2a-2f roles) reads as
+ * default, as the program reads it.
+ * @internal
+ */
+export const groupExt2i = (group: Pick<GroupAccount, 'ext'>): GroupExt2iAccount =>
+  group.ext.extRevision === GROUP_EXT_2I_REVISION ? group.ext : unsetGroupExt2i()
+
+/**
+ * The 2a-2f `LegacyGroupRoles` of a group not yet migrated (version 1): the same 224 bytes the 2i
+ * IDL names `ext`, re-read in their legacy layout (`GroupLegacyRolesLayout`). Meaningless on a
+ * migrated group, whose `migrate_group` cleared them.
+ * @internal
+ */
+export function legacyRolesOf(group: Pick<GroupAccount, 'ext'>): Types['LegacyGroupRoles'] {
+  return poolGroupsCoder.types.decode<Types['LegacyGroupRoles']>(
+    'LegacyGroupRoles',
+    poolGroupsCoder.types.encode('GroupExt2i', group.ext),
+  )
 }
 
 /** The account version byte (after the discriminator) of an IDL account. */
@@ -872,6 +1013,59 @@ export const poolGroupPdas = {
       [seed('ccip_tokenpool_group_registry'), group.toBuffer()],
       program,
     )[0],
+  /** 2i a15: a holder's overflow roles (`GroupRoleGrant`). */
+  roleGrant: (program: PublicKey, group: PublicKey, holder: PublicKey) =>
+    PublicKey.findProgramAddressSync(
+      [seed('ccip_tokenpool_group_role_grant'), group.toBuffer(), holder.toBuffer()],
+      program,
+    )[0],
+  /** 2i a15: one remote pool of a chain record beyond its inline pools (`PolicyRemotePoolEntry`). */
+  policyRemotePoolEntry: (program: PublicKey, record: PublicKey, address: Uint8Array) =>
+    PublicKey.findProgramAddressSync(
+      [seed('ccip_tokenpool_policy_pool'), record.toBuffer(), getBytes(sha256(address))],
+      program,
+    )[0],
+  /** 2i P-H: the remote-token source and UID factory of a scope (`ProviderConfig`; group scope = the group). */
+  providerConfig: (program: PublicKey, group: PublicKey, scope: PublicKey) =>
+    PublicKey.findProgramAddressSync(
+      [seed('ccip_tokenpool_providers'), group.toBuffer(), scope.toBuffer()],
+      program,
+    )[0],
+  /** 2i P-H a12: the commitment to an external blocklist (`ExternalBlocklist`). */
+  externalBlocklist: (program: PublicKey, listProgram: PublicKey, list: PublicKey) =>
+    PublicKey.findProgramAddressSync(
+      [seed('ccip_tokenpool_ext_blocklist'), listProgram.toBuffer(), list.toBuffer()],
+      program,
+    )[0],
+  /**
+   * 2i P-H a13: the scoped hook authority of (engine, policy scope, chain): the signer of an engine
+   * whose config sets `ENGINE_SCOPED_AUTHORITY`. Scope: the default key for the group's sections, the
+   * `Policy` for a named policy's, the lane's `ChainConfigV2` for an inline hook; chain 0 for a
+   * default section.
+   */
+  scopedHookAuthority: (
+    program: PublicKey,
+    group: PublicKey,
+    engine: PublicKey,
+    scope: PublicKey,
+    chain: bigint,
+  ) =>
+    PublicKey.findProgramAddressSync(
+      [
+        seed('ccip_tokenpool_hook_authority_v2'),
+        group.toBuffer(),
+        engine.toBuffer(),
+        scope.toBuffer(),
+        toLeArray(chain, 8),
+      ],
+      program,
+    )[0],
+  /** 2i P-G a1: the token owner's exit notice against a group (`GroupExitNotice`). */
+  exitNotice: (program: PublicKey, group: PublicKey, mint: PublicKey) =>
+    PublicKey.findProgramAddressSync(
+      [seed('ccip_tokenpool_group_exit_notice'), group.toBuffer(), mint.toBuffer()],
+      program,
+    )[0],
 }
 
 /** `AllowlistEntry` discriminator. @internal */
@@ -966,6 +1160,19 @@ export type PoolGroupStateTail =
       memberIndex: number
       /** Its counted hand-linked lanes in `group` (`memberCounted` lanes). */
       linkedLaneCount: number
+      /** 2i (b1): the member assignment epoch of the slot; 0 = none. */
+      assignmentEpoch: number
+      /**
+       * 2i P-G a2: when the mint left `group` (`close_group_members`); 0 with `left` = a 2h leave,
+       * releasable at once. `group_exit(ReleaseLeftSlot)` frees the slot `LEFT_SLOT_RELEASE_DELAY`
+       * after it.
+       */
+      leftAt: bigint
+      /**
+       * 2i P-L §8.6: bytes after the 64-byte tail (the `State` sections b3a writes, opaque here);
+       * 0 on every 2h `State`.
+       */
+      suffixBytes: number
     }
   | { layout: 'invalid'; extraBytes: number }
 
@@ -981,9 +1188,9 @@ const STATE_TAIL_ROWS: readonly {
   {
     extra: 64,
     marker: STATE_GROUP_PAUSE_MARKER,
-    // `StateGroupTail` (`btp/groups.rs:2390-2406` at `7b2843b`): marker[8] @0, group @8,
+    // `StateGroupTail` (`btp/groups.rs:2704-2725` at `6b40498`): marker[8] @0, group @8,
     // paused_outbound @40, paused_inbound @41, member @42, left @43, member_index u32 @44,
-    // linked_lane_count u32 @48, reserved[12] @52
+    // linked_lane_count u32 @48, 2i: assignment_epoch u32 @52, left_at i64 @56
     decode: (tail) => {
       const flags = [40, 41, 42, 43].map((at) => tail.readUInt8(at))
       if (flags.some((b) => b > 1)) return null
@@ -1002,6 +1209,9 @@ const STATE_TAIL_ROWS: readonly {
         left,
         memberIndex: tail.readUInt32LE(44),
         linkedLaneCount: tail.readUInt32LE(48),
+        assignmentEpoch: tail.readUInt32LE(52),
+        leftAt: tail.readBigInt64LE(56),
+        suffixBytes: tail.length - 64,
       }
     },
   },
@@ -1023,7 +1233,9 @@ export function readStateGroupTail(data: Buffer, allowListLen: number): PoolGrou
   if (extra === 0) return { layout: 'none' }
   // shorter than its standard length: invalid, with no extra bytes (never a negative count)
   if (extra < 0) return { layout: 'invalid', extraBytes: 0 }
-  const row = STATE_TAIL_ROWS.find((r) => r.extra === extra)
+  // 2i P-L §8.6 (`read` accepts `>= std_len + 64`): the tail may be followed by `State` sections
+  const row =
+    STATE_TAIL_ROWS.find((r) => r.extra === extra) ?? (extra > 64 ? STATE_TAIL_ROWS[0] : undefined)
   if (!row) return { layout: 'invalid', extraBytes: extra }
   const tail = data.subarray(std)
   if (!tail.subarray(0, 8).equals(row.marker)) return { layout: 'none' }

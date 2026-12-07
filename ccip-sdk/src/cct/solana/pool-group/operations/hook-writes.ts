@@ -30,10 +30,15 @@ import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { parseOptionalPublicKey, parsePublicKey } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
-import { ENGINE_PROVIDES_POOL_DATA, decodeHookConfig } from '../decode.ts'
+import { ENGINE_PROVIDES_POOL_DATA, ENGINE_SCOPED_AUTHORITY, decodeHookConfig } from '../decode.ts'
 import { SQUADS_EXECUTE_LOCKS, transactionLockBudget } from '../packer.ts'
-import { createPoolGroupProgram } from '../program.ts'
-import { isGroupOwner, policyRole, requireGate } from '../roles.ts'
+import {
+  type PoolGroupProgramStage,
+  createPoolGroupProgram,
+  requireStage2i,
+  withWritableKey,
+} from '../program.ts'
+import { isGroupOwner, policyRole, requireGate, requireSkipDetachAllowed } from '../roles.ts'
 import type { PoolGroupLaneKey, PoolGroupPolicyEngine } from '../types.ts'
 import type { PoolGroupJudgement } from '../write-guard.ts'
 import {
@@ -672,6 +677,28 @@ type ParsedHookConfig = ParsedGroupWrite & {
   target: Target
   allowlist?: PublicKey | null
   blocklist?: PublicKey | null
+  /** 2i P-H a12: an external blocklist (`ExternalBlocklistRef`). */
+  external?: { program: PublicKey; list: PublicKey; entries: boolean; rawEntry: boolean }
+}
+
+/** Parses `externalBlocklist` (2i a12). @internal */
+export function parseExternalBlocklist(
+  operation: string,
+  value: unknown,
+): ParsedHookConfig['external'] {
+  if (value === undefined) return undefined
+  if (typeof value !== 'object' || value === null)
+    throw new CCTParamsInvalidError(operation, 'externalBlocklist', 'must be an object')
+  const at = (k: string): unknown => Reflect.get(value, k)
+  for (const k of ['entries', 'rawEntry'])
+    if (at(k) !== undefined && typeof at(k) !== 'boolean')
+      throw new CCTParamsInvalidError(operation, `externalBlocklist.${k}`, 'must be a boolean')
+  return {
+    program: parsePublicKey(operation, 'externalBlocklist.program', at('program')),
+    list: parsePublicKey(operation, 'externalBlocklist.list', at('list')),
+    entries: at('entries') === true,
+    rawEntry: at('rawEntry') === true,
+  }
 }
 
 /** The target's hook (decoded), or none. */
@@ -701,8 +728,19 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
   protected override prepare(
     params: SolanaGenerateParams<SetPoolGroupHookConfigParams>,
   ): ParsedHookConfig {
-    if (params.allowlist === undefined && params.blocklist === undefined)
-      throw new CCTParamsInvalidError(this.name, 'allowlist', 'give allowlist, blocklist or both')
+    const external = parseExternalBlocklist(this.name, params.externalBlocklist)
+    if (params.allowlist === undefined && params.blocklist === undefined && !external)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'allowlist',
+        'give allowlist, blocklist (or externalBlocklist) or both',
+      )
+    if (external && params.blocklist !== undefined)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'blocklist',
+        'give blocklist or externalBlocklist, not both',
+      )
     const allowlist = optionalList(this.name, 'allowlist', params.allowlist)
     const blocklist = optionalList(this.name, 'blocklist', params.blocklist)
     return {
@@ -710,6 +748,7 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
       target: parseTarget(this.name, params),
       ...(allowlist !== undefined && { allowlist }),
       ...(blocklist !== undefined && { blocklist }),
+      ...(external && { external }),
     }
   }
 
@@ -734,11 +773,31 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
         `the record ${targetName(target)} still inherits SECURITY from its default (SecurityInheritsDefault): set the hook on the default, or detach the record with a targeted schedule first`,
       )
     const current = hookOf(t)
+    const { external } = parsed
+    if (external)
+      requireStage2i(parsed.programStage ?? '2h', ref.program, this.name, 'externalBlocklist')
+    // a12: the record's blocklist is the commitment to (program, list), created if missing; it
+    // leads the records with the list, its program and the system program
+    const commitment = external
+      ? poolGroupPdas.externalBlocklist(ref.program, external.program, external.list)
+      : undefined
+    const externalMetas: AccountMeta[] =
+      external && commitment
+        ? [
+            { pubkey: commitment, isSigner: false, isWritable: true },
+            { pubkey: external.list, isSigner: false, isWritable: false },
+            { pubkey: external.program, isSigner: false, isWritable: false },
+            { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+          ]
+        : []
     const next = {
       allowlist:
         parsed.allowlist === undefined ? current.allowlist : (parsed.allowlist?.toBase58() ?? null),
-      blocklist:
-        parsed.blocklist === undefined ? current.blocklist : (parsed.blocklist?.toBase58() ?? null),
+      blocklist: commitment
+        ? commitment.toBase58()
+        : parsed.blocklist === undefined
+          ? current.blocklist
+          : (parsed.blocklist?.toBase58() ?? null),
     }
     // hooks.rs set_hook_config: `policy_gate(SECURITY)`, or the owner (EVM hooks owner
     // `setBlocklist`) when the allowlist pointer stays (D8)
@@ -781,7 +840,8 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
           `${next.allowlist} is an allowlist of another pool group`,
         )
     }
-    if (next.blocklist) {
+    // a pool blocklist the write names is checked; a kept one (maybe an external commitment) is not
+    if (next.blocklist && !commitment && next.blocklist !== current.blocklist) {
       const list = await readHookList(
         this.name,
         chain,
@@ -797,7 +857,7 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
         )
     }
     const expected = securityExpected(target, t)
-    if (next.allowlist === current.allowlist && next.blocklist === current.blocklist)
+    if (!external && next.allowlist === current.allowlist && next.blocklist === current.blocklist)
       return { group: ref.group, items: [], judge: null, expected, extra: {} }
     const key = (v: string | null) => (v ? new PublicKey(v) : null)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
@@ -805,6 +865,8 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
         ...targetArgs(target),
         allowlist: key(next.allowlist),
         blocklist: key(next.blocklist),
+        // 2i P-H a12 (appended: a 2h program ignores the trailing `None`)
+        external: external ?? null,
       })
       .accountsStrict({
         group: ref.group,
@@ -813,8 +875,10 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
         blocklist: key(next.blocklist),
         ...eventAccounts(ref.program),
       })
-      .remainingAccounts(t.metas)
+      .remainingAccounts([...externalMetas, ...t.metas])
       .instruction()
+      // the authority pays a new commitment: writable
+      .then((built) => (external ? withWritableKey(built, authority) : built))
     return {
       group: ref.group,
       items: [single(ix, signerRole(t.group.owner, authority), authority)],
@@ -835,11 +899,23 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
       const v = field(one!.data, 'params', name)
       return v instanceof PublicKey ? v : null
     }
+    const external = field(one!.data, 'params', 'external')
+    const program = field(external, 'program')
+    const listKey = field(external, 'list')
     return {
       ...proposalBase(ref, one!.ix.keys[1]!.pubkey, guardOptions),
       target: targetOf(one!.data),
       allowlist: list('allowlist'),
-      blocklist: list('blocklist'),
+      ...(program instanceof PublicKey && listKey instanceof PublicKey
+        ? {
+            external: {
+              program,
+              list: listKey,
+              entries: field(external, 'entries') === true,
+              rawEntry: field(external, 'rawEntry') === true,
+            },
+          }
+        : { blocklist: list('blocklist') }),
     }
   }
 }
@@ -892,11 +968,12 @@ export function engineDetached(
   skipDetach: boolean,
 ): boolean {
   if (!old || skipDetach) return false
+  // 2i a13: the same instance in the same signer mode (a flip detaches the 2h signer's attach)
   return !(
     next &&
-    next.program.equals(old.program) &&
-    next.staticAccounts.length === old.staticAccounts.length &&
-    next.staticAccounts.every((k, i) => k.equals(old.staticAccounts[i]!))
+    sameEngineInstance(old, next) &&
+    (next.writableStatics & ENGINE_SCOPED_AUTHORITY) ===
+      (old.writableStatics & ENGINE_SCOPED_AUTHORITY)
   )
 }
 
@@ -914,7 +991,12 @@ export function engineSwapAccounts(
   const keys = new Set(
     [old, ...(next ? [next] : [])].flatMap((e) => [e.program, ...e.staticAccounts].map(String)),
   )
-  return 4 + records + 1 + keys.size + 1
+  // 2i a13 (`engine_swap_accounts` at 6b40498): two signers when the engines sign apart (a scoped
+  // signer is per engine program; the 2h one is the group's)
+  const signer = (e: ParsedEngineConfig) =>
+    e.writableStatics & ENGINE_SCOPED_AUTHORITY ? e.program.toBase58() : null
+  const authorities = 1 + (next && signer(next) !== signer(old) ? 1 : 0)
+  return 4 + records + authorities + keys.size + 1
 }
 
 /**
@@ -1116,26 +1198,82 @@ export function parseEngine(
       'engine.providesPoolData',
       'a pool-data provider must be called on send and on receive (ProviderNeedsBothDirections)',
     )
+  const scoped = e('scopedAuthority') ?? false
+  if (typeof scoped !== 'boolean')
+    throw new CCTParamsInvalidError(operation, 'engine.scopedAuthority', 'must be a boolean')
   return {
     program: engineProgram,
     staticAccounts,
     writableStatics:
       indices.reduce((m: number, i: number) => m | (1 << i), 0) |
-      (provides ? ENGINE_PROVIDES_POOL_DATA : 0),
+      (provides ? ENGINE_PROVIDES_POOL_DATA : 0) |
+      (scoped ? ENGINE_SCOPED_AUTHORITY : 0),
     onSend,
     onReceive,
   }
 }
 
-/** The accounts an engine CPI (`attach`, `detach`) needs: its program, the hook authority, its statics. @internal */
+/** An engine section's scope for its scoped hook authority (2i a13): the policy scope and chain. @internal */
+export type EngineScope = { policy: PublicKey; chain: bigint }
+
+/**
+ * The scope of a SECURITY target's engine (`swap_engines`' `HookScope`): the default key for the
+ * group's sections, the `Policy` for a named policy's; chain 0 for a default section. @internal
+ */
+export const targetEngineScope = (
+  program: PublicKey,
+  group: PublicKey,
+  t: Target,
+): EngineScope => ({
+  policy:
+    t.policyId === undefined ? PublicKey.default : poolGroupPdas.policy(program, group, t.policyId),
+  chain: t.selector ?? 0n,
+})
+
+/**
+ * The engine config a 2i program accepts for `next` over `old` (P-H Q5, `require_scoped`): a new
+ * attachment is scoped (`ENGINE_SCOPED_AUTHORITY`); an edit of the same unscoped instance stays
+ * unscoped unless `flip`. A 2h program has no scoped engines: `next` unchanged.
+ * @internal
+ */
+export function scopedEngineFor<E extends ParsedEngineConfig | null>(
+  stage: PoolGroupProgramStage | undefined,
+  old: ParsedEngineConfig | null,
+  next: E,
+  flip = false,
+): E {
+  if (stage !== '2i' || !next || next.writableStatics & ENGINE_SCOPED_AUTHORITY) return next
+  const editOfUnscoped =
+    !!old && !(old.writableStatics & ENGINE_SCOPED_AUTHORITY) && sameEngineInstance(old, next)
+  return editOfUnscoped && !flip
+    ? next
+    : { ...next, writableStatics: next.writableStatics | ENGINE_SCOPED_AUTHORITY }
+}
+
+/** The same engine instance: program and static accounts (an engine keys its state by them). */
+const sameEngineInstance = (a: ParsedEngineConfig, b: ParsedEngineConfig): boolean =>
+  a.program.equals(b.program) &&
+  a.staticAccounts.length === b.staticAccounts.length &&
+  a.staticAccounts.every((k, i) => k.equals(b.staticAccounts[i]!))
+
+/**
+ * The accounts an engine CPI (`attach`, `detach`) needs: its program, its signer (the group's hook
+ * authority, or with `ENGINE_SCOPED_AUTHORITY` the scoped one of `scope`, 2i a13), its statics.
+ * @internal
+ */
 export function engineMetas(
   program: PublicKey,
   group: PublicKey,
   engine: NonNullable<ParsedEngine['engine']>,
+  scope: EngineScope = { policy: PublicKey.default, chain: 0n },
 ): AccountMeta[] {
+  const signer =
+    engine.writableStatics & ENGINE_SCOPED_AUTHORITY
+      ? poolGroupPdas.scopedHookAuthority(program, group, engine.program, scope.policy, scope.chain)
+      : poolGroupPdas.hookAuthority(program, group)
   return [
     { pubkey: engine.program, isSigner: false, isWritable: false },
-    { pubkey: poolGroupPdas.hookAuthority(program, group), isSigner: false, isWritable: false },
+    { pubkey: signer, isSigner: false, isWritable: false },
     ...engine.staticAccounts.map((pubkey, i) => ({
       pubkey,
       isSigner: false,
@@ -1189,8 +1327,11 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
     chain: SolanaChain,
     parsed: ParsedEngine,
   ): Promise<PoolGroupWritePlan<SetPoolGroupPolicyEngineResult>> {
-    const { ref, authority, target, engine } = parsed
+    const { ref, authority, target, engine: requested } = parsed
     const t = await readTarget(this.name, chain, ref, target)
+    // 2i a6: `skip_detach` is the group owner's (or CONFIG's once renounced)
+    if (parsed.skipDetach)
+      requireSkipDetachAllowed(this.name, parsed.programStage, t.group, authority)
     // `policy_gate(SECURITY)` or the owner (EVM hooks owner `setPolicyEngine`, D8)
     if (!isGroupOwner(t.group, authority))
       requireGate(
@@ -1206,13 +1347,13 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
         'remoteChainSelector',
         `the record ${targetName(target)} still inherits SECURITY from its default (SecurityInheritsDefault)`,
       )
-    if (engine) {
-      const [info] = await getMultipleAccountsInfoPaged(chain.connection, [engine.program])
+    if (requested) {
+      const [info] = await getMultipleAccountsInfoPaged(chain.connection, [requested.program])
       if (!info?.executable)
         throw new CCTParamsInvalidError(
           this.name,
           'engine.program',
-          `${engine.program.toBase58()} is not an executable program (HookAccountMissing)`,
+          `${requested.program.toBase58()} is not an executable program (HookAccountMissing)`,
         )
     }
     const oldHook = t.sections.security.hook?.policyEngine ?? null
@@ -1225,6 +1366,8 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
           onReceive: oldHook.onReceive,
         }
       : null
+    // 2i a13: a new attachment is scoped (an edit of the same unscoped instance stays unscoped)
+    const engine = scopedEngineFor(parsed.programStage, old, requested)
     const same = (a: typeof old, b: typeof old) =>
       JSON.stringify(
         a && { ...a, program: a.program.toBase58(), staticAccounts: a.staticAccounts.map(String) },
@@ -1243,11 +1386,13 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
       }
     // the program fix round: a new config of the same engine instance keeps it attached, so its
     // accounts are passed only when it is detached
+    // 2i a13: its signer and the old one's are passed by key
     const detached = engineDetached(old, engine, parsed.skipDetach)
+    const scope = targetEngineScope(ref.program, ref.group, target)
     const byKey = new Map<string, AccountMeta>()
     for (const m of [
-      ...(engine ? engineMetas(ref.program, ref.group, engine) : []),
-      ...(old && detached ? engineMetas(ref.program, ref.group, old) : []),
+      ...(engine ? engineMetas(ref.program, ref.group, engine, scope) : []),
+      ...(old && detached ? engineMetas(ref.program, ref.group, old, scope) : []),
     ]) {
       const k = m.pubkey.toBase58()
       byKey.set(k, { ...m, isWritable: m.isWritable || !!byKey.get(k)?.isWritable })

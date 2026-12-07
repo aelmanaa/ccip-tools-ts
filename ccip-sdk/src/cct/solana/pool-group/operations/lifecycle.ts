@@ -41,16 +41,28 @@ import {
   validateInteger,
   validateUniqueChainSelectors,
 } from '../../validate.ts'
-import { MAX_POOL_GROUP_CHAINS, poolGroupPdas, poolGroupsCoder } from '../accounts.ts'
+import {
+  MAX_POOL_GROUP_CHAINS,
+  legacyRolesOf,
+  poolGroupPdas,
+  poolGroupsCoder,
+} from '../accounts.ts'
 import { keyOrNull, toBigInt } from '../decode.ts'
 import { clockUnixTimestamp } from '../lane.ts'
 import { type PoolGroupPackItem, firstTransactionItemCount } from '../packer.ts'
-import { createPoolGroupProgram, getPoolGroupProgramFeatures } from '../program.ts'
+import {
+  type PoolGroupProgramStage,
+  createPoolGroupProgram,
+  getPoolGroupProgramFeatures,
+  withWritableKey,
+} from '../program.ts'
+import { roleWriteGrantAccounts } from '../role-grants.ts'
 import {
   MAX_ROLE_HOLDERS,
   decodeAdminRules,
   decodeLegacyRoles,
   decodeRoleTable,
+  holdsRole,
   idlGroupRole,
   isMigrated,
   isParityGroup,
@@ -59,6 +71,7 @@ import {
   passesGate,
   policyClasses,
   requireGate,
+  roleBit,
   roleOfIdl,
   schedulePassed,
 } from '../roles.ts'
@@ -135,6 +148,44 @@ const SET_GROUP_SETTINGS = Buffer.from(
 
 /** `MAX_TOKEN_TRANSFER_FEE_BPS`. */
 const MAX_FEE_BPS = 10_000
+
+/**
+ * The group fee-cap rules of a stage (2i P-G a19, EVM `FPS.sol:649-652`): on 2i every new cap is
+ * below 10,000 bps, on create and on any change, raised or lowered, and any change passes every
+ * chain record (the program rewrites each record's mirror; `IncompleteGroupChainSet` otherwise); a
+ * cap kept as is checks nothing (a 10,000 stored before 2i stays, acting as 9,999). On 2h the cap
+ * can only be lowered (`MaxBpsFeeCanOnlyDecrease`) and only a lowering passes the records.
+ *
+ * @param current - The stored cap; `undefined` on create.
+ * @param next - The requested cap.
+ * @returns Whether the write passes every chain record.
+ * @throws {@link CCTParamsInvalidError} (param `maxBpsFee`) on a cap the stage refuses
+ * @internal
+ */
+export function groupFeeCapWrite(
+  operation: string,
+  stage: PoolGroupProgramStage | undefined,
+  current: number | undefined,
+  next: number,
+): { passRecords: boolean } {
+  if (current === next) return { passRecords: false }
+  if (stage === '2i') {
+    if (next >= MAX_FEE_BPS)
+      throw new CCTParamsInvalidError(
+        operation,
+        'maxBpsFee',
+        `a pool group fee cap is below ${MAX_FEE_BPS} bps (InvalidTokenTransferFeeBps): pass at most ${MAX_FEE_BPS - 1}`,
+      )
+    return { passRecords: current !== undefined }
+  }
+  if (current !== undefined && next > current)
+    throw new CCTParamsInvalidError(
+      operation,
+      'maxBpsFee',
+      `the fee cap can only be lowered on this 2h program: it is ${current} bps (MaxBpsFeeCanOnlyDecrease); a 2i program raises it`,
+    )
+  return { passRecords: current !== undefined && next < current }
+}
 /** `DEFAULT_GROUP_MAX_BPS_FEE` (`groups.rs:37`). */
 const DEFAULT_MAX_BPS_FEE = 1_000
 /** `MAX_MIN_CCV_ACTIVATION_DELAY` (burnmint `state.rs:536`): 30 days. */
@@ -402,6 +453,7 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
     let judged = false
     let laterGrants = grants
     if (!decoded) {
+      groupFeeCapWrite(this.name, parsed.programStage, undefined, parsed.maxBpsFee)
       if (parsed.rateLimitDecimals === undefined)
         throw new CCTParamsInvalidError(
           this.name,
@@ -447,18 +499,19 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
         pendingAt !== 0n && now < pendingAt
           ? toBigInt(decoded.pendingMinCcvActivationDelay)
           : undefined
-      if (requested.maxBpsFee !== undefined && requested.maxBpsFee > current.maxBpsFee)
-        throw new CCTParamsInvalidError(
-          this.name,
-          'maxBpsFee',
-          `the existing pool group's fee cap is ${current.maxBpsFee} bps and can only be lowered: pass at most that, or leave maxBpsFee unset`,
-        )
       const settings = {
         maxBpsFee: requested.maxBpsFee ?? current.maxBpsFee,
         openMembership: requested.openMembership ?? current.openMembership,
         minCCVActivationDelay: requested.minCCVActivationDelay,
       }
-      const lowering = settings.maxBpsFee < current.maxBpsFee
+      // 2h lowers only; 2i (a19) raises too, below 10,000, with every chain record
+      const { passRecords } = groupFeeCapWrite(
+        this.name,
+        parsed.programStage,
+        current.maxBpsFee,
+        settings.maxBpsFee,
+      )
+      const lowering = passRecords
       if (
         lowering ||
         settings.openMembership !== current.openMembership ||
@@ -664,6 +717,13 @@ function tableOf(
 
 // ─── roles ───────────────────────────────────────────────────────────────────────────────────
 
+/** `ix` with `authority` writable when it pays (a new `GroupRoleGrant`, 2i a15). */
+const payingAuthority = (
+  ix: TransactionInstruction,
+  authority: PublicKey,
+  pays: boolean,
+): TransactionInstruction => (pays ? withWritableKey(ix, authority) : ix)
+
 type ParsedRoleWrite = ParsedGroupWrite & { role: PoolGroupRole; account: PublicKey }
 
 /** `grant_role` or `revoke_role`: the owner changes one holder of one role. */
@@ -702,7 +762,8 @@ abstract class RoleWrite extends PoolGroupWriteOperation<
     const ixName = this.grants ? 'grant_role' : 'revoke_role'
     requireOwner(this.name, group, authority, ixName)
     const roles = decodeRoleTable(group)
-    const held = roles[role].includes(account.toBase58())
+    // 2i a15: a role held through the account's grant counts as held
+    const held = holdsRole(group, account, role)
     if (held === this.grants)
       throw new CCTParamsInvalidError(
         this.name,
@@ -711,17 +772,34 @@ abstract class RoleWrite extends PoolGroupWriteOperation<
           ? `${account.toBase58()} already holds ${role} on the pool group; granting it again changes nothing`
           : `${account.toBase58()} does not hold ${role} on the pool group; revoking it changes nothing`,
       )
-    if (this.grants && roles[role].length >= MAX_ROLE_HOLDERS)
+    const inlineFull = roles[role].length >= MAX_ROLE_HOLDERS
+    // a fifth holder: a 2i program keeps it in the account's GroupRoleGrant (a15, the owner pays)
+    if (this.grants && inlineFull && parsed.programStage !== '2i')
       throw new CCTParamsInvalidError(
         this.name,
         'role',
-        `${role} has ${MAX_ROLE_HOLDERS} holders already (TooManyRoleHolders): revoke one first`,
+        `${role} has ${MAX_ROLE_HOLDERS} holders already (TooManyRoleHolders): revoke one first, or upgrade the pool program to 2i (holders beyond four go to grants)`,
       )
     const methods = createPoolGroupProgram(chain, ref.program, parsed.payer).methods
     const args = { role: idlGroupRole(role), account }
-    const ix = await (this.grants ? methods.grantRole(args) : methods.revokeRole(args))
-      .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
-      .instruction()
+    const extra = await roleWriteGrantAccounts(
+      chain,
+      ref.program,
+      ref.group,
+      group,
+      this.grants ? 'grant' : 'revoke',
+      account,
+      roleBit(role),
+      inlineFull,
+    )
+    const ix = payingAuthority(
+      await (this.grants ? methods.grantRole(args) : methods.revokeRole(args))
+        .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
+        .remainingAccounts(extra.accounts)
+        .instruction(),
+      authority,
+      extra.authorityPays,
+    )
     return {
       group: ref.group,
       items: [ownerItem(ix, authority)],
@@ -800,9 +878,19 @@ export class RenouncePoolGroupRole extends PoolGroupWriteOperation<
       chain.logger.warn(
         `${this.name}: ${authority.toBase58()} is the last CONFIG_ROLE holder; only the owner can grant it again`,
       )
+    const extra = await roleWriteGrantAccounts(
+      chain,
+      ref.program,
+      ref.group,
+      group,
+      'renounce',
+      authority,
+      roleBit(role),
+    )
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.renounceRole({ role: idlGroupRole(role) })
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
+      .remainingAccounts(extra.accounts)
       .instruction()
     return {
       group: ref.group,
@@ -873,7 +961,7 @@ export class MigratePoolGroup extends PoolGroupWriteOperation<
       throw new CCTOperationUnsupportedError(this.name, 'missing', {
         context: { poolProgram: ref.program.toBase58(), feature: 'roles' },
       })
-    const legacy = decodeLegacyRoles(group.legacyRoles)
+    const legacy = decodeLegacyRoles(legacyRolesOf(group))
     const owner = group.owner.toBase58()
     const roles = fromV2 ? decodeRoleTable(group) : migratedRoles(owner, legacy)
     const ix = await createPoolGroupProgram(chain, ref.program, payer)
@@ -1107,13 +1195,13 @@ export class SetPoolGroupSettings extends PoolGroupWriteOperation<
     const { group, now } = await readPoolGroup(this.name, chain, ref)
     requireOwner(this.name, group, authority, 'set_group_settings')
     const maxBpsFee = parsed.maxBpsFee ?? group.maxBpsFee
-    if (maxBpsFee > group.maxBpsFee)
-      throw new CCTParamsInvalidError(
-        this.name,
-        'maxBpsFee',
-        `the fee cap can only be lowered: it is ${group.maxBpsFee} bps (MaxBpsFeeCanOnlyDecrease)`,
-      )
-    const lowering = maxBpsFee < group.maxBpsFee
+    // 2h lowers only; 2i (a19) raises too, below 10,000, with every chain record on any change
+    const { passRecords: lowering } = groupFeeCapWrite(
+      this.name,
+      parsed.programStage,
+      group.maxBpsFee,
+      maxBpsFee,
+    )
     const remaining: AccountMeta[] = lowering
       ? chainRecordMetas(ref.program, ref.group, group.chainSelectors)
       : []
@@ -1658,7 +1746,7 @@ export async function runPoolGroupMigrationRunbook(
   const transactions: PoolGroupMigrationRunbookResult['transactions'] = []
   const ran: PoolGroupMigrationRunbookResult['ran'] = []
   let group = await read()
-  const legacy = decodeLegacyRoles(group.legacyRoles)
+  const legacy = decodeLegacyRoles(legacyRolesOf(group))
   if (!isMigrated(group)) {
     transactions.push(
       ...(await ops.migratePoolGroup.execute(chain, { ...rest, wallet })).transactions,

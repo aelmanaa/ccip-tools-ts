@@ -37,7 +37,8 @@ import {
   packPoolGroupTransactions,
   readLookupTables,
 } from './packer.ts'
-import { requireParity2h } from './program.ts'
+import { type PoolGroupProgramStage, poolGroupProgramStage } from './program.ts'
+import { attachRoleGrantsToItems, stripRoleGrants } from './role-grants.ts'
 import { poolGroupTransactionsHash } from './snapshot.ts'
 import type { PoolGroupLaneKey } from './types.ts'
 import {
@@ -80,6 +81,12 @@ export type ParsedPoolGroupWrite = {
    * rest is built without them.
    */
   excludedLanes?: PoolGroupLaneKey[]
+  /**
+   * The program's stage (`poolGroupProgramStage`), set by the base before `plan`: `'2i'` selects
+   * the 2i encodings and account lists. Unset for the pause ops (`writesTo2g`), whose encoding is
+   * the same on every stage.
+   */
+  programStage?: PoolGroupProgramStage
 }
 
 /** What an op's plan returns: its items, the values its snapshot keeps, and how to judge it. @internal */
@@ -417,7 +424,12 @@ export abstract class PoolGroupWriteOperation<
     extra: X
     outcomes?: PoolGroupWritePlan<X>['outcomes']
   }> {
-    if (!this.writesTo2g) await requireParity2h(chain, parsed.program, this.name)
+    // the program's stage picks the 2i encodings (a 2h program refuses 2i-only ones)
+    if (!this.writesTo2g)
+      parsed = {
+        ...parsed,
+        programStage: await poolGroupProgramStage(chain, parsed.program, this.name),
+      }
     // the caller's lookup tables compile the judged simulation too (S9e: a whole-set writer above
     // 24 records does not fit a transaction without its record table); read once, when a plan is
     // judged, and packed with (S9e review m4: a no-op write reads none)
@@ -434,6 +446,12 @@ export abstract class PoolGroupWriteOperation<
     let judgement: PoolGroupJudgement | null
     for (let round = 0; ; round++) {
       plan = await this.plan(chain, current)
+      // 2i a15: every gated instruction carries its signers' role grants (trailing)
+      if (current.programStage === '2i' && plan.items.length)
+        plan = {
+          ...plan,
+          items: await attachRoleGrantsToItems(chain, parsed.program, plan.group, plan.items),
+        }
       if (!plan.items.length) {
         judgement = null
         break
@@ -679,7 +697,9 @@ export abstract class PoolGroupWriteOperation<
       [...new Set(transactions.flatMap((t) => t.lookupTableAddresses ?? []))],
       'transactions.lookupTableAddresses',
     )
-    const instructions = proposalInstructions(ref.program, transactions)
+    // the role grants the build appended (2i a15) are not part of an op's positional parse
+    const proposal = proposalInstructions(ref.program, transactions)
+    const instructions = proposal.map((ix) => stripRoleGrants(ref.program, ref.group, ix))
     // every instruction of these ops names its pool group: it must be the one checked
     const groups = await Promise.all(instructions.map((ix) => this.proposalGroupOf(chain, ix)))
     const foreign = groups.findIndex((g) => !g?.equals(ref.group))
@@ -695,7 +715,13 @@ export abstract class PoolGroupWriteOperation<
       confirmDropped: Reflect.get(options, 'confirmDropped'),
       confirmCCVChanges: Reflect.get(options, 'confirmCCVChanges'),
     })
-    const parsed = this.fromInstructions(ref, instructions, guardOptions, snapshot.expected)
+    const decoded = this.fromInstructions(ref, instructions, guardOptions, snapshot.expected)
+    const parsed = this.writesTo2g
+      ? decoded
+      : {
+          ...decoded,
+          programStage: await poolGroupProgramStage(chain, ref.program, this.name),
+        }
     let plan: PoolGroupWritePlan<X>
     let judgement: PoolGroupJudgement | null
     try {
@@ -717,7 +743,8 @@ export abstract class PoolGroupWriteOperation<
             },
             judgedGroups(
               plan,
-              instructions.map((ix) => [ix]),
+              // judged as sent: with the grants the gated handlers read
+              proposal.map((ix) => [ix]),
             ),
           )
         : null
@@ -784,6 +811,7 @@ async function sealedGroupState(
   const [{ readPoolGroup }, { decodeAdminRules, decodeLegacyRoles, decodeRoleTable, isMigrated }] =
     await Promise.all([import('./operations/common.ts'), import('./roles.ts')])
   const { keyOrNull, toBigInt } = await import('./decode.ts')
+  const { legacyRolesOf } = await import('./accounts.ts')
   const { minCCVActivationDelayOf } = await import('./operations/write-common.ts')
   const { group, now } = await readPoolGroup('checkPoolGroupSnapshot', chain, ref)
   const admin = decodeAdminRules(group.admin, now)
@@ -795,7 +823,7 @@ async function sealedGroupState(
     'group.admin': admin,
     'group.admin.feeRecipient': admin.feeRecipient,
     'group.feeRecipient': group.admin.feeRecipient.toBase58(),
-    ...(!isMigrated(group) && { 'group.legacyRoles': decodeLegacyRoles(group.legacyRoles) }),
+    ...(!isMigrated(group) && { 'group.legacyRoles': decodeLegacyRoles(legacyRolesOf(group)) }),
     'group.roles': roles,
     ...Object.fromEntries(Object.entries(roles).map(([r, h]) => [`group.roles.${r}`, h])),
     'group.maxBpsFee': group.maxBpsFee,

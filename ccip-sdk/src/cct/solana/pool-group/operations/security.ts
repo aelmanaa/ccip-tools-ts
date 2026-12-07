@@ -34,7 +34,7 @@ import { toBigInt } from '../decode.ts'
 import { type IdlPolicySections, classBit, isUnread, laneCcvSync } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
-import { policyRole, requireGate } from '../roles.ts'
+import { activateNowGate, policyRole, requireGate } from '../roles.ts'
 import { sectionValue } from '../sections.ts'
 import type { PoolGroupJudgement } from '../write-guard.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
@@ -465,7 +465,14 @@ export class ActivatePoolGroupCCVsNow extends PoolGroupWriteOperation<
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, target } = parsed
     const t = await readTarget(this.name, chain, ref, target)
-    requireGate(this.name, t.group, authority, SECURITY_GATE, 'activate_group_ccvs_now')
+    // 2i a4: the owner's alone (a CCV notice exempts it); 2h: SECURITY's policy gate
+    requireGate(
+      this.name,
+      t.group,
+      authority,
+      activateNowGate(parsed.programStage),
+      'activate_group_ccvs_now',
+    )
     requireDefaultsKept(this.name, t.sections, parsed)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.activateGroupCcvsNow({

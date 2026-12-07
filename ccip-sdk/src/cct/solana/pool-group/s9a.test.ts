@@ -87,6 +87,9 @@ describe('S9a: the 64-byte State slot (StateGroupTail)', () => {
       left: true,
       memberIndex: 0x0102_0304,
       linkedLaneCount: 0x0a0b_0c0d,
+      assignmentEpoch: 0,
+      leftAt: 0n,
+      suffixBytes: 0,
     })
     // review L2: member-only and left-only pin each flag's own byte
     const memberOnly = read(withTail(slot({ flags: [0, 1, 1, 0] })))
@@ -104,12 +107,16 @@ describe('S9a: the 64-byte State slot (StateGroupTail)', () => {
     assert.equal(STATE.length, std)
     const full = withTail(slot({ flags: [0, 1, 0, 0] }))
     assert.equal(read(full).layout, 'group64')
-    // +63 and +65 bytes: no row explains them
+    // +63 bytes: no row explains them
     assert.deepEqual(read(full.subarray(0, full.length - 1)), { layout: 'invalid', extraBytes: 63 })
-    assert.deepEqual(read(Buffer.concat([full, Buffer.of(0)])), {
-      layout: 'invalid',
-      extraBytes: 65,
-    })
+    // 2i P-L §8.6: the tail may be followed by State sections (`read` accepts >= std + 64)
+    const sectioned = read(Buffer.concat([full, Buffer.of(0)]))
+    assert.ok(sectioned.layout === 'group64')
+    assert.equal(sectioned.suffixBytes, 1)
+    // without the marker a longer State is no tail either
+    const unmarked = Buffer.concat([full, Buffer.of(0)])
+    unmarked[std] = unmarked[std]! ^ 1
+    assert.deepEqual(read(unmarked), { layout: 'none' })
     // a wrong marker at the right length: no tail (the program's `read` returns None)
     const wrong = Buffer.from(full)
     wrong[std] = wrong[std]! ^ 1
@@ -128,6 +135,9 @@ describe('S9a: the 64-byte State slot (StateGroupTail)', () => {
       left: false,
       memberIndex: 2,
       linkedLaneCount: 0,
+      assignmentEpoch: 0,
+      leftAt: 0n,
+      suffixBytes: 0,
     })
   })
 

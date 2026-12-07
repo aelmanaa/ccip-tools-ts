@@ -48,6 +48,10 @@ import {
   deriveTokenPoolChainConfigPda,
   deriveTokenPoolFeeVaultPda,
 } from '../../programs/token-pool.ts'
+import {
+  type ParsedRateLimitConfig,
+  parseRateLimitConfig,
+} from '../../token-pool/operations/set-chain-rate-limit.ts'
 import { parseOptionalPublicKey, parsePublicKey } from '../../validate.ts'
 import {
   type PoolGroupStateTail,
@@ -56,9 +60,15 @@ import {
   poolGroupRecordView,
 } from '../accounts.ts'
 import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, decodeSections } from '../decode.ts'
+import {
+  type PoolGroupExitNotice,
+  MAX_EXIT_NOTICES,
+  readExitNotices,
+  requirePausedExit,
+} from '../exits.ts'
 import { type PoolGroupLaneState, isUnread, laneFormat, laneHasProvider } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { createPoolGroupProgram, requireStage2i } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { type SectionRoles, requireGate, roleBit } from '../roles.ts'
 import { requireInlineFeeConfig } from '../sections.ts'
@@ -92,6 +102,7 @@ import {
   requireNoBindingSession,
   requireRateLimitDecimals,
 } from './parity-guards.ts'
+import { toIdlRateLimit } from './policies.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -574,7 +585,56 @@ type ParsedUnlink = ParsedGroupWrite & {
   liftBy?: PublicKey
   /** The token leaves (the removal's pause flow): lanes left not serving are warnings (S9d B1). */
   leaving: boolean
+  /** 2i P-T: the own limits the unlinked lanes keep (`own_limits`). */
+  ownLimits?: ParsedLaneOwnLimits
 }
+
+/** `LaneOwnLimits`, family-neutral. @internal */
+export type ParsedLaneOwnLimits = {
+  inbound: ParsedRateLimitConfig
+  outbound: ParsedRateLimitConfig
+  ftf?: { inbound: ParsedRateLimitConfig; outbound: ParsedRateLimitConfig }
+}
+
+/** Parses `ownLimits` (both FTF configs or neither). @internal */
+export function parseLaneOwnLimits(
+  operation: string,
+  value: unknown,
+): ParsedLaneOwnLimits | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'object' || value === null)
+    throw new CCTParamsInvalidError(operation, 'ownLimits', 'must be an object')
+  const at = (k: string): unknown => Reflect.get(value, k)
+  const ftfIn = at('ftfInbound')
+  const ftfOut = at('ftfOutbound')
+  if ((ftfIn === undefined) !== (ftfOut === undefined))
+    throw new CCTParamsInvalidError(
+      operation,
+      'ownLimits',
+      'ftfInbound and ftfOutbound go together (the FTF pair of a lane with an override)',
+    )
+  return {
+    inbound: parseRateLimitConfig(operation, 'ownLimits.inbound', at('inbound')),
+    outbound: parseRateLimitConfig(operation, 'ownLimits.outbound', at('outbound')),
+    ...(ftfIn !== undefined && {
+      ftf: {
+        inbound: parseRateLimitConfig(operation, 'ownLimits.ftfInbound', ftfIn),
+        outbound: parseRateLimitConfig(operation, 'ownLimits.ftfOutbound', ftfOut),
+      },
+    }),
+  }
+}
+
+/**
+ * The `own_limits` one unlink instruction sends: the FTF pair only for lanes with an FTF override
+ * (`hasOverride`), as the program requires (`InvalidInputs` otherwise). @internal
+ */
+export const idlLaneOwnLimits = (limits: ParsedLaneOwnLimits, hasOverride: boolean) => ({
+  inbound: toIdlRateLimit(limits.inbound),
+  outbound: toIdlRateLimit(limits.outbound),
+  ftfInbound: hasOverride && limits.ftf ? toIdlRateLimit(limits.ftf.inbound) : null,
+  ftfOutbound: hasOverride && limits.ftf ? toIdlRateLimit(limits.ftf.outbound) : null,
+})
 
 /** The named policy records a lane references on its chain (the unlink's derivation, reused by detach). @internal */
 export const laneRecords = (program: PublicKey, s: PoolGroupLaneState) =>
@@ -603,12 +663,14 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
         'liftLanePauseBy',
         'a Squads vault signs alone: lift the lane pause in its own proposal first (setPoolGroupLanePause), then unlink',
       )
+    const ownLimits = parseLaneOwnLimits(this.name, params.ownLimits)
     return {
       ...parseGroupWrite(this.name, params),
       selector: validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector),
       lanes: { mints },
       ...(liftBy && { liftBy }),
       leaving: params.leaving === true,
+      ...(ownLimits && { ownLimits }),
     }
   }
 
@@ -626,13 +688,20 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
     const { ref, authority, selector } = parsed
     const mints = await mintsOf(this.name, chain, ref.program, parsed.lanes)
     const gcpAddress = poolGroupPdas.groupChain(ref.program, ref.group, selector)
-    const { group } = await readPoolGroup(this.name, chain, ref)
+    const { group, now } = await readPoolGroup(this.name, chain, ref)
     const pools = await readPoolStates(this.name, chain, ref.program, mints, authority)
     const states = await readPoolGroupLaneStates(
       chain,
       ref.program,
       mints.map((mint) => ({ mint, selector })),
     )
+    const is2i = parsed.programStage === '2i'
+    if (parsed.ownLimits)
+      requireStage2i(parsed.programStage ?? '2h', ref.program, this.name, 'ownLimits (own_limits)')
+    // 2i P-G a1: a paused unlink passes with the owner's matured, unexpired exit notice
+    const notices = is2i
+      ? await readExitNotices(chain, ref.program, ref.group, mints)
+      : new Map<string, PoolGroupExitNotice>()
     const boundLanes: string[] = []
     const lanes = mints.map((mint, i) => {
       const where = `the lane of ${mint.toBase58()} toward ${selector}`
@@ -654,12 +723,9 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
       const pause = unlinkBlockingPause(s, pools[i]!.tail, ref.group, {
         laneLifted: !!parsed.liftBy,
       })
+      const notice = pause ? notices.get(mint.toBase58()) : undefined
       if (pause)
-        throw new CCTParamsInvalidError(
-          this.name,
-          `tokenAddresses[${i}]`,
-          `${where} is paused by the pool group (${pause}) (LanePausedByGroup): the group lifts that pause (its owner or UNPAUSER_ROLE), or a CONFIG_ROLE, TOKEN_MANAGER_ROLE or CONNECTION_ROLE holder detaches the lane (detachPoolGroupMemberLanes)`,
-        )
+        requirePausedExit(this.name, `tokenAddresses[${i}]`, where, pause, notice, now, is2i)
       const t = pools[i]!.tail
       if (t.layout === 'group64' && t.member && t.group === ref.group.toBase58())
         boundLanes.push(mint.toBase58())
@@ -676,6 +742,9 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
         mint,
         lifted: !!parsed.liftBy && (paused[0] || paused[1]),
         refs: laneRecords(ref.program, s),
+        // read-only: the unlink only reads it (the leave closes its notice)
+        notice: notice && meta(new PublicKey(notice.address), false),
+        hasOverride: s.ftfOverride === 'standard' || s.ftfOverride === 'governed',
         metas: [
           meta(pools[i]!.address, true), // 2h group 3: `State` writable (releases the count)
           meta(deriveTokenPoolChainConfigPda(ref.program, selector, mint), true),
@@ -701,47 +770,80 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
           [meta(deriveTokenPoolChainConfigV2Pda(ref.program, selector, l.mint), true)],
         ),
       )
-    const items = await fittedItems(
-      this.name,
-      chain,
-      parsed,
-      lanes,
-      (chunk) => {
-        const records = [...new Set(chunk.flatMap((l) => l.refs))].map((r) =>
-          meta(new PublicKey(r), true),
-        )
-        return client.methods
-          .unlinkLanes({
-            remoteChainSelector: new BN(selector.toString()),
-            recordCount: records.length,
-          })
-          .accountsStrict({
-            group: ref.group,
-            groupChainPolicy: gcpAddress,
-            authority,
-            systemProgram: SystemProgram.programId,
-            ...eventAccounts(ref.program),
-          })
-          .remainingAccounts([...records, ...chunk.flatMap((l) => l.metas)])
-          .instruction()
-      },
-      {
-        signerRoles: {
-          [authority.toBase58()]: 'pool-owner',
-          ...(parsed.liftBy &&
-            lifts.size && { [parsed.liftBy.toBase58()]: signerRole(group.owner, parsed.liftBy) }),
-        },
-        tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
-        describe: (l) => `the lane of ${l.mint.toBase58()}`,
-        ...(lifts.size && {
-          preludeOf: (chunk: typeof lanes) =>
-            chunk.flatMap((l) => {
-              const ix = lifts.get(l.mint.toBase58())
-              return ix ? [ix] : []
-            }),
-        }),
-      },
-    )
+    const ownLimits = parsed.ownLimits
+    if (ownLimits && !ownLimits.ftf && lanes.some((l) => l.hasOverride))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'ownLimits',
+        `${lanes
+          .filter((l) => l.hasOverride)
+          .map((l) => l.mint.toBase58())
+          .join(', ')} have an FTF override: pass ftfInbound and ftfOutbound too`,
+      )
+    // one `own_limits` per instruction, its FTF pair exactly for lanes with an override (31 A mi-6)
+    const kinds = ownLimits
+      ? [false, true].map((o) => lanes.filter((l) => l.hasOverride === o))
+      : [lanes]
+    const items = (
+      await Promise.all(
+        kinds.map((kind) =>
+          fittedItems(
+            this.name,
+            chain,
+            parsed,
+            kind,
+            (chunk) => {
+              const records = [...new Set(chunk.flatMap((l) => l.refs))].map((r) =>
+                meta(new PublicKey(r), true),
+              )
+              return (
+                client.methods
+                  .unlinkLanes({
+                    remoteChainSelector: new BN(selector.toString()),
+                    recordCount: records.length,
+                    ownLimits: ownLimits
+                      ? idlLaneOwnLimits(ownLimits, chunk[0]!.hasOverride)
+                      : null,
+                  })
+                  .accountsStrict({
+                    group: ref.group,
+                    groupChainPolicy: gcpAddress,
+                    authority,
+                    systemProgram: SystemProgram.programId,
+                    ...eventAccounts(ref.program),
+                  })
+                  // 2i: records, then the exit notices (peeled by discriminator), then the lanes
+                  .remainingAccounts([
+                    ...records,
+                    ...chunk.flatMap((l) => (l.notice ? [l.notice] : [])),
+                    ...chunk.flatMap((l) => l.metas),
+                  ])
+                  .instruction()
+              )
+            },
+            {
+              admits: (chunk) => chunk.filter((l) => l.notice).length <= MAX_EXIT_NOTICES,
+              signerRoles: {
+                [authority.toBase58()]: 'pool-owner',
+                ...(parsed.liftBy &&
+                  lifts.size && {
+                    [parsed.liftBy.toBase58()]: signerRole(group.owner, parsed.liftBy),
+                  }),
+              },
+              tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
+              describe: (l) => `the lane of ${l.mint.toBase58()}`,
+              ...(lifts.size && {
+                preludeOf: (chunk: typeof lanes) =>
+                  chunk.flatMap((l) => {
+                    const ix = lifts.get(l.mint.toBase58())
+                    return ix ? [ix] : []
+                  }),
+              }),
+            },
+          ),
+        ),
+      )
+    ).flat()
     return {
       group: ref.group,
       items,

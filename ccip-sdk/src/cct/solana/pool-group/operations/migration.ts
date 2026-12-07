@@ -33,6 +33,7 @@ import { validateInteger } from '../../validate.ts'
 import {
   type GroupAccount,
   type PoolGroupLaneExt,
+  LANE_FLAG_RATE_LIMIT_SYNCED,
   decodePoolGroupChainConfigV2,
   poolGroupPdas,
   poolGroupRecordView,
@@ -46,7 +47,7 @@ import {
   laneFailsClosedFtf,
   laneSectionsFor,
 } from '../lane.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { createPoolGroupProgram, requireStage2i } from '../program.ts'
 import { isMigrated, isParityGroup, policyRole, requireGate } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
@@ -66,6 +67,8 @@ import type {
   PoolGroupRateLimitTarget,
   SetPoolGroupParityCutoverParams,
   SetPoolGroupParityCutoverResult,
+  StampPoolGroupLaneRateLimitsParams,
+  StampPoolGroupLaneRateLimitsResult,
 } from '../write-types.ts'
 import {
   type ParsedPoolGroupRef,
@@ -78,21 +81,25 @@ import {
 import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
 import { type PoolGroupLaneRequest, readPoolGroupLaneStates } from './lane.ts'
 import { bindingSessionOf } from './parity-guards.ts'
+import { STAMP_LANES_PER_INSTRUCTION, stampLaneRateLimitsInstruction } from './stage-2i.ts'
 import { readMemberMemberships, registryView } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
   bigField,
   decodeOne,
   eventAccounts,
+  everyLane,
   field,
   fittedItems,
   laneId,
   parseGroupWrite,
   parseLaneKeys,
   proposalBase,
+  requireMigratedRecords,
   sealLanes,
   sealedLaneKeys,
   signerRole,
+  uniqueKeys,
   unsealLanes,
 } from './write-common.ts'
 
@@ -795,7 +802,11 @@ export class InitPoolGroupLaneFtfBuckets extends PoolGroupWriteOperation<
       : undefined
     const requests = await laneRequestsOf(this.name, chain, ref, selector, explicit)
     const states = await readPoolGroupLaneStates(chain, ref.program, requests)
-    const lanes: (InitPoolGroupLaneFtfBucketsResult['lanes'][number] & { mint: PublicKey })[] = []
+    const gcp = poolGroupPdas.groupChain(ref.program, ref.group, selector)
+    const lanes: (InitPoolGroupLaneFtfBucketsResult['lanes'][number] & {
+      mint: PublicKey
+      records: PublicKey[]
+    })[] = []
     const expected: Record<string, unknown> = {}
     requests.forEach((r, i) => {
       const key = keyOf(r)
@@ -822,40 +833,60 @@ export class InitPoolGroupLaneFtfBuckets extends PoolGroupWriteOperation<
       }
       expected[`lanes.${selector}.${key.tokenAddress}.ftfOverride`] = s.ftfOverride ?? 'unread'
       if (s.ftfOverride === 'governed') return
+      const source = s.ext!.typeSource.rateLimit
+      const policy = source.kind === 'policy' ? s.ext!.policySlots[source.slot] : null
       lanes.push({
         ...key,
         mint: r.mint,
         action: s.ftfOverride === 'standard' ? 'takeOver' : 'create',
+        // 2i P-T: the lane's RATE_LIMIT source records lead the accounts (the group record always)
+        records: [
+          gcp,
+          ...(policy
+            ? [poolGroupPdas.policyChain(ref.program, new PublicKey(policy), selector)]
+            : []),
+        ],
       })
     })
+    const is2i = parsed.programStage === '2i'
+    if (is2i)
+      await requireMigratedRecords(
+        this.name,
+        chain,
+        ref.program,
+        lanes.flatMap((l) => l.records),
+      )
     const program = createPoolGroupProgram(chain, ref.program, payer)
     const items = await fittedItems(
       this.name,
       chain,
       parsed,
       lanes,
-      (chunk) =>
-        program.methods
-          .initLaneFtfBuckets(new BN(selector.toString()))
+      (chunk) => {
+        const records = is2i ? uniqueKeys(chunk.flatMap((l) => l.records)) : []
+        return program.methods
+          .initLaneFtfBuckets(new BN(selector.toString()), records.length)
           .accountsStrict({
             payer,
             systemProgram: SystemProgram.programId,
             ...eventAccounts(ref.program),
           })
-          .remainingAccounts(
-            chunk.flatMap((l) => [
+          .remainingAccounts([
+            ...records.map((k) => meta(k, false)),
+            ...chunk.flatMap((l) => [
               meta(deriveTokenPoolChainConfigV2Pda(ref.program, selector, l.mint), false),
               meta(deriveTokenPoolChainConfigOverridePda(ref.program, selector, l.mint), true),
             ]),
-          )
-          .instruction(),
+          ])
+          .instruction()
+      },
       {
         signerRoles: { [payer.toBase58()]: 'payer' },
         tokenAddressesOf: (chunk) => chunk.map((l) => l.tokenAddress),
         describe: (l) => `the lane of ${l.tokenAddress}`,
       },
     )
-    const out = lanes.map(({ mint: _m, ...l }) => l)
+    const out = lanes.map(({ mint: _m, records: _r, ...l }) => l)
     return {
       group: ref.group,
       items,
@@ -897,11 +928,180 @@ export class InitPoolGroupLaneFtfBuckets extends PoolGroupWriteOperation<
       ...proposalBase(ref, first.ix.keys[0]!.pubkey, guardOptions),
       selector: bigField(field(first.data, 'remoteChainSelector')) ?? 0n,
       lanes: {
-        v2s: decoded.flatMap(({ ix }) =>
+        // 2i: the `record_count` source records lead the lanes (a 2h encoding has none)
+        v2s: decoded.flatMap(({ ix, data }) =>
           ix.keys
-            .slice(4)
+            .slice(4 + Number(field(data, 'recordCount') ?? 0))
             .filter((_, i) => i % 2 === 0)
             .map((k) => k.pubkey),
+        ),
+      },
+    }
+  }
+}
+
+// ─── stamp_lane_rate_limits (2i P-T) ─────────────────────────────────────────────────────────
+
+/**
+ * Stamps 2h-written linked lanes with the rate limits they apply (`stamp_lane_rate_limits`, the 2i
+ * post-upgrade crank, permissionless).
+ */
+export class StampPoolGroupLaneRateLimits extends PoolGroupWriteOperation<
+  StampPoolGroupLaneRateLimitsParams,
+  ParsedFtf,
+  StampPoolGroupLaneRateLimitsResult
+> {
+  readonly name = 'stampPoolGroupLaneRateLimits'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<StampPoolGroupLaneRateLimitsParams>,
+  ): ParsedFtf {
+    const mints = parseTokenAddresses(this.name, params.tokenAddresses)
+    return {
+      ...parseGroupWrite(this.name, params),
+      selector: validateSelector(this.name, 'remoteChainSelector', params.remoteChainSelector),
+      ...(mints && { lanes: { mints } }),
+    }
+  }
+
+  /**
+   * `stamp_lane_rate_limits` over at most {@link STAMP_LANES_PER_INSTRUCTION} lanes per
+   * instruction (fewer when the transaction does not fit): the lanes' source records lead (the
+   * group record of the chain, and each named RATE_LIMIT record, migrated), then per lane its
+   * `ChainConfig`, `ChainConfigV2` and FTF override. Stamped lanes are skipped; revision-0 lanes
+   * are left out with a follow-up (`migratePoolGroupLanes` first).
+   * @throws {@link CCTParamsInvalidError} if a named lane is not linked to the group, or a source
+   *   record is missing or not migrated
+   * @throws {@link CCTOperationUnsupportedError} on a 2h program (no such instruction)
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: ParsedFtf,
+  ): Promise<PoolGroupWritePlan<StampPoolGroupLaneRateLimitsResult>> {
+    const { ref, payer, selector } = parsed
+    requireStage2i(parsed.programStage ?? '2h', ref.program, this.name, 'stamp_lane_rate_limits')
+    const explicit = parsed.lanes
+      ? 'mints' in parsed.lanes
+        ? parsed.lanes.mints
+        : await mintsOfLanes(this.name, chain, parsed.lanes.v2s)
+      : undefined
+    const requests = await laneRequestsOf(this.name, chain, ref, selector, explicit)
+    const states = await readPoolGroupLaneStates(chain, ref.program, requests)
+    const gcp = poolGroupPdas.groupChain(ref.program, ref.group, selector)
+    const lanes: (PoolGroupLaneKey & { mint: PublicKey; records: PublicKey[] })[] = []
+    const notMigrated: PoolGroupLaneKey[] = []
+    const expected: Record<string, unknown> = {}
+    requests.forEach((r, i) => {
+      const key = keyOf(r)
+      const s = states[i]
+      const ext = s && !isUnread(s) ? s.ext : null
+      if (!ext || ext.poolGroupAddress !== ref.group.toBase58()) {
+        if (explicit)
+          throw new CCTParamsInvalidError(
+            this.name,
+            'tokenAddresses',
+            `the lane of ${key.tokenAddress} toward ${selector} is not linked to this pool group (LaneNotLinkedToGroup)`,
+          )
+        return
+      }
+      const stamped = (ext.laneFlags & LANE_FLAG_RATE_LIMIT_SYNCED) !== 0
+      expected[`lanes.${selector}.${key.tokenAddress}.rateLimitSynced`] = stamped
+      if (stamped) return
+      if (ext.extRevision === 0) {
+        notMigrated.push(key)
+        return
+      }
+      const source = ext.typeSource.rateLimit
+      const policy = source.kind === 'policy' ? ext.policySlots[source.slot] : null
+      lanes.push({
+        ...key,
+        mint: r.mint,
+        records: [
+          gcp,
+          ...(policy
+            ? [poolGroupPdas.policyChain(ref.program, new PublicKey(policy), selector)]
+            : []),
+        ],
+      })
+    })
+    await requireMigratedRecords(
+      this.name,
+      chain,
+      ref.program,
+      lanes.flatMap((l) => l.records),
+    )
+    const b = {
+      chain,
+      program: ref.program,
+      stage: parsed.programStage,
+      payer,
+      operation: this.name,
+    }
+    const items = await fittedItems(
+      this.name,
+      chain,
+      parsed,
+      lanes,
+      (chunk) =>
+        stampLaneRateLimitsInstruction(
+          b,
+          payer,
+          selector,
+          chunk.flatMap((l) => l.records),
+          chunk.map((l) => l.mint),
+        ),
+      {
+        signerRoles: { [payer.toBase58()]: 'payer' },
+        tokenAddressesOf: (chunk) => chunk.map((l) => l.tokenAddress),
+        describe: (l) => `the lane of ${l.tokenAddress}`,
+        admits: (chunk) => chunk.length <= STAMP_LANES_PER_INSTRUCTION,
+      },
+    )
+    const out = lanes.map(({ tokenAddress, remoteChainSelector }) => ({
+      tokenAddress,
+      remoteChainSelector,
+    }))
+    return {
+      group: ref.group,
+      items,
+      // a stamp stores the applied config without a refill: it never loosens a lane
+      judge: null,
+      affectedLanes: out,
+      expected,
+      expectedEvents: out.length ? ['LaneRateLimitStamped'] : [],
+      extra: { lanes: out, notMigrated },
+      followUps: () =>
+        notMigrated.length
+          ? [
+              {
+                operation: 'migratePoolGroupLanes',
+                reason:
+                  'these linked lanes are at revision 0: the crank refuses them (LaneNotMigrated); migrate them, then stamp',
+                inputs: {
+                  remoteChainSelector: selector,
+                  tokenAddresses: notMigrated.map((l) => l.tokenAddress),
+                },
+              },
+            ]
+          : [],
+    }
+  }
+
+  /** The lanes a proposal stamps (after 3 accounts and the records: per lane, `ChainConfigV2` second). */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedFtf {
+    const decoded = decodeOne(this.name, instructions, ['stampLaneRateLimits'], false)
+    const first = decoded[0]!
+    return {
+      ...proposalBase(ref, first.ix.keys[0]!.pubkey, guardOptions),
+      selector: bigField(field(first.data, 'remoteChainSelector')) ?? 0n,
+      lanes: {
+        v2s: decoded.flatMap(({ ix, data }) =>
+          everyLane([{ ix }], 3 + Number(field(data, 'recordCount') ?? 0), 3, 1),
         ),
       },
     }
@@ -1491,6 +1691,7 @@ export const POOL_GROUP_MIGRATION_OPERATIONS = {
   migratePoolGroupRecords: new MigratePoolGroupRecords(),
   migratePoolGroupLanes: new MigratePoolGroupLanes(),
   initPoolGroupLaneFtfBuckets: new InitPoolGroupLaneFtfBuckets(),
+  stampPoolGroupLaneRateLimits: new StampPoolGroupLaneRateLimits(),
   setPoolGroupParityCutover: new SetPoolGroupParityCutover(),
   clearPoolGroupRecordLegacyPools: new ClearPoolGroupRecordLegacyPools(),
 } as const

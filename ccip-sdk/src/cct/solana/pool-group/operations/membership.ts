@@ -29,7 +29,7 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { deriveTokenAdminRegistryPda } from '../../programs/router.ts'
-import { deriveTokenPoolFeeVaultPda } from '../../programs/token-pool.ts'
+import { deriveTokenPoolConfigPda, deriveTokenPoolFeeVaultPda } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
 import {
   type GroupChainPolicyAccount,
@@ -42,9 +42,10 @@ import {
 } from '../accounts.ts'
 import { decodeParity, decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
+import { MAX_EXIT_NOTICES, readExitNotices } from '../exits.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { type PoolGroupProgramStage, createPoolGroupProgram } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { passesGate, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
@@ -144,6 +145,7 @@ import {
   requireExpectedGroupOwner,
   sealLanes,
   signerRole,
+  uniqueKeys,
   unsealLanes,
 } from './write-common.ts'
 
@@ -1121,6 +1123,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       authority,
       group.owner,
       toClose.map((d) => d.entry!),
+      parsed.programStage,
     )
     const staleLanes = dropped.map((d) => d.key)
     const lanesToClose = toClose.map((d) => d.key)
@@ -1188,6 +1191,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
                   authority,
                   group.owner,
                   toClose.filter((d) => d.key.tokenAddress === mint).map((d) => d.entry!),
+                  parsed.programStage,
                 )),
               ],
               signerRoles,
@@ -1296,7 +1300,12 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
 
 /**
  * `close_group_lanes` instructions for `entries`, one per chain, each with the named records its
- * lanes reference and the group owner's wallet (the fallback refund receiver). @internal
+ * lanes reference and the group owner's wallet (the fallback refund receiver). On a 2i program
+ * (`stage`), the merged account order follows the wallet (P-G Step 0, review 32-B M2): the group's
+ * `ProviderConfig` (P-H B1, found by key, initialized or not), then the peel zone, the lanes' mint
+ * `State`s (P-G m5: the opt-out close reads the token pause from them and fails
+ * `ExitTokenStateMissing` without, even with no pause) and their exit notices (at most
+ * {@link MAX_EXIT_NOTICES}), then the lanes. A 2h program reads none of them. @internal
  */
 export async function closeLanesInstructions(
   chain: SolanaChain,
@@ -1305,6 +1314,7 @@ export async function closeLanesInstructions(
   authority: PublicKey,
   groupOwner: PublicKey,
   entries: readonly CloseLaneEntry[],
+  stage?: PoolGroupProgramStage,
 ): Promise<TransactionInstruction[]> {
   const bySelector = new Map<bigint, CloseLaneEntry[]>()
   for (const e of entries)
@@ -1332,12 +1342,39 @@ export async function closeLanesInstructions(
         .remainingAccounts([
           ...records,
           meta(rentOwnerOf(groupOwner, authority), true),
+          ...(stage === '2i' ? await closeLanes2iZone(chain, ref, lanes) : []),
           ...lanes.flatMap((l) => l.metas),
         ])
         .instruction(),
     )
   }
   return out
+}
+
+/**
+ * The 2i accounts of `close_group_lanes` between the owner wallet and the lanes: the group-scope
+ * `ProviderConfig`, then each mint's `State` and its exit notice against the group, if one exists
+ * (the program uses a notice only for a paused opt-out, and checks its window itself).
+ * @throws {@link CCTParamsInvalidError} if more than {@link MAX_EXIT_NOTICES} notices would be passed
+ */
+async function closeLanes2iZone(
+  chain: SolanaChain,
+  ref: ParsedPoolGroupRef,
+  lanes: readonly CloseLaneEntry[],
+): Promise<AccountMeta[]> {
+  const mints = uniqueKeys(lanes.map((l) => l.mint))
+  const notices = await readExitNotices(chain, ref.program, ref.group, mints)
+  if (notices.size > MAX_EXIT_NOTICES)
+    throw new CCTParamsInvalidError(
+      'closePoolGroupLanes',
+      'lanes',
+      `${notices.size} of these tokens have exit notices; one close passes at most ${MAX_EXIT_NOTICES}: close fewer tokens' lanes at once`,
+    )
+  return [
+    meta(poolGroupPdas.providerConfig(ref.program, ref.group, PublicKey.default), false),
+    ...mints.map((m) => meta(deriveTokenPoolConfigPda(ref.program, m), false)),
+    ...[...notices.values()].map((n) => meta(new PublicKey(n.address), false)),
+  ]
 }
 
 // ─── close_group_members ─────────────────────────────────────────────────────────────────────

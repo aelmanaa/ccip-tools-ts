@@ -13,7 +13,7 @@ import { BorshAccountsCoder } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
 import { sizedCoder } from '../../../solana/coder.ts'
-import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-7b2843b/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
 import { parseSolanaLogs } from '../../../solana/utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
 import {
@@ -138,10 +138,13 @@ describe('S8a: Group versions through GROUP_LAYOUTS', () => {
     stale.writeUInt8(1, used + 2) // and at parity.parity_cutover
     const g = decodePoolGroupIdlAccount('group', stale, 'g')
     assert.equal(g.version, 2)
+    // 2i carved 4 bytes of it (binding-finish flags, P-L): read unset too
     assert.deepEqual(
       g.parity.reserved,
-      Array.from({ length: 49 }, () => 0),
+      Array.from({ length: 45 }, () => 0),
     )
+    assert.equal(g.parity.bindingFinishStarted, false)
+    assert.equal(g.parity.bindingFinished, 0)
     assert.equal(g.parity.rateLimitDecimalsSet, false)
     assert.equal(g.parity.parityCutover, false)
     assert.equal(g.parity.rateLimitDecimals, 0)
@@ -416,6 +419,9 @@ describe('S8a/S9a: the State group tail', () => {
       left: false,
       memberIndex: 0,
       linkedLaneCount: 0,
+      assignmentEpoch: 0,
+      leftAt: 0n,
+      suffixBytes: 0,
     })
     assert.deepEqual(read(Buffer.concat([STATE, Buffer.alloc(47)])), {
       layout: 'invalid',

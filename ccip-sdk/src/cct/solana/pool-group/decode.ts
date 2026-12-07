@@ -10,7 +10,7 @@ import type { IdlTypes } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
 import type { LaneRecordType, TokenTransferFeeConfig } from '../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-7b2843b/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
 import { decodeTokenPoolFinality } from '../../../solana/token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'
@@ -92,6 +92,10 @@ export function decodeHookConfig(hook: Types['HookConfig']): PoolGroupHookConfig
           onReceive: engine.onReceive,
           // bit 7 is no static (`PolicyEngineConfig::static_writable` masks it)
           providesPoolData: (engine.writableStatics & ENGINE_PROVIDES_POOL_DATA) !== 0,
+          // bit 6 (2i a13): the engine is called with its scoped hook authority
+          ...((engine.writableStatics & ENGINE_SCOPED_AUTHORITY) !== 0 && {
+            scopedAuthority: true,
+          }),
         }
       : null,
   }
@@ -103,6 +107,14 @@ export function decodeHookConfig(hook: Types['HookConfig']): PoolGroupHookConfig
  * @internal
  */
 export const ENGINE_PROVIDES_POOL_DATA = 1 << 7
+
+/**
+ * `ENGINE_SCOPED_AUTHORITY` (`btp/groups.rs:490` at `6b40498`): `writable_statics` bit 6, the engine
+ * is called (attach, detach, `check_transfer`) with the scoped hook authority of (engine, policy
+ * scope, chain) instead of the group's 2h one (2i a13). Every new attachment on a 2i program sets it.
+ * @internal
+ */
+export const ENGINE_SCOPED_AUTHORITY = 1 << 6
 
 /**
  * IDL `PolicySections` → {@link PoolGroupSections}, at the cluster time `now`: SECURITY reports the
