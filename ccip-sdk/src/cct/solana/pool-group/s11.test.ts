@@ -13,13 +13,13 @@ import { Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 import { sighash, sizedCoder } from '../../../solana/coder.ts'
 import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-6b40498/BASE_TOKEN_POOL.ts'
 import { IDL as BM_2I } from '../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
-import { IDL as BASE_2H } from '../../../solana/idl/pool-groups-7b2843b/BASE_TOKEN_POOL.ts'
-import { IDL as BM_2H } from '../../../solana/idl/pool-groups-7b2843b/BURN_MINT_TOKEN_POOL.ts'
 import {
   CCTDataDecodeError,
   CCTOperationUnsupportedError,
   CCTParamsInvalidError,
 } from '../../errors.ts'
+import { IDL as BASE_2H } from './__tests__/idl-2h-7b2843b/BASE_TOKEN_POOL.ts'
+import { IDL as BM_2H } from './__tests__/idl-2h-7b2843b/BURN_MINT_TOKEN_POOL.ts'
 import { GROUP_V2, GROUP_V3, LANE_REV0, LANE_REV1, STATE_BOUND } from './__tests__/vectors-2h.ts'
 import {
   type PoolGroupClassSourceByte,
@@ -47,6 +47,7 @@ import {
   requirePausedExit,
 } from './exits.ts'
 import { GROUP, PROGRAM, SEPOLIA, chainWith } from './fixtures.test.helpers.ts'
+import { groupExitInstruction } from './operations/group-exit.ts'
 import {
   engineDetached,
   engineMetas,
@@ -56,27 +57,29 @@ import {
 } from './operations/hook-writes.ts'
 import { idlLaneOwnLimits, parseLaneOwnLimits } from './operations/lanes.ts'
 import { groupFeeCapWrite } from './operations/lifecycle.ts'
+import { stampLaneRateLimitsInstruction } from './operations/migration.ts'
 import { requireDrivenSecurityHome } from './operations/policies.ts'
+import { proveLaneUidInstruction, setGroupProvidersInstruction } from './operations/providers.ts'
 import {
-  type Stage2iBuild,
-  groupExitInstruction,
-  lane2iState,
-  proveLaneUidInstruction,
-  runbookSteps,
-  setGroupProvidersInstruction,
   setPolicyRemotePoolEntryInstruction,
   setSendBudgetInstruction,
-  stampLaneRateLimitsInstruction,
-} from './operations/stage-2i.ts'
-import { uniqueKeys } from './operations/write-common.ts'
+} from './operations/record-entries.ts'
+import { type PoolGroupBuild, uniqueKeys } from './operations/write-common.ts'
+import { lane2iState, runbookSteps } from './planners/upgrade-status.ts'
 import { POOL_GROUP_PROGRAM_ERROR_RECOVERY, poolGroupProgramError } from './program-errors.ts'
-import { POOL_GROUPS_PROGRAM_IDL, poolGroupProgramStage, requireStage2i } from './program.ts'
+import {
+  POOL_GROUPS_PROGRAM_IDL,
+  poolGroupProgramStage,
+  requireStage,
+  stageAtLeast,
+} from './program.ts'
 import {
   GRANT_GATED_INSTRUCTIONS,
   GROUP_ROLE_GRANT_DISCRIMINATOR,
   GROUP_ROLE_GRANT_LEN,
   attachRoleGrants,
   decodePoolGroupRoleGrant,
+  readRoleGrants,
   roleWriteGrantAccounts,
   stripRoleGrants,
 } from './role-grants.ts'
@@ -356,19 +359,27 @@ describe('S11: program stage (2h / 2i) and the version check', () => {
       await poolGroupProgramStage(chainWith(new Map(), { features: '2i' }), PROGRAM),
       '2i',
     )
-    await assert.rejects(
-      poolGroupProgramStage(chainWith(new Map(), { features: '2g' }), PROGRAM),
+    // a 2g program reads 2g; the writes then refuse it with the stage they need
+    assert.equal(
+      await poolGroupProgramStage(chainWith(new Map(), { features: '2g' }), PROGRAM),
+      '2g',
+    )
+    assert.throws(
+      () => requireStage('2g', '2h', PROGRAM, 'op', 'x'),
       (e: unknown) => e instanceof CCTOperationUnsupportedError && e.context.feature === 'parity2h',
     )
-    requireStage2i('2i', PROGRAM, 'op', 'x')
-    assert.throws(() => requireStage2i('2h', PROGRAM, 'op', 'x'), missing2i)
+    requireStage('2i', '2i', PROGRAM, 'op', 'x')
+    assert.throws(() => requireStage('2h', '2i', PROGRAM, 'op', 'x'), missing2i)
+    // the stages are ordered: 2g < 2h < 2i (review B M3)
+    assert.ok(stageAtLeast('2i', '2h') && stageAtLeast('2h', '2h') && !stageAtLeast('2g', '2h'))
+    assert.ok(!stageAtLeast('2h', '2i'))
   })
 })
 
 describe('S11: 2i builders', () => {
   const chain = chainWith(new Map(), { features: '2i' })
   const payer = Keypair.generate().publicKey
-  const b = (stage: '2h' | '2i'): Stage2iBuild => ({
+  const b = (stage: '2h' | '2i'): PoolGroupBuild => ({
     chain,
     program: PROGRAM,
     stage,
@@ -567,9 +578,13 @@ describe('S11: role grants (a15, recheck N-2)', () => {
     })
     assert.ok(GRANT_GATED_INSTRUCTIONS.has('setGroupPause'))
     assert.ok(!GRANT_GATED_INSTRUCTIONS.has('materializeGroupLanes'))
-    const g3 = decodePoolGroupIdlAccount('group', GROUP_V3, 'g')
-    const withGrants = { ext: { ...g3.ext, extRevision: 1, roleGrantCount: 1 } }
-    const [a, p] = await attachRoleGrants(chain, PROGRAM, group, withGrants, [gated, positional])
+    // the gates read the signer's grant by its PDA (review B M2): no scan
+    const grants = await readRoleGrants(chain, PROGRAM, group, [
+      holder,
+      Keypair.generate().publicKey,
+    ])
+    assert.equal(grants.size, 1)
+    const [a, p] = attachRoleGrants(PROGRAM, grants, [gated, positional])
     assert.equal(a!.keys.length, 3)
     assert.equal(
       a!.keys[2]!.pubkey.toBase58(),
@@ -578,9 +593,9 @@ describe('S11: role grants (a15, recheck N-2)', () => {
     assert.equal(a!.keys[2]!.isWritable, false)
     assert.equal(p!.keys.length, 2)
     assert.equal(stripRoleGrants(PROGRAM, group, a!).keys.length, 2)
-    // a group without grants (every 2h group): nothing read, nothing appended
-    const none = { ext: { ...g3.ext, extRevision: 0, roleGrantCount: 5 } }
-    const [n] = await attachRoleGrants(chainWith(new Map()), PROGRAM, group, none, [gated])
+    // attaching twice adds nothing (idempotent), and a signer without a grant adds nothing
+    assert.equal(attachRoleGrants(PROGRAM, grants, [a!])[0]!.keys.length, 3)
+    const [n] = attachRoleGrants(PROGRAM, new Map(), [gated])
     assert.equal(n!.keys.length, 2)
   })
 
@@ -663,22 +678,47 @@ describe('S11: exits (P-G a1, a2)', () => {
       filedAt: 0n,
     }
     const week = 604_800n
-    requirePausedExit('op', 'p', 'w', 'the group pause', notice, week, true)
+    const delays = { ownerExitDelay: week, ownerExitWindow: week }
+    const m = key(30).toBase58()
+    const exits = (now: bigint, is2i = true, withNotice = true) => ({
+      is2i,
+      notices: new Map(withNotice ? [[m, notice]] : []),
+      now,
+      delays,
+    })
+    assert.equal(requirePausedExit('op', 'p', 'w', 'the group pause', m, exits(week)), notice)
     assert.throws(
-      () => requirePausedExit('op', 'p', 'w', 'the group pause', notice, week - 1n, true),
+      () => requirePausedExit('op', 'p', 'w', 'the group pause', m, exits(week - 1n)),
       refused(/ExitNoticeNotMatured/),
     )
     assert.throws(
-      () => requirePausedExit('op', 'p', 'w', 'the group pause', notice, 2n * week, true),
+      () => requirePausedExit('op', 'p', 'w', 'the group pause', m, exits(2n * week)),
       refused(/ExitNoticeExpired/),
     )
     assert.throws(
-      () => requirePausedExit('op', 'p', 'w', 'the group pause', undefined, week, true),
+      () => requirePausedExit('op', 'p', 'w', 'the group pause', m, exits(week, true, false)),
       refused(/LanePausedByGroup.*exit notice/),
     )
+    // the leave names its own error
+    assert.throws(
+      () =>
+        requirePausedExit(
+          'op',
+          'p',
+          'w',
+          'the group pause',
+          m,
+          exits(week, true, false),
+          'MemberPausedByGroup',
+        ),
+      refused(/MemberPausedByGroup/),
+    )
+    // a short-delays test build is judged by its own window (review A m6)
+    const short = { ...exits(60n), delays: { ownerExitDelay: 60n, ownerExitWindow: 60n } }
+    assert.equal(requirePausedExit('op', 'p', 'w', 'the group pause', m, short), notice)
     // 2h: no notice remedy is offered
     assert.throws(
-      () => requirePausedExit('op', 'p', 'w', 'the group pause', undefined, week, false),
+      () => requirePausedExit('op', 'p', 'w', 'the group pause', m, exits(week, false, false)),
       (e: unknown) => e instanceof CCTParamsInvalidError && !/exit notice/.test(e.message),
     )
   })
@@ -810,28 +850,35 @@ describe('S11: governance and policy rules (P-G, P-H, P-T)', () => {
     assert.equal(parseLaneOwnLimits('op', undefined), undefined)
   })
 
-  it('the runbook order: migrate records, then lanes, then the crank (unstamped lanes only)', () => {
-    const lane = (revision: number, synced: boolean, n: number) => ({
+  it('the runbook order: migrate records, the FTF buckets, lanes, then the crank (unstamped lanes only)', () => {
+    const lane = (revision: number, synced: boolean, n: number, needsFtfBuckets = false) => ({
       tokenAddress: key(n).toBase58(),
       remoteChainSelector: SEPOLIA,
       revision,
       synced,
       ccvInlineLockedUntil: 0n,
       feeBps10000: false,
+      needsFtfBuckets,
     })
     const steps = runbookSteps(
       [
         { remoteChainSelector: SEPOLIA, version: 1 },
         { remoteChainSelector: 1n, version: 2 },
       ],
-      [lane(0, false, 1), lane(1, false, 2), lane(1, true, 3)],
+      [lane(0, false, 1, true), lane(1, false, 2), lane(1, true, 3)],
     )
+    // full op names as follow-ups (review B m2)
     assert.deepEqual(
-      steps.map((s) => [s.step, s.lanes.length, s.selectors]),
+      steps.map((s) => [
+        s.operation,
+        (s.inputs?.tokenAddresses as string[] | undefined)?.length ?? 0,
+        s.inputs?.remoteChainSelector ?? s.inputs?.remoteChainSelectors,
+      ]),
       [
-        ['migrateRecords', 0, [SEPOLIA]],
-        ['migrateLanes', 1, [SEPOLIA]],
-        ['stampLaneRateLimits', 2, [SEPOLIA]],
+        ['migratePoolGroupRecords', 0, [SEPOLIA]],
+        ['initPoolGroupLaneFtfBuckets', 1, SEPOLIA],
+        ['migratePoolGroupLanes', 1, SEPOLIA],
+        ['stampPoolGroupLaneRateLimits', 2, SEPOLIA],
       ],
     )
     assert.deepEqual(runbookSteps([], [lane(1, true, 3)]), [])

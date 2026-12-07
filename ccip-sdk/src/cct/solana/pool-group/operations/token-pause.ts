@@ -39,6 +39,7 @@ import { CCTDataDecodeError, CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { SolanaQuery } from '../../query.ts'
 import { parsePublicKey } from '../../validate.ts'
 import {
   POOL_GROUP_MEMBER_DISCRIMINATOR,
@@ -52,17 +53,31 @@ import {
 import { decodeParity, toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
 import type { PoolGroupLaneRequest } from '../operations/lane.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
 import { isParityGroup, requireGate } from '../roles.ts'
-import type { PoolGroupLaneKey } from '../types.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import type {
+  GetPoolGroupTokenPausePlanParams,
+  GetPoolGroupTokenPausePlanResult,
+  PoolGroupLaneKey,
+} from '../types.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   PoolGroupGuardOptions,
   SetPoolGroupTokenPauseParams,
   SetPoolGroupTokenPauseResult,
 } from '../write-types.ts'
-import { type ParsedPoolGroupRef, decodeOwned, readPoolGroup } from './common.ts'
+import {
+  type ParsedPoolGroupRef,
+  decodeOwned,
+  parsePoolGroupRef,
+  readPoolGroup,
+  validateSelector,
+} from './common.ts'
 import { requirePauseGate } from './pauses.ts'
 import {
   type ParsedGroupWrite,
@@ -74,6 +89,7 @@ import {
   optionalSigner,
   parseGroupWrite,
   proposalBase,
+  readPoolStates,
   signerRole,
 } from './write-common.ts'
 
@@ -163,7 +179,8 @@ type Entry = {
  * instruction changes, and which need the token owner's signature. Nothing is built for a mint no
  * instruction changes.
  * @throws {@link CCTParamsInvalidError} if `authority` may not move a flag, a mint has no
- *   relationship with the group and no co-signing owner (`TokenPauseNoRelationship`), or another
+ *   relationship with the group and no co-signing owner on 2h (`TokenPauseNoRelationship`; on 2i
+ *   the PAUSER takes a free slot alone, P-G a3), or another
  *   group holds its slot with a pause in force and its owner does not co-sign
  *   (`TokenPauseHeldByOtherGroup`)
  * @internal
@@ -176,6 +193,7 @@ export function planTokenPause(
   facts: readonly MintFacts[],
   writes: readonly Write[],
   tokenOwners: readonly PublicKey[],
+  stage: PoolGroupProgramStage,
 ): { entries: Entry[][]; cleared: boolean; changed: MintFacts[] } {
   const entries: Entry[][] = writes.map(() => [])
   let cleared = false
@@ -201,7 +219,9 @@ export function planTokenPause(
         // nothing to clear in a slot the group does not hold
         if (!next[0] && !next[1]) return
         const ownerSigns = tokenOwners.some((o) => o.equals(f.owner))
-        if (!ownerSigns && !f.proof)
+        // 2i P-G a3 (`slot_take_rule`): the PAUSER takes a free slot alone; 2h needed a
+        // relationship (member or linked lane) or the owner's signature
+        if (!ownerSigns && !f.proof && !stageAtLeast(stage, '2i'))
           throw new CCTParamsInvalidError(
             operation,
             param,
@@ -402,7 +422,7 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedTokenPause,
+    parsed: StagedPoolGroupWrite<ParsedTokenPause>,
   ): Promise<PoolGroupWritePlan<SetPoolGroupTokenPauseResult>> {
     const { ref, authority } = parsed
     const mints =
@@ -478,6 +498,7 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
       facts,
       writes,
       parsed.tokenOwners,
+      parsed.programStage,
     )
     const expected = {
       'tokens.pause': Object.fromEntries(
@@ -690,4 +711,168 @@ export function takenPausedMints<F extends Pick<MintFacts, 'owner' | 'held'>>(
       f.held.group !== ourGroup &&
       (f.held.flags[0] || f.held.flags[1]),
   )
+}
+
+// ─── the contested pause slot (2i P-G a3, a5) ───────────────────────────────────────────────
+
+type ParsedSlotPlan = { ref: ParsedPoolGroupRef; mint: PublicKey; selectors: bigint[] }
+
+/** The contested pause-slot planner (2i P-G a3, a5): who may take a token's pause slot, and how. */
+export class GetPoolGroupTokenPausePlan extends SolanaQuery<
+  GetPoolGroupTokenPausePlanParams,
+  GetPoolGroupTokenPausePlanResult,
+  ParsedSlotPlan
+> {
+  readonly name = 'getPoolGroupTokenPausePlan'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected prepare(params: GetPoolGroupTokenPausePlanParams): ParsedSlotPlan {
+    return {
+      ref: parsePoolGroupRef(this.name, params),
+      mint: parsePublicKey(this.name, 'tokenAddress', params.tokenAddress),
+      selectors: (params.remoteChainSelectors ?? []).map((s, i) =>
+        validateSelector(this.name, `remoteChainSelectors[${i}]`, s),
+      ),
+    }
+  }
+
+  /** `slot_take_rule` over the token's `State` tail, then the ways forward. */
+  protected async read(
+    chain: SolanaChain,
+    { ref, mint, selectors }: ParsedSlotPlan,
+  ): Promise<GetPoolGroupTokenPausePlanResult> {
+    const { group } = await readPoolGroup(this.name, chain, ref)
+    const [pool] = await readPoolStates(this.name, chain, ref.program, [mint])
+    return pauseSlotPlan(ref.group, group.owner, pool!.state.owner, pool!.tail, mint, selectors)
+  }
+}
+
+/**
+ * The pause-slot plan (pure, `slot_take_rule` at `6b40498` `g/pause.rs`): a free slot is the
+ * group's PAUSER's alone; another group's bound member, live pause or left slot needs the token
+ * owner (co-signature), a join or bind into this group, or, for lanes linked here, lane pauses.
+ * @internal
+ */
+export function pauseSlotPlan(
+  group: PublicKey,
+  groupOwner: PublicKey,
+  tokenOwner: PublicKey,
+  tail: Awaited<ReturnType<typeof readPoolStates>>[number]['tail'],
+  mint: PublicKey,
+  selectors: readonly bigint[],
+): GetPoolGroupTokenPausePlanResult {
+  const token = mint.toBase58()
+  const owner = tokenOwner.toBase58()
+  const pauser = `PAUSER_ROLE of ${group.toBase58()} (or its owner ${groupOwner.toBase58()})`
+  const pause = (signers: string[], reason: string) => ({
+    operation: 'setPoolGroupTokenPause' as const,
+    signers,
+    reason,
+    inputs: { tokenAddress: token, pausedOutbound: true, pausedInbound: true },
+  })
+  const lanePauses = selectors.length
+    ? [
+        {
+          operation: 'setPoolGroupLanePause' as const,
+          signers: [pauser],
+          reason: "the token's lanes linked to this group pause without the slot (P-G a5)",
+          inputs: {
+            tokenAddresses: [token],
+            remoteChainSelectors: [...selectors],
+            pausedOutbound: true,
+            pausedInbound: true,
+          },
+        },
+      ]
+    : []
+  const join = {
+    operation: 'joinPoolGroup' as const,
+    signers: [owner],
+    reason: 'the token joins this group, whose bound membership takes the slot',
+    inputs: { tokenAddress: token },
+  }
+  if (tail.layout !== 'group64')
+    return {
+      slot: 'free',
+      tokenOwner: owner,
+      proposals: [pause([pauser], 'no group holds the slot: the PAUSER takes it alone')],
+    }
+  const holder = tail.group
+  // a slot released by `group_exit(ReleaseLeftSlot)` names no group (review A n2)
+  if (holder === PublicKey.default.toBase58())
+    return {
+      slot: 'free',
+      tokenOwner: owner,
+      proposals: [pause([pauser], 'the slot was released: the PAUSER takes it alone')],
+    }
+  if (holder === group.toBase58())
+    return {
+      slot: 'own',
+      tokenOwner: owner,
+      proposals: [
+        pause([pauser], 'this group holds the slot'),
+        ...(tail.member || tail.left
+          ? []
+          : [
+              {
+                operation: 'bindPoolGroupMembers' as const,
+                signers: [pauser],
+                reason: "an unbound member: binding it keeps the slot this group's for good",
+                inputs: { tokenAddresses: [token] },
+              },
+            ]),
+      ],
+    }
+  if (tail.member)
+    return {
+      slot: 'otherMember',
+      holder,
+      tokenOwner: owner,
+      proposals: [
+        ...lanePauses,
+        {
+          ...join,
+          reason: `the token is a bound member of ${holder} (MintIsMemberOfOtherGroup): it leaves that group first, then joins this one`,
+        },
+      ],
+    }
+  if (tail.left)
+    return {
+      slot: 'otherLeft',
+      holder,
+      tokenOwner: owner,
+      proposals: [
+        {
+          operation: 'releasePoolGroupLeftSlot' as const,
+          signers: [owner],
+          reason: `the token left ${holder}: its owner releases the slot (after the release delay, no lane linked there), then the PAUSER takes it alone`,
+          inputs: { tokenAddress: token, poolGroupAddress: holder },
+        },
+        pause(
+          [pauser, owner],
+          'or the token owner co-signs the pause (the old group must have cut over)',
+        ),
+        ...lanePauses,
+      ],
+    }
+  if (tail.pausedOutbound || tail.pausedInbound)
+    return {
+      slot: 'otherPaused',
+      holder,
+      tokenOwner: owner,
+      proposals: [
+        pause(
+          [pauser, owner],
+          `${holder} holds the slot paused (TokenPauseHeldByOtherGroup): the token owner co-signs`,
+        ),
+        ...lanePauses,
+        join,
+      ],
+    }
+  return {
+    slot: 'free',
+    holder,
+    tokenOwner: owner,
+    proposals: [pause([pauser], `${holder}'s idle slot is free: the PAUSER takes it alone`)],
+  }
 }

@@ -4,8 +4,12 @@
  * holders per role). Two wire rules follow:
  *
  * - **Gated writes** (`take_role_grants!`): a signer that holds its role through a grant passes the
- *   grant as one of the **last** remaining accounts (at most 4). {@link attachRoleGrants} appends
- *   them centrally to every gated instruction a write builds, so no op builds them itself.
+ *   grant as one of the **last** remaining accounts (at most 4). The write base reads its signers'
+ *   grants by PDA ({@link readRoleGrants}, no scan), `fittedItems` counts and appends them while
+ *   packing, and {@link attachRoleGrants} completes the rest, so no op builds them itself.
+ * - **Listings** (a role's holders, the role table, the trust echo, the sealed roles) need every
+ *   grant of the group: `listPoolGroupRoleGrants` scans them (`getProgramAccounts`), only when the
+ *   group has grants.
  * - **Role writes** (`grant_role` / `revoke_role` / `renounce_role`): once the group has any grant
  *   (`GroupExt2i.role_grant_count > 0`), the holder's grant PDA is required among the remaining
  *   accounts, an emergency revoke included (recheck N-2); {@link roleWriteGrantAccounts}.
@@ -18,7 +22,7 @@
 
 import { Buffer } from 'buffer'
 
-import { BorshAccountsCoder } from '@coral-xyz/anchor'
+import { type IdlTypes, BorshAccountsCoder } from '@coral-xyz/anchor'
 import {
   type AccountMeta,
   type TransactionInstruction,
@@ -26,14 +30,15 @@ import {
   SystemProgram,
 } from '@solana/web3.js'
 
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../solana/utils.ts'
 import {
   type GroupAccount,
-  decodePoolGroupIdlAccount,
   groupExt2i,
   poolGroupPdas,
   poolGroupsCoder,
+  uniqueKeys,
 } from './accounts.ts'
 import { withInstructionKeys } from './program.ts'
 
@@ -59,9 +64,9 @@ export type PoolGroupRoleGrant = {
 }
 
 /**
- * Decodes a `GroupRoleGrant` by its fixed offsets (`GroupRoleGrant::try_load`): version 1, the
- * group at 10, the holder at 42, the role mask at 74, the payer at 76. `null` for anything else
- * (another account type, version or length), as the program reads a non-grant.
+ * Decodes a `GroupRoleGrant` (`GroupRoleGrant::try_load`): the length, discriminator and version are
+ * gated by hand, as the program does, then the body is read through the IDL coder. `null` for
+ * anything else (another account type, version or length), as the program reads a non-grant.
  * @internal
  */
 export function decodePoolGroupRoleGrant(data: Buffer, address: string): PoolGroupRoleGrant | null {
@@ -71,19 +76,26 @@ export function decodePoolGroupRoleGrant(data: Buffer, address: string): PoolGro
     data[8] !== 1
   )
     return null
-  const key = (at: number) => new PublicKey(data.subarray(at, at + 32)).toBase58()
+  const g = poolGroupsCoder.types.decode<IdlTypes<BurnmintTokenPoolGroups>['GroupRoleGrant']>(
+    'GroupRoleGrant',
+    data.subarray(8),
+  )
   return {
     address,
-    group: key(10),
-    holder: key(42),
-    roles: data.readUInt16LE(74),
-    payer: key(76),
+    group: g.group.toBase58(),
+    holder: g.holder.toBase58(),
+    roles: g.roles,
+    payer: g.payer.toBase58(),
   }
 }
 
+/** A group's role grants, by holder (base58). @internal */
+export type RoleGrantsByHolder = ReadonlyMap<string, PoolGroupRoleGrant>
+
 /**
- * The grants of `holders` in `group` (one `getMultipleAccounts`), by holder; a holder without a
- * grant (or with an empty mask) is absent.
+ * The grants of `holders` in `group`, read by PDA (one `getMultipleAccounts`, no scan), by holder;
+ * a holder without a grant (or with an empty mask) is absent. What the gates need: a signer's own
+ * grant.
  * @internal
  */
 export async function readRoleGrants(
@@ -92,7 +104,7 @@ export async function readRoleGrants(
   group: PublicKey,
   holders: readonly PublicKey[],
 ): Promise<Map<string, PoolGroupRoleGrant>> {
-  const unique = [...new Map(holders.map((h) => [h.toBase58(), h])).values()]
+  const unique = uniqueKeys(holders)
   const addresses = unique.map((h) => poolGroupPdas.roleGrant(program, group, h))
   const infos = await getMultipleAccountsInfoPaged(chain.connection, addresses)
   const out = new Map<string, PoolGroupRoleGrant>()
@@ -167,52 +179,55 @@ function instructionName(ix: TransactionInstruction): string | undefined {
   }
 }
 
+/** Whether `ix` is a pool-program instruction whose handler takes trailing grants. */
+const isGated = (program: PublicKey, ix: TransactionInstruction): boolean =>
+  ix.programId.equals(program) && GRANT_GATED_INSTRUCTIONS.has(instructionName(ix) ?? '')
+
 /**
- * Appends, to every gated pool-program instruction among `instructions`, the grant of each of its
- * signers that holds roles through one (trailing, read-only, at most {@link MAX_ROLE_GRANTS_PASSED}).
- * One `getMultipleAccounts` for all signers; none when `group` has no grant
- * (`role_grant_count == 0`, always on 2h). Instructions are rebuilt, never mutated.
- *
- * @param group - The group's decoded account (its `ext.role_grant_count` gates the read).
- * @returns The instructions, with the grants appended where they apply.
+ * The trailing grant accounts `ix` carries for `grants`: each of its signers' grant (read-only, at
+ * most {@link MAX_ROLE_GRANTS_PASSED}) that it does not carry yet. Empty for an instruction whose
+ * handler does not take grants.
  * @internal
  */
-export async function attachRoleGrants(
-  chain: SolanaChain,
+export function roleGrantMetas(
   program: PublicKey,
-  groupAddress: PublicKey,
-  group: Pick<GroupAccount, 'ext'>,
-  instructions: readonly TransactionInstruction[],
-): Promise<TransactionInstruction[]> {
-  if (groupExt2i(group).roleGrantCount === 0) return [...instructions]
-  const gated = instructions.map(
-    (ix) => ix.programId.equals(program) && GRANT_GATED_INSTRUCTIONS.has(instructionName(ix) ?? ''),
-  )
-  const signers = instructions.flatMap((ix, i) =>
-    gated[i] ? ix.keys.filter((k) => k.isSigner).map((k) => k.pubkey) : [],
-  )
-  if (!signers.length) return [...instructions]
-  const grants = await readRoleGrants(chain, program, groupAddress, signers)
-  if (!grants.size) return [...instructions]
-  return instructions.map((ix, i) => {
-    if (!gated[i]) return ix
-    const own: AccountMeta[] = [
-      ...new Set(ix.keys.filter((k) => k.isSigner).map((k) => k.pubkey.toBase58())),
-    ].flatMap((signer) => {
+  grants: RoleGrantsByHolder,
+  ix: TransactionInstruction,
+): AccountMeta[] {
+  if (!grants.size || !isGated(program, ix)) return []
+  const present = new Set(ix.keys.map((k) => k.pubkey.toBase58()))
+  return [...new Set(ix.keys.filter((k) => k.isSigner).map((k) => k.pubkey.toBase58()))]
+    .flatMap((signer) => {
       const grant = grants.get(signer)
-      return grant
+      return grant && !present.has(grant.address)
         ? [{ pubkey: new PublicKey(grant.address), isSigner: false, isWritable: false }]
         : []
     })
-    return own.length
-      ? withInstructionKeys(ix, [...ix.keys, ...own.slice(0, MAX_ROLE_GRANTS_PASSED)])
-      : ix
+    .slice(0, MAX_ROLE_GRANTS_PASSED)
+}
+
+/**
+ * Appends, to every gated instruction among `instructions`, its signers' grants (trailing, as
+ * `RoleGrants::split` takes them). Idempotent: a grant an instruction carries is not added twice,
+ * so `fittedItems` (which appends while fitting, to count the accounts) and the write base agree.
+ * Instructions are rebuilt, never mutated.
+ * @internal
+ */
+export function attachRoleGrants(
+  program: PublicKey,
+  grants: RoleGrantsByHolder,
+  instructions: readonly TransactionInstruction[],
+): TransactionInstruction[] {
+  return instructions.map((ix) => {
+    const extra = roleGrantMetas(program, grants, ix)
+    return extra.length ? withInstructionKeys(ix, [...ix.keys, ...extra]) : ix
   })
 }
 
 /**
- * Drops the trailing grants {@link attachRoleGrants} appended (the grant PDAs of the instruction's
- * own signers), so a proposal's positional parse sees the 2h account list.
+ * Drops the trailing grants {@link attachRoleGrants} appended to a gated instruction (the grant
+ * PDAs of its own signers), so a proposal's positional parse sees the 2h account list. Other
+ * instructions are returned as they are (a role write finds its grant by key, not at the end).
  * @internal
  */
 export function stripRoleGrants(
@@ -220,7 +235,7 @@ export function stripRoleGrants(
   group: PublicKey,
   ix: TransactionInstruction,
 ): TransactionInstruction {
-  if (!ix.programId.equals(program)) return ix
+  if (!isGated(program, ix)) return ix
   const grantKeys = new Set(
     ix.keys
       .filter((k) => k.isSigner)
@@ -287,30 +302,4 @@ export async function roleWriteGrantAccounts(
     ],
     authorityPays: false,
   }
-}
-
-/**
- * {@link attachRoleGrants} over a write's items (one read of the group, one of the grants): what
- * the write base runs on every plan for a 2i program, so each op's gated instructions carry their
- * signers' grants without building them itself.
- * @internal
- */
-export async function attachRoleGrantsToItems<I extends { instructions: TransactionInstruction[] }>(
-  chain: SolanaChain,
-  program: PublicKey,
-  groupAddress: PublicKey,
-  items: readonly I[],
-): Promise<I[]> {
-  const info = await chain.connection.getAccountInfo(groupAddress)
-  // no group (a create) or not the program's: nothing to grant through
-  if (!info || !info.owner.equals(program)) return [...items]
-  const group = decodePoolGroupIdlAccount('group', info.data, groupAddress.toBase58())
-  if (groupExt2i(group).roleGrantCount === 0) return [...items]
-  const flat = items.flatMap((item) => item.instructions)
-  const attached = await attachRoleGrants(chain, program, groupAddress, group, flat)
-  let at = 0
-  return items.map((item) => ({
-    ...item,
-    instructions: item.instructions.map(() => attached[at++]!),
-  }))
 }

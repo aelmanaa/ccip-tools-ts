@@ -37,7 +37,11 @@ import { poolState } from '../remote-lane.ts'
 import { activateNowGate, policyRole, requireGate } from '../roles.ts'
 import { sectionValue } from '../sections.ts'
 import type { PoolGroupJudgement } from '../write-guard.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   ActivatePoolGroupCCVsNowParams,
   PoolGroupFollowUp,
@@ -356,7 +360,7 @@ export class SchedulePoolGroupCCVs extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedSchedule,
+    parsed: StagedPoolGroupWrite<ParsedSchedule>,
   ): Promise<PoolGroupWritePlan<SchedulePoolGroupCCVsResult>> {
     const { ref, authority, target } = parsed
     const t = await readTarget(this.name, chain, ref, target)
@@ -461,7 +465,7 @@ export class ActivatePoolGroupCCVsNow extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedActivate,
+    parsed: StagedPoolGroupWrite<ParsedActivate>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, target } = parsed
     const t = await readTarget(this.name, chain, ref, target)
@@ -558,7 +562,7 @@ export class SetPoolGroupAllowDroppingDefaultCCVs extends PoolGroupWriteOperatio
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedAllowDropping,
+    parsed: StagedPoolGroupWrite<ParsedAllowDropping>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, target } = parsed
     const t = await readTarget(this.name, chain, ref, target)
@@ -627,7 +631,7 @@ export class ResetPoolGroupPolicySecurity extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedReset,
+    parsed: StagedPoolGroupWrite<ParsedReset>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId } = parsed
     const t = await readTarget(this.name, chain, ref, { policyId })
@@ -729,7 +733,7 @@ abstract class SyncCCVs<P extends SyncPoolGroupCCVsParams> extends PoolGroupWrit
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedSync,
+    parsed: StagedPoolGroupWrite<ParsedSync>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)

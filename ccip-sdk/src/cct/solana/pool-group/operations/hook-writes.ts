@@ -30,12 +30,19 @@ import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { parseOptionalPublicKey, parsePublicKey } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
-import { ENGINE_PROVIDES_POOL_DATA, ENGINE_SCOPED_AUTHORITY, decodeHookConfig } from '../decode.ts'
+import {
+  ENGINE_PROVIDES_POOL_DATA,
+  ENGINE_SCOPED_AUTHORITY,
+  HOOK_FLAG_EXTERNAL_BLOCKLIST,
+  decodeHookConfig,
+  toBigInt,
+} from '../decode.ts'
 import { SQUADS_EXECUTE_LOCKS, transactionLockBudget } from '../packer.ts'
 import {
   type PoolGroupProgramStage,
   createPoolGroupProgram,
-  requireStage2i,
+  requireStage,
+  stageAtLeast,
   withWritableKey,
 } from '../program.ts'
 import { isGroupOwner, policyRole, requireGate, requireSkipDetachAllowed } from '../roles.ts'
@@ -44,6 +51,7 @@ import type { PoolGroupJudgement } from '../write-guard.ts'
 import {
   type ParsedPoolGroupWrite,
   type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
   PoolGroupWriteOperation,
   parseWriteBase,
 } from '../write-operation.ts'
@@ -53,6 +61,8 @@ import type {
   CreatePoolGroupAllowlistParams,
   CreatePoolGroupBlocklistParams,
   CreatePoolGroupListResult,
+  FlipPoolGroupEngineScopeParams,
+  FlipPoolGroupEngineScopeResult,
   PoolGroupGuardOptions,
   SetPoolGroupHookConfigParams,
   SetPoolGroupPolicyEngineParams,
@@ -87,6 +97,7 @@ import {
   keyField,
   laneId,
   parseGroupWrite,
+  parseKeyList,
   parseLaneKeys,
   proposalBase,
   signerRole,
@@ -200,7 +211,7 @@ export class CreatePoolGroupAllowlist extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedCreateAllowlist,
+    parsed: StagedPoolGroupWrite<ParsedCreateAllowlist>,
   ): Promise<PoolGroupWritePlan<CreatePoolGroupListResult>> {
     const { ref, authority, listId } = parsed
     const allowlist = poolGroupPdas.allowlist(ref.program, ref.group, listId)
@@ -287,7 +298,7 @@ export class CreatePoolGroupBlocklist extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedCreateBlocklist,
+    parsed: StagedPoolGroupWrite<ParsedCreateBlocklist>,
   ): Promise<PoolGroupWritePlan<CreatePoolGroupListResult>> {
     const creator = parsed.authority
     const blocklist = poolGroupPdas.blocklist(parsed.program, creator, parsed.blocklistId)
@@ -391,7 +402,7 @@ export class ApplyPoolGroupListUpdates extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedListUpdates,
+    parsed: StagedPoolGroupWrite<ParsedListUpdates>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { program, authority, list } = parsed
     const info = await readHookList(this.name, chain, program, list, 'list')
@@ -532,7 +543,7 @@ export class TransferPoolGroupListAdmin extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedListAdmin,
+    parsed: StagedPoolGroupWrite<ParsedListAdmin>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { program, authority, list } = parsed
     const info = await readHookList(this.name, chain, program, list, 'list')
@@ -625,7 +636,7 @@ export class AcceptPoolGroupListAdmin extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedListAdmin,
+    parsed: StagedPoolGroupWrite<ParsedListAdmin>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { program, authority, list } = parsed
     const info = await readHookList(this.name, chain, program, list, 'list')
@@ -762,7 +773,7 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedHookConfig,
+    parsed: StagedPoolGroupWrite<ParsedHookConfig>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, target } = parsed
     const t = await readTarget(this.name, chain, ref, target)
@@ -775,7 +786,7 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
     const current = hookOf(t)
     const { external } = parsed
     if (external)
-      requireStage2i(parsed.programStage ?? '2h', ref.program, this.name, 'externalBlocklist')
+      requireStage(parsed.programStage, '2i', ref.program, this.name, 'externalBlocklist')
     // a12: the record's blocklist is the commitment to (program, list), created if missing; it
     // leads the records with the list, its program and the system program
     const commitment = external
@@ -840,6 +851,12 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
           `${next.allowlist} is an allowlist of another pool group`,
         )
     }
+    // the record keeps its external list (M4): same commitment, `HOOK_FLAG_EXTERNAL_BLOCKLIST` set
+    const keptExternal =
+      !external &&
+      !!next.blocklist &&
+      next.blocklist === current.blocklist &&
+      (t.sections.security.hookFlags & HOOK_FLAG_EXTERNAL_BLOCKLIST) !== 0
     // a pool blocklist the write names is checked; a kept one (maybe an external commitment) is not
     if (next.blocklist && !commitment && next.blocklist !== current.blocklist) {
       const list = await readHookList(
@@ -872,7 +889,9 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
         group: ref.group,
         authority,
         allowlist: key(next.allowlist),
-        blocklist: key(next.blocklist),
+        // review A M1: an external list (new, or kept: M4) is no `Blocklist` account; the program
+        // finds the commitment among the remaining accounts, or keeps it by its flags
+        blocklist: external || keptExternal ? null : key(next.blocklist),
         ...eventAccounts(ref.program),
       })
       .remainingAccounts([...externalMetas, ...t.metas])
@@ -1237,12 +1256,13 @@ export const targetEngineScope = (
  * @internal
  */
 export function scopedEngineFor<E extends ParsedEngineConfig | null>(
-  stage: PoolGroupProgramStage | undefined,
+  stage: PoolGroupProgramStage,
   old: ParsedEngineConfig | null,
   next: E,
   flip = false,
 ): E {
-  if (stage !== '2i' || !next || next.writableStatics & ENGINE_SCOPED_AUTHORITY) return next
+  if (!stageAtLeast(stage, '2i') || !next || next.writableStatics & ENGINE_SCOPED_AUTHORITY)
+    return next
   const editOfUnscoped =
     !!old && !(old.writableStatics & ENGINE_SCOPED_AUTHORITY) && sameEngineInstance(old, next)
   return editOfUnscoped && !flip
@@ -1325,7 +1345,7 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedEngine,
+    parsed: StagedPoolGroupWrite<ParsedEngine>,
   ): Promise<PoolGroupWritePlan<SetPoolGroupPolicyEngineResult>> {
     const { ref, authority, target, engine: requested } = parsed
     const t = await readTarget(this.name, chain, ref, target)
@@ -1526,6 +1546,169 @@ export function unsealProviderInputs(
   }
 }
 
+type ParsedFlip = ParsedGroupWrite & { engine: PublicKey; statics?: PublicKey[] }
+
+/** Flips every SECURITY section of the group using one engine instance to its scoped signer. */
+export class FlipPoolGroupEngineScope extends PoolGroupWriteOperation<
+  FlipPoolGroupEngineScopeParams,
+  ParsedFlip,
+  FlipPoolGroupEngineScopeResult
+> {
+  readonly name = 'flipPoolGroupEngineScope'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected override prepare(
+    params: SolanaGenerateParams<FlipPoolGroupEngineScopeParams>,
+  ): ParsedFlip {
+    return {
+      ...parseGroupWrite(this.name, params),
+      engine: parsePublicKey(this.name, 'engineProgram', params.engineProgram),
+      ...(params.staticAccounts && {
+        statics: parseKeyList(this.name, 'staticAccounts', params.staticAccounts, 6),
+      }),
+    }
+  }
+
+  /**
+   * One transaction, owner-signed: per section using the instance unscoped, `set_policy_engine`
+   * with the same config scoped; the first detaches the 2h attach (detach first, then the scoped
+   * attach latches), the others skip their detach, which the latched engine would refuse.
+   * @throws {@link CCTParamsInvalidError} if `authority` is not the group owner, no section uses
+   *   the instance unscoped, or the flip does not fit one transaction
+   */
+  protected async plan(
+    chain: SolanaChain,
+    parsed: StagedPoolGroupWrite<ParsedFlip>,
+  ): Promise<PoolGroupWritePlan<FlipPoolGroupEngineScopeResult>> {
+    requireStage(parsed.programStage, '2i', parsed.ref.program, this.name, 'a scoped engine')
+    const { ref, authority } = parsed
+    const { group } = await readPoolGroup(this.name, chain, ref)
+    requireGate(this.name, group, authority, { kind: 'owner' }, this.name)
+    const targets: Target[] = [{}, ...group.chainSelectors.map((s) => ({ selector: toBigInt(s) }))]
+    // named policies: their defaults and chain records
+    const policies = Array.from({ length: group.nextPolicyId }, (_, id) => id)
+    const infos = await Promise.all(
+      policies.map((id) =>
+        chain.connection.getAccountInfo(poolGroupPdas.policy(ref.program, ref.group, id)),
+      ),
+    )
+    policies.forEach((id, i) => {
+      const info = infos[i]
+      if (!info) return
+      const policy = decodeOwned(
+        'policy',
+        info,
+        poolGroupPdas.policy(ref.program, ref.group, id),
+        ref.program,
+      )
+      targets.push(
+        { policyId: id },
+        ...policy.chainSelectors.map((s) => ({ policyId: id, selector: toBigInt(s) })),
+      )
+    })
+    const matches = (e: {
+      program: PublicKey
+      staticAccounts: PublicKey[]
+      writableStatics: number
+    }) =>
+      e.program.equals(parsed.engine) &&
+      !(e.writableStatics & ENGINE_SCOPED_AUTHORITY) &&
+      (!parsed.statics ||
+        (e.staticAccounts.length === parsed.statics.length &&
+          e.staticAccounts.every((k, i) => k.equals(parsed.statics![i]!))))
+    const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
+    const found: { target: Target; t: ReadTarget; old: ParsedEngineConfig }[] = []
+    for (const target of targets) {
+      let t
+      try {
+        t = await readTarget(this.name, chain, ref, target)
+      } catch (err) {
+        // a record of a policy that does not carry SECURITY, or is gone: not a section
+        if (err instanceof CCTParamsInvalidError) continue
+        throw err
+      }
+      const old = t.sections.security.hook?.policyEngine
+      if (t.inherits || !old || !matches(old)) continue
+      found.push({ target, t, old })
+    }
+    // review A M5: one instance per flip (program and statics: an engine keys its state by them);
+    // a latching engine refuses only the instance's own second 2h detach
+    const instances = new Set(found.map(({ old }) => old.staticAccounts.map(String).join(',')))
+    if (instances.size > 1)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'staticAccounts',
+        `${instances.size} instances of ${parsed.engine.toBase58()} are attached unscoped (static accounts ${[...instances].map((i) => `[${i}]`).join(', ')}): flip one at a time, naming its staticAccounts`,
+      )
+    const ixs: TransactionInstruction[] = []
+    const sections: FlipPoolGroupEngineScopeResult['sections'] = []
+    const skippedDetach: FlipPoolGroupEngineScopeResult['sections'] = []
+    for (const { target, t, old } of found) {
+      const scoped = { ...old, writableStatics: old.writableStatics | ENGINE_SCOPED_AUTHORITY }
+      const scope = targetEngineScope(ref.program, ref.group, target)
+      const first = !ixs.length
+      const metas = new Map(
+        [
+          ...engineMetas(ref.program, ref.group, scoped, scope),
+          ...(first ? engineMetas(ref.program, ref.group, old, scope) : []),
+        ].map((m) => [m.pubkey.toBase58(), m]),
+      )
+      ixs.push(
+        await client.methods
+          .setPolicyEngine({
+            ...targetArgs(target),
+            engine: scoped,
+            skipDetach: !first,
+            recordCount: t.metas.length,
+          })
+          .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
+          .remainingAccounts([...t.metas, ...metas.values()])
+          .instruction(),
+      )
+      const section = {
+        ...(target.selector !== undefined && { remoteChainSelector: target.selector }),
+        ...(target.policyId !== undefined && { policyId: target.policyId }),
+      }
+      sections.push(section)
+      if (!first) skippedDetach.push(section)
+    }
+    if (!ixs.length)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'engineProgram',
+        `no SECURITY section of the pool group uses ${parsed.engine.toBase58()} unscoped`,
+      )
+    return {
+      group: ref.group,
+      // one transaction: the packer refuses an item that does not fit (split the instance by hand)
+      items: [
+        {
+          tokenAddresses: [],
+          instructions: ixs,
+          signerRoles: { [authority.toBase58()]: 'pool-group-owner' },
+        },
+      ],
+      judge: { failsClosedSeverity: 'error' },
+      expected: { 'flip.sections': sections.length },
+      expectedEvents: ['PolicyEngineSet'],
+      extra: { sections, skippedDetach },
+    }
+  }
+
+  /** The engine a proposal flips (the first instruction's). */
+  protected fromInstructions(
+    ref: ParsedPoolGroupRef,
+    instructions: readonly TransactionInstruction[],
+    guardOptions: PoolGroupGuardOptions,
+  ): ParsedFlip {
+    const ds = decodeOne(this.name, instructions, ['setPolicyEngine'], false)
+    return {
+      ...proposalBase(ref, ds[0]!.ix.keys[1]!.pubkey, guardOptions),
+      engine: keyField(this.name, ds[0]!.data, 'params', 'engine', 'program'),
+    }
+  }
+}
+
 /** The hook ops, by name: the snapshot check runs the group-bound ones' re-checks. @internal */
 export const POOL_GROUP_HOOK_OPERATIONS = {
   createPoolGroupAllowlist: new CreatePoolGroupAllowlist(),
@@ -1535,4 +1718,5 @@ export const POOL_GROUP_HOOK_OPERATIONS = {
   acceptPoolGroupListAdmin: new AcceptPoolGroupListAdmin(),
   setPoolGroupHookConfig: new SetPoolGroupHookConfig(),
   setPoolGroupPolicyEngine: new SetPoolGroupPolicyEngine(),
+  flipPoolGroupEngineScope: new FlipPoolGroupEngineScope(),
 } as const

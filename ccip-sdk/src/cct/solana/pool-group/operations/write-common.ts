@@ -25,18 +25,21 @@ import type { SolanaGenerateParams } from '../../operation.ts'
 import { deriveEventAuthorityPda, deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { parsePublicKey } from '../../validate.ts'
 import {
+  type GroupAccount,
   type PoolGroupStateTail,
   poolGroupPdas,
   poolGroupsCoder,
   poolStateAllowListLen,
   readStateGroupTail,
+  uniqueKeys,
 } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
 import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
 import { poolGroupProgramError } from '../program-errors.ts'
-import type { createPoolGroupProgram } from '../program.ts'
+import type { PoolGroupProgramStage, createPoolGroupProgram } from '../program.ts'
 import { type PoolState, poolState } from '../remote-lane.ts'
+import { type RoleGrantsByHolder, attachRoleGrants } from '../role-grants.ts'
 import {
   type GroupRoleFacts,
   decodeRoleTable,
@@ -45,7 +48,11 @@ import {
   requireGate,
 } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
-import { type ParsedPoolGroupWrite, parseWriteBase } from '../write-operation.ts'
+import {
+  type ParsedPoolGroupWrite,
+  type StagedPoolGroupWrite,
+  parseWriteBase,
+} from '../write-operation.ts'
 import type {
   PoolGroupFollowUp,
   PoolGroupGuardOptions,
@@ -57,6 +64,7 @@ import {
   decodeOwnedData,
   isViewRefusal,
   parsePoolGroupRef,
+  withAllRoleGrants,
 } from './common.ts'
 
 /** The accounts every `#[event_cpi]` instruction ends with. @internal */
@@ -226,10 +234,7 @@ export function requireRecordMigrated(
     )
 }
 
-/** `keys`, each once, in first-seen order. @internal */
-export const uniqueKeys = (keys: readonly PublicKey[]): PublicKey[] => [
-  ...new Map(keys.map((k) => [k.toBase58(), k])).values(),
-]
+export { uniqueKeys } from '../accounts.ts'
 
 /**
  * Reads chain records (`GroupChainPolicy` / `PolicyChainRecord`) and refuses one that is missing
@@ -276,7 +281,7 @@ export async function requireMigratedRecords(
 export async function fittedItems<E>(
   operation: string,
   chain: SolanaChain,
-  parsed: ParsedPoolGroupWrite,
+  parsed: ParsedPoolGroupWrite & { signerGrants?: RoleGrantsByHolder },
   entries: readonly E[],
   build: (chunk: E[]) => Promise<TransactionInstruction>,
   {
@@ -341,12 +346,13 @@ export async function fittedItems<E>(
     const earlier = chunk.filter((e) => split.has(e))
     return {
       tokenAddresses: tokenAddressesOf(chunk),
-      instructions: [
+      // 2i a15: the signers' grants are counted while fitting (review A m2)
+      instructions: attachRoleGrants(parsed.program, parsed.signerGrants ?? new Map(), [
         ...(preludeOf?.(chunk.filter((e) => !split.has(e))) ?? []),
         ...kept(earlier),
         await build(chunk),
         ...((await postludeOf?.(chunk)) ?? []),
-      ],
+      ]),
       ...(signerRoles && { signerRoles }),
       // a split prelude landed in an earlier transaction: simulated before this item
       ...(earlier.length && preludeOf && { simulateAfter: movedOf(earlier) }),
@@ -617,11 +623,17 @@ const TRUST_ROLES = [
  * that can rewrite CONNECTION, and the CONNECTION pools the lanes trust by chain.
  * @internal
  */
-export function poolGroupTrustOf(
-  group: GroupRoleFacts,
+export async function poolGroupTrustOf(
+  operation: string,
+  chain: SolanaChain,
+  ref: ParsedPoolGroupRef,
+  group: GroupAccount,
   remotePools: { remoteChainSelector: bigint; addresses: string[] }[],
-): NonNullable<PoolGroupUnsignedResult['poolGroupTrust']> {
-  const roles = decodeRoleTable(group)
+): Promise<NonNullable<PoolGroupUnsignedResult['poolGroupTrust']>> {
+  // every holder, grant holders included (2i a15): the echo lists who can rewrite the trust
+  const roles = decodeRoleTable(
+    await withAllRoleGrants(operation, chain, ref.program, ref.group, group),
+  )
   return {
     owner: group.owner.toBase58(),
     connectionWriters: Object.fromEntries(TRUST_ROLES.map((r) => [r, roles[r]])),
@@ -791,4 +803,55 @@ export function setLanePauseInstruction(
     })
     .remainingAccounts(metas)
     .instruction()
+}
+
+/** What a builder of one pool-program instruction takes: the program, its stage and the signer context. @internal */
+export type PoolGroupBuild = {
+  chain: SolanaChain
+  program: PublicKey
+  stage: PoolGroupProgramStage
+  payer: PublicKey
+  operation: string
+}
+
+/** The builder context of a staged write. @internal */
+export const buildOf = (
+  chain: SolanaChain,
+  parsed: StagedPoolGroupWrite<ParsedGroupWrite>,
+  operation: string,
+): PoolGroupBuild => ({
+  chain,
+  program: parsed.ref.program,
+  stage: parsed.programStage,
+  payer: parsed.payer,
+  operation,
+})
+
+/** One item of a single instruction and its one signer. @internal */
+export const singleItem = (
+  ix: TransactionInstruction,
+  signer: PublicKey,
+  role: 'pool-owner' | 'pool-group-owner' | 'pool-group-role' | 'payer',
+  tokenAddresses: string[] = [],
+): PoolGroupPackItem => ({
+  tokenAddresses,
+  instructions: [ix],
+  signerRoles: { [signer.toBase58()]: role },
+})
+
+/**
+ * Parses an optional list of at most `max` public keys (an engine's or provider's static accounts).
+ * @throws {@link CCTParamsInvalidError} if it is not such a list
+ * @internal
+ */
+export function parseKeyList(
+  operation: string,
+  param: string,
+  v: unknown,
+  max: number,
+): PublicKey[] {
+  if (v === undefined) return []
+  if (!Array.isArray(v) || v.length > max)
+    throw new CCTParamsInvalidError(operation, param, `must be an array of at most ${max} accounts`)
+  return v.map((k: unknown, i) => parsePublicKey(operation, `${param}[${i}]`, k))
 }

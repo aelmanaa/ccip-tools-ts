@@ -5,7 +5,7 @@
  *
  * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@6b40498 (branch
  * solana-groups-2i), contracts/target/idl/base_token_pool.json. Error codes and events are a
- * superset of `pool-groups-6b40498` (2h): every 2h code keeps its name.
+ * superset of `pool-groups-7b2843b` (2h): every 2h code keeps its name.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * event discriminator checked against the IDL's; regenerate rather than edit. Newtypes are inlined

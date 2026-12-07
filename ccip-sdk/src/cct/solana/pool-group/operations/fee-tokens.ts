@@ -49,9 +49,13 @@ import {
   poolGroupPdas,
 } from '../accounts.ts'
 import type { PoolGroupEvent } from '../events.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { decodeRoleTable, isParityGroup, requireGate } from '../roles.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   PoolGroupGuardOptions,
   PoolGroupSweepOutcome,
@@ -530,8 +534,9 @@ export async function enabledBillingTokens(
 }
 
 /**
- * A planner's fee-token list param: `'billing'` (the default) or at most 4 mints, parsed before any
- * RPC (S9d: onboarding and migration). @internal
+ * A planner's fee-token list param: `'billing'` (the default) or at most 12 mints (the 2i cap),
+ * parsed before any RPC (S9d: onboarding and migration); the planner then applies its program's
+ * cap with {@link requireStageFeeTokenCap} before planning any step (review B M1). @internal
  */
 export function parseFeeTokenList(
   operation: string,
@@ -542,8 +547,33 @@ export function parseFeeTokenList(
   if (!Array.isArray(value))
     throw new CCTParamsInvalidError(operation, param, "must be an array of mints, or 'billing'")
   const list = value.map((t: unknown, i) => parsePublicKey(operation, `${param}[${i}]`, t))
-  requireFeeTokenList(operation, list)
+  requireFeeTokenList(operation, list, MAX_POOL_GROUP_FEE_TOKENS_2I)
   return list.map((k) => k.toBase58())
+}
+
+/** The fee-token cap of a program stage: 4 before 2i, 12 on 2i (a19). @internal */
+export const feeTokenCap = (stage: PoolGroupProgramStage): number =>
+  stageAtLeast(stage, '2i') ? MAX_POOL_GROUP_FEE_TOKENS_2I : MAX_POOL_GROUP_FEE_TOKENS
+
+/**
+ * A planner's fee-token list against its program's cap (4 on 2h, 12 on 2i), up front: a planner
+ * must not plan earlier steps a later fee-token step would refuse (review B M1).
+ * @throws {@link CCTParamsInvalidError} if the list is longer than the program lists
+ * @internal
+ */
+export function requireStageFeeTokenCap(
+  operation: string,
+  param: string,
+  stage: PoolGroupProgramStage,
+  feeTokens: readonly string[] | 'billing',
+): void {
+  const max = feeTokenCap(stage)
+  if (feeTokens !== 'billing' && feeTokens.length > max)
+    throw new CCTParamsInvalidError(
+      operation,
+      param,
+      `lists ${feeTokens.length} fee tokens; this ${stage} program lists at most ${max} (TooManyGroupFeeTokens; a 2i program lists 12)`,
+    )
 }
 
 /**
@@ -582,7 +612,7 @@ type ParsedFeeTokens = ParsedGroupWrite & {
 export function requireFeeTokenList(
   operation: string,
   list: readonly PublicKey[],
-  max: number = MAX_POOL_GROUP_FEE_TOKENS_2I,
+  max: number,
 ): void {
   if (list.length > max)
     throw new CCTParamsInvalidError(
@@ -627,7 +657,8 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
     if (raw === 'billing') feeTokens = 'billing'
     else if (Array.isArray(raw)) {
       feeTokens = raw.map((t: unknown, i) => parsePublicKey(this.name, `feeTokens[${i}]`, t))
-      requireFeeTokenList(this.name, feeTokens)
+      // the 2i bound at parse time; the plan applies the program's (B M1)
+      requireFeeTokenList(this.name, feeTokens, MAX_POOL_GROUP_FEE_TOKENS_2I)
     } else
       throw new CCTParamsInvalidError(
         this.name,
@@ -651,7 +682,7 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedFeeTokens,
+    parsed: StagedPoolGroupWrite<ParsedFeeTokens>,
   ): Promise<PoolGroupWritePlan<SetPoolGroupFeeTokensResult>> {
     const { ref, authority } = parsed
     const registryAddress = poolGroupPdas.groupRegistry(ref.program, ref.group)
@@ -689,8 +720,7 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
         return undefined
       })
     // 2i a14: a version-3 registry lists 12 (the authority pays the growth); 2h: 4
-    const maxTokens =
-      parsed.programStage === '2i' ? MAX_POOL_GROUP_FEE_TOKENS_2I : MAX_POOL_GROUP_FEE_TOKENS
+    const maxTokens = feeTokenCap(parsed.programStage)
     let list: PublicKey[]
     if (parsed.feeTokens === 'billing') {
       if (!billing)

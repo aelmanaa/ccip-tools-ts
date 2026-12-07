@@ -5240,7 +5240,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * if (!complete) console.warn('the scan may miss grants made before block 7,000,000')
    * console.log('can change fees:', holders.FEE_ROLE, holders.CONFIG_ROLE)
    * ```
-   * @see {@link SolanaTokenManager.getPoolGroup} (Solana)
+   * @see {@link SolanaTokenManager.getPoolGroupRoleHolders} (Solana; one role per call)
    */
   getMultiTokenPoolRoleHolders(
     opts: GetMultiTokenPoolRoleHoldersParams,
@@ -5960,6 +5960,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * console.log(unsigned.affectedLanes, unsigned.goingLive, unsigned.warnings)
    * ```
    * @see {@link SolanaTokenManager.generateUnsignedSetPoolGroupMemberRemoteTokens} (Solana; shape differs)
+   * @see {@link SolanaTokenManager.generateUnsignedSetPoolGroupProviders} (Solana; shape differs)
    */
   generateUnsignedApplyMultiTokenPoolRemoteTokenAddressProviderUpdates(
     opts: ApplyMultiTokenPoolRemoteTokenAddressProviderUpdatesParams,
@@ -6015,6 +6016,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * })
    * ```
    * @see {@link SolanaTokenManager.setPoolGroupMemberRemoteTokens} (Solana; shape differs)
+   * @see {@link SolanaTokenManager.setPoolGroupProviders} (Solana; shape differs)
    */
   applyMultiTokenPoolRemoteTokenAddressProviderUpdates(
     opts: EVMExecuteParams<ApplyMultiTokenPoolRemoteTokenAddressProviderUpdatesParams>,
@@ -6182,6 +6184,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * ```
    * @see {@link SolanaTokenManager.generateUnsignedSetPoolGroupChainPolicy} (Solana)
    * @see {@link SolanaTokenManager.generateUnsignedEditPoolGroupPolicyChainRecord} (Solana)
+   * @see {@link SolanaTokenManager.generateUnsignedSetPoolGroupPolicyRemotePoolEntry} (Solana)
    */
   generateUnsignedApplyMultiTokenPoolRemotePoolPolicyConfigUpdates(
     opts: ApplyMultiTokenPoolRemotePoolPolicyConfigUpdatesParams,
@@ -6236,6 +6239,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * ```
    * @see {@link SolanaTokenManager.setPoolGroupChainPolicy} (Solana)
    * @see {@link SolanaTokenManager.editPoolGroupPolicyChainRecord} (Solana)
+   * @see {@link SolanaTokenManager.setPoolGroupPolicyRemotePoolEntry} (Solana)
    */
   applyMultiTokenPoolRemotePoolPolicyConfigUpdates(
     opts: EVMExecuteParams<ApplyMultiTokenPoolRemotePoolPolicyConfigUpdatesParams>,

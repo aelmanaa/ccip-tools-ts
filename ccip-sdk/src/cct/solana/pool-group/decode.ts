@@ -267,3 +267,10 @@ export function decodeLaneMode(mode: Types['GroupLaneMode']): PoolGroupLaneMode 
 
 /** BN or number → bigint. @internal */
 export const toBigInt = (v: { toString(): string }): bigint => BigInt(v.toString())
+
+/** `HOOK_FLAG_EXTERNAL_BLOCKLIST` (`btp/groups.rs:578`, 2i P-H a12): the hook's blocklist is an external list's commitment. @internal */
+export const HOOK_FLAG_EXTERNAL_BLOCKLIST = 1 << 0
+/** `HOOK_FLAG_EXTERNAL_ENTRIES`: entries mode. @internal */
+export const HOOK_FLAG_EXTERNAL_ENTRIES = 1 << 1
+/** `HOOK_FLAG_EXTERNAL_RAW_ENTRY`: the raw remote address's entry too. @internal */
+export const HOOK_FLAG_EXTERNAL_RAW_ENTRY = 1 << 2

@@ -47,10 +47,14 @@ import {
   laneFailsClosedFtf,
   laneSectionsFor,
 } from '../lane.ts'
-import { createPoolGroupProgram, requireStage2i } from '../program.ts'
+import { createPoolGroupProgram, requireStage, stageAtLeast } from '../program.ts'
 import { isMigrated, isParityGroup, policyRole, requireGate } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   ClearPoolGroupRecordLegacyPoolsParams,
   ClearPoolGroupRecordLegacyPoolsResult,
@@ -81,10 +85,10 @@ import {
 import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
 import { type PoolGroupLaneRequest, readPoolGroupLaneStates } from './lane.ts'
 import { bindingSessionOf } from './parity-guards.ts'
-import { STAMP_LANES_PER_INSTRUCTION, stampLaneRateLimitsInstruction } from './stage-2i.ts'
 import { readMemberMemberships, registryView } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
+  type PoolGroupBuild,
   bigField,
   decodeOne,
   eventAccounts,
@@ -229,7 +233,7 @@ export class MigratePoolGroupRecords extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedRecords,
+    parsed: StagedPoolGroupWrite<ParsedRecords>,
   ): Promise<PoolGroupWritePlan<MigratePoolGroupRecordsResult>> {
     const { ref, payer } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)
@@ -475,7 +479,7 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedMigrateLanes,
+    parsed: StagedPoolGroupWrite<ParsedMigrateLanes>,
   ): Promise<PoolGroupWritePlan<MigratePoolGroupLanesResult>> {
     const { ref, payer, selector } = parsed
     const gcp = poolGroupPdas.groupChain(ref.program, ref.group, selector)
@@ -792,7 +796,7 @@ export class InitPoolGroupLaneFtfBuckets extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedFtf,
+    parsed: StagedPoolGroupWrite<ParsedFtf>,
   ): Promise<PoolGroupWritePlan<InitPoolGroupLaneFtfBucketsResult>> {
     const { ref, payer, selector } = parsed
     const explicit = parsed.lanes
@@ -848,7 +852,7 @@ export class InitPoolGroupLaneFtfBuckets extends PoolGroupWriteOperation<
         ],
       })
     })
-    const is2i = parsed.programStage === '2i'
+    const is2i = stageAtLeast(parsed.programStage, '2i')
     if (is2i)
       await requireMigratedRecords(
         this.name,
@@ -940,6 +944,46 @@ export class InitPoolGroupLaneFtfBuckets extends PoolGroupWriteOperation<
   }
 }
 
+/**
+ * Lanes one `stamp_lane_rate_limits` carries at most: P-T measured 19 lanes, 62 locks and 323,956
+ * CU with one record and a lookup table (`TestTokenPoolUpgradeFrom2h`, review B m5); the packer's
+ * fit still decides below it.
+ * @internal
+ */
+export const STAMP_LANES_PER_INSTRUCTION = 19
+
+/**
+ * `stamp_lane_rate_limits` (P-T L2, permissionless): the source records (`record_count`, the group
+ * record of the chain and each named RATE_LIMIT record) lead, then per lane `[ChainConfig,
+ * ChainConfigV2, FTF override]`, all writable. Refused by the program on unlinked, revision-0
+ * (`LaneNotMigrated`: `migrate_lanes` first) and stamped lanes (`LaneRateLimitAlreadySynced`).
+ * @internal
+ */
+export async function stampLaneRateLimitsInstruction(
+  b: PoolGroupBuild,
+  authority: PublicKey,
+  selector: bigint,
+  records: readonly PublicKey[],
+  mints: readonly PublicKey[],
+): Promise<TransactionInstruction> {
+  requireStage(b.stage, '2i', b.program, b.operation, 'stamp_lane_rate_limits')
+  const keys = uniqueKeys(records)
+  return createPoolGroupProgram(b.chain, b.program, b.payer)
+    .methods.stampLaneRateLimits(new BN(selector.toString()), keys.length)
+    .accountsStrict({ authority, ...eventAccounts(b.program) })
+    .remainingAccounts([
+      ...keys.map((k) => meta(k, false)),
+      ...mints.flatMap((m) => [
+        meta(deriveTokenPoolChainConfigPda(b.program, selector, m), true),
+        meta(deriveTokenPoolChainConfigV2Pda(b.program, selector, m), true),
+        meta(deriveTokenPoolChainConfigOverridePda(b.program, selector, m), true),
+      ]),
+    ])
+    .instruction()
+}
+
+/** One of `group_exit`'s actions (P-G a1, a2). @internal */
+
 // ─── stamp_lane_rate_limits (2i P-T) ─────────────────────────────────────────────────────────
 
 /**
@@ -977,10 +1021,10 @@ export class StampPoolGroupLaneRateLimits extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedFtf,
+    parsed: StagedPoolGroupWrite<ParsedFtf>,
   ): Promise<PoolGroupWritePlan<StampPoolGroupLaneRateLimitsResult>> {
     const { ref, payer, selector } = parsed
-    requireStage2i(parsed.programStage ?? '2h', ref.program, this.name, 'stamp_lane_rate_limits')
+    requireStage(parsed.programStage, '2i', ref.program, this.name, 'stamp_lane_rate_limits')
     const explicit = parsed.lanes
       ? 'mints' in parsed.lanes
         ? parsed.lanes.mints
@@ -1272,7 +1316,7 @@ export class SetPoolGroupParityCutover extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedCutover,
+    parsed: StagedPoolGroupWrite<ParsedCutover>,
   ): Promise<PoolGroupWritePlan<SetPoolGroupParityCutoverResult>> {
     const { ref, authority } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)
@@ -1513,7 +1557,7 @@ export class ClearPoolGroupRecordLegacyPools extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedClear,
+    parsed: StagedPoolGroupWrite<ParsedClear>,
   ): Promise<PoolGroupWritePlan<ClearPoolGroupRecordLegacyPoolsResult>> {
     const { ref, authority, policyId, selector } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)

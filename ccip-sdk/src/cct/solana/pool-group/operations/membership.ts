@@ -42,14 +42,18 @@ import {
 } from '../accounts.ts'
 import { decodeParity, decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
-import { MAX_EXIT_NOTICES, readExitNotices } from '../exits.ts'
+import { MAX_EXIT_NOTICES, readExitNotices, requirePausedExit } from '../exits.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
-import { type PoolGroupProgramStage, createPoolGroupProgram } from '../program.ts'
+import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { passesGate, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   ClosePoolGroupMembersParams,
   ClosePoolGroupMembersResult,
@@ -84,6 +88,7 @@ import {
   sweepOutcomeOf,
   sweepRecipient,
 } from './fee-tokens.ts'
+import { readPausedExits } from './group-exit.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { feeVaultTokenAccount, meta, missingFeeVaults } from './lanes.ts'
 import {
@@ -125,7 +130,7 @@ import {
   pausedLanePdas,
   pausedLanesOf,
 } from './paused-lanes.ts'
-import { materializeProviderPrefix } from './stage-2i.ts'
+import { materializeProviderPrefix } from './providers.ts'
 import { existingRegistry } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
@@ -292,7 +297,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedJoin,
+    parsed: StagedPoolGroupWrite<ParsedJoin>,
   ): Promise<PoolGroupWritePlan<JoinExtra>> {
     const { ref, authority, entries } = parsed
     const rentReceiver = parsed.rentReceiver ?? authority
@@ -301,7 +306,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
     const {
       group,
       extras: [registryRead, receiverInfo, ...memberInfos],
-    } = await readPoolGroup(this.name, chain, { program: ref.program, group: ref.group }, [
+    } = await readPoolGroup(this.name, chain, { ...ref, expectedOwner: undefined }, [
       registryAddress,
       rentReceiver,
       ...memberAddresses,
@@ -582,7 +587,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         memberIndices,
         stoppedLanes,
         withdrawn,
-        poolGroupTrust: poolGroupTrustOf(group, trustedPools(records)),
+        poolGroupTrust: await poolGroupTrustOf(this.name, chain, ref, group, trustedPools(records)),
       },
     }
   }
@@ -942,13 +947,10 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedSetRemoteTokens,
+    parsed: StagedPoolGroupWrite<ParsedSetRemoteTokens>,
   ): Promise<PoolGroupWritePlan<SetPoolGroupMemberRemoteTokensResult>> {
     const { ref, authority } = parsed
-    const { group } = await readPoolGroup(this.name, chain, {
-      program: ref.program,
-      group: ref.group,
-    })
+    const { group } = await readPoolGroup(this.name, chain, { ...ref, expectedOwner: undefined })
     const all = await groupMembers(this.name, chain, ref)
     const mints = [...parsed.updates.keys()]
     const members = mints.map((m) => {
@@ -1328,7 +1330,7 @@ export async function closeLanesInstructions(
   authority: PublicKey,
   groupOwner: PublicKey,
   entries: readonly CloseLaneEntry[],
-  stage?: PoolGroupProgramStage,
+  stage: PoolGroupProgramStage,
 ): Promise<TransactionInstruction[]> {
   const bySelector = new Map<bigint, CloseLaneEntry[]>()
   for (const e of entries)
@@ -1356,7 +1358,7 @@ export async function closeLanesInstructions(
         .remainingAccounts([
           ...records,
           meta(rentOwnerOf(groupOwner, authority), true),
-          ...(stage === '2i' ? await closeLanes2iZone(chain, ref, lanes) : []),
+          ...(stageAtLeast(stage, '2i') ? await closeLanes2iZone(chain, ref, lanes) : []),
           ...lanes.flatMap((l) => l.metas),
         ])
         .instruction(),
@@ -1432,7 +1434,7 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedCloseMembers,
+    parsed: StagedPoolGroupWrite<ParsedCloseMembers>,
   ): Promise<PoolGroupWritePlan<ClosePoolGroupMembersResult>> {
     const { ref, authority } = parsed
     const addresses =
@@ -1443,7 +1445,7 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
     const {
       group,
       extras: [registryRead, ...extras],
-    } = await readPoolGroup(this.name, chain, { program: ref.program, group: ref.group }, [
+    } = await readPoolGroup(this.name, chain, { ...ref, expectedOwner: undefined }, [
       registryAddress,
       ...addresses,
     ])
@@ -1471,6 +1473,8 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
     const pools = await readPoolStates(this.name, chain, ref.program, mints)
     const admin = passesGate(group, authority, { kind: 'members' })
     const g = ref.group.toBase58()
+    // 2i P-G a1: the members the group's pause holds, let through by the owner's exit notice
+    const pausedLeaves: { i: number; pause: string }[] = []
     for (const [i, p] of pools.entries()) {
       if (!admin && !p.state.owner.equals(authority))
         throw new CCTParamsInvalidError(
@@ -1496,12 +1500,30 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
         p.tail.group === g &&
         (p.tail.pausedOutbound || p.tail.pausedInbound)
       if (!admin && (group.paused || tokenPaused))
-        throw new CCTParamsInvalidError(
+        pausedLeaves.push({ i, pause: group.paused ? 'the group pause' : 'its token pause' })
+    }
+    const exits = await readPausedExits(
+      chain,
+      parsed.programStage,
+      ref.program,
+      ref.group,
+      pausedLeaves.map(({ i }) => mints[i]!),
+    )
+    // the leave consumes the notice: (notice, its rent payer), both writable, after the wallet
+    const noticeOf = new Map(
+      pausedLeaves.map(({ i, pause }) => {
+        const n = requirePausedExit(
           this.name,
           `tokenAddresses[${i}]`,
-          `the pool group pauses ${group.paused ? 'every transfer (group pause)' : `${members[i]!.mint} (its token pause)`}, so its token owner cannot leave (MemberPausedByGroup): the group lifts the pause (setPoolGroupPause / setPoolGroupTokenPause, owner or UNPAUSER_ROLE), or a CONFIG_ROLE or TOKEN_MANAGER_ROLE holder removes the member`,
+          `the leave of ${members[i]!.mint}`,
+          pause,
+          members[i]!.mint,
+          exits,
+          'MemberPausedByGroup',
         )
-    }
+        return [i, [meta(new PublicKey(n.address), true), meta(new PublicKey(n.rentPayer), true)]]
+      }),
+    )
     const listed = await readListedFeeTokens(chain, ref.program, {
       info: registryInfo,
       address: registryAddress,
@@ -1529,6 +1551,7 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
     const entries = members.map((m, i) => ({
       mint: mints[i]!,
+      notice: noticeOf.get(i) ?? [],
       metas: [
         meta(addresses[i]!, true),
         meta(pools[i]!.address, true), // 2h group 3: the leave marks the `State` tail `left`
@@ -1566,11 +1589,13 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
           })
           .remainingAccounts([
             meta(rentOwnerOf(group.owner, authority), true),
+            ...chunk.flatMap((e) => e.notice),
             ...chunk.flatMap((e) => e.metas),
           ])
           .instruction(),
       {
         signerRoles: { [authority.toBase58()]: admin ? 'pool-group-role' : 'pool-owner' },
+        admits: (chunk) => chunk.filter((e) => e.notice.length).length <= MAX_EXIT_NOTICES,
         tokenAddressesOf: (chunk) => chunk.map((e) => e.mint.toBase58()),
         describe: (e) =>
           `the member ${e.mint.toBase58()}${listed.length ? ` (8 + 4 accounts per each of the ${listed.length} listed fee token(s); pass budget.lookupTableAddresses with a table holding the group, its registry, the fee mints, their token programs, the member's vaults and the fee recipient's token accounts)` : ''}`,
@@ -1619,6 +1644,10 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
         'group.paused': group.paused,
         'registry.feeTokens': listed.map((t) => t.mint.toBase58()),
         'members.slots': pools.map((p, i) => [mints[i]!.toBase58(), slotSeal(p.tail)]),
+        // the notices the leave consumes (the re-check skips them before the members)
+        ...(noticeOf.size && {
+          'exit.notices': [...noticeOf.values()].map(([n]) => n!.pubkey.toBase58()),
+        }),
       },
       expectedEvents: [
         'GroupMemberLeft',
@@ -1645,9 +1674,15 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
     // the stride follows the listed fee tokens the snapshot sealed (a changed list is reported moved)
     const listed = sealed['registry.feeTokens']
     const stride = CLOSE_MEMBER_ACCOUNTS + 4 * (Array.isArray(listed) ? listed.length : 0)
+    // 2i a1: sealed notices (each with its payer) follow the wallet
+    const sealedNotices = sealed['exit.notices']
+    const notices = new Set(Array.isArray(sealedNotices) ? sealedNotices.map(String) : [])
+    const members = ixs.flatMap((d) =>
+      everyLane([d], leaveMembersStart(d.ix.keys, notices), stride),
+    )
     return {
       ...proposalBase(ref, ixs[0]!.ix.keys[3]!.pubkey, guardOptions),
-      lanes: { members: everyLane(ixs, 8, stride) },
+      lanes: { members },
     }
   }
 }
@@ -1828,4 +1863,18 @@ export function joinIndexSensitive(
       return !!r && 'subset' in r.record.laneMode && chainRunsDriven(r.record)
     }),
   )
+}
+
+/**
+ * Where a leave's members start: after the 7 named accounts, the owner's wallet and the (notice,
+ * rent payer) pairs of the sealed exit notices (2i a1).
+ * @internal
+ */
+export function leaveMembersStart(
+  keys: readonly { pubkey: PublicKey }[],
+  notices: ReadonlySet<string>,
+): number {
+  let start = 8
+  while (keys[start] && notices.has(keys[start]!.pubkey.toBase58())) start += 2
+  return start
 }

@@ -5,7 +5,7 @@
  *
  * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@6b40498 (branch
  * solana-groups-2i), contracts/target/idl/burnmint_token_pool.json. Codes and encodings are a
- * superset of `pool-groups-6b40498` (2h): errors and events are appended, new instruction arguments
+ * superset of `pool-groups-7b2843b` (2h): errors and events are appended, new instruction arguments
  * are trailing bytes a 2h program ignores.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every

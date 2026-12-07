@@ -2004,10 +2004,11 @@ export type ClosePoolGroupMembersResult = {
  */
 export type SetPoolGroupFeeTokensParams = PoolGroupWriteParams & {
   /**
-   * At most 4 distinct mints, each an initialized SPL Token mint or a Token-2022 mint without
-   * TransferHook, Pausable, NonTransferable, DefaultAccountState, PermanentDelegate or
-   * MintCloseAuthority; `[]` clears the list. `'billing'` lists the router's enabled billing tokens
-   * (refused above 4).
+   * At most 4 distinct mints on a 2h program, 12 on 2i (a19; 5 or more resize the registry to
+   * version 3), each an initialized SPL Token mint or a Token-2022 mint without TransferHook,
+   * Pausable, NonTransferable, DefaultAccountState, PermanentDelegate or MintCloseAuthority; `[]`
+   * clears the list. `'billing'` lists the router's enabled billing tokens (refused above the
+   * program's cap).
    */
   feeTokens: string[] | 'billing'
   /** The router whose billing tokens `'billing'` lists and the coverage warning reads; defaults to the pool program's `PoolConfig` router. */
@@ -2928,13 +2929,10 @@ export type ReleasePoolGroupLeftSlotParams = PoolGroupWriteParams & {
   /** The token (its pool owner signs as `authority`). */
   tokenAddress: string
 }
-/**
- * `set_group_providers` (2i P-H a11/a17): the pool group's remote-token source (CONNECTION's policy
- * gate) or its UID factory (CONFIG or TOKEN_MANAGER). Exactly one of the two.
- */
-export type SetPoolGroupProvidersParams = PoolGroupWriteParams & {
+/** What `setPoolGroupProviders` sets: the remote-token source. */
+export type PoolGroupRemoteTokenSourceUpdate = {
   /** Where materialize reads a member's remote token: its list, its uniform entry, or a provider program. */
-  remoteTokenSource?:
+  remoteTokenSource:
     | {
         /** The member's own list (the 2h behaviour). */
         kind: 'memberList'
@@ -2953,20 +2951,33 @@ export type SetPoolGroupProvidersParams = PoolGroupWriteParams & {
         /** It reads a per-mint entry `[ccip_remote_token, mint, chain_le]` under its program. */
         perMintEntry?: boolean
       }
+  /** Exactly one of the two per call. */
+  uidFactory?: never
+}
+/** What `setPoolGroupProviders` sets: the UID factory. */
+export type PoolGroupUidFactoryUpdate = {
   /**
    * The factory every linked lane's UID must come from (`null` removes it). While set, a linked lane
    * whose UID is not proved at the current generation fails closed on send and receive
    * (`UidNotVerified`): prove each with `provePoolGroupLaneUid`.
    */
-  uidFactory?: {
+  uidFactory: {
     /** The factory program answering `token_address`. */
     program: string
     /** At most 2 static accounts it reads. */
-    statics?: string[]
+    staticAccounts?: string[]
     /** It reads a per-UID entry `[ccip_uid, uid]` under its program. */
     perUidEntry?: boolean
   } | null
+  /** Exactly one of the two per call. */
+  remoteTokenSource?: never
 }
+/**
+ * `set_group_providers` (2i P-H a11/a17): the pool group's remote-token source (CONNECTION's policy
+ * gate) or its UID factory (CONFIG or TOKEN_MANAGER). Exactly one of the two per call.
+ */
+export type SetPoolGroupProvidersParams = PoolGroupWriteParams &
+  (PoolGroupRemoteTokenSourceUpdate | PoolGroupUidFactoryUpdate)
 /** `prove_lane_uid` (2i P-H a17, permissionless): proves a linked lane's UID against the group's factory. */
 export type ProvePoolGroupLaneUidParams = PoolGroupWriteParams & {
   /** The lane's token. */
@@ -2987,7 +2998,7 @@ export type SetPoolGroupPolicyRemotePoolEntryParams = PoolGroupWriteParams & {
   remotePoolAddress: string
   /** `true` adds it (the authority pays the entry), `false` removes it. */
   add: boolean
-  /** Receives the rent of a removed entry; defaults to `authority`. */
+  /** Adding: unused. Removing: must be the entry's stored payer (the default), who gets the rent. */
   rentReceiver?: string
 }
 /**
@@ -2999,11 +3010,20 @@ export type SetPoolGroupSendBudgetParams = PoolGroupWriteParams & {
   remoteChainSelector: bigint
   /** The named policy's record; omitted: the group's chain record. */
   policyId?: number
-  /** The mode to set. */
-  mode?: 'narrow' | 'wide'
-  /** The owner's recount of the record's wide lanes (instead of `mode`). */
-  recountWideLanes?: number
-}
+} & (
+    | {
+        /** The mode to set. */
+        mode: 'narrow' | 'wide'
+        /** Exactly one of `mode` and `recountWideLanes`. */
+        recountWideLanes?: never
+      }
+    | {
+        /** The owner's recount of the record's wide lanes. */
+        recountWideLanes: number
+        /** Exactly one of `mode` and `recountWideLanes`. */
+        mode?: never
+      }
+  )
 /**
  * The owner's flip of one policy-engine instance to its scoped signer (2i P-H a13, recheck N-1): every
  * SECURITY section of the pool group (default, chain records, named policies and their records)
@@ -3014,11 +3034,25 @@ export type SetPoolGroupSendBudgetParams = PoolGroupWriteParams & {
 export type FlipPoolGroupEngineScopeParams = PoolGroupWriteParams & {
   /** The engine program. */
   engineProgram: string
-  /** The instance's static accounts; omitted: every instance of the program. */
+  /**
+   * The instance's static accounts; omitted: the program's one instance attached unscoped (refused
+   * when more than one is).
+   */
   staticAccounts?: string[]
 }
 /** What a flip does. */
 export type FlipPoolGroupEngineScopeResult = {
+  /**
+   * The sections whose 2h attach is left in place (`skip_detach`): every section after the first,
+   * which the latched engine would refuse to detach with the 2h signer. Each is evented
+   * (`PolicyEngineLeftAttached`).
+   */
+  skippedDetach: {
+    /** The chain record's chain; omitted: a default section. */
+    remoteChainSelector?: bigint
+    /** The named policy; omitted: the group's own sections. */
+    policyId?: number
+  }[]
   /** The sections flipped, in transaction order (`'default'`, a chain, a policy id, or both). */
   sections: {
     /** The chain record's chain; omitted: a default section. */
@@ -3030,38 +3064,66 @@ export type FlipPoolGroupEngineScopeResult = {
 /** Unsigned params of `filePoolGroupExitNotice`. */
 export type GenerateFilePoolGroupExitNoticeParams =
   SolanaGenerateParams<FilePoolGroupExitNoticeParams>
+/** Unsigned result of `filePoolGroupExitNotice`. */
+export type GenerateFilePoolGroupExitNoticeResult = PoolGroupUnsignedResult
+/** Signed result of `filePoolGroupExitNotice`. */
+export type ExecuteFilePoolGroupExitNoticeResult = PoolGroupExecuteResult
 /** Signed params of `filePoolGroupExitNotice`. */
 export type ExecuteFilePoolGroupExitNoticeParams =
   SolanaExecuteParams<FilePoolGroupExitNoticeParams>
 /** Unsigned params of `closePoolGroupExitNotice`. */
 export type GenerateClosePoolGroupExitNoticeParams =
   SolanaGenerateParams<ClosePoolGroupExitNoticeParams>
+/** Unsigned result of `closePoolGroupExitNotice`. */
+export type GenerateClosePoolGroupExitNoticeResult = PoolGroupUnsignedResult
+/** Signed result of `closePoolGroupExitNotice`. */
+export type ExecuteClosePoolGroupExitNoticeResult = PoolGroupExecuteResult
 /** Signed params of `closePoolGroupExitNotice`. */
 export type ExecuteClosePoolGroupExitNoticeParams =
   SolanaExecuteParams<ClosePoolGroupExitNoticeParams>
 /** Unsigned params of `releasePoolGroupLeftSlot`. */
 export type GenerateReleasePoolGroupLeftSlotParams =
   SolanaGenerateParams<ReleasePoolGroupLeftSlotParams>
+/** Unsigned result of `releasePoolGroupLeftSlot`. */
+export type GenerateReleasePoolGroupLeftSlotResult = PoolGroupUnsignedResult
+/** Signed result of `releasePoolGroupLeftSlot`. */
+export type ExecuteReleasePoolGroupLeftSlotResult = PoolGroupExecuteResult
 /** Signed params of `releasePoolGroupLeftSlot`. */
 export type ExecuteReleasePoolGroupLeftSlotParams =
   SolanaExecuteParams<ReleasePoolGroupLeftSlotParams>
 /** Unsigned params of `setPoolGroupProviders`. */
 export type GenerateSetPoolGroupProvidersParams = SolanaGenerateParams<SetPoolGroupProvidersParams>
+/** Unsigned result of `setPoolGroupProviders`. */
+export type GenerateSetPoolGroupProvidersResult = PoolGroupUnsignedResult
+/** Signed result of `setPoolGroupProviders`. */
+export type ExecuteSetPoolGroupProvidersResult = PoolGroupExecuteResult
 /** Signed params of `setPoolGroupProviders`. */
 export type ExecuteSetPoolGroupProvidersParams = SolanaExecuteParams<SetPoolGroupProvidersParams>
 /** Unsigned params of `provePoolGroupLaneUid`. */
 export type GenerateProvePoolGroupLaneUidParams = SolanaGenerateParams<ProvePoolGroupLaneUidParams>
+/** Unsigned result of `provePoolGroupLaneUid`. */
+export type GenerateProvePoolGroupLaneUidResult = PoolGroupUnsignedResult
+/** Signed result of `provePoolGroupLaneUid`. */
+export type ExecuteProvePoolGroupLaneUidResult = PoolGroupExecuteResult
 /** Signed params of `provePoolGroupLaneUid`. */
 export type ExecuteProvePoolGroupLaneUidParams = SolanaExecuteParams<ProvePoolGroupLaneUidParams>
 /** Unsigned params of `setPoolGroupPolicyRemotePoolEntry`. */
 export type GenerateSetPoolGroupPolicyRemotePoolEntryParams =
   SolanaGenerateParams<SetPoolGroupPolicyRemotePoolEntryParams>
+/** Unsigned result of `setPoolGroupPolicyRemotePoolEntry`. */
+export type GenerateSetPoolGroupPolicyRemotePoolEntryResult = PoolGroupUnsignedResult
+/** Signed result of `setPoolGroupPolicyRemotePoolEntry`. */
+export type ExecuteSetPoolGroupPolicyRemotePoolEntryResult = PoolGroupExecuteResult
 /** Signed params of `setPoolGroupPolicyRemotePoolEntry`. */
 export type ExecuteSetPoolGroupPolicyRemotePoolEntryParams =
   SolanaExecuteParams<SetPoolGroupPolicyRemotePoolEntryParams>
 /** Unsigned params of `setPoolGroupSendBudget`. */
 export type GenerateSetPoolGroupSendBudgetParams =
   SolanaGenerateParams<SetPoolGroupSendBudgetParams>
+/** Unsigned result of `setPoolGroupSendBudget`. */
+export type GenerateSetPoolGroupSendBudgetResult = PoolGroupUnsignedResult
+/** Signed result of `setPoolGroupSendBudget`. */
+export type ExecuteSetPoolGroupSendBudgetResult = PoolGroupExecuteResult
 /** Signed params of `setPoolGroupSendBudget`. */
 export type ExecuteSetPoolGroupSendBudgetParams = SolanaExecuteParams<SetPoolGroupSendBudgetParams>
 /** Unsigned params of `flipPoolGroupEngineScope`. */

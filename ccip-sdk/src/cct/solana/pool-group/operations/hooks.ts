@@ -15,7 +15,15 @@ import {
   normalizeBlocklistAddress,
   poolGroupPdas,
 } from '../accounts.ts'
-import { ENGINE_SCOPED_AUTHORITY, decodeHookConfig, keyOrNull, toBigInt } from '../decode.ts'
+import {
+  ENGINE_SCOPED_AUTHORITY,
+  HOOK_FLAG_EXTERNAL_BLOCKLIST,
+  HOOK_FLAG_EXTERNAL_ENTRIES,
+  HOOK_FLAG_EXTERNAL_RAW_ENTRY,
+  decodeHookConfig,
+  keyOrNull,
+  toBigInt,
+} from '../decode.ts'
 import { POOL_GROUPS_PROGRAM_IDL } from '../program.ts'
 import type {
   GetPoolGroupHooksParams,
@@ -26,12 +34,6 @@ import type {
   PoolGroupHookList,
 } from '../types.ts'
 import { decodeOwned, listProgramAccounts, memcmp, parsePoolGroupProgram } from './common.ts'
-import {
-  HOOK_FLAG_EXTERNAL_BLOCKLIST,
-  HOOK_FLAG_EXTERNAL_ENTRIES,
-  HOOK_FLAG_EXTERNAL_RAW_ENTRY,
-  readExternalBlocklist,
-} from './stage-2i.ts'
 
 const disc = (name: string) => BorshAccountsCoder.accountDiscriminator(name)
 const RECORDS = ['Group', 'GroupChainPolicy', 'Policy', 'PolicyChainRecord'] as const
@@ -360,5 +362,19 @@ export class HasPoolGroupListEntry extends SolanaQuery<
         : poolGroupPdas.blocklistEntry(program, list, blocklistKey(address))
     const account = await chain.connection.getAccountInfo(entry)
     return !!account?.owner.equals(program)
+  }
+}
+
+/** A decoded `ExternalBlocklist` commitment (`[version, bump, program, list]`). @internal */
+export async function readExternalBlocklist(
+  chain: SolanaChain,
+  program: PublicKey,
+  commitment: PublicKey,
+): Promise<{ program: string; list: string } | null> {
+  const info = await chain.connection.getAccountInfo(commitment)
+  if (!info || !info.owner.equals(program) || info.data.length < 8 + 2 + 64) return null
+  return {
+    program: new PublicKey(info.data.subarray(10, 42)).toBase58(),
+    list: new PublicKey(info.data.subarray(42, 74)).toBase58(),
   }
 }

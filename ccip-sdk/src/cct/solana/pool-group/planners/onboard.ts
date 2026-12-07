@@ -43,7 +43,11 @@ import { U64_MAX, validateBigInt, validateInteger } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
 import { POOL_GROUP_CHAIN_OPERATIONS } from '../operations/chains.ts'
 import { parsePoolGroupProgram, parsePoolGroupRef } from '../operations/common.ts'
-import { POOL_GROUP_FEE_TOKEN_OPERATIONS, parseFeeTokenList } from '../operations/fee-tokens.ts'
+import {
+  POOL_GROUP_FEE_TOKEN_OPERATIONS,
+  parseFeeTokenList,
+  requireStageFeeTokenCap,
+} from '../operations/fee-tokens.ts'
 import { GetPoolGroupPolicy } from '../operations/get-pool-group-policy.ts'
 import { POOL_GROUP_LANE_OPERATIONS } from '../operations/lanes.ts'
 import { POOL_GROUP_LIFECYCLE_OPERATIONS } from '../operations/lifecycle.ts'
@@ -51,7 +55,7 @@ import { parseMemberChains } from '../operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
 import { parseLaneKeys } from '../operations/write-common.ts'
 import { packPoolGroupTransactions } from '../packer.ts'
-import { getPoolGroupProgramFeatures } from '../program.ts'
+import { poolGroupProgramStage, stageAtLeast } from '../program.ts'
 import { policyRole } from '../roles.ts'
 import type {
   GetPoolGroupChainResult,
@@ -701,9 +705,9 @@ export async function readOnboardingInputs(
       // not a mint: the token steps refuse it with their own reason
     }
   })
-  const parity2h = (await getPoolGroupProgramFeatures(ctx.chain, ctx.ref.program)).includes(
-    'parity2h',
-  )
+  const stage = await poolGroupProgramStage(ctx.chain, ctx.ref.program)
+  const parity2h = stageAtLeast(stage, '2h')
+  requireStageFeeTokenCap(NAME, 'solana.feeTokens', stage, parsed.feeTokens)
   return { state, tokenSteps, policies, mintDecimals, parity2h }
 }
 

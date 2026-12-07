@@ -168,11 +168,11 @@ describe('S9b: the program Token-2022 TLV walk and the fee-mint filter', () => {
       isParam('feeTokens', /TooManyGroupFeeTokens/),
     )
     assert.throws(
-      () => requireFeeTokenList('op', [PublicKey.default]),
+      () => requireFeeTokenList('op', [PublicKey.default], 4),
       isParam('feeTokens[0]', /InvalidFeeToken/),
     )
     assert.throws(
-      () => requireFeeTokenList('op', [key(1), key(1)]),
+      () => requireFeeTokenList('op', [key(1), key(1)], 4),
       isParam('feeTokens[1]', /twice/),
     )
   })
@@ -490,6 +490,7 @@ describe('S9b: the token pause on the 64-byte slot', () => {
           [facts({ group: OTHER.toBase58(), flags: [false, false], member: true })],
           pause,
           [owner],
+          '2h',
         ),
       isParam('tokenAddresses[0]', /MintIsMemberOfOtherGroup/),
     )
@@ -499,14 +500,30 @@ describe('S9b: the token pause on the 64-byte slot', () => {
     const left = { group: OTHER.toBase58(), flags: [false, false] as const, left: true }
     assert.throws(
       () =>
-        planTokenPause('op', group, G, authority, [facts(left, { leftCutOver: true })], pause, []),
+        planTokenPause(
+          'op',
+          group,
+          G,
+          authority,
+          [facts(left, { leftCutOver: true })],
+          pause,
+          [],
+          '2h',
+        ),
       isParam('tokenAddresses[0]', /TokenPauseNoRelationship|co-sign/),
     )
     assert.throws(
       () =>
-        planTokenPause('op', group, G, authority, [facts(left, { leftCutOver: false })], pause, [
-          owner,
-        ]),
+        planTokenPause(
+          'op',
+          group,
+          G,
+          authority,
+          [facts(left, { leftCutOver: false })],
+          pause,
+          [owner],
+          '2h',
+        ),
       isParam('tokenAddresses[0]', /cut over first/),
     )
     const ok = planTokenPause(
@@ -517,6 +534,7 @@ describe('S9b: the token pause on the 64-byte slot', () => {
       [facts(left, { leftCutOver: true })],
       pause,
       [owner],
+      '2h',
     )
     assert.ok(ok.entries[0]![0]!.proof.equals(OTHER))
   })
@@ -533,6 +551,7 @@ describe('S9b: the token pause on the 64-byte slot', () => {
         { direction: 'inbound', paused: true },
       ],
       [],
+      '2h',
     )
     assert.equal(ok.entries.flat().length, 2)
   })

@@ -23,6 +23,7 @@ import type { MultiTokenPoolStepSigner } from '../../multi-token-pool.ts'
 import { type GroupAccount, poolGroupsCoder } from './accounts.ts'
 import { POOL_GROUP_POLICY_TYPES } from './decode.ts'
 import type { IdlPolicySections } from './lane.ts'
+import { type PoolGroupProgramStage, stageAtLeast } from './program.ts'
 import { type IdlPolicySection, policySectionType } from './sections.ts'
 import {
   type PoolGroupAdminRules,
@@ -477,17 +478,32 @@ export const emptyPoolGroupRoles = (): PoolGroupRoles => ({
 })
 
 /** The decoded role table → {@link PoolGroupRoles} (empty on version 1). @internal */
-export function decodeRoleTable(group: Pick<GroupAccount, 'version' | 'roles'>): PoolGroupRoles {
+export function decodeRoleTable(
+  group: Pick<GroupAccount, 'version' | 'roles'> & { grants?: ReadonlyMap<string, number> },
+): PoolGroupRoles {
   const roles = emptyPoolGroupRoles()
   if (!isMigrated(group)) return roles
   POOL_GROUP_ROLES.forEach((role, i) => {
-    const set = group.roles.sets[i]
-    if (set)
-      roles[role] = set.holders
-        .slice(0, Math.min(set.count, MAX_ROLE_HOLDERS))
-        .map((h) => h.toBase58())
+    const inline = inlineRoleHolders(group, role)
+    // 2i a15: then the holders through a grant (the grants `group` carries: a listing passes all)
+    const viaGrant = [...(group.grants ?? [])]
+      .filter(([holder, mask]) => mask & (1 << i) && !inline.includes(holder))
+      .map(([holder]) => holder)
+    roles[role] = [...inline, ...viaGrant]
   })
   return roles
+}
+
+/** A role's inline holders (at most {@link MAX_ROLE_HOLDERS}), without its grant holders. @internal */
+export function inlineRoleHolders(
+  group: Pick<GroupAccount, 'version' | 'roles'>,
+  role: PoolGroupRole,
+): string[] {
+  if (!isMigrated(group)) return []
+  const set = group.roles.sets[POOL_GROUP_ROLES.indexOf(role)]
+  return set
+    ? set.holders.slice(0, Math.min(set.count, MAX_ROLE_HOLDERS)).map((h) => h.toBase58())
+    : []
 }
 
 const keyOrNull = (key: PublicKey): string | null =>
@@ -607,11 +623,11 @@ export function roleOfIdl(value: unknown): PoolGroupRole | undefined {
  */
 export function requireSkipDetachAllowed(
   operation: string,
-  stage: '2h' | '2i' | undefined,
+  stage: PoolGroupProgramStage,
   group: GroupRoleFacts,
   authority: PublicKey,
 ): void {
-  if (stage !== '2i' || isGroupOwner(group, authority)) return
+  if (!stageAtLeast(stage, '2i') || isGroupOwner(group, authority)) return
   if (group.owner.equals(PublicKey.default) && holdsRole(group, authority, 'CONFIG_ROLE')) return
   throw new CCTParamsInvalidError(
     operation,
@@ -625,5 +641,5 @@ export function requireSkipDetachAllowed(
  * emergency path a CCV notice exempts); `policy_gate(SECURITY)` on 2h.
  * @internal
  */
-export const activateNowGate = (stage: '2h' | '2i' | undefined): PoolGroupGate =>
-  stage === '2i' ? { kind: 'owner' } : policyRole('SECURITY_ROLE')
+export const activateNowGate = (stage: PoolGroupProgramStage): PoolGroupGate =>
+  stageAtLeast(stage, '2i') ? { kind: 'owner' } : policyRole('SECURITY_ROLE')

@@ -134,15 +134,31 @@ export async function readExitNotices(
 }
 
 /**
+ * What a paused exit needs to know (`ExitPeel::allows`): the program's stage, the mints' notices
+ * against the group, the cluster's time and the program's delays (`get_governance_delays`, so a
+ * short-delays test build is judged by its own window, review A m6).
+ * @internal
+ */
+export type PausedExits = {
+  /** The program has P-G (2i); before it no notice exists and the 2h refusal stands. */
+  is2i: boolean
+  /** The notices against the group, by mint. */
+  notices: ReadonlyMap<string, PoolGroupExitNotice>
+  /** The cluster's unix time. */
+  now: bigint
+  /** The program's delays. */
+  delays: Pick<PoolGroupGovernanceDelays, 'ownerExitDelay' | 'ownerExitWindow'>
+}
+
+/**
  * The paused-exit rule of one lane or member (`ExitPeel::allows`): refuses unless a 2i program
  * holds a usable notice of the mint. The refusals name the program's errors: no notice (the exit's
  * own pause error, with the exit-notice remedy on 2i), `ExitNoticeNotMatured`, `ExitNoticeExpired`.
  *
  * @param pause - What pauses the exit (for the message).
- * @param notice - The mint's notice against the group, if any.
- * @param now - The cluster's unix time.
- * @param is2i - The program has P-G (`parity2i`); on 2h no notice exists and the 2h refusal stands.
+ * @param mint - The token (base58).
  * @param refusal - The program error of a paused exit without a notice.
+ * @returns The notice that lets the exit through.
  * @throws {@link CCTParamsInvalidError} unless a usable notice lets the exit through
  * @internal
  */
@@ -151,21 +167,21 @@ export function requirePausedExit(
   param: string,
   where: string,
   pause: string,
-  notice: PoolGroupExitNotice | undefined,
-  now: bigint,
-  is2i: boolean,
-  refusal = 'LanePausedByGroup',
-): void {
-  const remedy = is2i
-    ? '; or the token owner files an exit notice (fileMultiTokenPoolExitNotice) and exits once it matures, within its window'
+  mint: string,
+  exits: PausedExits,
+  refusal: 'LanePausedByGroup' | 'MemberPausedByGroup' = 'LanePausedByGroup',
+): PoolGroupExitNotice {
+  const notice = exits.notices.get(mint)
+  const remedy = exits.is2i
+    ? '; or the token owner files an exit notice (filePoolGroupExitNotice) and exits once it matures, within its window'
     : ''
   if (!notice)
     throw new CCTParamsInvalidError(
       operation,
       param,
-      `${where} is paused by the pool group (${pause}) (${refusal}): the group lifts that pause (its owner or UNPAUSER_ROLE), or a CONFIG_ROLE, TOKEN_MANAGER_ROLE or CONNECTION_ROLE holder detaches the lane (detachPoolGroupMemberLanes)${remedy}`,
+      `${where} is paused by the pool group (${pause}) (${refusal}): the group lifts that pause (its owner or UNPAUSER_ROLE), or a group role closes or detaches it${remedy}`,
     )
-  const { status, maturesAt, expiresAt } = exitNoticeStatus(notice.filedAt, now)
+  const { status, maturesAt, expiresAt } = exitNoticeStatus(notice.filedAt, exits.now, exits.delays)
   if (status === 'immature')
     throw new CCTParamsInvalidError(
       operation,
@@ -178,4 +194,5 @@ export function requirePausedExit(
       param,
       `${where} is paused by the pool group (${pause}) and its exit notice expired at ${expiresAt} (ExitNoticeExpired): close it and file a new one`,
     )
+  return notice
 }

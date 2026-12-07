@@ -17,7 +17,7 @@ import type {
 } from '../../multi-token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import type { PoolGroupEvent } from './events.ts'
-
+import type { PoolGroupFollowUp } from './write-types.ts'
 /**
  * Pool-group features a pool program may have, probed per instruction: `groups` (pool groups and
  * policies), `hooks` (allowlists, blocklists and policy engines), `drivenLanes` (group-driven lanes),
@@ -42,6 +42,15 @@ export const POOL_GROUP_FEATURES = [
 ] as const
 /** One pool-group feature. */
 export type PoolGroupFeature = (typeof POOL_GROUP_FEATURES)[number]
+
+/**
+ * The stages of a pool-groups program, oldest first: `2g`, `2h` (`parity2h`) and `2i` (`parity2i`).
+ * The SDK picks its encodings by the stage the program answers; a later 2i group adds its stage
+ * at the end.
+ */
+export const POOL_GROUP_PROGRAM_STAGES = ['2g', '2h', '2i'] as const
+/** One pool-groups program stage. */
+export type PoolGroupProgramStage = (typeof POOL_GROUP_PROGRAM_STAGES)[number]
 
 /** The four policy classes. CONNECTION covers the EVM connection and remote pool types; FEE covers fee and overhead. */
 export const POOL_GROUP_POLICY_CLASSES = ['connection', 'fee', 'rateLimit', 'security'] as const
@@ -546,7 +555,7 @@ export type PoolGroupRegistry = {
    */
   boundMemberCount: number
   /**
-   * The fee tokens the group lists besides each member's own mint, in list order (at most 4): a
+   * The fee tokens the group lists besides each member's own mint, in list order (at most 4 on 2h, 12 on 2i): a
    * member's removal sweeps its fee vault of each to the group's fee recipient. Empty on version 1.
    */
   feeTokens: string[]
@@ -1077,11 +1086,17 @@ export type PoolGroupLane2iState = PoolGroupLaneKey & {
   ccvInlineLockedUntil: bigint
   /** The lane stores a BPS fee of 10,000 (a 2h residual): fee edits must lower it. */
   feeBps10000: boolean
+  /**
+   * The lane takes RATE_LIMIT from a record and its FTF override was read and is not governed (or
+   * missing): on a 2g-era group,
+   * `initPoolGroupLaneFtfBuckets` (after `migratePoolGroupRecords`) gives it one.
+   */
+  needsFtfBuckets: boolean
 }
 /** Result of `getPoolGroup2iState`: where a pool group stands between 2h and 2i. */
 export type GetPoolGroup2iStateResult = {
   /** What the program decodes: the SDK's encodings follow it. */
-  programStage: '2h' | '2i'
+  programStage: PoolGroupProgramStage
   /** `'2i'` once a 2i writer wrote the group's 2i fields. */
   groupShape: '2h' | '2i'
   /** The group's 2i fields (all 0 in the 2h shape). */
@@ -1121,16 +1136,15 @@ export type GetPoolGroup2iStateResult = {
   /** The lanes read, linked to the group. */
   lanes: PoolGroupLane2iState[]
   /** The runbook steps left, in their required order. */
-  steps: {
-    /** The step's op. */
-    step: 'migrateRecords' | 'migrateLanes' | 'stampLaneRateLimits'
-    /** Its lanes. */
-    lanes: PoolGroupLaneKey[]
-    /** Its chains. */
-    selectors: bigint[]
-  }[]
-  /** No 2i writer has written the group or the lanes read: a rollback to 2h loses nothing. */
-  rollbackWindowOpen: boolean
+  steps: PoolGroupFollowUp[]
+  /**
+   * Whether a 2i write was found in what was read: `'closed'` (the group's 2i fields, a record's
+   * remote pool entries, WIDE mode or UID generation, or a stamped or revision-2 lane read), `'open'`
+   * (nothing found, and `lanes` named every lane to check), `'unknown'` (nothing found, no lane
+   * read). Exit notices, governed FTF overrides and left slots are not read: a rollback decision
+   * checks them too.
+   */
+  rollbackWindow: 'open' | 'closed' | 'unknown'
 }
 /** Params of `getPoolGroupGovernanceDelays`. */
 export type GetPoolGroupGovernanceDelaysParams = PoolGroupProgramRef
@@ -1161,18 +1175,18 @@ export type GetPoolGroupRoleHoldersResult = {
   /** Every grant of the group was read. */
   complete: boolean
 }
-/** Params of `planPoolGroupTokenPause`. */
-export type PlanPoolGroupTokenPauseParams = PoolGroupRef & {
+/** Params of `getPoolGroupTokenPausePlan`. */
+export type GetPoolGroupTokenPausePlanParams = PoolGroupRef & {
   /** The token the group wants to pause. */
   tokenAddress: string
   /** The token's lanes linked to this group (for the lane-pause alternative). */
   remoteChainSelectors?: bigint[]
 }
 /**
- * Result of `planPoolGroupTokenPause` (2i P-G a3/a5, the contested pause slot): who may take the
+ * Result of `getPoolGroupTokenPausePlan` (2i P-G a3/a5, the contested pause slot): who may take the
  * token's one pause slot for this group, and the ways forward.
  */
-export type PlanPoolGroupTokenPauseResult = {
+export type GetPoolGroupTokenPausePlanResult = {
   /**
    * The slot: `'free'` (no tail, or another group's idle, non-member, non-left slot: the group's
    * PAUSER alone), `'own'` (this group holds it), `'otherMember'` (the token is a bound member of

@@ -1,4 +1,6 @@
 /**
+ * Test fixture (not published): the 2h IDL the 2i one must stay a superset of (s11 layout tests).
+ *
  * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2h groups 1-4 with the group 4 review fixes: EVM-parity policy types and transfer path, membership and fee custody, pool-data providers and 48-chain caps).
  *
  * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@7b2843b (branch solana-groups-2h),

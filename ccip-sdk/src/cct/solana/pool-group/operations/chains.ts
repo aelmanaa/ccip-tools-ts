@@ -34,7 +34,11 @@ import {
   sectionType,
   sectionValue,
 } from '../sections.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   AddPoolGroupChainParams,
   InheritPoolGroupDefaultParams,
@@ -122,7 +126,7 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedChain,
+    parsed: StagedPoolGroupWrite<ParsedChain>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)
@@ -236,7 +240,7 @@ export class RemovePoolGroupChain extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedChain,
+    parsed: StagedPoolGroupWrite<ParsedChain>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector } = parsed
     const { group, address, record } = await readGroupChain(this.name, chain, ref, selector)
@@ -361,7 +365,7 @@ export class SetPoolGroupChainPolicy extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedChainSection,
+    parsed: StagedPoolGroupWrite<ParsedChainSection>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector, section } = parsed
     const type = sectionType(section)
@@ -525,7 +529,7 @@ export class InheritPoolGroupDefault extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedInherit,
+    parsed: StagedPoolGroupWrite<ParsedInherit>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector, recordType } = parsed
     const { group, address, record } = await readGroupChain(this.name, chain, ref, selector)
@@ -635,7 +639,7 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedDefault,
+    parsed: StagedPoolGroupWrite<ParsedDefault>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, section } = parsed
     const type = sectionType(section)

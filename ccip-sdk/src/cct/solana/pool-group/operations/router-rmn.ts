@@ -38,7 +38,11 @@ import { isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { notTransient, readRegistry, registryOf } from '../remote-lane.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   PoolGroupGuardOptions,
   PoolGroupWriteParams,
@@ -186,7 +190,7 @@ abstract class MemberStateAdminWrite<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedMemberAdmin,
+    parsed: StagedPoolGroupWrite<ParsedMemberAdmin>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, mints, value } = parsed
     const { param, ix } = this.target

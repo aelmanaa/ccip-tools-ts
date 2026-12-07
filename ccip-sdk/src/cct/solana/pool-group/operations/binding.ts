@@ -25,7 +25,11 @@ import { isUnread } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { type PoolGroupGate, policyRole, requireGate } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   PoolGroupGuardOptions,
   SetPoolGroupRateLimitDecimalsParams,
@@ -251,7 +255,7 @@ export class SetPoolGroupRateLimitDecimals extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedBinding,
+    parsed: StagedPoolGroupWrite<ParsedBinding>,
   ): Promise<PoolGroupWritePlan<SetPoolGroupRateLimitDecimalsResult>> {
     const { ref, authority, policyId, step } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)

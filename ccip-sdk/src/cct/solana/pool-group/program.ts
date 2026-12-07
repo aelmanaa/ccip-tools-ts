@@ -33,10 +33,14 @@ import {
 } from '../../../solana/utils.ts'
 import { CCTOperationUnsupportedError } from '../../errors.ts'
 import { deriveEventAuthorityPda, deriveTokenPoolProgramDataPda } from '../programs/token-pool.ts'
-import { type PoolGroupFeature, POOL_GROUP_FEATURES } from './types.ts'
+import {
+  type PoolGroupFeature,
+  type PoolGroupProgramStage,
+  POOL_GROUP_FEATURES,
+  POOL_GROUP_PROGRAM_STAGES,
+} from './types.ts'
 
-/** The program stage the SDK encodes pool-group writes for. @internal */
-export type PoolGroupProgramStage = '2h' | '2i'
+export type { PoolGroupProgramStage } from './types.ts'
 
 /** Base-pool types the burn-mint IDL does not repeat (event-only types since 2h, e.g. `LaneMigrationCase`). */
 const BASE_ONLY_TYPES = POOL_GROUPS_BASE_IDL.types.filter(
@@ -307,82 +311,73 @@ export async function hasParity2h(chain: SolanaChain, poolProgram: PublicKey): P
   return probeCache(chain)(chain, poolProgram.toBase58(), slot, 'parity2h')
 }
 
+/** The probe feature that proves each stage (a 2g program answers `roles`). */
+const STAGE_FEATURE: Readonly<Record<PoolGroupProgramStage, PoolGroupFeature>> = {
+  '2g': 'roles',
+  '2h': 'parity2h',
+  '2i': 'parity2i',
+}
+
+/** Whether `stage` is `min` or later ({@link POOL_GROUP_PROGRAM_STAGES} order). @internal */
+export const stageAtLeast = (stage: PoolGroupProgramStage, min: PoolGroupProgramStage): boolean =>
+  POOL_GROUP_PROGRAM_STAGES.indexOf(stage) >= POOL_GROUP_PROGRAM_STAGES.indexOf(min)
+
 /**
- * The stage of a pool-groups program the SDK encodes its writes for: `'2i'` with `parity2i` (the
- * merged 2i groups P-L, P-H, P-T, P-G), else `'2h'`. A later 2i group (b1, b2, b3a) adds its own
- * feature and stage here, so every 2i-only encoding keys on what the program answers, never on the
- * SDK version. Two probes at most, memoised per last-deploy slot (an upgrade in place re-probes).
+ * The stage of a pool-groups program: the newest stage whose feature it answers, probed newest
+ * first (a 2i program proves 2h without its own probe). Every stage-dependent encoding keys on it,
+ * never on the SDK version; a later group (b1, b2, b3a) appends its stage to
+ * {@link POOL_GROUP_PROGRAM_STAGES} and its feature here. Memoised per last-deploy slot, so an
+ * upgrade in place re-probes.
  *
- * @param chain - The Solana chain.
- * @param poolProgram - The pool program.
- * @returns The stage; a program without `parity2h` is refused.
- * @throws {@link CCTOperationUnsupportedError} if the program lacks `parity2h` (`operation` names
- *   the write), or a probe answers neither present nor absent
+ * @returns The stage; `'2g'` for a program without `parity2h`.
+ * @throws {@link CCTOperationUnsupportedError} if a probe answers neither present nor absent
  * @throws the RPC's errors, unchanged
  * @internal
  */
 export async function poolGroupProgramStage(
   chain: SolanaChain,
   poolProgram: PublicKey,
-  operation = 'poolGroupProgramStage',
 ): Promise<PoolGroupProgramStage> {
-  await requireParity2h(chain, poolProgram, operation)
   const slot = await lastDeploySlot(chain, poolProgram)
-  return (await probeCache(chain)(chain, poolProgram.toBase58(), slot, 'parity2i')) ? '2i' : '2h'
+  const cached = probeCache(chain)
+  for (const stage of [...POOL_GROUP_PROGRAM_STAGES].reverse())
+    if (stage === '2g' || (await cached(chain, poolProgram.toBase58(), slot, STAGE_FEATURE[stage])))
+      return stage
+  return '2g'
+}
+
+/** What to do to reach each stage, for the refusal. */
+const STAGE_REMEDY: Readonly<Record<PoolGroupProgramStage, string>> = {
+  '2g': 'upgrade the pool program',
+  '2h': 'upgrade it to 2h, or write with an SDK release from before pool-group 2h support',
+  '2i': 'upgrade it to 2i first',
 }
 
 /**
- * Refuses an encoding only a 2i program decodes (a new instruction, a new variant, or an account
- * list a 2h program reads otherwise) when `stage` is not 2i.
+ * Refuses what only a program at `min` or later decodes (a new instruction, variant or account
+ * list) when `stage` is earlier.
  *
  * @param stage - The program's stage ({@link poolGroupProgramStage}).
+ * @param min - The stage `what` needs.
  * @param poolProgram - The pool program, for the error.
  * @param operation - The write, for the error.
- * @param what - What needs 2i, for the error.
- * @throws {@link CCTOperationUnsupportedError} (`missing`, feature `parity2i`) on a 2h program
+ * @param what - What needs it, for the error.
+ * @throws {@link CCTOperationUnsupportedError} (`missing`, the stage's feature) otherwise
  * @internal
  */
-export function requireStage2i(
+export function requireStage(
   stage: PoolGroupProgramStage,
+  min: PoolGroupProgramStage,
   poolProgram: PublicKey,
   operation: string,
   what: string,
 ): void {
-  if (stage === '2i') return
+  if (stageAtLeast(stage, min)) return
   throw new CCTOperationUnsupportedError(operation, 'missing', {
     context: {
       poolProgram: poolProgram.toBase58(),
-      feature: 'parity2i',
-      reason: `${what} needs the 2i pool program; this one is at stage 2h: upgrade it first`,
-    },
-  })
-}
-
-/**
- * Refuses a write to a program without `parity2h` (a 2g program, back-compat B): the SDK encodes
- * pool-group writes for 2h only. The pause ops are byte-identical on both and skip this check.
- *
- * @param chain - The Solana chain.
- * @param poolProgram - The pool program.
- * @param operation - The write, for the error.
- * @throws {@link CCTOperationUnsupportedError} if the program lacks `parity2h`, or a probe answers
- *   neither present nor absent
- * @throws the RPC's errors, unchanged
- * @internal
- */
-export async function requireParity2h(
-  chain: SolanaChain,
-  poolProgram: PublicKey,
-  operation: string,
-): Promise<void> {
-  // one probe, memoised per last-deploy slot (an upgrade in place re-probes)
-  if (await hasParity2h(chain, poolProgram)) return
-  throw new CCTOperationUnsupportedError(operation, 'missing', {
-    context: {
-      poolProgram: poolProgram.toBase58(),
-      feature: 'parity2h',
-      reason:
-        'the pool program is at stage 2g: upgrade it to 2h, or write with an SDK release from before pool-group 2h support',
+      feature: STAGE_FEATURE[min],
+      reason: `${what} needs the ${min} pool program; this one is at stage ${stage}: ${STAGE_REMEDY[min]}`,
     },
   })
 }

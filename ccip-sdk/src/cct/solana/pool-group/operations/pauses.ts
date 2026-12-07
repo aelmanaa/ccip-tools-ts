@@ -32,7 +32,11 @@ import { readPoolState } from '../multi-token-pool-lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { type GroupRoleFacts, type PoolGroupGate, requireGate } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   PoolGroupGuardOptions,
   SetPoolGroupChainPauseParams,
@@ -187,7 +191,7 @@ export class SetPoolGroupPause extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedGroupPause,
+    parsed: StagedPoolGroupWrite<ParsedGroupPause>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, paused } = parsed
     // one read: the chain list and the record flags come from the same slot (S4 review m7); a
@@ -343,7 +347,7 @@ export class SetPoolGroupChainPause extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedChainPause,
+    parsed: StagedPoolGroupWrite<ParsedChainPause>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector } = parsed
     const address = poolGroupPdas.groupChain(ref.program, ref.group, selector)
@@ -525,7 +529,7 @@ export class SetPoolGroupLanePause extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedLanePause,
+    parsed: StagedPoolGroupWrite<ParsedLanePause>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, mint } = parsed
     const selectors =

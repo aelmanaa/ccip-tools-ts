@@ -7,13 +7,22 @@
  * @packageDocumentation
  */
 
-import type { AddressLookupTableAccount, PublicKey, TransactionInstruction } from '@solana/web3.js'
+import {
+  type AddressLookupTableAccount,
+  type TransactionInstruction,
+  PublicKey,
+} from '@solana/web3.js'
 
 import { CCIPWalletInvalidError } from '../../../errors/index.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { isWallet } from '../../../solana/types.ts'
 import { canonicalHash } from '../../canonical.ts'
-import { type CCTStateChange, CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
+import {
+  type CCTStateChange,
+  CCTOperationUnsupportedError,
+  CCTParamsInvalidError,
+  CCTStateChangedError,
+} from '../../errors.ts'
 import { snapshotChanges } from '../../multi-token-pool-guard-core.ts'
 import type {
   MultiTokenPoolLaneFinding,
@@ -37,8 +46,19 @@ import {
   packPoolGroupTransactions,
   readLookupTables,
 } from './packer.ts'
-import { type PoolGroupProgramStage, poolGroupProgramStage } from './program.ts'
-import { attachRoleGrantsToItems, stripRoleGrants } from './role-grants.ts'
+import {
+  type PoolGroupProgramStage,
+  poolGroupProgramStage,
+  requireStage,
+  stageAtLeast,
+} from './program.ts'
+import {
+  type PoolGroupRoleGrant,
+  type RoleGrantsByHolder,
+  attachRoleGrants,
+  readRoleGrants,
+  stripRoleGrants,
+} from './role-grants.ts'
 import { poolGroupTransactionsHash } from './snapshot.ts'
 import type { PoolGroupLaneKey } from './types.ts'
 import {
@@ -81,12 +101,23 @@ export type ParsedPoolGroupWrite = {
    * rest is built without them.
    */
   excludedLanes?: PoolGroupLaneKey[]
+}
+
+/**
+ * A parsed write as `plan` receives it: the base resolves the program's stage
+ * (`poolGroupProgramStage`) and the role grants of its signers before planning, so no op reads
+ * them itself and none can forget to.
+ * @internal
+ */
+export type StagedPoolGroupWrite<P extends ParsedPoolGroupWrite> = P & {
+  /** The program's stage: it selects the encodings and account lists (`stageAtLeast`). */
+  programStage: PoolGroupProgramStage
   /**
-   * The program's stage (`poolGroupProgramStage`), set by the base before `plan`: `'2i'` selects
-   * the 2i encodings and account lists. Unset for the pause ops (`writesTo2g`), whose encoding is
-   * the same on every stage.
+   * 2i a15: the signers' `GroupRoleGrant`s (authority and payer), by holder; empty when the
+   * program is before 2i or the signers hold no grant. The gates read them, `fittedItems` counts
+   * them while packing, and the base appends them to gated instructions.
    */
-  programStage?: PoolGroupProgramStage
+  signerGrants: RoleGrantsByHolder
 }
 
 /** What an op's plan returns: its items, the values its snapshot keeps, and how to judge it. @internal */
@@ -371,7 +402,44 @@ export abstract class PoolGroupWriteOperation<
   protected readonly writesTo2g: boolean = false
 
   /** Plans the write from current chain state. */
-  protected abstract plan(chain: SolanaChain, parsed: Parsed): Promise<PoolGroupWritePlan<X>>
+  protected abstract plan(
+    chain: SolanaChain,
+    parsed: StagedPoolGroupWrite<Parsed>,
+  ): Promise<PoolGroupWritePlan<X>>
+
+  /**
+   * The stage and signer grants of a parsed write (or a proposal's): the stage gates every op but
+   * the pause ops (`writesTo2g`) on 2h; the grants are read by PDA, one `getMultipleAccounts`, only
+   * on a 2i program and for a write that names its group.
+   */
+  private async stage(chain: SolanaChain, parsed: Parsed): Promise<StagedPoolGroupWrite<Parsed>> {
+    // a pause works on every stage (back-compat B): an unknown stage reads as 2g there (no grants)
+    const programStage = this.writesTo2g
+      ? await poolGroupProgramStage(chain, parsed.program).catch((err: unknown) => {
+          if (err instanceof CCTOperationUnsupportedError) return '2g' as const
+          throw err
+        })
+      : await poolGroupProgramStage(chain, parsed.program)
+    if (!this.writesTo2g)
+      requireStage(
+        programStage,
+        '2h',
+        parsed.program,
+        this.name,
+        'every pool-group write but a pause',
+      )
+    const ref = refOf(parsed)
+    const signerGrants =
+      stageAtLeast(programStage, '2i') && ref
+        ? await readRoleGrants(chain, parsed.program, ref.group, [parsed.authority, parsed.payer])
+        : new Map<string, PoolGroupRoleGrant>()
+    return {
+      ...parsed,
+      programStage,
+      signerGrants,
+      ...(ref && { ref: { ...ref, signerGrants } }),
+    }
+  }
 
   /**
    * The parsed params a proposal's pool-program instructions encode (payer = authority), so the
@@ -424,12 +492,8 @@ export abstract class PoolGroupWriteOperation<
     extra: X
     outcomes?: PoolGroupWritePlan<X>['outcomes']
   }> {
-    // the program's stage picks the 2i encodings (a 2h program refuses 2i-only ones)
-    if (!this.writesTo2g)
-      parsed = {
-        ...parsed,
-        programStage: await poolGroupProgramStage(chain, parsed.program, this.name),
-      }
+    // the program's stage picks the encodings; the signers' grants are read once (2i a15)
+    const staged = await this.stage(chain, parsed)
     // the caller's lookup tables compile the judged simulation too (S9e: a whole-set writer above
     // 24 records does not fit a transaction without its record table); read once, when a plan is
     // judged, and packed with (S9e review m4: a no-op write reads none)
@@ -440,17 +504,21 @@ export abstract class PoolGroupWriteOperation<
         chain.connection,
         parsed.budget?.lookupTableAddresses ?? [],
       ))
-    let current = parsed
+    let current = staged
     const left: MultiTokenPoolLaneFinding[] = []
     let plan: PoolGroupWritePlan<X>
     let judgement: PoolGroupJudgement | null
     for (let round = 0; ; round++) {
       plan = await this.plan(chain, current)
-      // 2i a15: every gated instruction carries its signers' role grants (trailing)
-      if (current.programStage === '2i' && plan.items.length)
+      // 2i a15: every gated instruction carries its signers' grants (trailing; `fittedItems`
+      // already counted and appended them, so this only completes items built outside it)
+      if (staged.signerGrants.size)
         plan = {
           ...plan,
-          items: await attachRoleGrantsToItems(chain, parsed.program, plan.group, plan.items),
+          items: plan.items.map((item) => ({
+            ...item,
+            instructions: attachRoleGrants(parsed.program, staged.signerGrants, item.instructions),
+          })),
         }
       if (!plan.items.length) {
         judgement = null
@@ -715,13 +783,10 @@ export abstract class PoolGroupWriteOperation<
       confirmDropped: Reflect.get(options, 'confirmDropped'),
       confirmCCVChanges: Reflect.get(options, 'confirmCCVChanges'),
     })
-    const decoded = this.fromInstructions(ref, instructions, guardOptions, snapshot.expected)
-    const parsed = this.writesTo2g
-      ? decoded
-      : {
-          ...decoded,
-          programStage: await poolGroupProgramStage(chain, ref.program, this.name),
-        }
+    const parsed = await this.stage(
+      chain,
+      this.fromInstructions(ref, instructions, guardOptions, snapshot.expected),
+    )
     let plan: PoolGroupWritePlan<X>
     let judgement: PoolGroupJudgement | null
     try {
@@ -815,7 +880,10 @@ async function sealedGroupState(
   const { minCCVActivationDelayOf } = await import('./operations/write-common.ts')
   const { group, now } = await readPoolGroup('checkPoolGroupSnapshot', chain, ref)
   const admin = decodeAdminRules(group.admin, now)
-  const roles = decodeRoleTable(group)
+  const { withAllRoleGrants } = await import('./operations/common.ts')
+  const roles = decodeRoleTable(
+    await withAllRoleGrants('checkPoolGroupSnapshot', chain, ref.program, ref.group, group),
+  )
   return {
     'group.version': group.version,
     'group.owner': group.owner.toBase58(),
@@ -836,3 +904,14 @@ async function sealedGroupState(
     'group.securityGeneration': group.securityGeneration,
   }
 }
+
+/** The pool group a parsed write names, when it names one (`parsed.ref`). */
+function refOf(parsed: object): ParsedPoolGroupRef | undefined {
+  const ref: unknown = Reflect.get(parsed, 'ref')
+  return isPoolGroupRef(ref) ? ref : undefined
+}
+
+const isPoolGroupRef = (v: unknown): v is ParsedPoolGroupRef =>
+  v instanceof Object &&
+  Reflect.get(v, 'group') instanceof PublicKey &&
+  Reflect.get(v, 'program') instanceof PublicKey

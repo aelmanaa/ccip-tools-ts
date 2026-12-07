@@ -474,6 +474,7 @@ describe('S8c token pause planning (TokenPauseCall::set)', () => {
       facts,
       tokenPauseWrites(o, i),
       co ? [co] : [],
+      '2h',
     )
 
   it('writes: Both when equal, one per direction otherwise; apply mirrors PauseDirection::apply', () => {
@@ -524,6 +525,7 @@ describe('S8c token pause planning (TokenPauseCall::set)', () => {
       [fact({ proof: null }), fact({ mint: second, proof: null, owner: other })],
       tokenPauseWrites(true, undefined),
       [tokenOwner, other],
+      '2h',
     )
     assert.deepEqual(
       p.entries[0]!.map((e) => e.cosigner?.toBase58()),
@@ -540,6 +542,7 @@ describe('S8c token pause planning (TokenPauseCall::set)', () => {
           [fact({ mint: second, proof: null, owner: other })],
           tokenPauseWrites(true, undefined),
           [tokenOwner],
+          '2h',
         ),
       (e: unknown) =>
         e instanceof CCTParamsInvalidError && /TokenPauseNoRelationship/.test(e.message),

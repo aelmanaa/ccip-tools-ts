@@ -60,21 +60,17 @@ import {
   poolGroupRecordView,
 } from '../accounts.ts'
 import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, decodeSections } from '../decode.ts'
-import {
-  type PoolGroupExitNotice,
-  MAX_EXIT_NOTICES,
-  readExitNotices,
-  requirePausedExit,
-} from '../exits.ts'
+import { MAX_EXIT_NOTICES, requirePausedExit } from '../exits.ts'
 import { type PoolGroupLaneState, isUnread, laneFormat, laneHasProvider } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
-import { createPoolGroupProgram, requireStage2i } from '../program.ts'
+import { createPoolGroupProgram, requireStage, stageAtLeast } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { type SectionRoles, requireGate, roleBit } from '../roles.ts'
 import { requireInlineFeeConfig } from '../sections.ts'
 import {
   type ParsedPoolGroupWrite,
   type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
   PoolGroupWriteOperation,
   parseWriteBase,
 } from '../write-operation.ts'
@@ -93,6 +89,7 @@ import {
   readPoolGroup,
   validateSelector,
 } from './common.ts'
+import { readPausedExits } from './group-exit.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { listMintLanes, requireStateLayout } from './member-slots.ts'
 import {
@@ -103,6 +100,7 @@ import {
   requireRateLimitDecimals,
 } from './parity-guards.ts'
 import { toIdlRateLimit } from './policies.ts'
+import { readPoolGroupProviderConfig, uidEntryAddress } from './providers.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -427,7 +425,7 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedLink,
+    parsed: StagedPoolGroupWrite<ParsedLink>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector } = parsed
     const mints = await mintsOf(this.name, chain, ref.program, parsed.lanes)
@@ -554,7 +552,7 @@ export class LinkPoolGroupLanes extends PoolGroupWriteOperation<
         ...legacySeal(parsed),
       },
       extra: {
-        poolGroupTrust: poolGroupTrustOf(group, [
+        poolGroupTrust: await poolGroupTrustOf(this.name, chain, ref, group, [
           { remoteChainSelector: selector, addresses: trusted },
         ]),
       },
@@ -625,6 +623,44 @@ export function parseLaneOwnLimits(
   }
 }
 
+const rlOf = (v: unknown): ParsedRateLimitConfig | undefined => {
+  const capacity = bigField(field(v, 'capacity'))
+  const rate = bigField(field(v, 'rate'))
+  const enabled = field(v, 'enabled')
+  return typeof enabled === 'boolean' && capacity !== undefined && rate !== undefined
+    ? { enabled, capacity, rate }
+    : undefined
+}
+
+/**
+ * The `own_limits` of a proposal's unlink instructions (each sends one; the FTF pair only where a
+ * lane has an override): the default pair from any, the FTF pair from one that carries it.
+ * @internal
+ */
+export function ownLimitsOfData(values: readonly unknown[]): ParsedLaneOwnLimits | undefined {
+  const sent = values.filter((v) => v !== null && v !== undefined)
+  const inbound = rlOf(field(sent[0], 'inbound'))
+  const outbound = rlOf(field(sent[0], 'outbound'))
+  if (!inbound || !outbound) return undefined
+  const withFtf = sent.find((v) => rlOf(field(v, 'ftfInbound')) && rlOf(field(v, 'ftfOutbound')))
+  return {
+    inbound,
+    outbound,
+    ...(withFtf && {
+      ftf: {
+        inbound: rlOf(field(withFtf, 'ftfInbound'))!,
+        outbound: rlOf(field(withFtf, 'ftfOutbound'))!,
+      },
+    }),
+  }
+}
+
+/** The sealed form of own limits (strings, so the snapshot hash is stable). */
+const ownLimitsSeal = (l: ParsedLaneOwnLimits) => {
+  const rl = (c: ParsedRateLimitConfig) => [c.enabled, String(c.capacity), String(c.rate)]
+  return [rl(l.inbound), rl(l.outbound), ...(l.ftf ? [rl(l.ftf.inbound), rl(l.ftf.outbound)] : [])]
+}
+
 /**
  * The `own_limits` one unlink instruction sends: the FTF pair only for lanes with an FTF override
  * (`hasOverride`), as the program requires (`InvalidInputs` otherwise). @internal
@@ -683,25 +719,22 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedUnlink,
+    parsed: StagedPoolGroupWrite<ParsedUnlink>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector } = parsed
     const mints = await mintsOf(this.name, chain, ref.program, parsed.lanes)
     const gcpAddress = poolGroupPdas.groupChain(ref.program, ref.group, selector)
-    const { group, now } = await readPoolGroup(this.name, chain, ref)
+    const { group } = await readPoolGroup(this.name, chain, ref)
     const pools = await readPoolStates(this.name, chain, ref.program, mints, authority)
     const states = await readPoolGroupLaneStates(
       chain,
       ref.program,
       mints.map((mint) => ({ mint, selector })),
     )
-    const is2i = parsed.programStage === '2i'
     if (parsed.ownLimits)
-      requireStage2i(parsed.programStage ?? '2h', ref.program, this.name, 'ownLimits (own_limits)')
+      requireStage(parsed.programStage, '2i', ref.program, this.name, 'ownLimits (own_limits)')
     // 2i P-G a1: a paused unlink passes with the owner's matured, unexpired exit notice
-    const notices = is2i
-      ? await readExitNotices(chain, ref.program, ref.group, mints)
-      : new Map<string, PoolGroupExitNotice>()
+    const exits = await readPausedExits(chain, parsed.programStage, ref.program, ref.group, mints)
     const boundLanes: string[] = []
     const lanes = mints.map((mint, i) => {
       const where = `the lane of ${mint.toBase58()} toward ${selector}`
@@ -723,9 +756,9 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
       const pause = unlinkBlockingPause(s, pools[i]!.tail, ref.group, {
         laneLifted: !!parsed.liftBy,
       })
-      const notice = pause ? notices.get(mint.toBase58()) : undefined
-      if (pause)
-        requirePausedExit(this.name, `tokenAddresses[${i}]`, where, pause, notice, now, is2i)
+      const notice = pause
+        ? requirePausedExit(this.name, `tokenAddresses[${i}]`, where, pause, mint.toBase58(), exits)
+        : undefined
       const t = pools[i]!.tail
       if (t.layout === 'group64' && t.member && t.group === ref.group.toBase58())
         boundLanes.push(mint.toBase58())
@@ -863,6 +896,10 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
         [`lanes.${selector}.records`]: lanes.map((l) => [l.mint.toBase58(), l.refs]),
         ...(lifts.size && { [`lanes.${selector}.pauseLiftedBy`]: parsed.liftBy!.toBase58() }),
         ...(parsed.leaving && { [`lanes.${selector}.leaving`]: true }),
+        // the limits the proposal sets are bound to it (review A m1)
+        ...(parsed.ownLimits && {
+          [`lanes.${selector}.ownLimits`]: ownLimitsSeal(parsed.ownLimits),
+        }),
       },
       // a bound member's unlinked lane fails closed (rule 1): the owner's own act, a warning
       findings: boundLanes.map((mint) => ({
@@ -888,13 +925,17 @@ export class UnlinkPoolGroupLanes extends PoolGroupWriteOperation<
     const first = ixs[0]!
     const states = ixs.flatMap((d) => {
       const records = Number(bigField(field(d.data, 'params', 'recordCount')) ?? 0)
-      return everyLane([d], 6 + records, UNLINK_LANE_ACCOUNTS)
+      // 2i a1: the exit notices (read-only) sit between the records and the lanes, whose `State`
+      // comes first and is writable (review A m1)
+      return everyLane([d], unlinkLanesStart(d.ix.keys, records), UNLINK_LANE_ACCOUNTS)
     })
     const selector = bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n
+    const ownLimits = ownLimitsOfData(ixs.map((d) => field(d.data, 'params', 'ownLimits')))
     return {
       ...proposalBase(ref, first.ix.keys[2]!.pubkey, guardOptions),
       selector,
       lanes: { states },
+      ...(ownLimits && { ownLimits }),
       // the leave's reporting as sealed (a Squads leave re-checks with it)
       leaving: sealed[`lanes.${selector}.leaving`] === true,
     }
@@ -1002,7 +1043,7 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedInit,
+    parsed: StagedPoolGroupWrite<ParsedInit>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector, entries } = parsed
     const mints = entries.map((e) => e.mint)
@@ -1119,7 +1160,7 @@ export class InitPoolGroupLanes extends PoolGroupWriteOperation<
         ...legacySeal(parsed),
       },
       extra: {
-        poolGroupTrust: poolGroupTrustOf(group, [
+        poolGroupTrust: await poolGroupTrustOf(this.name, chain, ref, group, [
           { remoteChainSelector: selector, addresses: trusted },
         ]),
       },
@@ -1267,7 +1308,7 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedPoolData,
+    parsed: StagedPoolGroupWrite<ParsedPoolData>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { program, authority, mint, selector } = parsed
     const [pool] = await readPoolStates(this.name, chain, program, [mint])
@@ -1374,6 +1415,19 @@ export class SetPoolGroupLanePoolData extends PoolGroupWriteOperation<
       others,
       !!parsed.allowDistinctUid,
     )
+    // 2i P-H a17 (review A m4): a new UID on a linked lane of a group with a UID factory is proved
+    // in the same write when the group's ProviderConfig and the factory's accounts are passed
+    const factory =
+      parsed.uid && group && stageAtLeast(parsed.programStage, '2i')
+        ? (await readPoolGroupProviderConfig(chain, program, group))?.uidFactory
+        : undefined
+    if (factory && parsed.uid)
+      remaining.push(
+        meta(poolGroupPdas.providerConfig(program, group!, PublicKey.default), false),
+        meta(factory.program, false),
+        ...factory.statics.map((k) => meta(k, false)),
+        ...(factory.perUidEntry ? [meta(uidEntryAddress(factory.program, parsed.uid), false)] : []),
+      )
     const ix = await createPoolGroupProgram(chain, program, parsed.payer)
       .methods.setLanePoolData({
         mint,
@@ -1476,4 +1530,18 @@ export function unlinkBlockingPause(
   )
     return 'the token pause'
   return null
+}
+
+/**
+ * Where an unlink's lanes start: after the 6 named accounts, the records, and the read-only exit
+ * notices (2i a1); each lane's `State` comes first and is writable (review A m1).
+ * @internal
+ */
+export function unlinkLanesStart(
+  keys: readonly { isWritable: boolean }[],
+  records: number,
+): number {
+  let start = 6 + records
+  while (keys[start] && !keys[start]!.isWritable) start++
+  return start
 }

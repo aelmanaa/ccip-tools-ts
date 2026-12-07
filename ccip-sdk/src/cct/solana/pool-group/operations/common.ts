@@ -36,6 +36,7 @@ import {
   validateUniquePublicKeys,
 } from '../../validate.ts'
 import {
+  type GroupAccount,
   POOL_GROUP_MEMBER_DISCRIMINATOR,
   decodePoolGroupIdlAccount,
   decodePoolGroupMember,
@@ -43,7 +44,12 @@ import {
   poolGroupPdas,
 } from '../accounts.ts'
 import { type Unread, clockUnixTimestamp, isUnread } from '../lane.ts'
-import { GROUP_ROLE_GRANT_DISCRIMINATOR, decodePoolGroupRoleGrant } from '../role-grants.ts'
+import {
+  type PoolGroupRoleGrant,
+  type RoleGrantsByHolder,
+  GROUP_ROLE_GRANT_DISCRIMINATOR,
+  decodePoolGroupRoleGrant,
+} from '../role-grants.ts'
 import type { PoolGroupProgramRef, PoolGroupRef } from '../types.ts'
 
 /** The pool program of a read: `poolProgramAddress`, else the canonical burn-mint program. @internal */
@@ -59,6 +65,11 @@ export type ParsedPoolGroupRef = {
   program: PublicKey
   group: PublicKey
   expectedOwner?: PublicKey
+  /**
+   * 2i a15: the grants of the write's signers (read by the write base by PDA): the gates of
+   * {@link readPoolGroup}'s group consult them. Unset outside a write (reads), and empty before 2i.
+   */
+  signerGrants?: RoleGrantsByHolder
 }
 
 /**
@@ -115,7 +126,7 @@ export function validateSelector(operation: string, param: string, value: unknow
 export async function readPoolGroup(
   operation: string,
   chain: SolanaChain,
-  { program, group, expectedOwner }: ParsedPoolGroupRef,
+  { program, group, expectedOwner, signerGrants }: ParsedPoolGroupRef,
   extra: readonly PublicKey[] = [],
 ) {
   const [account, clock, ...extras] = await getMultipleAccountsInfoPaged(chain.connection, [
@@ -137,17 +148,38 @@ export async function readPoolGroup(
       `the pool group is owned by ${decoded.owner.toBase58()}, not ${expectedOwner.toBase58()}`,
     )
   const now = orThrow(clockUnixTimestamp(clock), SYSVAR_CLOCK_PUBKEY.toBase58())
-  // 2i a15: a group with role grants answers the gates with them (one scan, only then)
-  const grants =
-    groupExt2i(decoded).roleGrantCount > 0
-      ? await listPoolGroupRoleGrants(operation, chain, program, group)
-      : undefined
+  // 2i a15: the gates read the signers' own grants (by PDA, from the write base); listings scan
+  // every grant (`withAllRoleGrants`)
+  const grants = new Map(
+    [...(signerGrants ?? new Map<string, PoolGroupRoleGrant>())].map(([h, g]) => [h, g.roles]),
+  )
   return {
-    group: Object.assign(decoded, { grants: grants ?? new Map<string, number>() }),
+    group: Object.assign(decoded, { grants }),
     now,
     extras,
     account,
   }
+}
+
+/**
+ * `group` with every role grant of the group (2i a15) instead of the signers' own: what a listing of
+ * holders needs (the role table, the trust echo, the sealed roles, a role's holders). Scans only
+ * when the group has grants (`role_grant_count > 0`, never on 2h).
+ * @throws {@link CCTParamsInvalidError} (param `connection`) if the RPC refuses the scan
+ * @internal
+ */
+export async function withAllRoleGrants<G extends GroupAccount>(
+  operation: string,
+  chain: SolanaChain,
+  program: PublicKey,
+  groupAddress: PublicKey,
+  group: G,
+): Promise<G & { grants: ReadonlyMap<string, number> }> {
+  const grants =
+    groupExt2i(group).roleGrantCount > 0
+      ? await listPoolGroupRoleGrants(operation, chain, program, groupAddress)
+      : new Map<string, number>()
+  return Object.assign(group, { grants })
 }
 
 /**

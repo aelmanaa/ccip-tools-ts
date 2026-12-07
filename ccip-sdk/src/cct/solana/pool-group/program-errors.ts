@@ -96,7 +96,7 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
     EnginePoolDataMissing:
       "the SECURITY engine's return data is not a valid provider answer (from the engine itself, the 0x01 marker first, at most 512 bytes after it): fix the engine, or clear providesPoolData",
     EngineSwapTooManyAccounts:
-      'the group owner passes skipDetach: true (2i: owner only, or CONFIG once renounced); anyone else pauses the chain, removes the engine (engine: null), sets the new one, then unpauses',
+      'pass skipDetach: true (on 2h any engine writer may; on 2i only the group owner, or a CONFIG_ROLE holder once renounced); otherwise pause the chain, remove the engine (engine: null), set the new one, then unpause',
     // 2i (P-L, P-H, P-T, P-G), matched by name: their codes shift as later 2i groups merge
     HookCostExceedsBudget:
       "the hook's accounts exceed the lane's send budget (NARROW 9, WIDE 6 keys): use fewer engine statics or entries, or move the record to WIDE (setPoolGroupSendBudget)",

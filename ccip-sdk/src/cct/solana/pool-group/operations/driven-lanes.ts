@@ -44,12 +44,17 @@ import {
 } from '../accounts.ts'
 import { decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
-import { type PoolGroupLaneState, isUnread } from '../lane.ts'
+import { requirePausedExit } from '../exits.ts'
+import { type PoolGroupLaneState, type PoolGroupTokenPause, isUnread } from '../lane.ts'
 import { type PackPoolGroupInput, type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { holdsPauseRole, passesGate, policyRole, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey, PoolGroupLaneMode } from '../types.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   ClosePoolGroupLanesParams,
   ClosePoolGroupLanesResult,
@@ -67,6 +72,7 @@ import {
   validateSelector,
 } from './common.ts'
 import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
+import { readPausedExits } from './group-exit.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import {
   type CloseLaneEntry,
@@ -87,7 +93,7 @@ import {
   pausedLanesOf,
 } from './paused-lanes.ts'
 import { requirePauseGate } from './pauses.ts'
-import { materializeProviderPrefix } from './stage-2i.ts'
+import { materializeProviderPrefix } from './providers.ts'
 import { existingRegistry } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
@@ -414,7 +420,7 @@ export class SetPoolGroupChainLanes extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedChainLanes,
+    parsed: StagedPoolGroupWrite<ParsedChainLanes>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector } = parsed
     const { group, address, record, data, registry, nextMemberIndex } = await readChainRecord(
@@ -775,7 +781,7 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedMaterialize,
+    parsed: StagedPoolGroupWrite<ParsedMaterialize>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, selector } = parsed
     const { group, address, record, data, registry } = await readChainRecord(
@@ -1135,7 +1141,7 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedCloseLanes,
+    parsed: StagedPoolGroupWrite<ParsedCloseLanes>,
   ): Promise<PoolGroupWritePlan<ClosePoolGroupLanesResult>> {
     const { ref, selector } = parsed
     const { group, record, data } = await readChainRecord(this.name, chain, ref, selector)
@@ -1171,6 +1177,13 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
       mints.map((mint) => ({ mint, selector })),
     )
     const lanes: { entry: CloseLaneEntry; state: PoolGroupLaneState }[] = []
+    // 2i P-G a1: a paused opt-out waits for the owner's exit notice (checked after the loop)
+    const paused: {
+      m: (typeof members)[number]
+      s: PoolGroupLaneState
+      where: string
+      pause: string
+    }[] = []
     members.forEach((m, i) => {
       if (excluded.has(m.mint)) return
       const where = `the driven lane of ${m.mint} toward ${selector}`
@@ -1194,23 +1207,39 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
         )
       }
       // G11 (members.rs:1131-1176): the opt-out of a lane the chain still admits honours the
-      // group's pauses (the record's group or chain pause, or the lane's)
-      const pausedByGroup =
-        record.groupPaused ||
-        record.pausedOutbound ||
-        record.pausedInbound ||
-        s.ext.pausedOutbound ||
-        s.ext.pausedInbound
-      if (admitted && !parsed.asGroupRole && pausedByGroup) {
-        if (!explicit) return
-        throw new CCTParamsInvalidError(
-          this.name,
-          'tokenAddresses',
-          `${where} is still admitted and the group pauses it (LanePausedByGroup): the member's opt-out waits until the group lifts the pause (group, chain or lane), or a group role closes it with asGroupRole`,
-        )
+      // group's pauses (the record's group or chain pause, or the lane's; on 2i also the group's
+      // token pause, P-G m5)
+      const pause = optOutPause(record, s.ext, s.token?.pause, parsed.programStage, ref.group)
+      if (admitted && !parsed.asGroupRole && pause) {
+        paused.push({ m, s, where, pause })
+        return
       }
       lanes.push({ entry: closeLaneEntry(this.name, ref.program, m, s), state: s })
     })
+    if (paused.length) {
+      const exits = await readPausedExits(
+        chain,
+        parsed.programStage,
+        ref.program,
+        ref.group,
+        paused.map((p) => new PublicKey(p.m.mint)),
+      )
+      for (const { m, s, where, pause } of paused)
+        try {
+          requirePausedExit(
+            this.name,
+            'tokenAddresses',
+            `${where} (still admitted)`,
+            pause,
+            m.mint,
+            exits,
+          )
+          lanes.push({ entry: closeLaneEntry(this.name, ref.program, m, s), state: s })
+        } catch (err) {
+          // a crank leaves a lane the program would refuse; a named lane is refused
+          if (explicit || !(err instanceof CCTParamsInvalidError)) throw err
+        }
+    }
     requireDrained(
       this.name,
       lanes.map((l) => ({ key: l.entry.key, state: l.state })),
@@ -1316,3 +1345,26 @@ export const POOL_GROUP_DRIVEN_LANE_OPERATIONS = {
   materializePoolGroupLanes: new MaterializePoolGroupLanes(),
   closePoolGroupLanes: new ClosePoolGroupLanes(),
 } as const
+
+/**
+ * The group pause an opt-out close of a still-admitted lane honours (G11, `members.rs`): the
+ * record's group or chain pause, the lane's, and on 2i the group's token pause of the lane's mint
+ * (P-G m5); `null` when none holds it.
+ * @internal
+ */
+export function optOutPause(
+  record: { groupPaused: boolean; pausedOutbound: boolean; pausedInbound: boolean },
+  lane: { pausedOutbound: boolean; pausedInbound: boolean },
+  token: PoolGroupTokenPause | null | undefined,
+  stage: PoolGroupProgramStage,
+  group: PublicKey,
+): string | null {
+  if (record.groupPaused) return 'the group pause'
+  if (record.pausedOutbound || record.pausedInbound) return "the chain's pause"
+  if (lane.pausedOutbound || lane.pausedInbound) return "the lane's pause"
+  return stageAtLeast(stage, '2i') &&
+    token?.group === group.toBase58() &&
+    (token.outbound || token.inbound)
+    ? 'the token pause'
+    : null
+}

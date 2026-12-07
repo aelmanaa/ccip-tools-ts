@@ -292,17 +292,16 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
     async () => (await import('./token-pause.ts')).POOL_GROUP_TOKEN_PAUSE_OPERATIONS,
   ),
   ...lazyRechecks(
-    [
-      'filePoolGroupExitNotice',
-      'closePoolGroupExitNotice',
-      'releasePoolGroupLeftSlot',
-      'setPoolGroupProviders',
-      'provePoolGroupLaneUid',
-      'setPoolGroupPolicyRemotePoolEntry',
-      'setPoolGroupSendBudget',
-      'flipPoolGroupEngineScope',
-    ],
-    async () => (await import('./stage-2i-ops.ts')).POOL_GROUP_2I_OPERATIONS,
+    ['filePoolGroupExitNotice', 'closePoolGroupExitNotice', 'releasePoolGroupLeftSlot'],
+    async () => (await import('./group-exit.ts')).POOL_GROUP_EXIT_OPERATIONS,
+  ),
+  ...lazyRechecks(
+    ['setPoolGroupProviders', 'provePoolGroupLaneUid'],
+    async () => (await import('./providers.ts')).POOL_GROUP_PROVIDER_OPERATIONS,
+  ),
+  ...lazyRechecks(
+    ['setPoolGroupPolicyRemotePoolEntry', 'setPoolGroupSendBudget'],
+    async () => (await import('./record-entries.ts')).POOL_GROUP_RECORD_OPERATIONS,
   ),
   ...lazyRechecks(
     [
@@ -323,6 +322,7 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
       'acceptPoolGroupListAdmin',
       'setPoolGroupHookConfig',
       'setPoolGroupPolicyEngine',
+      'flipPoolGroupEngineScope',
     ],
     async () => (await import('./hook-writes.ts')).POOL_GROUP_HOOK_OPERATIONS,
   ),

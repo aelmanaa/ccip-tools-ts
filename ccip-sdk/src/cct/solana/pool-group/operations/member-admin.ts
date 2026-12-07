@@ -54,10 +54,14 @@ import {
   poolGroupPdas,
   poolGroupRecordView,
 } from '../accounts.ts'
-import { ENGINE_PROVIDES_POOL_DATA, ENGINE_SCOPED_AUTHORITY } from '../decode.ts'
+import {
+  ENGINE_PROVIDES_POOL_DATA,
+  ENGINE_SCOPED_AUTHORITY,
+  HOOK_FLAG_EXTERNAL_BLOCKLIST,
+} from '../decode.ts'
 import { isPoolGroupsProgram } from '../lane-gate.ts'
 import { type PoolGroupLaneState, OVERRIDE_GROUP_RATE_LIMITED, isUnread } from '../lane.ts'
-import { createPoolGroupProgram, requireStage2i } from '../program.ts'
+import { createPoolGroupProgram, requireStage } from '../program.ts'
 import {
   type PoolGroupGate,
   ALL_CLASS_ROLES,
@@ -69,7 +73,11 @@ import {
   roleBit,
 } from '../roles.ts'
 import { requireInlineFeeConfig } from '../sections.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   PoolGroupGuardOptions,
   PoolGroupMemberFeeBalance,
@@ -95,7 +103,6 @@ import { meta } from './lanes.ts'
 import { tokenAccountAmount } from './members-common.ts'
 import { CONFIRM_LEGACY_POOL_DATA, requireLegacyConfirmed } from './parity-guards.ts'
 import { parseTrustedPoolsSource, sourceByte, toIdlRateLimit } from './policies.ts'
-import { HOOK_FLAG_EXTERNAL_BLOCKLIST } from './stage-2i.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -234,7 +241,7 @@ export class WithdrawPoolGroupMemberFeeTokens extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedMemberWithdraw,
+    parsed: StagedPoolGroupWrite<ParsedMemberWithdraw>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, mint, feeMint } = parsed
     const memberAddress = poolGroupPdas.groupMember(ref.program, mint)
@@ -832,7 +839,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedLaneInline,
+    parsed: StagedPoolGroupWrite<ParsedLaneInline>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, mint, selector } = parsed
     const request =
@@ -1100,12 +1107,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
         const pk = (v: string | null) => (v ? new PublicKey(v) : null)
         idl = { securityHooks: { allowlist: pk(next.allowlist), blocklist: pk(next.blocklist) } }
       } else if (request.kind === 'securityExternalBlocklist') {
-        requireStage2i(
-          parsed.programStage ?? '2h',
-          ref.program,
-          this.name,
-          'securityExternalBlocklist',
-        )
+        requireStage(parsed.programStage, '2i', ref.program, this.name, 'securityExternalBlocklist')
         // `set_lane_hook`'s blocklist rule: SECURITY's token gate, or the group owner
         gate = {
           kind: 'either',

@@ -33,7 +33,11 @@ import { createPoolGroupProgram } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { passesGate, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   BindPoolGroupMembersParams,
   BindPoolGroupMembersResult,
@@ -175,7 +179,7 @@ export class BindPoolGroupMembers extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedBind,
+    parsed: StagedPoolGroupWrite<ParsedBind>,
   ): Promise<PoolGroupWritePlan<BindPoolGroupMembersResult>> {
     const { ref, authority } = parsed
     const g = ref.group.toBase58()
@@ -490,7 +494,7 @@ export class DetachPoolGroupMemberLanes extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedDetach,
+    parsed: StagedPoolGroupWrite<ParsedDetach>,
   ): Promise<PoolGroupWritePlan<DetachPoolGroupMemberLanesResult>> {
     const { ref, authority, selector } = parsed
     const g = ref.group.toBase58()

@@ -400,7 +400,7 @@ export type SolanaOnboardMultiTokenPoolTokensParams = MultiTokenPoolPlanOptions 
       acknowledgeLiveAdmission?: boolean
       /**
        * 2h group 3 (G6): the fee tokens the group lists before the first join, when it lists none:
-       * at most 4 mints, or `'billing'` (the default: the pool program router's enabled billing
+       * at most 4 mints on 2h (12 on 2i; checked against the program before any step), or `'billing'` (the default: the pool program router's enabled billing
        * tokens). `FEE_COLLECTOR_ROLE` signs it.
        */
       feeTokens?: string[] | 'billing'
@@ -1124,7 +1124,7 @@ export type SolanaMigratePoolGroupToParityParams = MultiTokenPoolPlanOptions &
     newProgramSize?: number
     /**
      * The fee tokens step 4b lists while a group's registry holds no list (2h group 3, G6; a
-     * version-1 registry): at most 4 mints, or `'billing'` (the default: the pool program router's
+     * version-1 registry): at most 4 mints on 2h (12 on 2i; checked against the program before any step), or `'billing'` (the default: the pool program router's
      * enabled billing tokens). Passed as a list, a stored list that differs is rewritten; an empty
      * list is a value (a warning names what a leave then leaves in the vaults).
      */

@@ -46,7 +46,7 @@ describe('S9e: the IDL at 7b2843b', () => {
     // the text is built from the IDL row and the recovery, no side table
     assert.match(
       poolGroupProgramError(6158).text,
-      /^EngineSwapTooManyAccounts \(This engine swap with detach exceeds 64 account locks.*\): the group owner passes skipDetach: true/,
+      /^EngineSwapTooManyAccounts \(This engine swap with detach exceeds 64 account locks.*\): pass skipDetach: true/,
     )
   })
 })

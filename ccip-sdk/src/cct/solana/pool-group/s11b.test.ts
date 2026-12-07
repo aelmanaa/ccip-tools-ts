@@ -40,14 +40,18 @@ import {
   groupChainData,
   lane,
 } from './fixtures.test.helpers.ts'
-import { requireFeeTokenList } from './operations/fee-tokens.ts'
-import { SetPoolGroupHookConfig } from './operations/hook-writes.ts'
+import {
+  feeTokenCap,
+  requireFeeTokenList,
+  requireStageFeeTokenCap,
+} from './operations/fee-tokens.ts'
+import { FlipPoolGroupEngineScope, SetPoolGroupHookConfig } from './operations/hook-writes.ts'
 import { closeLanesInstructions } from './operations/membership.ts'
 import { materializeLaneLayout } from './operations/paused-lanes.ts'
-import { FlipPoolGroupEngineScope, pauseSlotPlan } from './operations/stage-2i-ops.ts'
-import { readPoolGroup2iState, roleHoldersOf } from './operations/stage-2i.ts'
+import { pauseSlotPlan } from './operations/token-pause.ts'
 import { missingRateLimitEvents } from './operations/transaction-events.ts'
-import { roleBit } from './roles.ts'
+import { readPoolGroup2iState } from './planners/upgrade-status.ts'
+import { decodeRoleTable, inlineRoleHolders, roleBit } from './roles.ts'
 import type { SetPoolGroupHookConfigParams } from './write-types.ts'
 
 const OWNER = Keypair.generate().publicKey
@@ -105,15 +109,26 @@ describe('S11b: GroupRegistry v3 (2i a14, 12 fee tokens)', () => {
   it('a list above 4 is refused on 2h and taken up to 12 on 2i', () => {
     const list = Array.from({ length: 6 }, (_, i) => key(i + 1))
     assert.throws(() => requireFeeTokenList('op', list, 4), /a 2i program lists 12/)
-    requireFeeTokenList('op', list)
+    requireFeeTokenList('op', list, 12)
     assert.throws(
       () =>
         requireFeeTokenList(
           'op',
           Array.from({ length: 13 }, (_, i) => key(i + 1)),
+          12,
         ),
       /at most 12/,
     )
+    // the planners' up-front check by program stage (review B M1)
+    const five = list.slice(0, 5).map(String)
+    assert.equal(feeTokenCap('2h'), 4)
+    assert.equal(feeTokenCap('2i'), 12)
+    assert.throws(
+      () => requireStageFeeTokenCap('plan', 'feeTokens', '2h', five),
+      (e: unknown) => e instanceof CCTParamsInvalidError && /TooManyGroupFeeTokens/.test(e.message),
+    )
+    requireStageFeeTokenCap('plan', 'feeTokens', '2i', five)
+    requireStageFeeTokenCap('plan', 'feeTokens', '2h', 'billing')
   })
 })
 
@@ -137,10 +152,13 @@ describe('S11b: the 2i state reader (detect2iState)', () => {
       [[1, false]],
     )
     assert.deepEqual(
-      state.steps.map((s) => s.step),
-      ['stampLaneRateLimits'],
+      state.steps.map((s) => s.operation),
+      // the lane takes RATE_LIMIT from its record and has no governed FTF override
+      ['initPoolGroupLaneFtfBuckets', 'stampPoolGroupLaneRateLimits'],
     )
-    assert.equal(state.rollbackWindowOpen, true)
+    assert.equal(state.rollbackWindow, 'open')
+    // nothing read, nothing proved (review A m5)
+    assert.equal((await readPoolGroup2iState(chain, ref)).rollbackWindow, 'unknown')
   })
 
   it('a stamped lane and a written ext close the window; a 2h program reads 2h', async () => {
@@ -162,8 +180,11 @@ describe('S11b: the 2i state reader (detect2iState)', () => {
     assert.equal(s2i.groupShape, '2i')
     assert.equal(s2i.hasRoleGrants, true)
     assert.equal(s2i.hasRemoteTokenSource, true)
-    assert.deepEqual(s2i.steps, [])
-    assert.equal(s2i.rollbackWindowOpen, false)
+    assert.deepEqual(
+      s2i.steps.map((s) => s.operation),
+      ['initPoolGroupLaneFtfBuckets'],
+    )
+    assert.equal(s2i.rollbackWindow, 'closed')
     const s2h = await readPoolGroup2iState(chainWith(groupAccounts()), ref)
     assert.equal(s2h.programStage, '2h')
   })
@@ -234,7 +255,11 @@ class HookConfigUnderTest extends SetPoolGroupHookConfig {
     params: SolanaGenerateParams<SetPoolGroupHookConfigParams>,
     stage: '2h' | '2i',
   ) {
-    return this.plan(chain, { ...this.prepare(params), programStage: stage })
+    return this.plan(chain, {
+      ...this.prepare(params),
+      programStage: stage,
+      signerGrants: new Map(),
+    })
   }
 }
 class FlipUnderTest extends FlipPoolGroupEngineScope {
@@ -242,7 +267,11 @@ class FlipUnderTest extends FlipPoolGroupEngineScope {
     chain: ReturnType<typeof chainWith>,
     params: Parameters<FlipPoolGroupEngineScope['generate']>[1],
   ) {
-    return this.plan(chain, { ...this.prepare(params), programStage: '2i' })
+    return this.plan(chain, {
+      ...this.prepare(params),
+      programStage: '2i',
+      signerGrants: new Map(),
+    })
   }
 }
 
@@ -259,8 +288,9 @@ describe('S11b: setPoolGroupHookConfig with an external blocklist (2i a12)', () 
     const plan = await op.run(chainWith(groupAccounts(), { features: '2i' }), params, '2i')
     const ix = plan.items[0]!.instructions[0]!
     const commitment = poolGroupPdas.externalBlocklist(PROGRAM, key(40), key(41))
-    // group, authority, allowlist, blocklist, event authority, program
-    assert.equal(ix.keys[3]!.pubkey.toBase58(), commitment.toBase58())
+    // group, authority, allowlist, blocklist, event authority, program: the typed blocklist is
+    // None (Anchor passes the program id), the commitment rides in params (review A M1)
+    assert.equal(ix.keys[3]!.pubkey.toBase58(), PROGRAM.toBase58())
     assert.deepEqual(
       ix.keys.slice(6, 9).map((k) => [k.pubkey.toBase58(), k.isWritable]),
       [
@@ -377,11 +407,11 @@ describe('S11b: the contested pause slot (P-G a3, a5) and role holders', () => {
     assert.equal(left.proposals[0]!.operation, 'releasePoolGroupLeftSlot')
   })
 
-  it('role holders: inline, then grant holders; complete once every grant is listed', async () => {
+  it('role holders: one view (inline, then grant holders); gates read no scan, listings do', async () => {
     const accounts = groupAccounts((g) => {
       Object.assign(g.ext as object, { extRevision: 1, roleGrantCount: 1 })
     })
-    const { readPoolGroup } = await import('./operations/common.ts')
+    const { readPoolGroup, withAllRoleGrants } = await import('./operations/common.ts')
     const scan = { count: 0 }
     const grantChain = chainWith(accounts, {
       getProgramAccounts: async () => {
@@ -389,12 +419,27 @@ describe('S11b: the contested pause slot (P-G a3, a5) and role holders', () => {
         return []
       },
     })
-    const { group } = await readPoolGroup('op', grantChain, ref)
+    // a gate reads the signer's own grant (by PDA, from the write base): no scan (review B M2)
+    const signerGrant = {
+      address: 'g',
+      group: GROUP.toBase58(),
+      holder: key(80).toBase58(),
+      roles: roleBit('PAUSER_ROLE'),
+      payer: 'p',
+    }
+    const { group } = await readPoolGroup('op', grantChain, {
+      ...ref,
+      signerGrants: new Map([[key(80).toBase58(), signerGrant]]),
+    })
+    assert.equal(scan.count, 0)
+    assert.deepEqual(decodeRoleTable(group).PAUSER_ROLE, [
+      ...inlineRoleHolders(group, 'PAUSER_ROLE'),
+      key(80).toBase58(),
+    ])
+    // a listing scans every grant once
+    const all = await withAllRoleGrants('op', grantChain, PROGRAM, GROUP, group)
     assert.equal(scan.count, 1)
-    const held = roleHoldersOf(group, new Map([[key(80).toBase58(), roleBit('PAUSER_ROLE')]]), 9)
-    assert.deepEqual(held.holders, [key(80).toBase58()])
-    assert.equal(held.complete, true)
-    assert.equal(roleHoldersOf(group, new Map(), 9).complete, false)
+    assert.equal(all.grants.size, 0)
   })
 })
 

@@ -37,6 +37,11 @@ import { POOL_GROUP_BINDING_OPERATIONS } from './pool-group/operations/binding.t
 import { POOL_GROUP_CHAIN_OPERATIONS } from './pool-group/operations/chains.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from './pool-group/operations/driven-lanes.ts'
 import { POOL_GROUP_FEE_TOKEN_OPERATIONS } from './pool-group/operations/fee-tokens.ts'
+import { GetPoolGroupRoleHolders } from './pool-group/operations/get-pool-group.ts'
+import {
+  GetPoolGroupGovernanceDelays,
+  POOL_GROUP_EXIT_OPERATIONS,
+} from './pool-group/operations/group-exit.ts'
 import { POOL_GROUP_HOOK_OPERATIONS } from './pool-group/operations/hook-writes.ts'
 import {
   CheckMultiTokenPoolLane,
@@ -69,16 +74,14 @@ import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './pool-group/operations/member
 import { POOL_GROUP_MIGRATION_OPERATIONS } from './pool-group/operations/migration.ts'
 import { POOL_GROUP_PAUSE_OPERATIONS } from './pool-group/operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './pool-group/operations/policies.ts'
+import { POOL_GROUP_PROVIDER_OPERATIONS } from './pool-group/operations/providers.ts'
+import { POOL_GROUP_RECORD_OPERATIONS } from './pool-group/operations/record-entries.ts'
 import { POOL_GROUP_MEMBER_STATE_OPERATIONS } from './pool-group/operations/router-rmn.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from './pool-group/operations/security.ts'
 import {
-  GetPoolGroup2iState,
-  GetPoolGroupGovernanceDelays,
-  GetPoolGroupRoleHolders,
-  POOL_GROUP_2I_OPERATIONS,
-  PlanPoolGroupTokenPause,
-} from './pool-group/operations/stage-2i-ops.ts'
-import { POOL_GROUP_TOKEN_PAUSE_OPERATIONS } from './pool-group/operations/token-pause.ts'
+  GetPoolGroupTokenPausePlan,
+  POOL_GROUP_TOKEN_PAUSE_OPERATIONS,
+} from './pool-group/operations/token-pause.ts'
 import {
   SOLANA_MULTI_TOKEN_POOL_PLANNERS,
   getPoolGroupParityStatus,
@@ -107,6 +110,7 @@ import type {
   PoolGroupPlan,
   PoolGroupRateLimitBindingStepName,
 } from './pool-group/planners/types.ts'
+import { GetPoolGroup2iState } from './pool-group/planners/upgrade-status.ts'
 import type {
   CheckPoolGroupSnapshotParams,
   GetPoolGroup2iStateParams,
@@ -137,13 +141,13 @@ import type {
   GetPoolGroupRoleHoldersResult,
   GetPoolGroupTokenMembershipParams,
   GetPoolGroupTokenMembershipResult,
+  GetPoolGroupTokenPausePlanParams,
+  GetPoolGroupTokenPausePlanResult,
   GetPoolGroupTransactionEventsParams,
   GetPoolGroupTransactionEventsResult,
   GetTokenPoolGlobalConfigParams,
   GetTokenPoolGlobalConfigResult,
   HasPoolGroupListEntryParams,
-  PlanPoolGroupTokenPauseParams,
-  PlanPoolGroupTokenPauseResult,
   PoolGroupFeature,
 } from './pool-group/types.ts'
 import type {
@@ -168,6 +172,7 @@ import type {
   ExecuteClearPoolGroupRecordLegacyPoolsParams,
   ExecuteClearPoolGroupRecordLegacyPoolsResult,
   ExecuteClosePoolGroupExitNoticeParams,
+  ExecuteClosePoolGroupExitNoticeResult,
   ExecuteClosePoolGroupLanesParams,
   ExecuteClosePoolGroupLanesResult,
   ExecuteClosePoolGroupMembersParams,
@@ -189,6 +194,7 @@ import type {
   ExecuteEditPoolGroupPolicyChainRecordParams,
   ExecuteEditPoolGroupPolicyChainRecordResult,
   ExecuteFilePoolGroupExitNoticeParams,
+  ExecuteFilePoolGroupExitNoticeResult,
   ExecuteFlipPoolGroupEngineScopeParams,
   ExecuteFlipPoolGroupEngineScopeResult,
   ExecuteGrantPoolGroupRoleParams,
@@ -214,7 +220,9 @@ import type {
   ExecuteMigratePoolGroupRecordsResult,
   ExecuteMigratePoolGroupResult,
   ExecuteProvePoolGroupLaneUidParams,
+  ExecuteProvePoolGroupLaneUidResult,
   ExecuteReleasePoolGroupLeftSlotParams,
+  ExecuteReleasePoolGroupLeftSlotResult,
   ExecuteRemovePoolGroupChainParams,
   ExecuteRemovePoolGroupChainResult,
   ExecuteRenouncePoolGroupOwnershipParams,
@@ -270,10 +278,13 @@ import type {
   ExecuteSetPoolGroupPolicyRateLimitBucketParams,
   ExecuteSetPoolGroupPolicyRateLimitBucketResult,
   ExecuteSetPoolGroupPolicyRemotePoolEntryParams,
+  ExecuteSetPoolGroupPolicyRemotePoolEntryResult,
   ExecuteSetPoolGroupProvidersParams,
+  ExecuteSetPoolGroupProvidersResult,
   ExecuteSetPoolGroupRateLimitDecimalsParams,
   ExecuteSetPoolGroupRateLimitDecimalsResult,
   ExecuteSetPoolGroupSendBudgetParams,
+  ExecuteSetPoolGroupSendBudgetResult,
   ExecuteSetPoolGroupSettingsParams,
   ExecuteSetPoolGroupSettingsResult,
   ExecuteSetPoolGroupTokenPauseParams,
@@ -313,6 +324,7 @@ import type {
   GenerateClearPoolGroupRecordLegacyPoolsParams,
   GenerateClearPoolGroupRecordLegacyPoolsResult,
   GenerateClosePoolGroupExitNoticeParams,
+  GenerateClosePoolGroupExitNoticeResult,
   GenerateClosePoolGroupLanesParams,
   GenerateClosePoolGroupLanesResult,
   GenerateClosePoolGroupMembersParams,
@@ -334,6 +346,7 @@ import type {
   GenerateEditPoolGroupPolicyChainRecordParams,
   GenerateEditPoolGroupPolicyChainRecordResult,
   GenerateFilePoolGroupExitNoticeParams,
+  GenerateFilePoolGroupExitNoticeResult,
   GenerateFlipPoolGroupEngineScopeParams,
   GenerateFlipPoolGroupEngineScopeResult,
   GenerateGrantPoolGroupRoleParams,
@@ -359,7 +372,9 @@ import type {
   GenerateMigratePoolGroupRecordsResult,
   GenerateMigratePoolGroupResult,
   GenerateProvePoolGroupLaneUidParams,
+  GenerateProvePoolGroupLaneUidResult,
   GenerateReleasePoolGroupLeftSlotParams,
+  GenerateReleasePoolGroupLeftSlotResult,
   GenerateRemovePoolGroupChainParams,
   GenerateRemovePoolGroupChainResult,
   GenerateRenouncePoolGroupOwnershipParams,
@@ -415,10 +430,13 @@ import type {
   GenerateSetPoolGroupPolicyRateLimitBucketParams,
   GenerateSetPoolGroupPolicyRateLimitBucketResult,
   GenerateSetPoolGroupPolicyRemotePoolEntryParams,
+  GenerateSetPoolGroupPolicyRemotePoolEntryResult,
   GenerateSetPoolGroupProvidersParams,
+  GenerateSetPoolGroupProvidersResult,
   GenerateSetPoolGroupRateLimitDecimalsParams,
   GenerateSetPoolGroupRateLimitDecimalsResult,
   GenerateSetPoolGroupSendBudgetParams,
+  GenerateSetPoolGroupSendBudgetResult,
   GenerateSetPoolGroupSettingsParams,
   GenerateSetPoolGroupSettingsResult,
   GenerateSetPoolGroupTokenPauseParams,
@@ -437,10 +455,8 @@ import type {
   GenerateUnlinkPoolGroupLanesResult,
   GenerateWithdrawPoolGroupMemberFeeTokensParams,
   GenerateWithdrawPoolGroupMemberFeeTokensResult,
-  PoolGroupExecuteResult,
   PoolGroupMigrationRunbookParams,
   PoolGroupMigrationRunbookResult,
-  PoolGroupUnsignedResult,
 } from './pool-group/write-types.ts'
 import {
   type SerializeUnsignedTxOptions,
@@ -730,7 +746,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   readonly #getPoolGroup2iState = new GetPoolGroup2iState()
   readonly #getPoolGroupGovernanceDelays = new GetPoolGroupGovernanceDelays()
   readonly #getPoolGroupRoleHolders = new GetPoolGroupRoleHolders()
-  readonly #planPoolGroupTokenPause = new PlanPoolGroupTokenPause()
+  readonly #getPoolGroupTokenPausePlan = new GetPoolGroupTokenPausePlan()
   readonly #checkPoolGroupSnapshot = new CheckPoolGroupSnapshot()
   readonly #getMultiTokenPoolLane = new GetMultiTokenPoolLane()
   readonly #checkMultiTokenPoolLane = new CheckMultiTokenPoolLane()
@@ -3672,7 +3688,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
 
   /**
    * Reads where a pool group and its lanes stand between 2h and 2i (the program stage, the group's shape, the records, each lane's revision and stamp) and the runbook steps left, in order.
-   * @remarks Read-only. `rollbackWindowOpen` is `false` once any 2i writer (permissionless ones included) wrote the group or a lane read.
+   * @remarks Read-only. `rollbackWindow` is `'closed'` once any 2i write shows in what was read (the group's 2i fields, a record's remote pool entries, WIDE mode or UID generation, a stamped or revision-2 lane), `'unknown'` when nothing shows and no lane was read; exit notices, governed FTF overrides and left slots are not read. `steps` are follow-ups by full op name, in order.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
    * @throws {@link CCTDataDecodeError} if an account cannot be decoded
    * @throws {@link CCTOperationUnsupportedError} if the pool program refuses a probe or view
@@ -3712,6 +3728,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupRoleHolders({ poolGroupId, role: 'PAUSER_ROLE' })
    * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolRoleHolders} (EVM; every role at once)
    */
   getPoolGroupRoleHolders(
     opts: GetPoolGroupRoleHoldersParams,
@@ -3727,13 +3744,13 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTOperationUnsupportedError} if the pool program refuses a probe or view
    * @example
    * ```ts
-   * const result = await cct.planPoolGroupTokenPause({ poolGroupId, tokenAddress })
+   * const result = await cct.getPoolGroupTokenPausePlan({ poolGroupId, tokenAddress })
    * ```
    */
-  planPoolGroupTokenPause(
-    opts: PlanPoolGroupTokenPauseParams,
-  ): Promise<PlanPoolGroupTokenPauseResult> {
-    return this.#planPoolGroupTokenPause.query(this.chain, opts)
+  getPoolGroupTokenPausePlan(
+    opts: GetPoolGroupTokenPausePlanParams,
+  ): Promise<GetPoolGroupTokenPausePlanResult> {
+    return this.#getPoolGroupTokenPausePlan.query(this.chain, opts)
   }
 
   /**
@@ -3751,7 +3768,6 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```
    * @see {@link EVMTokenManager.getMultiTokenPoolState} (EVM)
    * @see {@link EVMTokenManager.getMultiTokenPoolRoles} (EVM)
-   * @see {@link EVMTokenManager.getMultiTokenPoolRoleHolders} (EVM)
    */
   getPoolGroup(opts: GetPoolGroupParams): Promise<GetPoolGroupResult> {
     return this.#getPoolGroup.query(this.chain, opts)
@@ -4111,7 +4127,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
 
   /**
    * Builds the unsigned `grant_role` transactions: grants a pool group role (EVM `grantMultiTokenPoolRole`).
-   * @remarks Signer: the pool group owner (`DEFAULT_ADMIN_ROLE`) of a migrated group. At most 4 holders per role; a grant that changes nothing is refused. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @remarks Signer: the pool group owner (`DEFAULT_ADMIN_ROLE`) of a migrated group. At most 4 inline holders per role (on a 2i program a fifth holder is written to a `GroupRoleGrant` the authority pays for); a grant that changes nothing is refused. Each transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -4136,7 +4152,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
   /**
    * Signs and sends `grant_role` with `opts.wallet` as payer and default authority: grants a pool group role (EVM `grantMultiTokenPoolRole`).
-   * @remarks Signer: the pool group owner (`DEFAULT_ADMIN_ROLE`) of a migrated group. At most 4 holders per role; a grant that changes nothing is refused. Re-reads the group right before sending.
+   * @remarks Signer: the pool group owner (`DEFAULT_ADMIN_ROLE`) of a migrated group. At most 4 inline holders per role (on a 2i program a fifth holder is written to a `GroupRoleGrant` the authority pays for); a grant that changes nothing is refused. Re-reads the group right before sending.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -6194,13 +6210,13 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
    * @example
    * ```ts
-   * const { transactions } = await sol.generateUnsignedFilePoolGroupExitNotice({ poolGroupId, payer })
+   * const { transactions } = await sol.generateUnsignedFilePoolGroupExitNotice({ poolGroupId, tokenAddress: mint, payer })
    * ```
    */
   generateUnsignedFilePoolGroupExitNotice(
     opts: GenerateFilePoolGroupExitNoticeParams,
-  ): Promise<PoolGroupUnsignedResult> {
-    return POOL_GROUP_2I_OPERATIONS.filePoolGroupExitNotice.generate(this.chain, opts)
+  ): Promise<GenerateFilePoolGroupExitNoticeResult> {
+    return POOL_GROUP_EXIT_OPERATIONS.filePoolGroupExitNotice.generate(this.chain, opts)
   }
   /**
    * Signs and sends `group_exit(FileNotice)`: the token owner files an exit notice against a pause of the pool group that covers its token (2i P-G a1).
@@ -6216,13 +6232,13 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
    * @example
    * ```ts
-   * const { transactions } = await sol.filePoolGroupExitNotice({ poolGroupId, wallet })
+   * const { transactions } = await sol.filePoolGroupExitNotice({ poolGroupId, tokenAddress: mint, wallet })
    * ```
    */
   filePoolGroupExitNotice(
     opts: ExecuteFilePoolGroupExitNoticeParams,
-  ): Promise<PoolGroupExecuteResult> {
-    return POOL_GROUP_2I_OPERATIONS.filePoolGroupExitNotice.execute(this.chain, opts)
+  ): Promise<ExecuteFilePoolGroupExitNoticeResult> {
+    return POOL_GROUP_EXIT_OPERATIONS.filePoolGroupExitNotice.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `group_exit(CloseNotice)`: closes an exit notice; the rent returns to the filer (2i P-G a1).
@@ -6235,13 +6251,13 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
    * @example
    * ```ts
-   * const { transactions } = await sol.generateUnsignedClosePoolGroupExitNotice({ poolGroupId, payer })
+   * const { transactions } = await sol.generateUnsignedClosePoolGroupExitNotice({ poolGroupId, tokenAddress: mint, payer })
    * ```
    */
   generateUnsignedClosePoolGroupExitNotice(
     opts: GenerateClosePoolGroupExitNoticeParams,
-  ): Promise<PoolGroupUnsignedResult> {
-    return POOL_GROUP_2I_OPERATIONS.closePoolGroupExitNotice.generate(this.chain, opts)
+  ): Promise<GenerateClosePoolGroupExitNoticeResult> {
+    return POOL_GROUP_EXIT_OPERATIONS.closePoolGroupExitNotice.generate(this.chain, opts)
   }
   /**
    * Signs and sends `group_exit(CloseNotice)`: closes an exit notice; the rent returns to the filer (2i P-G a1).
@@ -6257,13 +6273,13 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
    * @example
    * ```ts
-   * const { transactions } = await sol.closePoolGroupExitNotice({ poolGroupId, wallet })
+   * const { transactions } = await sol.closePoolGroupExitNotice({ poolGroupId, tokenAddress: mint, wallet })
    * ```
    */
   closePoolGroupExitNotice(
     opts: ExecuteClosePoolGroupExitNoticeParams,
-  ): Promise<PoolGroupExecuteResult> {
-    return POOL_GROUP_2I_OPERATIONS.closePoolGroupExitNotice.execute(this.chain, opts)
+  ): Promise<ExecuteClosePoolGroupExitNoticeResult> {
+    return POOL_GROUP_EXIT_OPERATIONS.closePoolGroupExitNotice.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `group_exit(ReleaseLeftSlot)`: the token owner frees the slot of a group its token left (2i P-G a2).
@@ -6276,13 +6292,13 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
    * @example
    * ```ts
-   * const { transactions } = await sol.generateUnsignedReleasePoolGroupLeftSlot({ poolGroupId, payer })
+   * const { transactions } = await sol.generateUnsignedReleasePoolGroupLeftSlot({ poolGroupId, tokenAddress: mint, payer })
    * ```
    */
   generateUnsignedReleasePoolGroupLeftSlot(
     opts: GenerateReleasePoolGroupLeftSlotParams,
-  ): Promise<PoolGroupUnsignedResult> {
-    return POOL_GROUP_2I_OPERATIONS.releasePoolGroupLeftSlot.generate(this.chain, opts)
+  ): Promise<GenerateReleasePoolGroupLeftSlotResult> {
+    return POOL_GROUP_EXIT_OPERATIONS.releasePoolGroupLeftSlot.generate(this.chain, opts)
   }
   /**
    * Signs and sends `group_exit(ReleaseLeftSlot)`: the token owner frees the slot of a group its token left (2i P-G a2).
@@ -6298,13 +6314,13 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
    * @example
    * ```ts
-   * const { transactions } = await sol.releasePoolGroupLeftSlot({ poolGroupId, wallet })
+   * const { transactions } = await sol.releasePoolGroupLeftSlot({ poolGroupId, tokenAddress: mint, wallet })
    * ```
    */
   releasePoolGroupLeftSlot(
     opts: ExecuteReleasePoolGroupLeftSlotParams,
-  ): Promise<PoolGroupExecuteResult> {
-    return POOL_GROUP_2I_OPERATIONS.releasePoolGroupLeftSlot.execute(this.chain, opts)
+  ): Promise<ExecuteReleasePoolGroupLeftSlotResult> {
+    return POOL_GROUP_EXIT_OPERATIONS.releasePoolGroupLeftSlot.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `set_group_providers`: sets the pool group's remote-token source or UID factory (2i P-H a11, a17).
@@ -6317,13 +6333,14 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
    * @example
    * ```ts
-   * const { transactions } = await sol.generateUnsignedSetPoolGroupProviders({ poolGroupId, payer })
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupProviders({ poolGroupId, remoteTokenSource: { kind: 'memberUniform' }, payer })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolRemoteTokenAddressProviderUpdates} (EVM; shape differs)
    */
   generateUnsignedSetPoolGroupProviders(
     opts: GenerateSetPoolGroupProvidersParams,
-  ): Promise<PoolGroupUnsignedResult> {
-    return POOL_GROUP_2I_OPERATIONS.setPoolGroupProviders.generate(this.chain, opts)
+  ): Promise<GenerateSetPoolGroupProvidersResult> {
+    return POOL_GROUP_PROVIDER_OPERATIONS.setPoolGroupProviders.generate(this.chain, opts)
   }
   /**
    * Signs and sends `set_group_providers`: sets the pool group's remote-token source or UID factory (2i P-H a11, a17).
@@ -6339,30 +6356,33 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
    * @example
    * ```ts
-   * const { transactions } = await sol.setPoolGroupProviders({ poolGroupId, wallet })
+   * const { transactions } = await sol.setPoolGroupProviders({ poolGroupId, remoteTokenSource: { kind: 'memberUniform' }, wallet })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolRemoteTokenAddressProviderUpdates} (EVM; shape differs)
    */
-  setPoolGroupProviders(opts: ExecuteSetPoolGroupProvidersParams): Promise<PoolGroupExecuteResult> {
-    return POOL_GROUP_2I_OPERATIONS.setPoolGroupProviders.execute(this.chain, opts)
+  setPoolGroupProviders(
+    opts: ExecuteSetPoolGroupProvidersParams,
+  ): Promise<ExecuteSetPoolGroupProvidersResult> {
+    return POOL_GROUP_PROVIDER_OPERATIONS.setPoolGroupProviders.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `prove_lane_uid`: proves a linked lane's UID against the pool group's factory (2i P-H a17).
    * @remarks Permissionless; needs a 2i pool program and a factory on the group, and a UID on the lane. Each transaction lists `requiredSigners`.
-   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
-   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or the lane is
+   * not linked, has no UID or the group has no factory; `reason` names the fix
    * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i (feature
    * `parity2i` missing)
    * @throws {@link CCTDataDecodeError} if an account cannot be decoded
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
    * @example
    * ```ts
-   * const { transactions } = await sol.generateUnsignedProvePoolGroupLaneUid({ poolGroupId, payer })
+   * const { transactions } = await sol.generateUnsignedProvePoolGroupLaneUid({ poolGroupId, tokenAddress: mint, remoteChainSelector, payer })
    * ```
    */
   generateUnsignedProvePoolGroupLaneUid(
     opts: GenerateProvePoolGroupLaneUidParams,
-  ): Promise<PoolGroupUnsignedResult> {
-    return POOL_GROUP_2I_OPERATIONS.provePoolGroupLaneUid.generate(this.chain, opts)
+  ): Promise<GenerateProvePoolGroupLaneUidResult> {
+    return POOL_GROUP_PROVIDER_OPERATIONS.provePoolGroupLaneUid.generate(this.chain, opts)
   }
   /**
    * Signs and sends `prove_lane_uid`: proves a linked lane's UID against the pool group's factory (2i P-H a17).
@@ -6378,11 +6398,13 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
    * @example
    * ```ts
-   * const { transactions } = await sol.provePoolGroupLaneUid({ poolGroupId, wallet })
+   * const { transactions } = await sol.provePoolGroupLaneUid({ poolGroupId, tokenAddress: mint, remoteChainSelector, wallet })
    * ```
    */
-  provePoolGroupLaneUid(opts: ExecuteProvePoolGroupLaneUidParams): Promise<PoolGroupExecuteResult> {
-    return POOL_GROUP_2I_OPERATIONS.provePoolGroupLaneUid.execute(this.chain, opts)
+  provePoolGroupLaneUid(
+    opts: ExecuteProvePoolGroupLaneUidParams,
+  ): Promise<ExecuteProvePoolGroupLaneUidResult> {
+    return POOL_GROUP_PROVIDER_OPERATIONS.provePoolGroupLaneUid.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `set_policy_remote_pool_entry`: adds or removes a chain record's trusted remote pool beyond its 8 inline ones (2i P-L a15).
@@ -6395,13 +6417,14 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
    * @example
    * ```ts
-   * const { transactions } = await sol.generateUnsignedSetPoolGroupPolicyRemotePoolEntry({ poolGroupId, payer })
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupPolicyRemotePoolEntry({ poolGroupId, remoteChainSelector, remotePoolAddress, add: true, payer })
    * ```
+   * @see {@link EVMTokenManager.generateUnsignedApplyMultiTokenPoolRemotePoolPolicyConfigUpdates} (EVM)
    */
   generateUnsignedSetPoolGroupPolicyRemotePoolEntry(
     opts: GenerateSetPoolGroupPolicyRemotePoolEntryParams,
-  ): Promise<PoolGroupUnsignedResult> {
-    return POOL_GROUP_2I_OPERATIONS.setPoolGroupPolicyRemotePoolEntry.generate(this.chain, opts)
+  ): Promise<GenerateSetPoolGroupPolicyRemotePoolEntryResult> {
+    return POOL_GROUP_RECORD_OPERATIONS.setPoolGroupPolicyRemotePoolEntry.generate(this.chain, opts)
   }
   /**
    * Signs and sends `set_policy_remote_pool_entry`: adds or removes a chain record's trusted remote pool beyond its 8 inline ones (2i P-L a15).
@@ -6417,13 +6440,14 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
    * @example
    * ```ts
-   * const { transactions } = await sol.setPoolGroupPolicyRemotePoolEntry({ poolGroupId, wallet })
+   * const { transactions } = await sol.setPoolGroupPolicyRemotePoolEntry({ poolGroupId, remoteChainSelector, remotePoolAddress, add: true, wallet })
    * ```
+   * @see {@link EVMTokenManager.applyMultiTokenPoolRemotePoolPolicyConfigUpdates} (EVM)
    */
   setPoolGroupPolicyRemotePoolEntry(
     opts: ExecuteSetPoolGroupPolicyRemotePoolEntryParams,
-  ): Promise<PoolGroupExecuteResult> {
-    return POOL_GROUP_2I_OPERATIONS.setPoolGroupPolicyRemotePoolEntry.execute(this.chain, opts)
+  ): Promise<ExecuteSetPoolGroupPolicyRemotePoolEntryResult> {
+    return POOL_GROUP_RECORD_OPERATIONS.setPoolGroupPolicyRemotePoolEntry.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `set_send_budget`: sets a chain record's send-budget mode, or the owner's recount of its wide lanes (2i P-L §8A).
@@ -6436,13 +6460,13 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
    * @example
    * ```ts
-   * const { transactions } = await sol.generateUnsignedSetPoolGroupSendBudget({ poolGroupId, payer })
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupSendBudget({ poolGroupId, remoteChainSelector, mode: 'wide', payer })
    * ```
    */
   generateUnsignedSetPoolGroupSendBudget(
     opts: GenerateSetPoolGroupSendBudgetParams,
-  ): Promise<PoolGroupUnsignedResult> {
-    return POOL_GROUP_2I_OPERATIONS.setPoolGroupSendBudget.generate(this.chain, opts)
+  ): Promise<GenerateSetPoolGroupSendBudgetResult> {
+    return POOL_GROUP_RECORD_OPERATIONS.setPoolGroupSendBudget.generate(this.chain, opts)
   }
   /**
    * Signs and sends `set_send_budget`: sets a chain record's send-budget mode, or the owner's recount of its wide lanes (2i P-L §8A).
@@ -6458,16 +6482,16 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
    * @example
    * ```ts
-   * const { transactions } = await sol.setPoolGroupSendBudget({ poolGroupId, wallet })
+   * const { transactions } = await sol.setPoolGroupSendBudget({ poolGroupId, remoteChainSelector, mode: 'wide', wallet })
    * ```
    */
   setPoolGroupSendBudget(
     opts: ExecuteSetPoolGroupSendBudgetParams,
-  ): Promise<PoolGroupExecuteResult> {
-    return POOL_GROUP_2I_OPERATIONS.setPoolGroupSendBudget.execute(this.chain, opts)
+  ): Promise<ExecuteSetPoolGroupSendBudgetResult> {
+    return POOL_GROUP_RECORD_OPERATIONS.setPoolGroupSendBudget.execute(this.chain, opts)
   }
   /**
-   * Builds the unsigned flips every SECURITY section of the pool group using one policy-engine instance to its scoped signer, in one transaction (2i P-H a13, recheck N-1).
+   * Builds the unsigned `set_policy_engine` flip: every SECURITY section of the pool group that uses one policy-engine instance unscoped is set to its scoped signer, in one transaction (2i P-H a13, recheck N-1).
    * @remarks Needs a 2i pool program; the owner signs. The first section detaches the 2h attach; the rest skip their detach, which a latching engine would refuse after the first scoped attach. Refused when no section uses the instance unscoped, or when the sections do not fit one transaction. Each transaction lists `requiredSigners`.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate, or a guard refuses the state; `reason` names the fix
@@ -6477,16 +6501,16 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
    * @example
    * ```ts
-   * const { transactions } = await sol.generateUnsignedFlipPoolGroupEngineScope({ poolGroupId, payer })
+   * const { transactions } = await sol.generateUnsignedFlipPoolGroupEngineScope({ poolGroupId, engineProgram, payer })
    * ```
    */
   generateUnsignedFlipPoolGroupEngineScope(
     opts: GenerateFlipPoolGroupEngineScopeParams,
   ): Promise<GenerateFlipPoolGroupEngineScopeResult> {
-    return POOL_GROUP_2I_OPERATIONS.flipPoolGroupEngineScope.generate(this.chain, opts)
+    return POOL_GROUP_HOOK_OPERATIONS.flipPoolGroupEngineScope.generate(this.chain, opts)
   }
   /**
-   * Signs and sends flips every SECURITY section of the pool group using one policy-engine instance to its scoped signer, in one transaction (2i P-H a13, recheck N-1).
+   * Signs and sends the `set_policy_engine` flip: every SECURITY section of the pool group that uses one policy-engine instance unscoped is set to its scoped signer, in one transaction (2i P-H a13, recheck N-1).
    * @remarks As {@link SolanaTokenManager.generateUnsignedFlipPoolGroupEngineScope}.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
    * refuses the state; `reason` names the fix
@@ -6499,13 +6523,13 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
    * @example
    * ```ts
-   * const { transactions } = await sol.flipPoolGroupEngineScope({ poolGroupId, wallet })
+   * const { transactions } = await sol.flipPoolGroupEngineScope({ poolGroupId, engineProgram, wallet })
    * ```
    */
   flipPoolGroupEngineScope(
     opts: ExecuteFlipPoolGroupEngineScopeParams,
   ): Promise<ExecuteFlipPoolGroupEngineScopeResult> {
-    return POOL_GROUP_2I_OPERATIONS.flipPoolGroupEngineScope.execute(this.chain, opts)
+    return POOL_GROUP_HOOK_OPERATIONS.flipPoolGroupEngineScope.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `set_parity_cutover` transactions: sets the pool group owner's one-way 2h cutover.
@@ -7999,7 +8023,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
   /**
    * Builds the unsigned `set_group_fee_tokens` transactions: lists the fee tokens a leaving member's vault is swept in, besides its own mint (2h group 3).
-   * @remarks Signer: a `FEE_COLLECTOR_ROLE` holder. At most 4 mints, each an initialized SPL Token mint or a Token-2022 mint without TransferHook, Pausable, NonTransferable, DefaultAccountState, PermanentDelegate or MintCloseAuthority (refused naming the extension); `'billing'` lists the router's enabled billing tokens. Findings name each member's vault balance the change moves at its leave, and each billing token left unlisted. Set the list before the first join: a join requires each listed vault empty. Each transaction lists `requiredSigners` and carries its compute estimate.
+   * @remarks Signer: a `FEE_COLLECTOR_ROLE` holder. At most 4 mints on a 2h program, 12 on 2i, each an initialized SPL Token mint or a Token-2022 mint without TransferHook, Pausable, NonTransferable, DefaultAccountState, PermanentDelegate or MintCloseAuthority (refused naming the extension); `'billing'` lists the router's enabled billing tokens. Findings name each member's vault balance the change moves at its leave, and each billing token left unlisted. Set the list before the first join: a join requires each listed vault empty. Each transaction lists `requiredSigners` and carries its compute estimate.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the
    * fix
@@ -8021,7 +8045,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
   /**
    * Signs and sends `set_group_fee_tokens` with `opts.wallet` as payer and default authority: lists the fee tokens a leaving member's vault is swept in, besides its own mint (2h group 3).
-   * @remarks Signer: a `FEE_COLLECTOR_ROLE` holder. At most 4 mints, each an initialized SPL Token mint or a Token-2022 mint without TransferHook, Pausable, NonTransferable, DefaultAccountState, PermanentDelegate or MintCloseAuthority (refused naming the extension); `'billing'` lists the router's enabled billing tokens. Findings name each member's vault balance the change moves at its leave, and each billing token left unlisted. Set the list before the first join: a join requires each listed vault empty. Re-reads state right before sending; the result's fields come from the
+   * @remarks Signer: a `FEE_COLLECTOR_ROLE` holder. At most 4 mints on a 2h program, 12 on 2i, each an initialized SPL Token mint or a Token-2022 mint without TransferHook, Pausable, NonTransferable, DefaultAccountState, PermanentDelegate or MintCloseAuthority (refused naming the extension); `'billing'` lists the router's enabled billing tokens. Findings name each member's vault balance the change moves at its leave, and each billing token left unlisted. Set the list before the first join: a join requires each listed vault empty. Re-reads state right before sending; the result's fields come from the
    * landed events.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
    * not hold the gate on the decoded pool group, or a guard refuses the state; `reason` names the

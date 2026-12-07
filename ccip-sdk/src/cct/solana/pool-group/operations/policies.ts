@@ -56,7 +56,7 @@ import {
   isUnread,
   laneSectionsFor,
 } from '../lane.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
 import {
   type SectionRoles,
@@ -82,7 +82,11 @@ import {
   sectionValue,
   toIdlBucket,
 } from '../sections.ts'
-import { type PoolGroupWritePlan, PoolGroupWriteOperation } from '../write-operation.ts'
+import {
+  type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
+  PoolGroupWriteOperation,
+} from '../write-operation.ts'
 import type {
   AssignPoolGroupLanePoliciesParams,
   ClosePoolGroupPolicyParams,
@@ -191,6 +195,12 @@ const item = (
   signerRoles: { [authority.toBase58()]: signerRole(owner, authority) },
 })
 
+/**
+ * The lanes one `assign_lane_policies` takes when the signer holds its role by a grant (b1 rule):
+ * at the 48-record cap the grant is the 65th account lock even with a lookup table.
+ */
+export const ASSIGN_LANES_PER_TRANSACTION_VIA_GRANT = 3
+
 // ─── policies ────────────────────────────────────────────────────────────────────────────────
 
 type ParsedCreatePolicy = ParsedGroupWrite & {
@@ -258,7 +268,7 @@ export class CreatePoolGroupPolicy extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedCreatePolicy,
+    parsed: StagedPoolGroupWrite<ParsedCreatePolicy>,
   ): Promise<PoolGroupWritePlan<CreatePoolGroupPolicyResult>> {
     const { ref, authority } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)
@@ -346,7 +356,7 @@ export class ClosePoolGroupPolicy extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedPolicy,
+    parsed: StagedPoolGroupWrite<ParsedPolicy>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId } = parsed
     const { group, address, policy } = await readPolicy(this.name, chain, ref, policyId)
@@ -442,7 +452,7 @@ export class InitPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedPolicyChain,
+    parsed: StagedPoolGroupWrite<ParsedPolicyChain>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId, selector } = parsed
     const { group, address, policy } = await readPolicy(this.name, chain, ref, policyId)
@@ -542,7 +552,7 @@ export class ClosePoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedPolicyChain,
+    parsed: StagedPoolGroupWrite<ParsedPolicyChain>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId, selector } = parsed
     const recordAddress = poolGroupPdas.policyChain(
@@ -672,7 +682,7 @@ export class EditPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedPolicySection,
+    parsed: StagedPoolGroupWrite<ParsedPolicySection>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId, selector, section } = parsed
     const type = sectionType(section)
@@ -828,7 +838,7 @@ export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedPolicyDefault,
+    parsed: StagedPoolGroupWrite<ParsedPolicyDefault>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId, section } = parsed
     const type = sectionType(section)
@@ -1271,7 +1281,7 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedAssign,
+    parsed: StagedPoolGroupWrite<ParsedAssign>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, selector } = parsed
     const {
@@ -1482,7 +1492,8 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
       const after = sourcesAfter(ext, sources)
       // 2i P-G (MJ-1, N-2): a group-driven lane keeps SECURITY on its home, the group record; a
       // per-lane move elsewhere fails `LaneGroupDriven` for every signer, the owner included
-      if (parsed.programStage === '2i') requireDrivenSecurityHome(this.name, where, ext, after)
+      if (stageAtLeast(parsed.programStage, '2i'))
+        requireDrivenSecurityHome(this.name, where, ext, after)
       requireTargetRefsUnchanged(
         this.name,
         'typeSource',
@@ -1674,10 +1685,17 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
               .instruction(),
           ),
       )
+    // b1 rule (2i): a grant adds a read-only account, which tips a lane batch at the 48-record cap
+    // from 64 to 65 account locks even with a lookup table: at most 3 lanes per instruction then
+    const viaGrant = parsed.signerGrants.has(authority.toBase58())
     const items = await fittedItems(this.name, chain, parsed, lanes, build, {
       signerRoles: { [authority.toBase58()]: signerRole(group.owner, authority) },
       tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
       describe: (l) => `the lane of ${l.mint.toBase58()}`,
+      ...(viaGrant && {
+        admits: (chunk: readonly unknown[]) =>
+          chunk.length <= ASSIGN_LANES_PER_TRANSACTION_VIA_GRANT,
+      }),
       ...(parsed.buckets.length && { postludeOf: bucketIxs }),
     })
     // the pools these lanes trust after the assignment: the RemotePool record, or (inline) their
@@ -1712,7 +1730,7 @@ export class AssignPoolGroupLanePolicies extends PoolGroupWriteOperation<
         ]),
       },
       extra: {
-        poolGroupTrust: poolGroupTrustOf(group, [
+        poolGroupTrust: await poolGroupTrustOf(this.name, chain, ref, group, [
           { remoteChainSelector: selector, addresses: trusted },
         ]),
       },
@@ -1845,7 +1863,7 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedReset,
+    parsed: StagedPoolGroupWrite<ParsedReset>,
   ): Promise<PoolGroupWritePlan<ResetPoolGroupLaneBucketsResult>> {
     const { ref, authority, selector } = parsed
     const gcpAddress = poolGroupPdas.groupChain(ref.program, ref.group, selector)
@@ -1975,7 +1993,7 @@ export class ResetPoolGroupLaneBuckets extends PoolGroupWriteOperation<
             isSigner: false,
             // 2i P-T: the reset stamps an unsynced revision-1+ lane (`RATE_LIMIT_SYNCED`), so its
             // ChainConfigV2 is written (a read-only one is refused, InvalidInputs)
-            isWritable: parsed.programStage === '2i',
+            isWritable: stageAtLeast(parsed.programStage, '2i'),
           },
           {
             pubkey: deriveTokenPoolChainConfigOverridePda(ref.program, selector, mint),
@@ -2118,7 +2136,7 @@ export class SetPoolGroupPolicyRateLimitBucket extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedBucket,
+    parsed: StagedPoolGroupWrite<ParsedBucket>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId, selector } = parsed
     const key = bucketKey(parsed.direction, parsed.fastFinality)

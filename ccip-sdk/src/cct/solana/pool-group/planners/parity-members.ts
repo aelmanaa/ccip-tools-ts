@@ -16,11 +16,16 @@ import type {
   MultiTokenPoolLaneKey,
   MultiTokenPoolPlanBlock,
 } from '../../../multi-token-pool.ts'
+import { MAX_POOL_GROUP_FEE_TOKENS } from '../accounts.ts'
 import { POOL_GROUP_BIND_OPERATIONS } from '../operations/bind-members.ts'
 import { listPoolGroupMembers } from '../operations/common.ts'
-import { POOL_GROUP_FEE_TOKEN_OPERATIONS } from '../operations/fee-tokens.ts'
+import {
+  POOL_GROUP_FEE_TOKEN_OPERATIONS,
+  requireStageFeeTokenCap,
+} from '../operations/fee-tokens.ts'
 import { type StoppedLane, mapLimit, mintStops } from '../operations/member-slots.ts'
 import { laneId, readPoolStates } from '../operations/write-common.ts'
+import { poolGroupProgramStage } from '../program.ts'
 import { roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import { type PlannerContext, type StepSpec, keys, laneKeyOf, specOf, stepId } from './context.ts'
@@ -132,6 +137,15 @@ export async function membershipSteps(
   // given list differs, else the step would be planned again after it landed
   const registry = status.registries.find((r) => r.poolGroupAddress === G)
   const listed = registry?.feeTokens ?? []
+  // review B M1: a list above the 2h cap is checked against the program before any step (the
+  // stage is probed only then)
+  if (Array.isArray(parsed.feeTokens) && parsed.feeTokens.length > MAX_POOL_GROUP_FEE_TOKENS)
+    requireStageFeeTokenCap(
+      ctx.operation,
+      'feeTokens',
+      await poolGroupProgramStage(ctx.chain, ctx.ref.program),
+      parsed.feeTokens,
+    )
   const write = feeTokensToWrite(registry, parsed.feeTokens, parsed.feeTokensGiven)
   if (write ? Array.isArray(parsed.feeTokens) && !parsed.feeTokens.length : !listed.length)
     findings.push(noFeeTokensFinding(G))

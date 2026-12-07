@@ -27,7 +27,7 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `getMultiTokenPoolStack` | — |  | Reads and audits the whole stack: pool, PCM, three stores, owners, pending owners, authorized callers, and the pools sharing the PCM. |
 | `getPoolConfigManagerState` | — |  | Reads the PCM: static config, TAR and default-admin state (pending admin, delays). |
 | `getMultiTokenPoolRoles` | `getPoolGroup` |  | Reads the PCM roles each of `accounts` holds. |
-| `getMultiTokenPoolRoleHolders` | `getPoolGroup` |  | Lists every PCM role holder from `RoleGranted`/`RoleRevoked` logs, each confirmed with `hasRole`. |
+| `getMultiTokenPoolRoleHolders` | `getPoolGroupRoleHolders` |  | Lists every PCM role holder from `RoleGranted`/`RoleRevoked` logs, each confirmed with `hasRole`. |
 | `getPolicyStoreState` | — |  | Reads a policy store: type, owner, pending owner and authorized callers. |
 | `getMultiTokenPoolChainPauses` | `getPoolGroupChain` |  | Lists the global and chain pauses, from `ChainPauseSet` logs of the connection store, each confirmed with a lane read. |
 | `getMultiTokenPoolTokenConfigs` | `getPoolGroupMembers` |  | Reads token configs in one `getTokenConfigBatch` call; an unregistered token reads `isRegistered: false`. |
@@ -46,9 +46,9 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `applyMultiTokenPoolInlineConnectionConfigUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Sets and removes inline connection records (the remote token of one lane). |
 | `applyMultiTokenPoolConnectionPolicyConfigUpdates` ✓ | `setPoolGroupChainPolicy`, `editPoolGroupPolicyChainRecord` |  | Sets and removes connection policy records, and removes whole connection policies. |
 | `applyMultiTokenPoolSubsetTokenUpdates` ✓ | `setPoolGroupChainLanes` |  | Adds tokens to, and removes them from, the subset lists of connection policy records with `onlySubsetTokens`. |
-| `applyMultiTokenPoolRemoteTokenAddressProviderUpdates` ✓ | `setPoolGroupMemberRemoteTokens` (shape differs) |  | Sets or clears the remote token address provider of connection policies. |
+| `applyMultiTokenPoolRemoteTokenAddressProviderUpdates` ✓ | `setPoolGroupMemberRemoteTokens`, `setPoolGroupProviders` (shape differs) |  | Sets or clears the remote token address provider of connection policies. |
 | `applyMultiTokenPoolInlineRemotePoolConfigUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Sets and removes inline remote pool records (the pools a lane trusts, the data format it sends, and whether it also trusts its policy's pools). |
-| `applyMultiTokenPoolRemotePoolPolicyConfigUpdates` ✓ | `setPoolGroupChainPolicy`, `editPoolGroupPolicyChainRecord` |  | Sets and removes remote pool policy records, and removes whole remote pool policies. |
+| `applyMultiTokenPoolRemotePoolPolicyConfigUpdates` ✓ | `setPoolGroupChainPolicy`, `editPoolGroupPolicyChainRecord`, `setPoolGroupPolicyRemotePoolEntry` |  | Sets and removes remote pool policy records, and removes whole remote pool policies. |
 | `applyMultiTokenPoolInlineRateLimitConfigUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Sets and removes inline rate limit records: a lane's four buckets. |
 | `applyMultiTokenPoolRateLimitPolicyConfigUpdates` ✓ | `setPoolGroupChainPolicy`, `editPoolGroupPolicyChainRecord` |  | Sets and removes rate limit policy records, and removes whole rate limit policies. |
 | `applyMultiTokenPoolInlineRateLimitBucketUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Writes single buckets of existing inline rate limit records, keeping the others. |
@@ -132,8 +132,7 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | --- | --- |
 | `getPoolGroup2iState` | Reads where a pool group and its lanes stand between 2h and 2i (the program stage, the group's shape, the records, each lane's revision and stamp) and the runbook steps left, in order. |
 | `getPoolGroupGovernanceDelays` | Reads the exit and release delays the deployed pool program enforces (2i P-G `get_governance_delays`). |
-| `getPoolGroupRoleHolders` | Reads a pool group role's holders: the inline ones, then those holding it through a 2i grant. |
-| `planPoolGroupTokenPause` | Plans a token pause for the pool group over the token's one pause slot (2i P-G a3, a5): free, held by this group, or contested, with the ways forward (the token owner's co-signature, a join or bind, lane pauses, a left-slot release). |
+| `getPoolGroupTokenPausePlan` | Plans a token pause for the pool group over the token's one pause slot (2i P-G a3, a5): free, held by this group, or contested, with the ways forward (the token owner's co-signature, a join or bind, lane pauses, a left-slot release). |
 | `getPoolGroupTransactionEvents` | Reads the pool-group events a landed transaction emitted, decoded with the vendored IDL (S9 §2.11): the self-CPI events and the log events (`LaneReleaseSaturated`, `MemberLaneCountSaturated`), in log order. |
 | `hasPoolGroupListEntry` | Reads whether an address is on a hook list (the entry PDA exists). |
 | `migratePoolGroup` ✓ | Migrates a pool group created before the role table to it, in place. |
@@ -158,11 +157,9 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `filePoolGroupExitNotice` ✓ | The token owner files an exit notice against a pause of the pool group that covers its token (2i P-G a1). |
 | `closePoolGroupExitNotice` ✓ | Closes an exit notice; the rent returns to the filer (2i P-G a1). |
 | `releasePoolGroupLeftSlot` ✓ | The token owner frees the slot of a group its token left (2i P-G a2). |
-| `setPoolGroupProviders` ✓ | Sets the pool group's remote-token source or UID factory (2i P-H a11, a17). |
 | `provePoolGroupLaneUid` ✓ | Proves a linked lane's UID against the pool group's factory (2i P-H a17). |
-| `setPoolGroupPolicyRemotePoolEntry` ✓ | Adds or removes a chain record's trusted remote pool beyond its 8 inline ones (2i P-L a15). |
 | `setPoolGroupSendBudget` ✓ | Sets a chain record's send-budget mode, or the owner's recount of its wide lanes (2i P-L §8A). |
-| `flipPoolGroupEngineScope` ✓ | Signs and sends flips every SECURITY section of the pool group using one policy-engine instance to its scoped signer, in one transaction (2i P-H a13, recheck N-1). |
+| `flipPoolGroupEngineScope` ✓ | Every SECURITY section of the pool group that uses one policy-engine instance unscoped is set to its scoped signer, in one transaction (2i P-H a13, recheck N-1). |
 | `setPoolGroupParityCutover` ✓ | Sets the pool group owner's one-way 2h cutover. |
 | `clearPoolGroupRecordLegacyPools` ✓ | Clears the legacy flags a record's remote pools carry from 2g, after the cutover. |
 | `setPoolGroupRateLimitDecimals` ✓ | Runs one step of a RATE_LIMIT decimals binding session (`begin`, `prove`, `finish`, `cancel`). |

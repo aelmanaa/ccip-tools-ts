@@ -21,6 +21,7 @@ import {
   poolGroupPdas,
   poolStateAllowListLen,
   readStateGroupTail,
+  stateTailForStage,
 } from '../accounts.ts'
 import { type PoolGroupLaneState, type Unread, isUnread, lanePauses } from '../lane.ts'
 import { listPoolGroupMembers } from '../operations/common.ts'
@@ -34,6 +35,7 @@ import {
 } from '../operations/member-slots.ts'
 import { vaultFrozen } from '../operations/membership.ts'
 import { registryView } from '../operations/token-membership.ts'
+import { poolGroupProgramStage } from '../program.ts'
 import { cutoverMembershipRule, laneOpenDirections } from '../remote-lane.ts'
 import type { PoolGroupRegistry } from '../types.ts'
 import type { PoolGroupParityStatus } from './types.ts'
@@ -107,11 +109,16 @@ export async function readGroupMembership(
     mints.map((m) => deriveTokenPoolConfigPda(program, new PublicKey(m))),
   )
   const tails = new Map<string, PoolGroupStateTail | null>()
+  const stage = await poolGroupProgramStage(chain, program)
   mints.forEach((m, i) => {
     const info = infos[i]
     if (!info?.owner.equals(program)) return tails.set(m, null)
     try {
-      tails.set(m, readStateGroupTail(info.data, poolStateAllowListLen(info.data)))
+      // the pre-flight judges the tail as this program reads it (2h: exactly std + 64)
+      tails.set(
+        m,
+        stateTailForStage(readStateGroupTail(info.data, poolStateAllowListLen(info.data)), stage),
+      )
     } catch {
       tails.set(m, { layout: 'invalid', extraBytes: 0 })
     }

@@ -54,6 +54,7 @@ import {
   type PoolGroupProgramStage,
   createPoolGroupProgram,
   getPoolGroupProgramFeatures,
+  stageAtLeast,
   withWritableKey,
 } from '../program.ts'
 import { roleWriteGrantAccounts } from '../role-grants.ts'
@@ -64,6 +65,7 @@ import {
   decodeRoleTable,
   holdsRole,
   idlGroupRole,
+  inlineRoleHolders,
   isMigrated,
   isParityGroup,
   migratedRoles,
@@ -84,6 +86,7 @@ import {
 import {
   type ParsedPoolGroupWrite,
   type PoolGroupWritePlan,
+  type StagedPoolGroupWrite,
   PoolGroupWriteOperation,
   parseWriteBase,
 } from '../write-operation.ts'
@@ -118,6 +121,7 @@ import {
   parsePoolGroupRef,
   readPoolGroup,
   validateSelector,
+  withAllRoleGrants,
 } from './common.ts'
 import { parityMigrationFollowUps } from './migration.ts'
 import {
@@ -164,12 +168,12 @@ const MAX_FEE_BPS = 10_000
  */
 export function groupFeeCapWrite(
   operation: string,
-  stage: PoolGroupProgramStage | undefined,
+  stage: PoolGroupProgramStage,
   current: number | undefined,
   next: number,
 ): { passRecords: boolean } {
   if (current === next) return { passRecords: false }
-  if (stage === '2i') {
+  if (stageAtLeast(stage, '2i')) {
     if (next >= MAX_FEE_BPS)
       throw new CCTParamsInvalidError(
         operation,
@@ -376,7 +380,7 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedCreate,
+    parsed: StagedPoolGroupWrite<ParsedCreate>,
   ): Promise<PoolGroupWritePlan<CreatePoolGroupResult>> {
     const { program, authority, groupId } = parsed
     const group = parsed.group ?? poolGroupPdas.group(program, groupId)
@@ -755,13 +759,16 @@ abstract class RoleWrite extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedRoleWrite,
+    parsed: StagedPoolGroupWrite<ParsedRoleWrite>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, role, account } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)
     const ixName = this.grants ? 'grant_role' : 'revoke_role'
     requireOwner(this.name, group, authority, ixName)
-    const roles = decodeRoleTable(group)
+    // the sealed holders list every grant holder too (2i a15); the inline set decides a fifth holder
+    const roles = decodeRoleTable(
+      await withAllRoleGrants(this.name, chain, ref.program, ref.group, group),
+    )
     // 2i a15: a role held through the account's grant counts as held
     const held = holdsRole(group, account, role)
     if (held === this.grants)
@@ -772,9 +779,9 @@ abstract class RoleWrite extends PoolGroupWriteOperation<
           ? `${account.toBase58()} already holds ${role} on the pool group; granting it again changes nothing`
           : `${account.toBase58()} does not hold ${role} on the pool group; revoking it changes nothing`,
       )
-    const inlineFull = roles[role].length >= MAX_ROLE_HOLDERS
+    const inlineFull = inlineRoleHolders(group, role).length >= MAX_ROLE_HOLDERS
     // a fifth holder: a 2i program keeps it in the account's GroupRoleGrant (a15, the owner pays)
-    if (this.grants && inlineFull && parsed.programStage !== '2i')
+    if (this.grants && inlineFull && !stageAtLeast(parsed.programStage, '2i'))
       throw new CCTParamsInvalidError(
         this.name,
         'role',
@@ -869,12 +876,15 @@ export class RenouncePoolGroupRole extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedRenounce,
+    parsed: StagedPoolGroupWrite<ParsedRenounce>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, role } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)
     requireGate(this.name, group, authority, { kind: 'role', role }, 'renounce_role')
-    if (role === 'CONFIG_ROLE' && decodeRoleTable(group).CONFIG_ROLE.length === 1)
+    const all = decodeRoleTable(
+      await withAllRoleGrants(this.name, chain, ref.program, ref.group, group),
+    )
+    if (role === 'CONFIG_ROLE' && all.CONFIG_ROLE.length === 1)
       chain.logger.warn(
         `${this.name}: ${authority.toBase58()} is the last CONFIG_ROLE holder; only the owner can grant it again`,
       )
@@ -898,7 +908,7 @@ export class RenouncePoolGroupRole extends PoolGroupWriteOperation<
       judge: null,
       expected: {
         'group.version': group.version,
-        [`group.roles.${role}`]: decodeRoleTable(group)[role],
+        [`group.roles.${role}`]: all[role],
       },
       extra: {},
     }
@@ -944,7 +954,7 @@ export class MigratePoolGroup extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedGroupWrite,
+    parsed: StagedPoolGroupWrite<ParsedGroupWrite>,
   ): Promise<PoolGroupWritePlan<MigratePoolGroupResult>> {
     const { ref, payer } = parsed
     const { group } = await readPoolGroup(this.name, chain, ref)
@@ -1078,7 +1088,7 @@ export class SetPoolGroupFeeRecipient extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedFeeRecipient,
+    parsed: StagedPoolGroupWrite<ParsedFeeRecipient>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, feeRecipient } = parsed
     const { group, now } = await readPoolGroup(this.name, chain, ref)
@@ -1189,7 +1199,7 @@ export class SetPoolGroupSettings extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedSettings,
+    parsed: StagedPoolGroupWrite<ParsedSettings>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority } = parsed
     const { group, now } = await readPoolGroup(this.name, chain, ref)
@@ -1323,7 +1333,7 @@ export class TransferPoolGroupOwnership extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedTransfer,
+    parsed: StagedPoolGroupWrite<ParsedTransfer>,
   ): Promise<PoolGroupWritePlan<TransferPoolGroupOwnershipResult>> {
     const { ref, authority, proposedOwner } = parsed
     const { group, now } = await readPoolGroup(this.name, chain, ref)
@@ -1393,7 +1403,7 @@ export class AcceptPoolGroupOwnership extends PoolGroupWriteOperation<
    */
   protected async plan(
     chain: SolanaChain,
-    parsed: ParsedAccept,
+    parsed: StagedPoolGroupWrite<ParsedAccept>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority } = parsed
     const { group, now } = await readPoolGroup(this.name, chain, ref)

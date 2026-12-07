@@ -18,7 +18,7 @@ import {
   landedPoolGroupEvents,
 } from '../events.ts'
 import { isUnread } from '../lane.ts'
-import { poolGroupProgramStage } from '../program.ts'
+import { poolGroupProgramStage, stageAtLeast } from '../program.ts'
 import type {
   GetPoolGroupTransactionEventsParams,
   GetPoolGroupTransactionEventsResult,
@@ -83,7 +83,7 @@ export async function missingRateLimitEvents(
     if (err instanceof CCTOperationUnsupportedError) return []
     throw err
   }
-  if (stage !== '2i') return []
+  if (!stageAtLeast(stage, '2i')) return []
   const lanes = unpaired.map((e) => ({
     mint: e.data.mint,
     selector: BigInt(e.data.remoteChainSelector.toString()),
@@ -99,7 +99,7 @@ export async function missingRateLimitEvents(
             severity: 'warning' as const,
             tokenAddress: l.mint.toBase58(),
             remoteChainSelector: l.selector,
-            reason: `the transfer of ${l.mint.toBase58()} on its lane toward ${l.selector}, linked to pool group ${group}, has no rate-limit event before it: a 2i pool always emits one, so the transfer cannot be attributed to its group`,
+            reason: `the transfer of ${l.mint.toBase58()} on its lane toward ${l.selector}, linked to pool group ${group}, has no rate-limit event before it: a 2i pool always emits one, so the transfer cannot be attributed to its group (the link is read now, not at the transfer: a lane linked after it reports this too)`,
           },
         ]
       : []

@@ -1,11 +1,29 @@
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { SolanaQuery } from '../../query.ts'
-import { legacyRolesOf, poolGroupChainCapacity, poolGroupPdas } from '../accounts.ts'
+import { groupExt2i, legacyRolesOf, poolGroupChainCapacity, poolGroupPdas } from '../accounts.ts'
 import { decodeParity, decodeSections, keyOrNull, toBigInt } from '../decode.ts'
 import { getPoolGroupProgramFeatures } from '../program.ts'
-import { decodeAdminRules, decodeLegacyRoles, decodeRoleTable, isMigrated } from '../roles.ts'
-import type { GetPoolGroupParams, GetPoolGroupResult } from '../types.ts'
-import { type ParsedPoolGroupRef, parsePoolGroupRef, readPoolGroup } from './common.ts'
+import {
+  decodeAdminRules,
+  decodeLegacyRoles,
+  decodeRoleTable,
+  inlineRoleHolders,
+  isMigrated,
+  parsePoolGroupRole,
+} from '../roles.ts'
+import type {
+  GetPoolGroupParams,
+  GetPoolGroupResult,
+  GetPoolGroupRoleHoldersParams,
+  GetPoolGroupRoleHoldersResult,
+  PoolGroupRole,
+} from '../types.ts'
+import {
+  type ParsedPoolGroupRef,
+  parsePoolGroupRef,
+  readPoolGroup,
+  withAllRoleGrants,
+} from './common.ts'
 import { registryView } from './token-membership.ts'
 
 /** Decodes a pool group's `Group` account. */
@@ -46,7 +64,9 @@ export class GetPoolGroup extends SolanaQuery<
       proposedOwner: keyOrNull(group.proposedOwner),
       version: group.version,
       parity: decodeParity(group.parity),
-      roles: decodeRoleTable(group),
+      roles: decodeRoleTable(
+        await withAllRoleGrants(this.name, chain, ref.program, ref.group, group),
+      ),
       legacyRoles: isMigrated(group) ? null : decodeLegacyRoles(legacyRolesOf(group)),
       admin: decodeAdminRules(group.admin, now),
       maxBpsFee: group.maxBpsFee,
@@ -67,6 +87,41 @@ export class GetPoolGroup extends SolanaQuery<
         group.version === 3 ? poolGroupChainCapacity('group', account.data.length) : 24,
       registry: registryView(registryAccount, registryAddress, ref.program),
       features: await getPoolGroupProgramFeatures(chain, ref.program, { groupExists: true }),
+    }
+  }
+}
+
+/** A role's holders, inline and through 2i grants (`observe_group_role_holders`, from accounts). */
+export class GetPoolGroupRoleHolders extends SolanaQuery<
+  GetPoolGroupRoleHoldersParams,
+  GetPoolGroupRoleHoldersResult,
+  { ref: ParsedPoolGroupRef; role: PoolGroupRole }
+> {
+  readonly name = 'getPoolGroupRoleHolders'
+
+  /** @throws {@link CCTParamsInvalidError} if a param is invalid */
+  protected prepare(params: GetPoolGroupRoleHoldersParams) {
+    return {
+      ref: parsePoolGroupRef(this.name, params),
+      role: parsePoolGroupRole(this.name, 'role', params.role),
+    }
+  }
+
+  /** The group and, when it has grants, every grant (`getProgramAccounts`). */
+  protected async read(
+    chain: SolanaChain,
+    { ref, role }: { ref: ParsedPoolGroupRef; role: PoolGroupRole },
+  ): Promise<GetPoolGroupRoleHoldersResult> {
+    const { group } = await readPoolGroup(this.name, chain, ref)
+    const all = await withAllRoleGrants(this.name, chain, ref.program, ref.group, group)
+    const holders = decodeRoleTable(all)[role]
+    const inlineCount = inlineRoleHolders(group, role).length
+    return {
+      holders,
+      inlineCount,
+      grantHolders: holders.length - inlineCount,
+      // every grant listed: the scan saw as many as the group counts
+      complete: all.grants.size >= groupExt2i(group).roleGrantCount,
     }
   }
 }

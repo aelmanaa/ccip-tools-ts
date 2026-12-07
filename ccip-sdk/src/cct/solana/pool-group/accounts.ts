@@ -31,9 +31,15 @@ import { toLeArray } from '../../../utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
 import type { PoolDataFormat } from '../../multi-token-pool.ts'
 import { decodeHookConfig, decodeTypeBits, deriveV1Inherits, expandV1Classes } from './decode.ts'
+import { type PoolGroupProgramStage, stageAtLeast } from './program.ts'
 import type { PoolGroupHookConfig, PoolGroupPolicyClass } from './types.ts'
 
 type Types = IdlTypes<BurnmintTokenPoolGroups>
+
+/** `keys`, each once, in first-seen order. @internal */
+export const uniqueKeys = (keys: readonly PublicKey[]): PublicKey[] => [
+  ...new Map(keys.map((k) => [k.toBase58(), k])).values(),
+]
 
 /** Borsh coder of the pool-groups program's IDL. @internal */
 export const poolGroupsCoder = sizedCoder(POOL_GROUPS_BURN_MINT_IDL)
@@ -1216,6 +1222,21 @@ const STATE_TAIL_ROWS: readonly {
     },
   },
 ]
+
+/**
+ * A State tail as a program of `stage` reads it: a 2h program refuses bytes past `std + 64` (no
+ * State sections before 2i P-L §8.6), so on 2h a suffixed tail is `invalid` (review B m7).
+ * {@link readStateGroupTail} itself accepts the 2i shape on every program.
+ * @internal
+ */
+export function stateTailForStage(
+  tail: PoolGroupStateTail,
+  stage: PoolGroupProgramStage,
+): PoolGroupStateTail {
+  return tail.layout === 'group64' && tail.suffixBytes > 0 && !stageAtLeast(stage, '2i')
+    ? { layout: 'invalid', extraBytes: 64 + tail.suffixBytes }
+    : tail
+}
 
 /**
  * Reads the group tail of a mint's `State` account (2h `StateGroupTail::read`, `pause_layout`): by
