@@ -1105,8 +1105,8 @@ export type PoolGroupLane2iState = PoolGroupLaneKey & {
   /** 2i b1: `LANE_FLAG_DRIVER`: a driven lane admitted by its member's named CONNECTION record. */
   driver: boolean
   /**
-   * 2i b1 (review 33-B m-2): a 2h-era driven lane with a type pinned to a named policy and never
-   * resynced: it keeps the group record's admission (not its member's connection policy) until it
+   * 2i b1 (review 33-B m-2): a 2h-era driven lane with a type pinned off the group default (to a
+   * named policy, or inline) and never resynced: it keeps the group record's admission (not its member's connection policy) until it
    * is closed and re-materialized. The runbook lists these.
    */
   pinnedDriven2h: boolean

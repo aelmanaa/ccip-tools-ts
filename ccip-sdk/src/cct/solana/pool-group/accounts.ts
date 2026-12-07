@@ -977,8 +977,29 @@ export function poolGroupChainAdmits(
 ): boolean {
   if ('allMembers' in record.laneMode) return true
   if (!('subset' in record.laneMode)) return false
-  const byte = data[GROUP_CHAIN_POLICY_FIXED_LEN + Math.floor(memberIndex / 8)]
+  return subsetBitSet(data, GROUP_CHAIN_POLICY_FIXED_LEN, memberIndex)
+}
+
+/** Whether a record's subset bitmap (at `fixedLen`) holds `memberIndex`. @internal */
+export function subsetBitSet(data: Buffer, fixedLen: number, memberIndex: number): boolean {
+  const byte = data[fixedLen + Math.floor(memberIndex / 8)]
   return byte !== undefined && ((byte >> (memberIndex % 8)) & 1) === 1
+}
+
+/**
+ * b1: whether a named connection policy's chain record admits member `memberIndex` (its lane mode,
+ * and its subset bitmap at {@link POLICY_CHAIN_RECORD_FIXED_LEN}); a missing record admits none.
+ * @internal
+ */
+export function policyRecordAdmits(
+  record: Pick<GroupChainPolicyAccount, 'laneMode'> | null | undefined,
+  data: Buffer | undefined,
+  memberIndex: number,
+): boolean {
+  if (!record || !data) return false
+  if ('allMembers' in record.laneMode) return true
+  if (!('subset' in record.laneMode)) return false
+  return subsetBitSet(data, POLICY_CHAIN_RECORD_FIXED_LEN, memberIndex)
 }
 
 const seed = (s: string) => Buffer.from(s)

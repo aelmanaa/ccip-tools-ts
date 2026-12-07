@@ -193,7 +193,9 @@ export function lane2iState(
     pinnedDriven2h:
       ext.groupDriven &&
       ext.memberTypes === 0 &&
-      POOL_GROUP_POLICY_TYPES.some((type) => ext.typeSource[type].kind === 'policy'),
+      // review 33-B m-2: any type not on the group default (a named slot or inline) loses the
+      // follow-member admission
+      POOL_GROUP_POLICY_TYPES.some((type) => ext.typeSource[type].kind !== 'default'),
     ...(s.token && { stale: poolGroupLaneStale(ext, s.token.slot) }),
   }
 }

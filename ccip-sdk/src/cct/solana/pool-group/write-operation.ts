@@ -248,6 +248,35 @@ function judgedGroups(
 }
 
 /**
+ * The groups a re-check judges: the proposal's own instructions (with the grants the gated handlers
+ * read), never re-planned ones (review 35-phase2 MJ-5). A plan that judges grouped instructions (a
+ * bundled resync with its write) has the proposal sliced into the same group sizes; a proposal that
+ * does not have that shape (an instruction dropped or added) is judged as one group, so the program's
+ * refusal of the altered calldata is what the re-check reports.
+ */
+function proposalGroups(
+  plan: PoolGroupWritePlan<object>,
+  proposal: readonly TransactionInstruction[],
+): TransactionInstruction[][] {
+  if (!plan.judgeGroups)
+    return judgedGroups(
+      plan,
+      proposal.map((ix) => [ix]),
+    )
+  const keep = plan.judgeFilter ?? (() => true)
+  const kept = proposal.filter(keep)
+  const sizes = plan.judgeGroups.map((g) => g.filter(keep).length).filter((n) => n)
+  if (sizes.reduce((a, n) => a + n, 0) !== kept.length) return kept.length ? [kept] : []
+  const groups: TransactionInstruction[][] = []
+  let at = 0
+  for (const n of sizes) {
+    groups.push(kept.slice(at, at + n))
+    at += n
+  }
+  return groups
+}
+
+/**
  * Judges each group of instructions as its own simulated transaction, in order, and merges the
  * judgements (lanes de-duplicated; the inputs hash covers every group).
  */
@@ -824,11 +853,7 @@ export abstract class PoolGroupWriteOperation<
               // the proposal's own lookup tables
               ...(proposalTables.length && { lookupTables: proposalTables }),
             },
-            judgedGroups(
-              plan,
-              // judged as sent: with the grants the gated handlers read
-              proposal.map((ix) => [ix]),
-            ),
+            proposalGroups(plan, proposal),
           )
         : null
     } catch (err) {

@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `linkPoolGroupLanes` adds a resync follow-up for assigned members.
   - `assignPoolGroupLanePolicies` refuses a group-driven lane (`LaneGroupDriven`: assign the member instead).
 - CCT SDK (Solana pool groups), b1 follow-ups:
+  - `closePoolGroupLanes` judges a lane that follows its member's CONNECTION by the member's named record, as the program does. A close after a bundled resync passes every record the resynced lane references.
+  - `materializePoolGroupLanes` skips the RATE_LIMIT binding pre-check only for members whose RATE_LIMIT is named. A member whose new lane would follow a missing record is left out and reported, without failing the crank. A re-sync follows each member's own connection source pause.
+  - `assignPoolGroupMemberPolicies` judges its lanes like the per-lane assignment: lanes failing closed are refused, or reported when left stale on purpose, and CCV changes need `confirmCCVChanges`. Only a chunk whose resyncs do not fit is unbundled. A subset count with no record left to prove it clear is refused with the way out, and an unbound named RATE_LIMIT policy is reported as `RateLimitDecimalsUnbound`.
+  - `setPoolGroupPolicyChainLanes` applies the pause-role gate and judges the lanes, reporting rather than refusing. The re-check of a proposal judges its own instructions, with a bundled resync included.
   - `materializePoolGroupLanes` builds one instruction per remote-token scope, so members on a named connection policy with its own `ProviderConfig` materialize through that config.
   - `assignPoolGroupMemberPolicies` refuses a non-owner SECURITY move under the CCV notice whose sources' CCV schedules differ (the program's `ccv_schedules_equal`: lists in force, upcoming lists and activation time, epochs ignored, defaults included) before sending. A CONNECTION move back to the group offers `setPoolGroupChainLanes` follow-ups that clear the members' stale group-subset bits.
   - `getPoolGroup2iState` lists the 2h-era pinned driven lanes (`pinnedDrivenLanes`) for the runbook's close and re-materialize.

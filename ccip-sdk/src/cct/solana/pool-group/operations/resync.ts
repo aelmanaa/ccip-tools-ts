@@ -14,6 +14,7 @@ import {
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../../solana/token-pool.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
+import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import {
   deriveTokenPoolChainConfigPda,
   deriveTokenPoolConfigPda,
@@ -210,3 +211,15 @@ export async function resyncInstructions(
     [...bySelector].map(([selector, list]) => resyncInstruction(chain, ref, payer, selector, list)),
   )
 }
+
+/** The `LANE_ASSIGNMENT_STALE` warning of one lane. @internal */
+export const staleFinding = (
+  lane: PoolGroupLaneKey,
+  reason: string,
+): MultiTokenPoolLaneFinding => ({
+  check: 'LANE_ASSIGNMENT_STALE',
+  severity: 'warning',
+  tokenAddress: lane.tokenAddress,
+  remoteChainSelector: lane.remoteChainSelector,
+  reason,
+})

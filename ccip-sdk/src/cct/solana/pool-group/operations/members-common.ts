@@ -36,6 +36,7 @@ import type { PoolGroupLaneState } from '../lane.ts'
 import type { PoolGroupLaneKey, PoolGroupMemberRemoteToken } from '../types.ts'
 import { type ParsedPoolGroupRef, listPoolGroupMembers, validateSelector } from './common.ts'
 import { meta } from './lanes.ts'
+import { followsMember } from './resync.ts'
 import { laneId } from './write-common.ts'
 
 /** `MAX_MEMBER_REMOTE_CHAINS` (`btp/groups.rs:2602` at `7b2843b`: `= MAX_GROUP_CHAINS`, 2h group 4). */
@@ -389,10 +390,7 @@ export function closeLaneEntry(
   // b1: a lane that follows its member's CONNECTION is judged by the member's source
   const ext = state.ext
   const connectionId = member.policyIds[POLICY_TYPE_INDEX.connection]
-  const follows =
-    !!ext &&
-    (((ext.memberTypes >> POLICY_TYPE_INDEX.connection) & 1) === 1 ||
-      ext.typeSource.connection.kind === 'default')
+  const follows = !!ext && followsMember(ext, 'connection')
   return {
     mint,
     key: { tokenAddress: member.mint, remoteChainSelector: selector },

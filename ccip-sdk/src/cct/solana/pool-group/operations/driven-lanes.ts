@@ -36,9 +36,9 @@ import {
   type GroupChainPolicyAccount,
   type PoolGroupMemberAccount,
   GROUP_CHAIN_POLICY_FIXED_LEN,
-  POLICY_CHAIN_RECORD_FIXED_LEN,
   decodePoolGroupMember,
   decodePoolGroupRegistry,
+  policyRecordAdmits,
   poolGroupChainAdmits,
   poolGroupPdas,
   poolGroupRecordView,
@@ -47,7 +47,12 @@ import {
 import { POLICY_TYPE_INDEX, decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
 import { requirePausedExit } from '../exits.ts'
-import { type PoolGroupLaneState, type PoolGroupTokenPause, isUnread } from '../lane.ts'
+import {
+  type PoolGroupLaneState,
+  type PoolGroupTokenPause,
+  type Unread,
+  isUnread,
+} from '../lane.ts'
 import { type PackPoolGroupInput, type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
 import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { holdsPauseRole, passesGate, policyRole, requireGate, roleBit } from '../roles.ts'
@@ -97,7 +102,13 @@ import {
 } from './paused-lanes.ts'
 import { requirePauseGate } from './pauses.ts'
 import { materializeProviderPrefix } from './providers.ts'
-import { memberResyncLanes, poolGroupLaneStale, resyncInstruction } from './resync.ts'
+import {
+  followsMember,
+  memberResyncLanes,
+  poolGroupLaneStale,
+  resyncInstruction,
+  staleFinding,
+} from './resync.ts'
 import { existingRegistry } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
@@ -161,7 +172,8 @@ export async function bitmapChunks(
   }))
 }
 
-const LANE_MODES: readonly PoolGroupLaneMode[] = ['off', 'all-members', 'subset']
+/** The lane modes, as params name them. @internal */
+export const LANE_MODES: readonly PoolGroupLaneMode[] = ['off', 'all-members', 'subset']
 
 /** A lane mode as the IDL enum value. */
 export const idlMode = (mode: PoolGroupLaneMode) =>
@@ -835,13 +847,6 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
       ref.group,
       group,
     )
-    // the program re-syncs only under driven_lanes_paused (members.rs:630), not under a group pause
-    if (parsed.resync && !record.drivenLanesPaused)
-      throw new CCTParamsInvalidError(
-        this.name,
-        'resync',
-        "a re-sync applies only while the chain's driven lanes are paused (the program skips it silently otherwise): pause them with setPoolGroupChainLanes drivenLanesPaused, then re-sync",
-      )
     // b1: a member on a named connection policy is admitted by that policy's record on the chain,
     // passed read-only after the provider prefix (`materialize_group_lanes`, 27 §3.4)
     const b1 = stageAtLeast(parsed.programStage, '2i-b1')
@@ -876,16 +881,25 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
         ] as const
       }),
     )
+    // the program re-syncs only under driven_lanes_paused (members.rs:630), not under a group pause;
+    // b1 (mn-5): of the member's connection source (its named record, else the group record)
+    const sourcePaused = (m: PoolGroupMemberAccount) => {
+      const id = connectionId(m)
+      return id === null
+        ? record.drivenLanesPaused
+        : !!namedRecords.get(id)?.record?.drivenLanesPaused
+    }
+    if (parsed.resync && !members.some(sourcePaused))
+      throw new CCTParamsInvalidError(
+        this.name,
+        'resync',
+        "a re-sync applies only while the chain's driven lanes are paused (the program skips it silently otherwise): pause them with setPoolGroupChainLanes drivenLanesPaused, then re-sync",
+      )
     const admitsOf = (m: PoolGroupMemberAccount): boolean => {
       const id = connectionId(m)
       if (id === null) return poolGroupChainAdmits(record, data, m.memberIndex)
       const named = namedRecords.get(id)
-      if (!named?.record || !named.info) return false
-      const mode = modeOf(named.record)
-      if (mode === 'all-members') return true
-      if (mode !== 'subset') return false
-      const byte = named.info.data[POLICY_CHAIN_RECORD_FIXED_LEN + Math.floor(m.memberIndex / 8)]
-      return byte !== undefined && ((byte >> (m.memberIndex % 8)) & 1) === 1
+      return policyRecordAdmits(named?.record, named?.info?.data, m.memberIndex)
     }
     const lanes: {
       mint: PublicKey
@@ -951,7 +965,7 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
             )
           return
         }
-        if (!parsed.resync || !listed) return
+        if (!parsed.resync || !listed || !sourcePaused(m)) return
         const remote = s.chainConfig.base.remote
         if (
           Buffer.from(remote.tokenAddress.address).equals(listed.token) &&
@@ -981,9 +995,10 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
     // G2: a new driven lane takes RATE_LIMIT from the chain record, which must be bound to the
     // mint's decimals (members.rs:801-813); a crank leaves a mismatched member out with a warning
     const binding = poolGroupRecordView(record).rateLimitDecimals
-    // b1: a member with any named ref is checked at its resync instead (the named record's binding)
+    // b1 (MJ-3a): a member whose RATE_LIMIT is named is checked at its resync (the named record's
+    // binding); every other new lane by the group record, as the program (`policy_refs[RateLimit]`)
     const created = lanes.filter(
-      (l) => l.created && !(b1 && l.member.policyIds.some((id) => id !== null)),
+      (l) => l.created && !(b1 && l.member.policyIds[POLICY_TYPE_INDEX.rateLimit] != null),
     )
     if (created.length) {
       const stateInfos = await getMultipleAccountsInfoPaged(
@@ -1026,13 +1041,51 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
         bitmapOf(data).toString('hex'),
       ],
     }
-    const findings = skipped.map((x) => ({
-      check: 'LANE_UNREADABLE' as const,
-      severity: 'warning' as const,
-      tokenAddress: x.tokenAddress,
-      remoteChainSelector: selector,
-      reason: `${x.reason}; left out of the crank`,
-    }))
+    // b1 (MJ-3b): a new lane of a member with a named ref is resynced in the same transaction; a
+    // member whose records are missing on the chain is left out (its resync would fail the chunk)
+    const needsResync = (l: (typeof lanes)[number]) =>
+      b1 && l.created && l.member.policyIds.some((id) => id !== null)
+    const resyncRecordsOf = new Map(
+      lanes
+        .filter(needsResync)
+        .map((l) => [l.mint.toBase58(), resyncRecordsOfNewLane(ref, selector, l.member.policyIds)]),
+    )
+    const allRecords = uniqueKeys([...resyncRecordsOf.values()].flat())
+    const recordInfos = await getMultipleAccountsInfoPaged(chain.connection, allRecords)
+    const missingRecords = new Set(allRecords.filter((_, i) => !recordInfos[i]).map(String))
+    const unresyncable: { tokenAddress: string; record: string }[] = []
+    for (const [mint, records] of resyncRecordsOf) {
+      const gone = records.find((r) => missingRecords.has(r.toBase58()))
+      if (!gone) continue
+      if (explicit)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'tokenAddresses',
+          `the new lane of ${mint} toward ${selector} would follow ${gone.toBase58()}, which does not exist (PolicyRecordMissing): create the record, or reassign the member`,
+        )
+      unresyncable.push({ tokenAddress: mint, record: gone.toBase58() })
+    }
+    if (unresyncable.length)
+      lanes.splice(
+        0,
+        lanes.length,
+        ...lanes.filter((l) => !unresyncable.some((u) => u.tokenAddress === l.mint.toBase58())),
+      )
+    const findings: MultiTokenPoolLaneFinding[] = [
+      ...skipped.map((x) => ({
+        check: 'LANE_UNREADABLE' as const,
+        severity: 'warning' as const,
+        tokenAddress: x.tokenAddress,
+        remoteChainSelector: selector,
+        reason: `${x.reason}; left out of the crank`,
+      })),
+      ...unresyncable.map((u) =>
+        staleFinding(
+          { tokenAddress: u.tokenAddress, remoteChainSelector: selector },
+          `its new lane would follow ${u.record}, which does not exist on this chain (PolicyRecordMissing): left out of the crank until the record is created or the member reassigned`,
+        ),
+      ),
+    ]
     if (!lanes.length)
       return { group: ref.group, items: [], judge: null, expected, extra: {}, findings }
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
@@ -1077,7 +1130,8 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
             // b1: a new lane of a member with a named ref is stale until resynced: bundled after
             ...(b1 && {
               postludeOf: async (chunk) => {
-                const named = chunk.filter((l) => l.member.policyIds.some((id) => id !== null))
+                // MJ-3c: only new lanes (an existing lane's follow state is not materialize's)
+                const named = chunk.filter(needsResync)
                 if (!named.length) return []
                 return [
                   await resyncInstruction(
@@ -1089,7 +1143,7 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
                       key: { tokenAddress: l.mint.toBase58(), remoteChainSelector: selector },
                       mint: l.mint,
                       selector,
-                      records: resyncRecordsOfNewLane(ref, selector, l.member.policyIds),
+                      records: resyncRecordsOf.get(l.mint.toBase58()) ?? [],
                     })),
                   ),
                 ]
@@ -1297,6 +1351,41 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
       ref.program,
       mints.map((mint) => ({ mint, selector })),
     )
+    // b1 (review 35-phase2 MJ-2): a lane that follows its member's CONNECTION is admitted by the
+    // member's named record (`member_source`), not the group record; a missing record admits none
+    const b1 = stageAtLeast(parsed.programStage, '2i-b1')
+    const namedIdOf = (
+      m: PoolGroupMemberAccount,
+      s: PoolGroupLaneState | Unread | null | undefined,
+    ) => {
+      const id = m.policyIds[POLICY_TYPE_INDEX.connection] ?? null
+      return b1 && id !== null && s && !isUnread(s) && s.ext && followsMember(s.ext, 'connection')
+        ? id
+        : null
+    }
+    const namedIds = [...new Set(members.flatMap((m, i) => namedIdOf(m, states[i]) ?? []))]
+    const namedKeys = namedIds.map((id) =>
+      poolGroupPdas.policyChain(
+        ref.program,
+        poolGroupPdas.policy(ref.program, ref.group, id),
+        selector,
+      ),
+    )
+    const namedInfos = await getMultipleAccountsInfoPaged(chain.connection, namedKeys)
+    const namedAdmits = new Map(
+      namedIds.map((id, i) => {
+        const info = namedInfos[i]
+        return [
+          id,
+          (index: number) =>
+            policyRecordAdmits(
+              info ? decodeOwned('policyChainRecord', info, namedKeys[i]!, ref.program) : null,
+              info?.data,
+              index,
+            ),
+        ] as const
+      }),
+    )
     const lanes: { entry: CloseLaneEntry; state: PoolGroupLaneState }[] = []
     // 2i P-G a1: a paused opt-out waits for the owner's exit notice (checked after the loop)
     const paused: {
@@ -1317,7 +1406,11 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
           `${where} is not a driven lane of this member (NotGroupDrivenLane)${s && isUnread(s) ? `: ${s.reason}` : ''}`,
         )
       }
-      const admitted = poolGroupChainAdmits(record, data, m.memberIndex)
+      const namedId = namedIdOf(m, s)
+      const admitted =
+        namedId === null
+          ? poolGroupChainAdmits(record, data, m.memberIndex)
+          : (namedAdmits.get(namedId)?.(m.memberIndex) ?? false)
       const enabled = admitted && memberChainsOf(m).has(selector)
       if (enabled && !parsed.asGroupRole) {
         if (!explicit) return
@@ -1405,11 +1498,15 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
           [selector],
           [{ mint: entry.mint, policyIds: member.policyIds }],
         )
-        if (ok[0])
+        if (ok[0]) {
           resyncs.set(
             entry.mint.toBase58(),
             await resyncInstruction(chain, ref, parsed.payer, selector, [ok[0]]),
           )
+          // MJ-1: the close reads the lane after its resync: every record it then references
+          // (`release_lane_references` / `require_records_passed`) goes with the close
+          entry.refs = [...new Set([...entry.refs, ...ok[0].records.map((r) => r.toBase58())])]
+        }
         for (const u of unresyncable)
           staleFindings.push({
             check: 'LANE_ASSIGNMENT_STALE',
