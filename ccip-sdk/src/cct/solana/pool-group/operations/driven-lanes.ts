@@ -79,14 +79,15 @@ import {
 import { closeLanesInstructions } from './membership.ts'
 import { requireNoBindingSession, requireRateLimitDecimals } from './parity-guards.ts'
 import {
-  MATERIALIZE_LANE_ACCOUNTS,
   groupOfPausedLaneIx,
+  materializeLaneLayout,
   materializeLaneMetas,
   pausedLaneInstructions,
   pausedLanePdas,
   pausedLanesOf,
 } from './paused-lanes.ts'
 import { requirePauseGate } from './pauses.ts'
+import { materializeProviderPrefix } from './stage-2i.ts'
 import { existingRegistry } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
@@ -612,7 +613,20 @@ export class SetPoolGroupChainLanes extends PoolGroupWriteOperation<
     const pausedIxs = createPaused.length
       ? [
           ...(
-            await pausedLaneInstructions(chain, ref, parsed.payer, authority, createPaused)
+            await pausedLaneInstructions(
+              chain,
+              ref,
+              parsed.payer,
+              authority,
+              createPaused,
+              await materializeProviderPrefix(
+                chain,
+                parsed.programStage,
+                ref.program,
+                ref.group,
+                group,
+              ),
+            )
           ).values(),
         ].flat()
       : []
@@ -800,6 +814,14 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
       ref.program,
       members.map((m) => ({ mint: new PublicKey(m.mint), selector })),
     )
+    // 2i P-H a11: the group's remote-token source leads the lanes (else MemberList is applied)
+    const provider = await materializeProviderPrefix(
+      chain,
+      parsed.programStage,
+      ref.program,
+      ref.group,
+      group,
+    )
     // the program re-syncs only under driven_lanes_paused (members.rs:630), not under a group pause
     if (parsed.resync && !record.drivenLanesPaused)
       throw new CCTParamsInvalidError(
@@ -873,7 +895,10 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
       lanes.push({
         mint,
         member: m,
-        metas: materializeLaneMetas(ref.program, selector, mint),
+        metas: [
+          ...materializeLaneMetas(ref.program, selector, mint),
+          ...provider.laneEntry(mint, selector),
+        ],
         created: !s,
       })
     })
@@ -948,7 +973,7 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
             systemProgram: SystemProgram.programId,
             ...eventAccounts(ref.program),
           })
-          .remainingAccounts(chunk.flatMap((l) => l.metas))
+          .remainingAccounts([...provider.prefix, ...chunk.flatMap((l) => l.metas)])
           .instruction(),
       {
         signerRoles: { [parsed.authority.toBase58()]: 'payer' },
@@ -994,7 +1019,12 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
     return {
       ...proposalBase(ref, first.ix.keys[3]!.pubkey, guardOptions),
       selector: bigField(field(first.data, 'remoteChainSelector')) ?? 0n,
-      mints: { members: everyLane(ixs, 7, MATERIALIZE_LANE_ACCOUNTS) },
+      mints: {
+        members: ixs.flatMap((d) => {
+          const { start, stride } = materializeLaneLayout(d.ix)
+          return everyLane([d], start, stride)
+        }),
+      },
       resync: false,
     }
   }

@@ -161,10 +161,10 @@ describe('S9b: the program Token-2022 TLV walk and the fee-mint filter', () => {
     assert.ok(getExtensionTypes(tlv).includes(ExtensionType.TransferHook))
   })
 
-  it('requireFeeTokenList: at most 4, no default key, each once', () => {
-    requireFeeTokenList('op', [key(1), key(2), key(3), key(4)])
+  it('requireFeeTokenList: at most 4 on 2h (12 on 2i, S11), no default key, each once', () => {
+    requireFeeTokenList('op', [key(1), key(2), key(3), key(4)], 4)
     assert.throws(
-      () => requireFeeTokenList('op', [key(1), key(2), key(3), key(4), key(5)]),
+      () => requireFeeTokenList('op', [key(1), key(2), key(3), key(4), key(5)], 4),
       isParam('feeTokens', /TooManyGroupFeeTokens/),
     )
     assert.throws(

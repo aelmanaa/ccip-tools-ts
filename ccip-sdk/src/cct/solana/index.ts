@@ -71,6 +71,13 @@ import { POOL_GROUP_PAUSE_OPERATIONS } from './pool-group/operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './pool-group/operations/policies.ts'
 import { POOL_GROUP_MEMBER_STATE_OPERATIONS } from './pool-group/operations/router-rmn.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from './pool-group/operations/security.ts'
+import {
+  GetPoolGroup2iState,
+  GetPoolGroupGovernanceDelays,
+  GetPoolGroupRoleHolders,
+  POOL_GROUP_2I_OPERATIONS,
+  PlanPoolGroupTokenPause,
+} from './pool-group/operations/stage-2i-ops.ts'
 import { POOL_GROUP_TOKEN_PAUSE_OPERATIONS } from './pool-group/operations/token-pause.ts'
 import {
   SOLANA_MULTI_TOKEN_POOL_PLANNERS,
@@ -102,9 +109,13 @@ import type {
 } from './pool-group/planners/types.ts'
 import type {
   CheckPoolGroupSnapshotParams,
+  GetPoolGroup2iStateParams,
+  GetPoolGroup2iStateResult,
   GetPoolGroupChainParams,
   GetPoolGroupChainResult,
   GetPoolGroupFeaturesParams,
+  GetPoolGroupGovernanceDelaysParams,
+  GetPoolGroupGovernanceDelaysResult,
   GetPoolGroupHooksParams,
   GetPoolGroupHooksResult,
   GetPoolGroupLaneParams,
@@ -122,6 +133,8 @@ import type {
   GetPoolGroupRequiredCCVsParams,
   GetPoolGroupRequiredCCVsResult,
   GetPoolGroupResult,
+  GetPoolGroupRoleHoldersParams,
+  GetPoolGroupRoleHoldersResult,
   GetPoolGroupTokenMembershipParams,
   GetPoolGroupTokenMembershipResult,
   GetPoolGroupTransactionEventsParams,
@@ -129,6 +142,8 @@ import type {
   GetTokenPoolGlobalConfigParams,
   GetTokenPoolGlobalConfigResult,
   HasPoolGroupListEntryParams,
+  PlanPoolGroupTokenPauseParams,
+  PlanPoolGroupTokenPauseResult,
   PoolGroupFeature,
 } from './pool-group/types.ts'
 import type {
@@ -152,6 +167,7 @@ import type {
   ExecuteChangePoolGroupAdminDelayResult,
   ExecuteClearPoolGroupRecordLegacyPoolsParams,
   ExecuteClearPoolGroupRecordLegacyPoolsResult,
+  ExecuteClosePoolGroupExitNoticeParams,
   ExecuteClosePoolGroupLanesParams,
   ExecuteClosePoolGroupLanesResult,
   ExecuteClosePoolGroupMembersParams,
@@ -172,6 +188,9 @@ import type {
   ExecuteDetachPoolGroupMemberLanesResult,
   ExecuteEditPoolGroupPolicyChainRecordParams,
   ExecuteEditPoolGroupPolicyChainRecordResult,
+  ExecuteFilePoolGroupExitNoticeParams,
+  ExecuteFlipPoolGroupEngineScopeParams,
+  ExecuteFlipPoolGroupEngineScopeResult,
   ExecuteGrantPoolGroupRoleParams,
   ExecuteGrantPoolGroupRoleResult,
   ExecuteInheritPoolGroupDefaultParams,
@@ -194,6 +213,8 @@ import type {
   ExecuteMigratePoolGroupRecordsParams,
   ExecuteMigratePoolGroupRecordsResult,
   ExecuteMigratePoolGroupResult,
+  ExecuteProvePoolGroupLaneUidParams,
+  ExecuteReleasePoolGroupLeftSlotParams,
   ExecuteRemovePoolGroupChainParams,
   ExecuteRemovePoolGroupChainResult,
   ExecuteRenouncePoolGroupOwnershipParams,
@@ -248,8 +269,11 @@ import type {
   ExecuteSetPoolGroupPolicyEngineResult,
   ExecuteSetPoolGroupPolicyRateLimitBucketParams,
   ExecuteSetPoolGroupPolicyRateLimitBucketResult,
+  ExecuteSetPoolGroupPolicyRemotePoolEntryParams,
+  ExecuteSetPoolGroupProvidersParams,
   ExecuteSetPoolGroupRateLimitDecimalsParams,
   ExecuteSetPoolGroupRateLimitDecimalsResult,
+  ExecuteSetPoolGroupSendBudgetParams,
   ExecuteSetPoolGroupSettingsParams,
   ExecuteSetPoolGroupSettingsResult,
   ExecuteSetPoolGroupTokenPauseParams,
@@ -288,6 +312,7 @@ import type {
   GenerateChangePoolGroupAdminDelayResult,
   GenerateClearPoolGroupRecordLegacyPoolsParams,
   GenerateClearPoolGroupRecordLegacyPoolsResult,
+  GenerateClosePoolGroupExitNoticeParams,
   GenerateClosePoolGroupLanesParams,
   GenerateClosePoolGroupLanesResult,
   GenerateClosePoolGroupMembersParams,
@@ -308,6 +333,9 @@ import type {
   GenerateDetachPoolGroupMemberLanesResult,
   GenerateEditPoolGroupPolicyChainRecordParams,
   GenerateEditPoolGroupPolicyChainRecordResult,
+  GenerateFilePoolGroupExitNoticeParams,
+  GenerateFlipPoolGroupEngineScopeParams,
+  GenerateFlipPoolGroupEngineScopeResult,
   GenerateGrantPoolGroupRoleParams,
   GenerateGrantPoolGroupRoleResult,
   GenerateInheritPoolGroupDefaultParams,
@@ -330,6 +358,8 @@ import type {
   GenerateMigratePoolGroupRecordsParams,
   GenerateMigratePoolGroupRecordsResult,
   GenerateMigratePoolGroupResult,
+  GenerateProvePoolGroupLaneUidParams,
+  GenerateReleasePoolGroupLeftSlotParams,
   GenerateRemovePoolGroupChainParams,
   GenerateRemovePoolGroupChainResult,
   GenerateRenouncePoolGroupOwnershipParams,
@@ -384,8 +414,11 @@ import type {
   GenerateSetPoolGroupPolicyEngineResult,
   GenerateSetPoolGroupPolicyRateLimitBucketParams,
   GenerateSetPoolGroupPolicyRateLimitBucketResult,
+  GenerateSetPoolGroupPolicyRemotePoolEntryParams,
+  GenerateSetPoolGroupProvidersParams,
   GenerateSetPoolGroupRateLimitDecimalsParams,
   GenerateSetPoolGroupRateLimitDecimalsResult,
+  GenerateSetPoolGroupSendBudgetParams,
   GenerateSetPoolGroupSettingsParams,
   GenerateSetPoolGroupSettingsResult,
   GenerateSetPoolGroupTokenPauseParams,
@@ -404,8 +437,10 @@ import type {
   GenerateUnlinkPoolGroupLanesResult,
   GenerateWithdrawPoolGroupMemberFeeTokensParams,
   GenerateWithdrawPoolGroupMemberFeeTokensResult,
+  PoolGroupExecuteResult,
   PoolGroupMigrationRunbookParams,
   PoolGroupMigrationRunbookResult,
+  PoolGroupUnsignedResult,
 } from './pool-group/write-types.ts'
 import {
   type SerializeUnsignedTxOptions,
@@ -692,6 +727,10 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
 
   // Pool groups (reads)
   readonly #getPoolGroupFeatures = new GetPoolGroupFeatures()
+  readonly #getPoolGroup2iState = new GetPoolGroup2iState()
+  readonly #getPoolGroupGovernanceDelays = new GetPoolGroupGovernanceDelays()
+  readonly #getPoolGroupRoleHolders = new GetPoolGroupRoleHolders()
+  readonly #planPoolGroupTokenPause = new PlanPoolGroupTokenPause()
   readonly #checkPoolGroupSnapshot = new CheckPoolGroupSnapshot()
   readonly #getMultiTokenPoolLane = new GetMultiTokenPoolLane()
   readonly #checkMultiTokenPoolLane = new CheckMultiTokenPoolLane()
@@ -3632,6 +3671,72 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
 
   /**
+   * Reads where a pool group and its lanes stand between 2h and 2i (the program stage, the group's shape, the records, each lane's revision and stamp) and the runbook steps left, in order.
+   * @remarks Read-only. `rollbackWindowOpen` is `false` once any 2i writer (permissionless ones included) wrote the group or a lane read.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTOperationUnsupportedError} if the pool program refuses a probe or view
+   * @example
+   * ```ts
+   * const result = await cct.getPoolGroup2iState({ poolGroupId, lanes: [{ tokenAddress, remoteChainSelector }] })
+   * ```
+   */
+  getPoolGroup2iState(opts: GetPoolGroup2iStateParams): Promise<GetPoolGroup2iStateResult> {
+    return this.#getPoolGroup2iState.query(this.chain, opts)
+  }
+
+  /**
+   * Reads the exit and release delays the deployed pool program enforces (2i P-G `get_governance_delays`).
+   * @remarks A release build answers 604,800 s three times with `testBuild: false`; refuse anything else before relying on a window.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTOperationUnsupportedError} if the pool program refuses a probe or view
+   * @example
+   * ```ts
+   * const result = await cct.getPoolGroupGovernanceDelays({})
+   * ```
+   */
+  getPoolGroupGovernanceDelays(
+    opts: GetPoolGroupGovernanceDelaysParams,
+  ): Promise<GetPoolGroupGovernanceDelaysResult> {
+    return this.#getPoolGroupGovernanceDelays.query(this.chain, opts)
+  }
+
+  /**
+   * Reads a pool group role's holders: the inline ones, then those holding it through a 2i grant.
+   * @remarks On a group with grants the grants are listed with `getProgramAccounts`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTOperationUnsupportedError} if the pool program refuses a probe or view
+   * @example
+   * ```ts
+   * const result = await cct.getPoolGroupRoleHolders({ poolGroupId, role: 'PAUSER_ROLE' })
+   * ```
+   */
+  getPoolGroupRoleHolders(
+    opts: GetPoolGroupRoleHoldersParams,
+  ): Promise<GetPoolGroupRoleHoldersResult> {
+    return this.#getPoolGroupRoleHolders.query(this.chain, opts)
+  }
+
+  /**
+   * Plans a token pause for the pool group over the token's one pause slot (2i P-G a3, a5): free, held by this group, or contested, with the ways forward (the token owner's co-signature, a join or bind, lane pauses, a left-slot release).
+   * @remarks Read-only; writes nothing.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTOperationUnsupportedError} if the pool program refuses a probe or view
+   * @example
+   * ```ts
+   * const result = await cct.planPoolGroupTokenPause({ poolGroupId, tokenAddress })
+   * ```
+   */
+  planPoolGroupTokenPause(
+    opts: PlanPoolGroupTokenPauseParams,
+  ): Promise<PlanPoolGroupTokenPauseResult> {
+    return this.#planPoolGroupTokenPause.query(this.chain, opts)
+  }
+
+  /**
    * Decodes a pool group, including the default policy, CCV epoch counter and pending notice that
    * `observe_group` omits.
    * @remarks Read-only: needs no wallet and builds no transaction. Values are those in force at the
@@ -6077,6 +6182,330 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     opts: ExecuteStampPoolGroupLaneRateLimitsParams,
   ): Promise<ExecuteStampPoolGroupLaneRateLimitsResult> {
     return POOL_GROUP_MIGRATION_OPERATIONS.stampPoolGroupLaneRateLimits.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `group_exit(FileNotice)`: the token owner files an exit notice against a pause of the pool group that covers its token (2i P-G a1).
+   * @remarks Needs a 2i pool program. After 7 days the notice lets the owner's unlink, opt-out close and leave pass the pause, for 7 days; the clock is immune to unpausing. Signer: the token's pool owner, who pays the notice. Pass `remoteChainSelector` when a chain or lane pause covers the token. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i (feature
+   * `parity2i` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedFilePoolGroupExitNotice({ poolGroupId, payer })
+   * ```
+   */
+  generateUnsignedFilePoolGroupExitNotice(
+    opts: GenerateFilePoolGroupExitNoticeParams,
+  ): Promise<PoolGroupUnsignedResult> {
+    return POOL_GROUP_2I_OPERATIONS.filePoolGroupExitNotice.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `group_exit(FileNotice)`: the token owner files an exit notice against a pause of the pool group that covers its token (2i P-G a1).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedFilePoolGroupExitNotice}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.filePoolGroupExitNotice({ poolGroupId, wallet })
+   * ```
+   */
+  filePoolGroupExitNotice(
+    opts: ExecuteFilePoolGroupExitNoticeParams,
+  ): Promise<PoolGroupExecuteResult> {
+    return POOL_GROUP_2I_OPERATIONS.filePoolGroupExitNotice.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `group_exit(CloseNotice)`: closes an exit notice; the rent returns to the filer (2i P-G a1).
+   * @remarks Needs a 2i pool program. The token owner closes it at any time; anyone once it expired. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i (feature
+   * `parity2i` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedClosePoolGroupExitNotice({ poolGroupId, payer })
+   * ```
+   */
+  generateUnsignedClosePoolGroupExitNotice(
+    opts: GenerateClosePoolGroupExitNoticeParams,
+  ): Promise<PoolGroupUnsignedResult> {
+    return POOL_GROUP_2I_OPERATIONS.closePoolGroupExitNotice.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `group_exit(CloseNotice)`: closes an exit notice; the rent returns to the filer (2i P-G a1).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedClosePoolGroupExitNotice}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.closePoolGroupExitNotice({ poolGroupId, wallet })
+   * ```
+   */
+  closePoolGroupExitNotice(
+    opts: ExecuteClosePoolGroupExitNoticeParams,
+  ): Promise<PoolGroupExecuteResult> {
+    return POOL_GROUP_2I_OPERATIONS.closePoolGroupExitNotice.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `group_exit(ReleaseLeftSlot)`: the token owner frees the slot of a group its token left (2i P-G a2).
+   * @remarks Needs a 2i pool program. `poolGroupAddress` / `poolGroupId` name the old group. Refused before the release delay, or while a lane of the token is still linked to the old group; every chain of the old group is proved by the token's lane PDA. Signer: the token's pool owner. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i (feature
+   * `parity2i` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedReleasePoolGroupLeftSlot({ poolGroupId, payer })
+   * ```
+   */
+  generateUnsignedReleasePoolGroupLeftSlot(
+    opts: GenerateReleasePoolGroupLeftSlotParams,
+  ): Promise<PoolGroupUnsignedResult> {
+    return POOL_GROUP_2I_OPERATIONS.releasePoolGroupLeftSlot.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `group_exit(ReleaseLeftSlot)`: the token owner frees the slot of a group its token left (2i P-G a2).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedReleasePoolGroupLeftSlot}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.releasePoolGroupLeftSlot({ poolGroupId, wallet })
+   * ```
+   */
+  releasePoolGroupLeftSlot(
+    opts: ExecuteReleasePoolGroupLeftSlotParams,
+  ): Promise<PoolGroupExecuteResult> {
+    return POOL_GROUP_2I_OPERATIONS.releasePoolGroupLeftSlot.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `set_group_providers`: sets the pool group's remote-token source or UID factory (2i P-H a11, a17).
+   * @remarks Needs a 2i pool program. The source takes CONNECTION's policy gate; the factory CONFIG or TOKEN_MANAGER and rewrites every chain record (linked lanes not yet proved then fail closed: `provePoolGroupLaneUid`). The authority pays a new `ProviderConfig`. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i (feature
+   * `parity2i` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupProviders({ poolGroupId, payer })
+   * ```
+   */
+  generateUnsignedSetPoolGroupProviders(
+    opts: GenerateSetPoolGroupProvidersParams,
+  ): Promise<PoolGroupUnsignedResult> {
+    return POOL_GROUP_2I_OPERATIONS.setPoolGroupProviders.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `set_group_providers`: sets the pool group's remote-token source or UID factory (2i P-H a11, a17).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSetPoolGroupProviders}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.setPoolGroupProviders({ poolGroupId, wallet })
+   * ```
+   */
+  setPoolGroupProviders(opts: ExecuteSetPoolGroupProvidersParams): Promise<PoolGroupExecuteResult> {
+    return POOL_GROUP_2I_OPERATIONS.setPoolGroupProviders.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `prove_lane_uid`: proves a linked lane's UID against the pool group's factory (2i P-H a17).
+   * @remarks Permissionless; needs a 2i pool program and a factory on the group, and a UID on the lane. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i (feature
+   * `parity2i` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedProvePoolGroupLaneUid({ poolGroupId, payer })
+   * ```
+   */
+  generateUnsignedProvePoolGroupLaneUid(
+    opts: GenerateProvePoolGroupLaneUidParams,
+  ): Promise<PoolGroupUnsignedResult> {
+    return POOL_GROUP_2I_OPERATIONS.provePoolGroupLaneUid.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `prove_lane_uid`: proves a linked lane's UID against the pool group's factory (2i P-H a17).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedProvePoolGroupLaneUid}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.provePoolGroupLaneUid({ poolGroupId, wallet })
+   * ```
+   */
+  provePoolGroupLaneUid(opts: ExecuteProvePoolGroupLaneUidParams): Promise<PoolGroupExecuteResult> {
+    return POOL_GROUP_2I_OPERATIONS.provePoolGroupLaneUid.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `set_policy_remote_pool_entry`: adds or removes a chain record's trusted remote pool beyond its 8 inline ones (2i P-L a15).
+   * @remarks Needs a 2i pool program. Long format only. Signer: a `REMOTE_POOL_ROLE` policy-gate holder; adding pays the entry. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i (feature
+   * `parity2i` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupPolicyRemotePoolEntry({ poolGroupId, payer })
+   * ```
+   */
+  generateUnsignedSetPoolGroupPolicyRemotePoolEntry(
+    opts: GenerateSetPoolGroupPolicyRemotePoolEntryParams,
+  ): Promise<PoolGroupUnsignedResult> {
+    return POOL_GROUP_2I_OPERATIONS.setPoolGroupPolicyRemotePoolEntry.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `set_policy_remote_pool_entry`: adds or removes a chain record's trusted remote pool beyond its 8 inline ones (2i P-L a15).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSetPoolGroupPolicyRemotePoolEntry}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.setPoolGroupPolicyRemotePoolEntry({ poolGroupId, wallet })
+   * ```
+   */
+  setPoolGroupPolicyRemotePoolEntry(
+    opts: ExecuteSetPoolGroupPolicyRemotePoolEntryParams,
+  ): Promise<PoolGroupExecuteResult> {
+    return POOL_GROUP_2I_OPERATIONS.setPoolGroupPolicyRemotePoolEntry.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `set_send_budget`: sets a chain record's send-budget mode, or the owner's recount of its wide lanes (2i P-L §8A).
+   * @remarks Needs a 2i pool program. A mode takes SECURITY's policy gate; a recount the owner. Close or remove a WIDE record only after setting it NARROW. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i (feature
+   * `parity2i` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSetPoolGroupSendBudget({ poolGroupId, payer })
+   * ```
+   */
+  generateUnsignedSetPoolGroupSendBudget(
+    opts: GenerateSetPoolGroupSendBudgetParams,
+  ): Promise<PoolGroupUnsignedResult> {
+    return POOL_GROUP_2I_OPERATIONS.setPoolGroupSendBudget.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `set_send_budget`: sets a chain record's send-budget mode, or the owner's recount of its wide lanes (2i P-L §8A).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSetPoolGroupSendBudget}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.setPoolGroupSendBudget({ poolGroupId, wallet })
+   * ```
+   */
+  setPoolGroupSendBudget(
+    opts: ExecuteSetPoolGroupSendBudgetParams,
+  ): Promise<PoolGroupExecuteResult> {
+    return POOL_GROUP_2I_OPERATIONS.setPoolGroupSendBudget.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned flips every SECURITY section of the pool group using one policy-engine instance to its scoped signer, in one transaction (2i P-H a13, recheck N-1).
+   * @remarks Needs a 2i pool program; the owner signs. The first section detaches the 2h attach; the rest skip their detach, which a latching engine would refuse after the first scoped attach. Refused when no section uses the instance unscoped, or when the sections do not fit one transaction. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i (feature
+   * `parity2i` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedFlipPoolGroupEngineScope({ poolGroupId, payer })
+   * ```
+   */
+  generateUnsignedFlipPoolGroupEngineScope(
+    opts: GenerateFlipPoolGroupEngineScopeParams,
+  ): Promise<GenerateFlipPoolGroupEngineScopeResult> {
+    return POOL_GROUP_2I_OPERATIONS.flipPoolGroupEngineScope.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends flips every SECURITY section of the pool group using one policy-engine instance to its scoped signer, in one transaction (2i P-H a13, recheck N-1).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedFlipPoolGroupEngineScope}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.flipPoolGroupEngineScope({ poolGroupId, wallet })
+   * ```
+   */
+  flipPoolGroupEngineScope(
+    opts: ExecuteFlipPoolGroupEngineScopeParams,
+  ): Promise<ExecuteFlipPoolGroupEngineScopeResult> {
+    return POOL_GROUP_2I_OPERATIONS.flipPoolGroupEngineScope.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `set_parity_cutover` transactions: sets the pool group owner's one-way 2h cutover.

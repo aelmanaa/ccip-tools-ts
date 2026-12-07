@@ -125,6 +125,7 @@ import {
   pausedLanePdas,
   pausedLanesOf,
 } from './paused-lanes.ts'
+import { materializeProviderPrefix } from './stage-2i.ts'
 import { existingRegistry } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
@@ -1163,7 +1164,20 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       )
     // created paused: each member's write with its lanes' creation and pause, one transaction each
     const pausedIxs = parsed.createLanesPaused
-      ? await pausedLaneInstructions(chain, ref, parsed.payer, authority, createPaused)
+      ? await pausedLaneInstructions(
+          chain,
+          ref,
+          parsed.payer,
+          authority,
+          createPaused,
+          await materializeProviderPrefix(
+            chain,
+            parsed.programStage,
+            ref.program,
+            ref.group,
+            group,
+          ),
+        )
       : undefined
     const items = pausedIxs
       ? await Promise.all(

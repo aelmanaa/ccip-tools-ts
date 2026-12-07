@@ -142,7 +142,12 @@ export async function readPoolGroup(
     groupExt2i(decoded).roleGrantCount > 0
       ? await listPoolGroupRoleGrants(operation, chain, program, group)
       : undefined
-  return { group: Object.assign(decoded, grants && { grants }), now, extras, account }
+  return {
+    group: Object.assign(decoded, { grants: grants ?? new Map<string, number>() }),
+    now,
+    extras,
+    account,
+  }
 }
 
 /**

@@ -12,7 +12,7 @@
  * @packageDocumentation
  */
 
-import { BN } from '@coral-xyz/anchor'
+import { type IdlTypes, BN } from '@coral-xyz/anchor'
 import {
   type AccountMeta,
   type TransactionInstruction,
@@ -20,22 +20,25 @@ import {
   SystemProgram,
 } from '@solana/web3.js'
 
+import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-6b40498/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
   deriveTokenPoolChainConfigOverridePda,
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../../solana/token-pool.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
+import { toLeArray } from '../../../../utils.ts'
 import {
   deriveTokenPoolChainConfigPda,
   deriveTokenPoolConfigPda,
 } from '../../programs/token-pool.ts'
 import {
-  type GroupExt2iAccount,
+  type GroupAccount,
   GROUP_EXT_2I_REVISION,
   LANE_FLAG_RATE_LIMIT_SYNCED,
   groupExt2i,
   poolGroupPdas,
+  poolGroupsCoder,
 } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
 import type { PoolGroupExitNotice, PoolGroupGovernanceDelays } from '../exits.ts'
@@ -47,7 +50,7 @@ import {
   requireStage2i,
   withWritableKey,
 } from '../program.ts'
-import type { PoolGroupLaneKey } from '../types.ts'
+import type { GetPoolGroup2iStateResult, PoolGroupLane2iState, PoolGroupLaneKey } from '../types.ts'
 import { type ParsedPoolGroupRef, decodeOwned, readPoolGroup, simulationRefused } from './common.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { eventAccounts, uniqueKeys } from './write-common.ts'
@@ -481,58 +484,8 @@ export async function getGovernanceDelays(
 
 // ─── 2h / 2i detection ───────────────────────────────────────────────────────────────────────
 
-/** Where one lane stands on the 2h → 2i path. @internal */
-export type PoolGroupLane2iState = PoolGroupLaneKey & {
-  /** Tail revision: 0 (2g), 1 (2h shape), 2 (a 2i writer grew it: slots 4-5 or the a4 lock). */
-  revision: number
-  /** `RATE_LIMIT_SYNCED`: stamped (the 2i refill rule). */
-  synced: boolean
-  /** The a4 cool-down end (unix seconds); 0 = none. */
-  ccvInlineLockedUntil: bigint
-  /** The lane stores a BPS fee of 10,000 (2h residual, P-G mn-3): fee edits must lower it. */
-  feeBps10000: boolean
-}
-
-/** The 2h / 2i shape of a pool group, its records and lanes, and what the runbook has left. @internal */
-export type PoolGroup2iState = {
-  /** What the program is: the encodings the SDK sends follow it. */
-  programStage: PoolGroupProgramStage
-  /** `'2i'` once a 2i writer wrote `Group.ext` (`ext_revision == 1`); else the 2h shape. */
-  groupShape: '2h' | '2i'
-  /** `Group.ext`, effective (default while the group is in its 2h shape). */
-  ext: GroupExt2iAccount
-  /** The group has role grants: every role write passes the holder's grant (N-2). */
-  hasRoleGrants: boolean
-  /** A remote-token source is set (`GROUP_HAS_REMOTE_TOKEN_SOURCE`): closes pass the ProviderConfig. */
-  hasRemoteTokenSource: boolean
-  /** The group's fee cap is 10,000 (a 2h residual that acts as 9,999). */
-  maxBpsFee10000: boolean
-  /** Chain records: version (1 = 2g-era), saturated releases, send-budget mode, UID generation. */
-  records: {
-    remoteChainSelector: bigint
-    version: number
-    saturatedReleases: number
-    sendBudgetMode: 'narrow' | 'wide'
-    uidFactoryGeneration: number
-  }[]
-  /** The lanes read (those named, else none). */
-  lanes: PoolGroupLane2iState[]
-  /**
-   * The runbook steps left, in order (P-T): `migrate_records` before `init_lane_ftf_buckets` on a
-   * 2g-era group, `migrate_lanes` before `stamp_lane_rate_limits`, and the crank before any old
-   * client's `reset_lane_buckets` (which a 2h SDK sends with a read-only `ChainConfigV2`).
-   */
-  steps: {
-    step: 'migrateRecords' | 'migrateLanes' | 'stampLaneRateLimits'
-    lanes: PoolGroupLaneKey[]
-    selectors: bigint[]
-  }[]
-  /**
-   * Whether no 2i writer has written this group's state yet (P-L N8): a rollback to the 2h binary
-   * loses nothing. Closed by any of {@link POOL_GROUP_2I_WRITERS} (permissionless ones included).
-   */
-  rollbackWindowOpen: boolean
-}
+/** @internal */
+export type PoolGroup2iState = GetPoolGroup2iStateResult
 
 /**
  * Reads where a pool group and the named lanes stand between 2h and 2i (`detect2iState`): the
@@ -578,7 +531,14 @@ export async function readPoolGroup2iState(
   return {
     programStage,
     groupShape: group.ext.extRevision === GROUP_EXT_2I_REVISION ? '2i' : '2h',
-    ext,
+    ext: {
+      extRevision: ext.extRevision,
+      wideRecordCount: ext.wideRecordCount,
+      nextAssignmentEpoch: ext.nextAssignmentEpoch,
+      roleGrantCount: ext.roleGrantCount,
+      uidFactoryGeneration: ext.uidFactoryGeneration,
+      providerFlags: ext.providerFlags,
+    },
     hasRoleGrants: ext.roleGrantCount > 0,
     hasRemoteTokenSource: (ext.providerFlags & GROUP_HAS_REMOTE_TOKEN_SOURCE) !== 0,
     maxBpsFee10000: group.maxBpsFee >= 10_000,
@@ -640,4 +600,158 @@ export function runbookSteps(
       selectors: [...new Set(unstamped.map((l) => l.remoteChainSelector))],
     })
   return steps
+}
+
+// ─── providers, external lists, role holders (2i readers) ───────────────────────────────────
+
+/** `HOOK_FLAG_EXTERNAL_BLOCKLIST` / `_ENTRIES` / `_RAW_ENTRY` (`btp/groups.rs:578-582`). @internal */
+export const HOOK_FLAG_EXTERNAL_BLOCKLIST = 1 << 0
+/** @internal */
+export const HOOK_FLAG_EXTERNAL_ENTRIES = 1 << 1
+/** @internal */
+export const HOOK_FLAG_EXTERNAL_RAW_ENTRY = 1 << 2
+
+/** `REMOTE_TOKEN_ENTRY_SEED`: a provider's per-mint entry `[seed, mint, chain_le]` under the provider. */
+const REMOTE_TOKEN_ENTRY_SEED = 'ccip_remote_token'
+/** The UID factory's per-UID entry `[seed, uid]` under the factory. */
+const UID_ENTRY_SEED = 'ccip_uid'
+
+/** A decoded group-scope `ProviderConfig` (2i P-H). @internal */
+export type PoolGroupProviderConfig = {
+  address: PublicKey
+  source:
+    | { kind: 'memberList' }
+    | { kind: 'memberUniform' }
+    | { kind: 'provider'; program: PublicKey; staticAccounts: PublicKey[]; perMintEntry: boolean }
+  uidFactory: { program: PublicKey; statics: PublicKey[]; perUidEntry: boolean } | null
+  uidFactoryGeneration: number
+}
+
+/**
+ * The group-scope `ProviderConfig` (`[providers, group, default key]`), or `null` while none was
+ * written (the 2h `MemberList` behaviour).
+ * @internal
+ */
+export async function readPoolGroupProviderConfig(
+  chain: SolanaChain,
+  program: PublicKey,
+  group: PublicKey,
+): Promise<PoolGroupProviderConfig | null> {
+  const address = poolGroupPdas.providerConfig(program, group, PublicKey.default)
+  const info = await chain.connection.getAccountInfo(address)
+  if (!info || !info.owner.equals(program)) return null
+  const c = poolGroupsCoder.types.decode<IdlTypes<BurnmintTokenPoolGroups>['ProviderConfig']>(
+    'ProviderConfig',
+    info.data.subarray(8),
+  )
+  const s = c.remoteTokenSource
+  const provider = 'provider' in s ? s.provider?.[0] : undefined
+  const source: PoolGroupProviderConfig['source'] = provider
+    ? {
+        kind: 'provider',
+        program: provider.program,
+        staticAccounts: provider.staticAccounts,
+        perMintEntry: provider.perMintEntry,
+      }
+    : 'memberUniform' in s
+      ? { kind: 'memberUniform' }
+      : { kind: 'memberList' }
+  return {
+    address,
+    source,
+    uidFactory: c.uidFactory && {
+      program: c.uidFactory.program,
+      statics: c.uidFactory.statics,
+      perUidEntry: c.uidFactory.perUidEntry,
+    },
+    uidFactoryGeneration: c.uidFactoryGeneration,
+  }
+}
+
+/**
+ * The provider prefix of `materialize_group_lanes` (P-H a11, `split_provider_prefix`): on a 2i
+ * program whose group set a remote-token source, `[ProviderConfig, provider program, statics..]`
+ * leads the lanes and, for a provider with per-mint entries, each lane adds its entry
+ * `PDA(provider, [ccip_remote_token, mint, chain_le])` after its five accounts. Without it the
+ * program resolves every lane as `MemberList`. Empty on 2h and on groups without a source.
+ * @internal
+ */
+export async function materializeProviderPrefix(
+  chain: SolanaChain,
+  stage: PoolGroupProgramStage | undefined,
+  program: PublicKey,
+  group: PublicKey,
+  groupAccount: Pick<GroupAccount, 'ext'>,
+): Promise<{
+  prefix: AccountMeta[]
+  laneEntry: (mint: PublicKey, selector: bigint) => AccountMeta[]
+}> {
+  const none = { prefix: [], laneEntry: () => [] }
+  if (stage !== '2i' || !(groupExt2i(groupAccount).providerFlags & GROUP_HAS_REMOTE_TOKEN_SOURCE))
+    return none
+  const config = await readPoolGroupProviderConfig(chain, program, group)
+  if (!config) return none
+  const s = config.source
+  if (s.kind !== 'provider') return { prefix: [meta(config.address, false)], laneEntry: () => [] }
+  return {
+    prefix: [
+      meta(config.address, false),
+      meta(s.program, false),
+      ...s.staticAccounts.map((k) => meta(k, false)),
+    ],
+    laneEntry: (mint, selector) =>
+      s.perMintEntry
+        ? [
+            meta(
+              PublicKey.findProgramAddressSync(
+                [Buffer.from(REMOTE_TOKEN_ENTRY_SEED), mint.toBuffer(), toLeArray(selector, 8)],
+                s.program,
+              )[0],
+              false,
+            ),
+          ]
+        : [],
+  }
+}
+
+/** The UID entry of a factory that keeps one per UID (`PDA(factory, [ccip_uid, uid])`). @internal */
+export const uidEntryAddress = (factory: PublicKey, uid: Uint8Array): PublicKey =>
+  PublicKey.findProgramAddressSync([Buffer.from(UID_ENTRY_SEED), uid], factory)[0]
+
+/** A decoded `ExternalBlocklist` commitment (`[version, bump, program, list]`). @internal */
+export async function readExternalBlocklist(
+  chain: SolanaChain,
+  program: PublicKey,
+  commitment: PublicKey,
+): Promise<{ program: string; list: string } | null> {
+  const info = await chain.connection.getAccountInfo(commitment)
+  if (!info || !info.owner.equals(program) || info.data.length < 8 + 2 + 64) return null
+  return {
+    program: new PublicKey(info.data.subarray(10, 42)).toBase58(),
+    list: new PublicKey(info.data.subarray(42, 74)).toBase58(),
+  }
+}
+
+/**
+ * `observe_group_role_holders` computed from accounts (P-L R6): a role's inline holders, then its
+ * grant holders; `complete` once every grant of the group was listed (`role_grant_count`).
+ * @internal
+ */
+export function roleHoldersOf(
+  group: Pick<GroupAccount, 'roles' | 'ext'>,
+  grants: ReadonlyMap<string, number>,
+  roleIndex: number,
+): { holders: string[]; inlineCount: number; grantHolders: number; complete: boolean } {
+  const set = group.roles.sets[roleIndex]
+  const inline = (set?.holders ?? []).slice(0, set?.count ?? 0).map((k) => k.toBase58())
+  const bit = 1 << roleIndex
+  const viaGrant = [...grants]
+    .filter(([h, mask]) => mask & bit && !inline.includes(h))
+    .map(([h]) => h)
+  return {
+    holders: [...inline, ...viaGrant],
+    inlineCount: inline.length,
+    grantHolders: viaGrant.length,
+    complete: grants.size >= groupExt2i(group).roleGrantCount,
+  }
 }

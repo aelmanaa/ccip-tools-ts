@@ -410,6 +410,9 @@ export type MultiTokenPoolLane = {
  *   length once, 192 bytes each, with the rent topped up from the step's signer (the Squads vault
  *   under Squads); a warning with the amount. Whole-set writers above 24 records then need the
  *   group's record lookup table.
+ * - `RATE_LIMIT_EVENT_MISSING`: a landed transfer on a lane linked to a 2i pool group carries no
+ *   rate-limit event (`OutboundRateLimitConsumed` and the three others), which a 2i program always
+ *   emits before it: an indexer cannot attribute it to its group.
  */
 export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TOKEN_NOT_REGISTERED',
@@ -475,6 +478,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'MEMBER_LANE_STOPPED',
   'STATE_LAYOUT_INVALID',
   'GROWTH_RENT',
+  'RATE_LIMIT_EVENT_MISSING',
 ] as const
 
 /** One lane check code. */

@@ -63,6 +63,25 @@ export function materializeLaneMetas(
 }
 
 /**
+ * Where one `materialize_group_lanes`' lanes start and their stride: after the 7 fixed accounts, a
+ * 2i provider prefix (read-only, `ProviderConfig` first) runs up to the first lane's writable
+ * `GroupMember`, and a per-mint provider entry (read-only) makes each lane six accounts.
+ * @internal
+ */
+export function materializeLaneLayout(ix: TransactionInstruction): {
+  start: number
+  stride: number
+} {
+  let start = 7
+  while (ix.keys[start] && !ix.keys[start]!.isWritable) start++
+  const sixth = ix.keys[start + MATERIALIZE_LANE_ACCOUNTS]
+  return {
+    start,
+    stride: sixth && !sixth.isWritable ? MATERIALIZE_LANE_ACCOUNTS + 1 : MATERIALIZE_LANE_ACCOUNTS,
+  }
+}
+
+/**
  * Per mint, in first-seen order: `materialize_group_lanes` for each of its lanes' chains, then one
  * `set_lane_pause` that pauses every one of those lanes both ways. `authority` signs both (it pays
  * the lane rent and must be the pool group owner or a `PAUSER_ROLE` holder).
@@ -74,6 +93,10 @@ export async function pausedLaneInstructions(
   payer: PublicKey,
   authority: PublicKey,
   lanes: readonly PoolGroupLaneKey[],
+  provider: {
+    prefix: AccountMeta[]
+    laneEntry: (mint: PublicKey, selector: bigint) => AccountMeta[]
+  } = { prefix: [], laneEntry: () => [] },
 ): Promise<Map<string, TransactionInstruction[]>> {
   const client = createPoolGroupProgram(chain, ref.program, payer)
   const byMint = new Map<string, bigint[]>()
@@ -95,7 +118,12 @@ export async function pausedLaneInstructions(
             systemProgram: SystemProgram.programId,
             ...eventAccounts(ref.program),
           })
-          .remainingAccounts(materializeLaneMetas(ref.program, selector, mint))
+          // 2i P-H a11: the group's provider prefix, then the lane (and its provider entry)
+          .remainingAccounts([
+            ...provider.prefix,
+            ...materializeLaneMetas(ref.program, selector, mint),
+            ...provider.laneEntry(mint, selector),
+          ])
           .instruction(),
       )
     ixs.push(
@@ -153,9 +181,11 @@ export function pausedLanesOf(
   for (const d of decoded) {
     if (d.name !== 'materializeGroupLanes') continue
     const selector = BigInt(String(Reflect.get(Object(d.data), 'remoteChainSelector')))
-    // after the 7 fixed accounts: GroupMember, State, ChainConfig, ChainConfigV2, override per lane
-    const lanes = d.ix.keys.slice(7)
-    for (let i = 0; i + 4 < lanes.length; i += MATERIALIZE_LANE_ACCOUNTS) {
+    // after the 7 fixed accounts (and a 2i provider prefix): GroupMember, State, ChainConfig,
+    // ChainConfigV2, override per lane (and a provider entry)
+    const { start, stride } = materializeLaneLayout(d.ix)
+    const lanes = d.ix.keys.slice(start)
+    for (let i = 0; i + 4 < lanes.length; i += stride) {
       const v2 = lanes[i + 3]!.pubkey
       if (!paused.has(v2.toBase58())) continue
       const member = lanes[i]!.pubkey

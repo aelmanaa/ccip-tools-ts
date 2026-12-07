@@ -15,7 +15,7 @@ import {
   normalizeBlocklistAddress,
   poolGroupPdas,
 } from '../accounts.ts'
-import { decodeHookConfig, keyOrNull } from '../decode.ts'
+import { ENGINE_SCOPED_AUTHORITY, decodeHookConfig, keyOrNull, toBigInt } from '../decode.ts'
 import { POOL_GROUPS_PROGRAM_IDL } from '../program.ts'
 import type {
   GetPoolGroupHooksParams,
@@ -26,6 +26,12 @@ import type {
   PoolGroupHookList,
 } from '../types.ts'
 import { decodeOwned, listProgramAccounts, memcmp, parsePoolGroupProgram } from './common.ts'
+import {
+  HOOK_FLAG_EXTERNAL_BLOCKLIST,
+  HOOK_FLAG_EXTERNAL_ENTRIES,
+  HOOK_FLAG_EXTERNAL_RAW_ENTRY,
+  readExternalBlocklist,
+} from './stage-2i.ts'
 
 const disc = (name: string) => BorshAccountsCoder.accountDiscriminator(name)
 const RECORDS = ['Group', 'GroupChainPolicy', 'Policy', 'PolicyChainRecord'] as const
@@ -100,6 +106,8 @@ export class GetPoolGroupHooks extends SolanaQuery<
       throw new CCTParamsInvalidError(this.name, 'record', `no account at ${record.toBase58()}`)
     const kind = RECORDS.find((name) => account.data.subarray(0, 8).equals(disc(name)))
     let security, group
+    // the engine's scope (2i a13): the policy scope and chain of the section
+    let scope = { policy: PublicKey.default, chain: 0n }
     switch (kind) {
       case 'Group': {
         const decoded = decodeOwned('group', account, record, program)
@@ -109,16 +117,19 @@ export class GetPoolGroupHooks extends SolanaQuery<
       case 'GroupChainPolicy': {
         const decoded = decodeOwned('groupChainPolicy', account, record, program)
         ;[security, group] = [decoded.policy.security, decoded.group]
+        scope = { policy: PublicKey.default, chain: toBigInt(decoded.remoteChainSelector) }
         break
       }
       case 'Policy': {
         const decoded = decodeOwned('policy', account, record, program)
         ;[security, group] = [decoded.defaultPolicy.security, decoded.group]
+        scope = { policy: record, chain: 0n }
         break
       }
       case 'PolicyChainRecord': {
         const decoded = decodeOwned('policyChainRecord', account, record, program)
         ;[security, group] = [decoded.sections.security, decoded.group]
+        scope = { policy: decoded.policy, chain: toBigInt(decoded.remoteChainSelector) }
         break
       }
       default:
@@ -130,10 +141,29 @@ export class GetPoolGroupHooks extends SolanaQuery<
         list ? [readHookList(this.name, chain, program, new PublicKey(list), 'record')] : [],
       ),
     )
+    // 2i P-H: the flags, the external list behind the commitment, the scoped signer
+    const hookFlags = security.hookFlags
+    const engine = security.hook?.policyEngine
+    const commitment =
+      hookFlags & HOOK_FLAG_EXTERNAL_BLOCKLIST && hook?.blocklist
+        ? await readExternalBlocklist(chain, program, new PublicKey(hook.blocklist))
+        : null
     return {
       hook,
       lists,
       hookAuthority: poolGroupPdas.hookAuthority(program, group).toBase58(),
+      hookFlags,
+      external: commitment && {
+        ...commitment,
+        entries: (hookFlags & HOOK_FLAG_EXTERNAL_ENTRIES) !== 0,
+        rawEntry: (hookFlags & HOOK_FLAG_EXTERNAL_RAW_ENTRY) !== 0,
+      },
+      scopedHookAuthority:
+        engine && engine.writableStatics & ENGINE_SCOPED_AUTHORITY
+          ? poolGroupPdas
+              .scopedHookAuthority(program, group, engine.program, scope.policy, scope.chain)
+              .toBase58()
+          : null,
     }
   }
 }

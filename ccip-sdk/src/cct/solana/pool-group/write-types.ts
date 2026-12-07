@@ -2505,6 +2505,25 @@ export type PoolGroupMemberLaneInlineUpdate =
        */
       confirmProvider?: boolean
     }
+  | {
+      /**
+       * 2i P-H a12: an external blocklist for the lane's inline SECURITY (`SECURITY_ROLE` or the
+       * group owner): the inline hook's blocklist becomes the commitment to (program, list), created
+       * if missing (the authority pays). `null` removes it. Needs a 2i program.
+       */
+      kind: 'securityExternalBlocklist'
+      /** The external list, or `null` to remove it. */
+      external: {
+        /** The list program (asked through `is_blocked`). */
+        program: string
+        /** The list account, owned by `program`. */
+        list: string
+        /** Per-party entry accounts under the list program are passed (entries mode). */
+        entries?: boolean
+        /** The raw remote address's entry is passed too (entries mode). */
+        rawEntry?: boolean
+      } | null
+    }
 
 /** One own pool of a linked lane (EVM inline remote pool). */
 export type PoolGroupInlineRemotePool = {
@@ -2880,3 +2899,180 @@ export type ExecuteSetPoolGroupRateLimitDecimalsParams =
 /** Signed result of `setPoolGroupRateLimitDecimals`. */
 export type ExecuteSetPoolGroupRateLimitDecimalsResult = PoolGroupExecuteResult &
   SetPoolGroupRateLimitDecimalsResult
+
+// ─── 2i writes (S11: P-L, P-H, P-G) ───────────────────────────────────────────────────────────
+
+/**
+ * `group_exit(FileNotice)` (2i P-G a1): the token owner files an exit notice against a pause of the
+ * pool group that covers its token now (the group pause, the token pause, or with
+ * `remoteChainSelector` a chain or lane pause). After 7 days the notice lets the owner's unlink,
+ * opt-out close and leave pass the pause, for 7 days. The owner pays the notice rent.
+ */
+export type FilePoolGroupExitNoticeParams = PoolGroupWriteParams & {
+  /** The token (its pool owner signs as `authority`). */
+  tokenAddress: string
+  /** The chain whose chain or lane pause covers the token (the pair proof); omitted: a group or token pause. */
+  remoteChainSelector?: bigint
+}
+/** `group_exit(CloseNotice)`: the token owner at any time, anyone once expired; rent to the filer. */
+export type ClosePoolGroupExitNoticeParams = PoolGroupWriteParams & {
+  /** The token whose notice against the pool group closes. */
+  tokenAddress: string
+}
+/**
+ * `group_exit(ReleaseLeftSlot)` (2i P-G a2): the token owner frees the slot of a group its token left
+ * (`poolGroupAddress` / `poolGroupId` name that old group), once the release delay passed and no lane
+ * of the token is linked to it; the SDK proves every chain of the old group by the token's lane PDA.
+ */
+export type ReleasePoolGroupLeftSlotParams = PoolGroupWriteParams & {
+  /** The token (its pool owner signs as `authority`). */
+  tokenAddress: string
+}
+/**
+ * `set_group_providers` (2i P-H a11/a17): the pool group's remote-token source (CONNECTION's policy
+ * gate) or its UID factory (CONFIG or TOKEN_MANAGER). Exactly one of the two.
+ */
+export type SetPoolGroupProvidersParams = PoolGroupWriteParams & {
+  /** Where materialize reads a member's remote token: its list, its uniform entry, or a provider program. */
+  remoteTokenSource?:
+    | {
+        /** The member's own list (the 2h behaviour). */
+        kind: 'memberList'
+      }
+    | {
+        /** The member's uniform entry (one token for every chain). */
+        kind: 'memberUniform'
+      }
+    | {
+        /** A provider program answering `get_remote_token`. */
+        kind: 'provider'
+        /** The provider program. */
+        program: string
+        /** At most 2 static accounts it reads. */
+        staticAccounts?: string[]
+        /** It reads a per-mint entry `[ccip_remote_token, mint, chain_le]` under its program. */
+        perMintEntry?: boolean
+      }
+  /**
+   * The factory every linked lane's UID must come from (`null` removes it). While set, a linked lane
+   * whose UID is not proved at the current generation fails closed on send and receive
+   * (`UidNotVerified`): prove each with `provePoolGroupLaneUid`.
+   */
+  uidFactory?: {
+    /** The factory program answering `token_address`. */
+    program: string
+    /** At most 2 static accounts it reads. */
+    statics?: string[]
+    /** It reads a per-UID entry `[ccip_uid, uid]` under its program. */
+    perUidEntry?: boolean
+  } | null
+}
+/** `prove_lane_uid` (2i P-H a17, permissionless): proves a linked lane's UID against the group's factory. */
+export type ProvePoolGroupLaneUidParams = PoolGroupWriteParams & {
+  /** The lane's token. */
+  tokenAddress: string
+  /** The lane's chain. */
+  remoteChainSelector: bigint
+}
+/**
+ * `set_policy_remote_pool_entry` (2i P-L a15, `REMOTE_POOL_ROLE`'s policy gate): one more trusted
+ * remote pool of a chain record beyond its 8 inline ones (long format only), or its removal.
+ */
+export type SetPoolGroupPolicyRemotePoolEntryParams = PoolGroupWriteParams & {
+  /** The record's chain. */
+  remoteChainSelector: bigint
+  /** The named policy's record; omitted: the group's chain record. */
+  policyId?: number
+  /** The remote pool, in the remote chain's address format. */
+  remotePoolAddress: string
+  /** `true` adds it (the authority pays the entry), `false` removes it. */
+  add: boolean
+  /** Receives the rent of a removed entry; defaults to `authority`. */
+  rentReceiver?: string
+}
+/**
+ * `set_send_budget` (2i P-L §8A): a record's send-budget mode (`SECURITY`'s policy gate: `'wide'`
+ * admits lanes using named slots 4-5 with fewer hook keys), or the owner's recount of its wide lanes.
+ */
+export type SetPoolGroupSendBudgetParams = PoolGroupWriteParams & {
+  /** The record's chain. */
+  remoteChainSelector: bigint
+  /** The named policy's record; omitted: the group's chain record. */
+  policyId?: number
+  /** The mode to set. */
+  mode?: 'narrow' | 'wide'
+  /** The owner's recount of the record's wide lanes (instead of `mode`). */
+  recountWideLanes?: number
+}
+/**
+ * The owner's flip of one policy-engine instance to its scoped signer (2i P-H a13, recheck N-1): every
+ * SECURITY section of the pool group (default, chain records, named policies and their records)
+ * using the instance unscoped is set scoped in one transaction, so a latching engine never sees the
+ * 2h signer after its first scoped attach. The first section detaches the 2h attach; the rest skip
+ * their detach (`skip_detach`, the owner's), as the latched engine would refuse it.
+ */
+export type FlipPoolGroupEngineScopeParams = PoolGroupWriteParams & {
+  /** The engine program. */
+  engineProgram: string
+  /** The instance's static accounts; omitted: every instance of the program. */
+  staticAccounts?: string[]
+}
+/** What a flip does. */
+export type FlipPoolGroupEngineScopeResult = {
+  /** The sections flipped, in transaction order (`'default'`, a chain, a policy id, or both). */
+  sections: {
+    /** The chain record's chain; omitted: a default section. */
+    remoteChainSelector?: bigint
+    /** The named policy; omitted: the group's own sections. */
+    policyId?: number
+  }[]
+}
+/** Unsigned params of `filePoolGroupExitNotice`. */
+export type GenerateFilePoolGroupExitNoticeParams =
+  SolanaGenerateParams<FilePoolGroupExitNoticeParams>
+/** Signed params of `filePoolGroupExitNotice`. */
+export type ExecuteFilePoolGroupExitNoticeParams =
+  SolanaExecuteParams<FilePoolGroupExitNoticeParams>
+/** Unsigned params of `closePoolGroupExitNotice`. */
+export type GenerateClosePoolGroupExitNoticeParams =
+  SolanaGenerateParams<ClosePoolGroupExitNoticeParams>
+/** Signed params of `closePoolGroupExitNotice`. */
+export type ExecuteClosePoolGroupExitNoticeParams =
+  SolanaExecuteParams<ClosePoolGroupExitNoticeParams>
+/** Unsigned params of `releasePoolGroupLeftSlot`. */
+export type GenerateReleasePoolGroupLeftSlotParams =
+  SolanaGenerateParams<ReleasePoolGroupLeftSlotParams>
+/** Signed params of `releasePoolGroupLeftSlot`. */
+export type ExecuteReleasePoolGroupLeftSlotParams =
+  SolanaExecuteParams<ReleasePoolGroupLeftSlotParams>
+/** Unsigned params of `setPoolGroupProviders`. */
+export type GenerateSetPoolGroupProvidersParams = SolanaGenerateParams<SetPoolGroupProvidersParams>
+/** Signed params of `setPoolGroupProviders`. */
+export type ExecuteSetPoolGroupProvidersParams = SolanaExecuteParams<SetPoolGroupProvidersParams>
+/** Unsigned params of `provePoolGroupLaneUid`. */
+export type GenerateProvePoolGroupLaneUidParams = SolanaGenerateParams<ProvePoolGroupLaneUidParams>
+/** Signed params of `provePoolGroupLaneUid`. */
+export type ExecuteProvePoolGroupLaneUidParams = SolanaExecuteParams<ProvePoolGroupLaneUidParams>
+/** Unsigned params of `setPoolGroupPolicyRemotePoolEntry`. */
+export type GenerateSetPoolGroupPolicyRemotePoolEntryParams =
+  SolanaGenerateParams<SetPoolGroupPolicyRemotePoolEntryParams>
+/** Signed params of `setPoolGroupPolicyRemotePoolEntry`. */
+export type ExecuteSetPoolGroupPolicyRemotePoolEntryParams =
+  SolanaExecuteParams<SetPoolGroupPolicyRemotePoolEntryParams>
+/** Unsigned params of `setPoolGroupSendBudget`. */
+export type GenerateSetPoolGroupSendBudgetParams =
+  SolanaGenerateParams<SetPoolGroupSendBudgetParams>
+/** Signed params of `setPoolGroupSendBudget`. */
+export type ExecuteSetPoolGroupSendBudgetParams = SolanaExecuteParams<SetPoolGroupSendBudgetParams>
+/** Unsigned params of `flipPoolGroupEngineScope`. */
+export type GenerateFlipPoolGroupEngineScopeParams =
+  SolanaGenerateParams<FlipPoolGroupEngineScopeParams>
+/** Unsigned result of `flipPoolGroupEngineScope`. */
+export type GenerateFlipPoolGroupEngineScopeResult = PoolGroupUnsignedResult &
+  FlipPoolGroupEngineScopeResult
+/** Signed params of `flipPoolGroupEngineScope`. */
+export type ExecuteFlipPoolGroupEngineScopeParams =
+  SolanaExecuteParams<FlipPoolGroupEngineScopeParams>
+/** Signed result of `flipPoolGroupEngineScope`. */
+export type ExecuteFlipPoolGroupEngineScopeResult = PoolGroupExecuteResult &
+  FlipPoolGroupEngineScopeResult

@@ -137,6 +137,7 @@ On the 2h program a mint is a member of at most one group, and the group counts 
 | `MEMBER_LANE_STOPPED` | A migration step (bind, detach or cutover) stops a live lane through the membership rules, and the caller acknowledged it: its transfers revert from then on. A warning. | None: it records the acknowledged stop. |
 | `STATE_LAYOUT_INVALID` | A mint's pool `State` has bytes no 2h layout explains: every group-tail path refuses it (`InvalidStateLayout`). A warning of the migration pre-flight, which blocks on it. | Report it to the pool owner; the SDK cannot fix it. |
 | `GROWTH_RENT` | The 25th chain grows the group, and a named policy, to the 48-chain length once (192 bytes each, top-up only), paid by the step's signer. A warning; under Squads the plan is blocked while the vault holds less. | Fund the signer. Whole-set writers above 24 records need the record lookup table. |
+| `RATE_LIMIT_EVENT_MISSING` | A landed transfer on a lane linked to a pool group of a 2i program has no rate-limit event before it (`OutboundRateLimitConsumed`, `InboundRateLimitConsumed` or their fast-finality forms), which a 2i pool always emits: the transfer cannot be attributed to its group. A warning of `getPoolGroupTransactionEvents`. | Report it: the program or the RPC's record is wrong. |
 
 ## Stack findings
 

@@ -42,7 +42,9 @@ import {
 import { parsePublicKey } from '../../validate.ts'
 import {
   GROUP_REGISTRY_V2_LEN,
+  GROUP_REGISTRY_V3_LEN,
   MAX_POOL_GROUP_FEE_TOKENS,
+  MAX_POOL_GROUP_FEE_TOKENS_2I,
   decodePoolGroupRegistry,
   poolGroupPdas,
 } from '../accounts.ts'
@@ -571,17 +573,22 @@ type ParsedFeeTokens = ParsedGroupWrite & {
 }
 
 /**
- * The pre-flight of a fee-token list (`set_group_fee_tokens`): at most 4 (`TooManyGroupFeeTokens`),
+ * The pre-flight of a fee-token list (`set_group_fee_tokens`): at most `max` (4 on 2h, 12 on 2i a14:
+ * `TooManyGroupFeeTokens`),
  * no default key (`InvalidFeeToken`), each once (`InvalidInputs`). Pure.
  * @throws {@link CCTParamsInvalidError} (param `feeTokens`) otherwise
  * @internal
  */
-export function requireFeeTokenList(operation: string, list: readonly PublicKey[]): void {
-  if (list.length > MAX_POOL_GROUP_FEE_TOKENS)
+export function requireFeeTokenList(
+  operation: string,
+  list: readonly PublicKey[],
+  max: number = MAX_POOL_GROUP_FEE_TOKENS_2I,
+): void {
+  if (list.length > max)
     throw new CCTParamsInvalidError(
       operation,
       'feeTokens',
-      `lists ${list.length} tokens (${list.map((k) => k.toBase58()).join(', ')}); a group lists at most ${MAX_POOL_GROUP_FEE_TOKENS} (TooManyGroupFeeTokens): pass an explicit list of the ones to sweep`,
+      `lists ${list.length} tokens (${list.map((k) => k.toBase58()).join(', ')}); a group lists at most ${max} (TooManyGroupFeeTokens${max < MAX_POOL_GROUP_FEE_TOKENS_2I ? '; a 2i program lists 12' : ''}): pass an explicit list of the ones to sweep`,
     )
   list.forEach((k, i) => {
     if (k.equals(PublicKey.default))
@@ -681,6 +688,9 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
         if (parsed.feeTokens === 'billing') throw err
         return undefined
       })
+    // 2i a14: a version-3 registry lists 12 (the authority pays the growth); 2h: 4
+    const maxTokens =
+      parsed.programStage === '2i' ? MAX_POOL_GROUP_FEE_TOKENS_2I : MAX_POOL_GROUP_FEE_TOKENS
     let list: PublicKey[]
     if (parsed.feeTokens === 'billing') {
       if (!billing)
@@ -692,14 +702,17 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
             : "'billing' lists the enabled billing tokens of the pool program's router, and its PoolConfig names none: pass router, or an explicit list",
         )
       list = billing.map((t) => new PublicKey(t))
-      if (list.length > MAX_POOL_GROUP_FEE_TOKENS)
+      if (list.length > maxTokens)
         throw new CCTParamsInvalidError(
           this.name,
           'feeTokens',
-          `the router enables ${list.length} billing tokens (${billing.join(', ')}); a group lists at most ${MAX_POOL_GROUP_FEE_TOKENS} (TooManyGroupFeeTokens): pass an explicit list of the ones to sweep`,
+          `the router enables ${list.length} billing tokens (${billing.join(', ')}); a group lists at most ${maxTokens} (TooManyGroupFeeTokens): pass an explicit list of the ones to sweep`,
         )
-      requireFeeTokenList(this.name, list)
-    } else list = parsed.feeTokens
+      requireFeeTokenList(this.name, list, maxTokens)
+    } else {
+      list = parsed.feeTokens
+      requireFeeTokenList(this.name, list, maxTokens)
+    }
     const mintInfos = list.length ? await getMultipleAccountsInfoPaged(chain.connection, list) : []
     list.forEach((mint, i) => {
       const why = feeTokenRefusal(mintInfos[i])
@@ -724,7 +737,11 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
         ? 'resized'
         : 'replaced'
     // the raw read: a lamport-only account at the PDA keeps its lamports (S9b review m6)
-    const rent = await registryRent(chain, registryRead)
+    const rent = await registryRent(
+      chain,
+      registryRead,
+      list.length > MAX_POOL_GROUP_FEE_TOKENS ? GROUP_REGISTRY_V3_LEN : GROUP_REGISTRY_V2_LEN,
+    )
     const findings = [
       ...(billing
         ? billing
@@ -854,16 +871,17 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
 }
 
 /**
- * The rent `set_group_fee_tokens` pays: a new 211-byte registry, or the 82 → 211-byte top-up; the
+ * The rent `set_group_fee_tokens` pays: a new 211-byte registry (467 on 2i above 4 tokens), or the top-up; the
  * lamports already at the PDA (a lamport-only account, or the old registry) count (review m6).
  * @internal
  */
 export async function registryRent(
   chain: Pick<SolanaChain, 'connection'>,
   info: AccountInfo<Buffer> | null | undefined,
+  len: number = GROUP_REGISTRY_V2_LEN,
 ): Promise<number> {
-  if (info && info.data.length >= GROUP_REGISTRY_V2_LEN) return 0
-  const need = await chain.connection.getMinimumBalanceForRentExemption(GROUP_REGISTRY_V2_LEN)
+  if (info && info.data.length >= len) return 0
+  const need = await chain.connection.getMinimumBalanceForRentExemption(len)
   if (!info) return need
   return Math.max(0, need - info.lamports)
 }

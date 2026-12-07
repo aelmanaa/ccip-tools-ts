@@ -912,6 +912,24 @@ export type GetPoolGroupHooksResult = {
   lists: PoolGroupHookList[]
   /** The group's hook authority (signs engine calls). */
   hookAuthority: string
+  /** 2i P-H: the hook's flags (`HOOK_FLAG_EXTERNAL_*`); 0 on 2h. */
+  hookFlags: number
+  /** 2i P-H a12: the external blocklist the hook's blocklist commits to; `null` for none. */
+  external: {
+    /** The list program. */
+    program: string
+    /** The list account. */
+    list: string
+    /** Entries mode. */
+    entries: boolean
+    /** The raw remote address's entry too. */
+    rawEntry: boolean
+  } | null
+  /**
+   * 2i P-H a13: the scoped hook authority the record's engine signs with (its
+   * `ENGINE_SCOPED_AUTHORITY` bit); `null` for an unscoped engine or none.
+   */
+  scopedHookAuthority: string | null
 }
 /**
  * Params of `getPoolGroupListEntries`. Entries come from `getProgramAccounts` (memcmp on the list
@@ -1040,4 +1058,147 @@ export type GetTokenPoolGlobalConfigResult = {
   defaultRouter: string
   /** Default RMN remote. */
   defaultRmnRemote: string
+}
+
+// ─── 2i reads (S11) ───────────────────────────────────────────────────────────────────────────
+
+/** Params of `getPoolGroup2iState`. */
+export type GetPoolGroup2iStateParams = PoolGroupRef & {
+  /** The lanes to classify; omitted: the group and its records only. */
+  lanes?: PoolGroupLaneKey[]
+}
+/** One lane on the 2h → 2i path. */
+export type PoolGroupLane2iState = PoolGroupLaneKey & {
+  /** Tail revision: 0 (2g), 1 (2h shape), 2 (a 2i writer grew it: slots 4-5 or the a4 lock). */
+  revision: number
+  /** Stamped (`RATE_LIMIT_SYNCED`): the EVM refill rule applies. */
+  synced: boolean
+  /** The a4 cool-down end (unix seconds); 0 = none. */
+  ccvInlineLockedUntil: bigint
+  /** The lane stores a BPS fee of 10,000 (a 2h residual): fee edits must lower it. */
+  feeBps10000: boolean
+}
+/** Result of `getPoolGroup2iState`: where a pool group stands between 2h and 2i. */
+export type GetPoolGroup2iStateResult = {
+  /** What the program decodes: the SDK's encodings follow it. */
+  programStage: '2h' | '2i'
+  /** `'2i'` once a 2i writer wrote the group's 2i fields. */
+  groupShape: '2h' | '2i'
+  /** The group's 2i fields (all 0 in the 2h shape). */
+  ext: {
+    /** `GroupExt2i.ext_revision`. */
+    extRevision: number
+    /** Records in WIDE send-budget mode. */
+    wideRecordCount: number
+    /** The next member assignment epoch (b1). */
+    nextAssignmentEpoch: number
+    /** `GroupRoleGrant` accounts of the group. */
+    roleGrantCount: number
+    /** The UID factory generation required of linked lanes; 0 = none. */
+    uidFactoryGeneration: number
+    /** Provider flags (bit 0: a remote-token source is set). */
+    providerFlags: number
+  }
+  /** Role writes pass the holder's grant (the group has grants). */
+  hasRoleGrants: boolean
+  /** A remote-token source is set: closes and materialize pass the `ProviderConfig`. */
+  hasRemoteTokenSource: boolean
+  /** The group's fee cap is 10,000 (a 2h residual acting as 9,999). */
+  maxBpsFee10000: boolean
+  /** The group's chain records. */
+  records: {
+    /** The chain. */
+    remoteChainSelector: bigint
+    /** 1 = 2g-era (run `migratePoolGroupRecords`), 2 = migrated. */
+    version: number
+    /** Saturating releases counted (a record with any cannot be removed). */
+    saturatedReleases: number
+    /** The record's send-budget mode. */
+    sendBudgetMode: 'narrow' | 'wide'
+    /** The UID factory generation the record requires; 0 = none. */
+    uidFactoryGeneration: number
+  }[]
+  /** The lanes read, linked to the group. */
+  lanes: PoolGroupLane2iState[]
+  /** The runbook steps left, in their required order. */
+  steps: {
+    /** The step's op. */
+    step: 'migrateRecords' | 'migrateLanes' | 'stampLaneRateLimits'
+    /** Its lanes. */
+    lanes: PoolGroupLaneKey[]
+    /** Its chains. */
+    selectors: bigint[]
+  }[]
+  /** No 2i writer has written the group or the lanes read: a rollback to 2h loses nothing. */
+  rollbackWindowOpen: boolean
+}
+/** Params of `getPoolGroupGovernanceDelays`. */
+export type GetPoolGroupGovernanceDelaysParams = PoolGroupProgramRef
+/** Result of `getPoolGroupGovernanceDelays` (seconds). */
+export type GetPoolGroupGovernanceDelaysResult = {
+  /** An exit notice matures this long after filing. */
+  ownerExitDelay: bigint
+  /** A matured notice is accepted this long. */
+  ownerExitWindow: bigint
+  /** A left slot is releasable this long after the leave. */
+  leftSlotReleaseDelay: bigint
+  /** A test build (`short-governance-delays`): never deploy it. */
+  testBuild: boolean
+}
+/** Params of `getPoolGroupRoleHolders`. */
+export type GetPoolGroupRoleHoldersParams = PoolGroupRef & {
+  /** The role. */
+  role: PoolGroupRole
+}
+/** Result of `getPoolGroupRoleHolders` (`observe_group_role_holders`, read from accounts). */
+export type GetPoolGroupRoleHoldersResult = {
+  /** Every holder: the inline ones, then the ones holding the role through a grant (2i a15). */
+  holders: string[]
+  /** How many are inline (at most 4). */
+  inlineCount: number
+  /** How many hold it through a `GroupRoleGrant`. */
+  grantHolders: number
+  /** Every grant of the group was read. */
+  complete: boolean
+}
+/** Params of `planPoolGroupTokenPause`. */
+export type PlanPoolGroupTokenPauseParams = PoolGroupRef & {
+  /** The token the group wants to pause. */
+  tokenAddress: string
+  /** The token's lanes linked to this group (for the lane-pause alternative). */
+  remoteChainSelectors?: bigint[]
+}
+/**
+ * Result of `planPoolGroupTokenPause` (2i P-G a3/a5, the contested pause slot): who may take the
+ * token's one pause slot for this group, and the ways forward.
+ */
+export type PlanPoolGroupTokenPauseResult = {
+  /**
+   * The slot: `'free'` (no tail, or another group's idle, non-member, non-left slot: the group's
+   * PAUSER alone), `'own'` (this group holds it), `'otherMember'` (the token is a bound member of
+   * another group: `MintIsMemberOfOtherGroup`), `'otherPaused'` (another group's pause is in force:
+   * the token owner co-signs), `'otherLeft'` (a group the token left: the token owner co-signs, and
+   * that group must have cut over).
+   */
+  slot: 'free' | 'own' | 'otherMember' | 'otherPaused' | 'otherLeft'
+  /** The group holding the slot, when another. */
+  holder?: string
+  /** The token's pool owner (the co-signer). */
+  tokenOwner: string
+  /** The ways forward, best first. */
+  proposals: {
+    /** The op to run. */
+    operation:
+      | 'setPoolGroupTokenPause'
+      | 'setPoolGroupLanePause'
+      | 'joinPoolGroup'
+      | 'bindPoolGroupMembers'
+      | 'releasePoolGroupLeftSlot'
+    /** Who signs. */
+    signers: string[]
+    /** Why. */
+    reason: string
+    /** Inputs for the op. */
+    inputs: Record<string, unknown>
+  }[]
 }

@@ -57,7 +57,7 @@ import {
 import { ENGINE_PROVIDES_POOL_DATA, ENGINE_SCOPED_AUTHORITY } from '../decode.ts'
 import { isPoolGroupsProgram } from '../lane-gate.ts'
 import { type PoolGroupLaneState, OVERRIDE_GROUP_RATE_LIMITED, isUnread } from '../lane.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { createPoolGroupProgram, requireStage2i } from '../program.ts'
 import {
   type PoolGroupGate,
   ALL_CLASS_ROLES,
@@ -85,6 +85,7 @@ import {
   engineTx,
   optionalList,
   parseEngine,
+  parseExternalBlocklist,
   requireEngineSwapFits,
   requireProviderLanesAcknowledged,
   scopedEngineFor,
@@ -94,6 +95,7 @@ import { meta } from './lanes.ts'
 import { tokenAccountAmount } from './members-common.ts'
 import { CONFIRM_LEGACY_POOL_DATA, requireLegacyConfirmed } from './parity-guards.ts'
 import { parseTrustedPoolsSource, sourceByte, toIdlRateLimit } from './policies.ts'
+import { HOOK_FLAG_EXTERNAL_BLOCKLIST } from './stage-2i.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -376,6 +378,10 @@ type IdlUpdate =
     }
   | { securityHooks: { allowlist: PublicKey | null; blocklist: PublicKey | null } }
   | { securityPolicyEngine: { engine: IdlEngine | null; skipDetach: boolean } }
+  | { securityExternalBlocklist: { external: IdlExternal | null } }
+
+/** An `ExternalBlocklistRef` as the IDL takes it. */
+type IdlExternal = { program: PublicKey; list: PublicKey; entries: boolean; rawEntry: boolean }
 
 /** A policy engine as the IDL takes it. */
 type IdlEngine = NonNullable<ReturnType<typeof parseEngine>>
@@ -415,6 +421,7 @@ type InlineRequest =
       /** M4: accept the lane's sends drawing pool data from the engine. */
       confirmProvider?: boolean
     }
+  | { kind: 'securityExternalBlocklist'; external: IdlExternal | null }
   | { kind: 'exact'; idl: IdlUpdate }
 
 type ParsedLaneInline = ParsedGroupWrite & {
@@ -583,11 +590,26 @@ function parseInlineUpdate(
         ...(value.confirmProvider === true && { confirmProvider: true }),
       }
     }
+    case 'securityExternalBlocklist': {
+      if (value.external === undefined)
+        throw new CCTParamsInvalidError(
+          operation,
+          'update.external',
+          'must be an external list, or null to remove it',
+        )
+      return {
+        kind: 'securityExternalBlocklist',
+        external:
+          value.external === null
+            ? null
+            : (parseExternalBlocklist(operation, value.external) ?? null),
+      }
+    }
     default:
       throw new CCTParamsInvalidError(
         operation,
         'update.kind',
-        "must be 'remote', 'rateLimits', 'fastFinalityRateLimits', 'configV2', 'remotePools', 'rateLimitBucket', 'securityHooks' or 'securityPolicyEngine'",
+        "must be 'remote', 'rateLimits', 'fastFinalityRateLimits', 'configV2', 'remotePools', 'rateLimitBucket', 'securityHooks', 'securityPolicyEngine' or 'securityExternalBlocklist'",
       )
   }
 }
@@ -618,6 +640,8 @@ function requestOfIdl(idl: IdlUpdate): InlineRequest {
       allowlist: idl.securityHooks.allowlist,
       blocklist: idl.securityHooks.blocklist,
     }
+  if ('securityExternalBlocklist' in idl)
+    return { kind: 'securityExternalBlocklist', external: idl.securityExternalBlocklist.external }
   if ('securityPolicyEngine' in idl)
     return {
       kind: 'securityPolicyEngine',
@@ -1075,6 +1099,27 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
         expected[`${at}.inlineHook.lists`] = [current.allowlist, current.blocklist]
         const pk = (v: string | null) => (v ? new PublicKey(v) : null)
         idl = { securityHooks: { allowlist: pk(next.allowlist), blocklist: pk(next.blocklist) } }
+      } else if (request.kind === 'securityExternalBlocklist') {
+        requireStage2i(
+          parsed.programStage ?? '2h',
+          ref.program,
+          this.name,
+          'securityExternalBlocklist',
+        )
+        // `set_lane_hook`'s blocklist rule: SECURITY's token gate, or the group owner
+        gate = {
+          kind: 'either',
+          gates: [{ kind: 'token', needed: { all: roleBit('SECURITY_ROLE') } }, { kind: 'owner' }],
+        }
+        const e = request.external
+        const commitment = e && poolGroupPdas.externalBlocklist(ref.program, e.program, e.list)
+        const current = ext.inlineHook?.blocklist ?? null
+        unchanged = !e && !(ext.inlineHookFlags & HOOK_FLAG_EXTERNAL_BLOCKLIST)
+        // a12 (`ensure_external_blocklist`): the commitment (w, created if missing), list, program
+        if (e && commitment)
+          remaining.push(meta(commitment, true), meta(e.list, false), meta(e.program, false))
+        expected[`${at}.inlineHook.blocklist`] = current
+        idl = { securityExternalBlocklist: { external: e } }
       } else {
         const r = request as Extract<InlineRequest, { kind: 'securityPolicyEngine' }>
         gate = {

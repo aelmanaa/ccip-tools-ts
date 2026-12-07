@@ -9,14 +9,22 @@
 import type { PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
-import { CCTParamsInvalidError } from '../../../errors.ts'
+import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../../errors.ts'
+import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import { SolanaQuery } from '../../query.ts'
-import { landedPoolGroupEvents } from '../events.ts'
+import {
+  type PoolGroupEvent,
+  joinPoolGroupRateLimitEvents,
+  landedPoolGroupEvents,
+} from '../events.ts'
+import { isUnread } from '../lane.ts'
+import { poolGroupProgramStage } from '../program.ts'
 import type {
   GetPoolGroupTransactionEventsParams,
   GetPoolGroupTransactionEventsResult,
 } from '../types.ts'
 import { parsePoolGroupProgram } from './common.ts'
+import { readPoolGroupLaneStates } from './lane.ts'
 
 type ParsedEvents = { program: PublicKey; signature: string }
 
@@ -46,6 +54,54 @@ export class GetPoolGroupTransactionEvents extends SolanaQuery<
     { program, signature }: ParsedEvents,
   ): Promise<GetPoolGroupTransactionEventsResult> {
     const { events, findings } = await landedPoolGroupEvents(chain, program, [signature])
-    return { signature, events, findings }
+    return {
+      signature,
+      events,
+      findings: [...findings, ...(await missingRateLimitEvents(chain, program, events))],
+    }
   }
+}
+
+/**
+ * 2i P-T (review B n3): every transfer of a lane linked to a pool group emits a rate-limit event
+ * before its `LockedOrBurned` / `ReleasedOrMinted` on a 2i program. A transfer event no rate-limit
+ * event pairs with ({@link joinPoolGroupRateLimitEvents}) whose lane is linked is a warning (an
+ * indexer cannot attribute it to its group); unlinked lanes and 2h programs emit none.
+ * @internal
+ */
+export async function missingRateLimitEvents(
+  chain: SolanaChain,
+  program: PublicKey,
+  events: readonly PoolGroupEvent[],
+): Promise<MultiTokenPoolLaneFinding[]> {
+  const { unpaired } = joinPoolGroupRateLimitEvents(events)
+  if (!unpaired.length) return []
+  let stage
+  try {
+    stage = await poolGroupProgramStage(chain, program)
+  } catch (err) {
+    if (err instanceof CCTOperationUnsupportedError) return []
+    throw err
+  }
+  if (stage !== '2i') return []
+  const lanes = unpaired.map((e) => ({
+    mint: e.data.mint,
+    selector: BigInt(e.data.remoteChainSelector.toString()),
+  }))
+  const states = await readPoolGroupLaneStates(chain, program, lanes)
+  return lanes.flatMap((l, i) => {
+    const s = states[i]
+    const group = s && !isUnread(s) ? s.ext?.poolGroupAddress : null
+    return group
+      ? [
+          {
+            check: 'RATE_LIMIT_EVENT_MISSING' as const,
+            severity: 'warning' as const,
+            tokenAddress: l.mint.toBase58(),
+            remoteChainSelector: l.selector,
+            reason: `the transfer of ${l.mint.toBase58()} on its lane toward ${l.selector}, linked to pool group ${group}, has no rate-limit event before it: a 2i pool always emits one, so the transfer cannot be attributed to its group`,
+          },
+        ]
+      : []
+  })
 }

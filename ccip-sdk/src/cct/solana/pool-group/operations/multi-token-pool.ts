@@ -293,6 +293,19 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
   ),
   ...lazyRechecks(
     [
+      'filePoolGroupExitNotice',
+      'closePoolGroupExitNotice',
+      'releasePoolGroupLeftSlot',
+      'setPoolGroupProviders',
+      'provePoolGroupLaneUid',
+      'setPoolGroupPolicyRemotePoolEntry',
+      'setPoolGroupSendBudget',
+      'flipPoolGroupEngineScope',
+    ],
+    async () => (await import('./stage-2i-ops.ts')).POOL_GROUP_2I_OPERATIONS,
+  ),
+  ...lazyRechecks(
+    [
       'schedulePoolGroupCCVs',
       'activatePoolGroupCCVsNow',
       'setPoolGroupAllowDroppingDefaultCCVs',
