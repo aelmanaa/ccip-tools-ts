@@ -32,7 +32,7 @@ import {
   put,
 } from './__tests__/b1-fixtures.ts'
 import { SYNC, fencedGroup } from './__tests__/b2-fixtures.ts'
-import { ccvSet, flaggedLane, section, sectionBody } from './__tests__/b3a-fixtures.ts'
+import { ccvSet, flaggedLane, section, sectionBody, withPending } from './__tests__/b3a-fixtures.ts'
 import { poolGroupPdas, poolGroupsCoder } from './accounts.ts'
 import { typeBit } from './decode.ts'
 import { pagedBeginMetas } from './fence.ts'
@@ -47,13 +47,20 @@ import {
   chainWith,
   groupChainData,
 } from './fixtures.test.helpers.ts'
+import { decodeMintCcvSection, isMintCcvFailure } from './mint-ccv.ts'
 import { GetPoolGroupChains, POOL_GROUP_FENCE_OPERATIONS } from './operations/group-sync.ts'
 import { POOL_GROUP_HOOK_OPERATIONS } from './operations/hook-writes.ts'
-import { POOL_GROUP_MEMBER_CCV_OPERATIONS } from './operations/member-ccvs.ts'
+import {
+  POOL_GROUP_MEMBER_CCV_OPERATIONS,
+  memberSlices,
+  sectionMayShrink,
+} from './operations/member-ccvs.ts'
 import { memberRemoteChainCap, requireMemberChainCap } from './operations/members-common.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from './operations/security.ts'
 import { ccvSyncFollowUps, field, recordTableFollowUps } from './operations/write-common.ts'
 import { runbookSteps } from './planners/upgrade-status.ts'
+import { poolGroupProgramError } from './program-errors.ts'
+import { POOL_GROUPS_PROGRAM_IDL } from './program.ts'
 
 const op = POOL_GROUP_MEMBER_CCV_OPERATIONS.syncPoolGroupMemberCCVs
 const OTHER = key(77)
@@ -188,6 +195,64 @@ describe('S11k: the member crank, behaviour', () => {
     assert.equal(ix!.keys.find((k) => k.pubkey.equals(POOL_OWNER))?.isWritable, false)
   })
 
+  it('recheck R-M1: a stored pending set that has activated shrinks the section: the owner is writable', async () => {
+    // the default stored as { [OTHER], pending [] from 1 }: folded at now it is { [] }, shorter
+    const activated = withPending(ccvSet([OTHER]), [], 1n)
+    const run = async (o: { remoteChainSelectors?: bigint[]; chains?: bigint[] }) => {
+      const r = await op.generate(
+        chainOf(
+          crank({
+            chains: o.chains ?? [1n],
+            ccvs: () => [],
+            lanes: () => ({ flagged: true }),
+            sections: [section(sectionBody({ sets: [activated] }))],
+          }),
+          '2i-b3a',
+        ),
+        {
+          ...params(),
+          ...(o.remoteChainSelectors && { remoteChainSelectors: o.remoteChainSelectors }),
+        },
+      )
+      const [ix] = programIxs(r).filter((i) => nameOf(i) === 'syncMemberCcvs')
+      return ix!.keys.find((k) => k.pubkey.equals(POOL_OWNER))?.isWritable
+    }
+    assert.equal(await run({}), true)
+    // a filter that leaves the chain out still folds the stored set
+    assert.equal(await run({ chains: [1n, 2n], remoteChainSelectors: [2n] }), true)
+    // a pending set still to come is kept as is: no shrink, read only
+    const upcomingSection = decodeMintCcvSection(
+      sectionBody({ sets: [withPending(ccvSet([]), [OTHER], 1n << 40n)] }),
+    )
+    assert.ok(!isMintCcvFailure(upcomingSection))
+    assert.equal(
+      sectionMayShrink(
+        upcomingSection,
+        false,
+        {
+          outbound: [],
+          inbound: [],
+          upcoming: { outbound: [OTHER.toBase58()], inbound: [], activatesAt: 1n << 40n },
+        },
+        100n,
+      ),
+      false,
+    )
+  })
+
+  it('recheck R-M1: InvalidInputs from sync_member_ccvs names the owner wallet', () => {
+    const code = POOL_GROUPS_PROGRAM_IDL.errors.find((e) => e.name === 'InvalidInputs')!.code
+    const e = poolGroupProgramError(code, [
+      'Program log: Instruction: SyncMemberCcvs',
+      'Program log: AnchorError occurred.',
+    ])
+    assert.match(e.recovery ?? '', /owner's wallet was passed read only/)
+    assert.doesNotMatch(
+      poolGroupProgramError(code, ['Program log: Instruction: SetGroupDefault']).recovery ?? '',
+      /owner's wallet/,
+    )
+  })
+
   it('a flagged lane whose source moved is passed (taken off) and its lane-copy sync names its own source (B M-2)', async () => {
     const accounts = crank({ lanes: () => ({ flagged: true, sources: [1, 1, 1, 2] }) })
     put(accounts, POLICY3, policyData(['security']))
@@ -247,6 +312,83 @@ describe('S11k: the member crank, behaviour', () => {
     assert.deepEqual(ixs.map(nameOf), ['syncGroupRecords', 'syncMemberCcvs'])
     assert.equal(ixs[1]!.keys[5]!.pubkey.toBase58(), SYNC.toBase58())
     assert.equal(ixs[1]!.keys[5]!.isWritable, false)
+  })
+
+  it('recheck R-M2: slices are sized by the heap model, 1 chain at the largest section, never 0', () => {
+    const work = Array.from({ length: 10 }, () => ({ record: true, lane: { off: false } }))
+    const max = { bodyLength: 10_870, entries: 256, sets: 8 }
+    assert.deepEqual(
+      memberSlices(work, max, 256).map((p) => p.length),
+      Array.from({ length: 10 }, () => 1),
+    )
+    // a small section: the fixed bound of 6
+    assert.deepEqual(
+      memberSlices(work, { bodyLength: 90, entries: 0, sets: 1 }, 1).map((p) => p.length),
+      [6, 4],
+    )
+    // nothing to pass: one empty slice (the section refresh)
+    assert.deepEqual(memberSlices([], max, 256), [[]])
+    // a chain the model refuses even alone is still sent alone (the simulation decides)
+    assert.deepEqual(
+      memberSlices(work.slice(0, 2), { bodyLength: 20_000, entries: 256, sets: 8 }, 256).map(
+        (p) => p.length,
+      ),
+      [1, 1],
+    )
+  })
+
+  it('recheck R-M2: a member with 8 maximal sets is cranked in model-sized slices', async () => {
+    // 8 + 8 in force and 16 pending: about the program's maximal set (8 + 8 and 8 + 8) in bytes
+    const maximal = (seed: number) =>
+      withPending(
+        ccvSet(
+          Array.from({ length: 8 }, (_, j) => key(seed + j)),
+          Array.from({ length: 8 }, (_, j) => key(seed + 8 + j)),
+        ),
+        Array.from({ length: 16 }, (_, j) => key(seed + 16 + j)),
+        1n << 40n,
+      )
+    const chains = Array.from({ length: 12 }, (_, i) => BigInt(i + 1))
+    const sets = Array.from({ length: 8 }, (_, i) => maximal(100 + 40 * i))
+    const r = await op.generate(
+      chainOf(
+        crank({
+          chains,
+          // every record chain-specific and different from the stored sets: each chain is refreshed
+          ccvs: (c) => [key(900 + Number(c))],
+          lanes: () => ({ flagged: true }),
+          sections: [
+            section(sectionBody({ sets, chains: chains.slice(0, 7).map((c, i) => [c, i + 1]) })),
+          ],
+        }),
+        '2i-b3a',
+      ),
+      params(),
+    )
+    const sizesOf = (x: typeof r) =>
+      programIxs(x)
+        .filter((i) => nameOf(i) === 'syncMemberCcvs')
+        .map((ix) => Number(field(paramsOf(ix), 'recordCount')))
+    const sizes = sizesOf(r)
+    assert.equal(
+      sizes.reduce((a, b) => a + b, 0),
+      12,
+    )
+    assert.ok(Math.max(...sizes) < 6, `slices of ${sizes.join(', ')}`)
+    // recheck R-n1: another source's section of this group and membership is charged too
+    const foreign = await op.generate(
+      chainOf(
+        crank({
+          chains,
+          ccvs: (c) => [key(900 + Number(c))],
+          lanes: () => ({ flagged: true }),
+          sections: [section(sectionBody({ source: OTHER, sets }))],
+        }),
+        '2i-b3a',
+      ),
+      params(),
+    )
+    assert.ok(Math.max(...sizesOf(foreign)) < 6, `slices of ${sizesOf(foreign).join(', ')}`)
   })
 
   it('admits: two small members share one instruction; three heavy sections do not (fe831ec heap)', async () => {

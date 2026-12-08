@@ -213,6 +213,32 @@ export type PoolGroupProgramError = {
 }
 
 /**
+ * Recovery texts of a generic error raised by one instruction, by the instruction name Anchor logs
+ * (`Program log: Instruction: <Name>`): where the generic text would mislead.
+ */
+const INSTRUCTION_ERROR_RECOVERY: Readonly<
+  Record<string, Partial<Record<PoolGroupProgramErrorName, string>>>
+> = {
+  // review 35-recheck R-M1: the only InvalidInputs of sync_member_ccvs after its account checks
+  SyncMemberCcvs: {
+    InvalidInputs:
+      "a member's section shrinks (a set refreshed, a pending set activated, an entry evicted or a lane taken off) and its pool owner's wallet was passed read only: build the sync again with the SDK (it passes the wallet writable on any shrink it can foresee), or pass that wallet writable",
+  },
+}
+
+/** The instruction-specific recovery of `name`, from the last instruction Anchor logged. */
+function instructionRecovery(
+  name: PoolGroupProgramErrorName,
+  logs?: readonly string[] | null,
+): string | undefined {
+  const ran = (logs ?? [])
+    .map((l) => /^Program log: Instruction: (\w+)$/.exec(l)?.[1])
+    .filter((n): n is string => !!n)
+    .at(-1)
+  return ran ? INSTRUCTION_ERROR_RECOVERY[ran]?.[name] : undefined
+}
+
+/**
  * Names a program error code with its message and recovery. `AccountDidNotDeserialize` (3003) is
  * mapped only when the logs say the failing account is `group` (a v1/v2 group loaded as a v3
  * `Account<Group>`); a code missing from the vendored IDL is a program newer than the SDK.
@@ -226,7 +252,8 @@ export function poolGroupProgramError(
 ): PoolGroupProgramError {
   const known = POOL_GROUPS_PROGRAM_IDL.errors.find((x) => x.code === code)
   if (known) {
-    const recovery = POOL_GROUP_PROGRAM_ERROR_RECOVERY[known.name]
+    const recovery =
+      instructionRecovery(known.name, logs) ?? POOL_GROUP_PROGRAM_ERROR_RECOVERY[known.name]
     const base = `${known.name} (${known.msg})`
     return {
       name: known.name,

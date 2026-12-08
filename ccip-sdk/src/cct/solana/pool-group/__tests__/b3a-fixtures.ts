@@ -10,17 +10,42 @@ import { CCV, GROUP, MINT, bn, chainConfigV2Data } from '../fixtures.test.helper
 import { MINT_CCV_SECTION_MARKER, STATE_SECTION_HEADER_LEN } from '../mint-ccv.ts'
 import { boundState } from './b1-fixtures.ts'
 
+/** A stored set: the lists in force and, optionally, a pending set. */
+export type StoredSet = {
+  current: { outbound: PublicKey[]; inbound: PublicKey[]; epoch: ReturnType<typeof bn> }
+  pending: {
+    outbound: PublicKey[]
+    inbound: PublicKey[]
+    epoch: ReturnType<typeof bn>
+    activatesAt: ReturnType<typeof bn>
+  } | null
+}
+
 /** A `CcvCopy` with `outbound` / `inbound` in force and nothing pending. */
-export const ccvSet = (outbound: PublicKey[], inbound: PublicKey[] = [], epoch = 1n) => ({
+export const ccvSet = (
+  outbound: PublicKey[],
+  inbound: PublicKey[] = [],
+  epoch = 1n,
+): StoredSet => ({
   current: { outbound, inbound, epoch: bn(epoch) },
   pending: null,
+})
+
+/** `set` with `outbound` pending from `activatesAt`. */
+export const withPending = (
+  set: StoredSet,
+  outbound: PublicKey[],
+  activatesAt: bigint,
+): StoredSet => ({
+  ...set,
+  pending: { outbound, inbound: [], epoch: bn(2n), activatesAt: bn(activatesAt) },
 })
 
 /** A `MintCcvSection` body: `sets` (the first the default), `chains` entries. */
 export function sectionBody(
   o: {
     source?: PublicKey
-    sets?: ReturnType<typeof ccvSet>[]
+    sets?: StoredSet[]
     defaultSet?: number
     chains?: [bigint, number][]
   } = {},

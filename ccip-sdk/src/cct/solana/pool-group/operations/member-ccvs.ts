@@ -57,6 +57,7 @@ import { groupSyncMeta, groupSyncOpenSlot, groupSyncSecurityWritePending } from 
 import { isUnread } from '../lane.ts'
 import {
   type MintCcvSchedule,
+  type MintCcvSection,
   isMintCcvFailure,
   laneOnMintCopy,
   laneSecuritySource,
@@ -140,8 +141,13 @@ const CHANGED_RESERVE = 1_024
  * 1. `merge_heap`: the old section's body + 23 B per old entry + 128 B per old set + 16 B per lane
  *    entry (lanes and evicted chains) + `MEMBER_HEAP`, with no reserve; the decode then takes the
  *    body + ~7 B per entry + ~80 B per set, the merge 16 B per entry it places;
- * 2. the changed list and the event: 16 B per changed chain + 32 B per lane entry + 1 KB. The
- *    changed count is bounded by the old entries plus the lane entries.
+ * 2. the changed list and the event: 16 B per changed chain + 32 B per lane entry + 1 KB. A chain
+ *    changes only when it is passed (a lane or an eviction) or, when the default moves, when its
+ *    entry may collapse into it (`walk_changed` compares each entry's new set with its folded old
+ *    one): the lane entries, plus every old entry when `defaultMoves` (recheck R-M2).
+ * The old section is the one of this group and membership whatever its source: the program sizes
+ * it before it drops another source's (`mint_ccvs.rs:357-371`, recheck R-n1); its entries then
+ * carry over to nothing, so `defaultMoves` (all overwritten) covers them.
  * The one function to swap when the program's checks move.
  * @internal
  */
@@ -151,9 +157,10 @@ export function memberSectionHeap(m: {
   bodyLength: number
   entries: number
   sets: number
+  defaultMoves?: boolean
 }): { need: number; used: number }[] {
   const laneEntries = m.lanes + (m.evict ?? 0)
-  const changed = m.entries + laneEntries
+  const changed = laneEntries + (m.defaultMoves ? m.entries : 0)
   const merge =
     m.bodyLength +
     MERGE_ENTRY_HEAP * m.entries +
@@ -175,7 +182,10 @@ export function memberSectionHeap(m: {
   ]
 }
 
-/** Chains of one member slice (a 256-entry page measured 6 records and 6 lanes: R.4). */
+/**
+ * The most chains of one member slice (a 256-entry page at 2 sets measured 6 records and 6 lanes:
+ * R.4); {@link memberSlices} sizes each slice with the heap model below that.
+ */
 export const MEMBER_CCV_SLICE = 6
 /** Fixed account locks: group, payer, system, event authority, program, compute budget. */
 const FIXED_LOCKS = 6
@@ -203,13 +213,7 @@ export type MemberCcvSyncRequest = {
  */
 export function memberCcvHeapFits(
   records: number,
-  members: readonly {
-    lanes: number
-    evict?: number
-    bodyLength: number
-    entries: number
-    sets: number
-  }[],
+  members: readonly Parameters<typeof memberSectionHeap>[0][],
   groupChains = 0,
 ): boolean {
   // the `Group` decode holds 8 B per chain selector past the 48 the measure had
@@ -334,6 +338,78 @@ function mintScheduleAt(s: MintCcvSchedule, now: bigint): ReturnType<typeof ccvS
   }
 }
 
+/** Whether the stored default set (folded at `now`) differs from the source's default. */
+const defaultMoved = (
+  section: MintCcvSection,
+  defaultNow: ReturnType<typeof ccvScheduleAt>,
+  now: bigint,
+): boolean => !ccvSchedulesEqual(mintScheduleAt(section.sets[section.defaultSet]!, now), defaultNow)
+
+/**
+ * A member's work in slices (recheck R-M2): each the longest run, at most
+ * {@link MEMBER_CCV_SLICE} chains, that {@link memberCcvHeapFits} admits for the member alone, and
+ * at least one chain (a lone chain the model refuses is still tried: the simulation decides).
+ * @internal
+ */
+export function memberSlices<
+  W extends { record: boolean; lane?: { off: boolean }; evict?: boolean },
+>(
+  work: readonly W[],
+  shape: Omit<Parameters<typeof memberSectionHeap>[0], 'lanes' | 'evict'>,
+  groupChains: number,
+): W[][] {
+  const fits = (part: readonly W[]) =>
+    memberCcvHeapFits(
+      part.filter((w) => w.record).length,
+      [
+        {
+          ...shape,
+          lanes: part.filter((w) => w.lane).length,
+          evict: part.filter((w) => w.evict).length,
+        },
+      ],
+      groupChains,
+    )
+  const out: W[][] = []
+  let part: W[] = []
+  for (const w of work) {
+    if (part.length && (part.length >= MEMBER_CCV_SLICE || !fits([...part, w]))) {
+      out.push(part)
+      part = []
+    }
+    part.push(w)
+  }
+  // a member with nothing to pass still gets its section refreshed (one empty slice)
+  out.push(part)
+  return out
+}
+
+/**
+ * Whether a member's section may shrink whatever chains a slice passes (recheck R-M1), so the pool
+ * owner's wallet must be writable (`new_len >= data_len || owner.is_writable`, else
+ * `InvalidInputs`). The program rebuilds the section from the old one folded at `now`
+ * (`OldSection::of` → `CcvCopy::folded`), so it shrinks when:
+ * - the old section is another source's, group's or membership's, or unreadable (`foreign`): it is
+ *   overwritten;
+ * - any stored set's pending set has activated (`now >= activates_at`): it is re-encoded without
+ *   it, kept entries and chains a `remoteChainSelectors` filter leaves out included;
+ * - the default set moves away from the stored one.
+ * Per chain, a refresh, an eviction or a lane taken off marks its own slice (`shrinks`). Growth
+ * alone (new entries, new sets, a first section) never needs the wallet.
+ * @internal
+ */
+export function sectionMayShrink(
+  section: MintCcvSection | null,
+  foreign: boolean,
+  defaultNow: ReturnType<typeof ccvScheduleAt>,
+  now: bigint,
+): boolean {
+  if (foreign) return true
+  if (!section) return false
+  if (section.sets.some((set) => !!set.pending && now >= set.pending.activatesAt)) return true
+  return defaultMoved(section, defaultNow, now)
+}
+
 // ─── the crank ───────────────────────────────────────────────────────────────────────────────
 
 type ParsedMemberCcvs = ParsedGroupWrite & {
@@ -347,7 +423,8 @@ type ParsedMemberCcvs = ParsedGroupWrite & {
 type Slice = {
   request: MemberCcvSyncRequest
   records: { chain: bigint; address: PublicKey; owed: boolean }[]
-  section: { bodyLength: number; entries: number; sets: number }
+  /** The old section's shape as the heap checks size it, and whether its default moves. */
+  section: { bodyLength: number; entries: number; sets: number; defaultMoves: boolean }
   /** Lanes going off whose own copy is synced first (the `lanes_off` bundle). */
   laneCopySyncs: { chain: bigint; mint: PublicKey; owner: PublicKey }[]
 }
@@ -483,6 +560,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
       mints.map((m) => deriveTokenPoolConfigPda(ref.program, m)),
     )
     const groupKey = ref.group.toBase58()
+    const groupChains = group.chainSelectors.length
     // every source chain, and each member's entries of chains the source no longer has (review A
     // m-1: they are evicted with the lane PDA, or the map leaks sets)
     const sections = assigned.map((member, mi) => {
@@ -510,7 +588,18 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
       const gone = (ours?.chains ?? [])
         .map((c) => c.remoteChainSelector)
         .filter((c) => !chains.includes(c) && (!parsed.selectors || parsed.selectors.includes(c)))
-      return { pool, section: ours, foreign: read !== null && !ours, gone }
+      const sized = read && !isMintCcvFailure(read) ? read : null
+      return {
+        pool,
+        section: ours,
+        foreign: read !== null && !ours,
+        gone,
+        shape: {
+          bodyLength: sized?.bodyLength ?? 0,
+          entries: sized?.chains.length ?? 0,
+          sets: sized?.sets.length ?? 0,
+        },
+      }
     })
     const laneChains = assigned.map((_, mi) => [...candidates, ...sections[mi]!.gone])
     const laneKeys = mints.flatMap((m, mi) =>
@@ -531,7 +620,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
     let at = 0
     assigned.forEach((member, mi) => {
       const mint = mints[mi]!
-      const { pool, section, foreign, gone } = sections[mi]!
+      const { pool, section, foreign, gone, shape } = sections[mi]!
       const entries = new Set(section?.chains.map((c) => c.remoteChainSelector) ?? [])
       type Work = {
         chain: bigint
@@ -648,17 +737,19 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         return key ? (share.get(key) ?? 0) : Number.MAX_SAFE_INTEGER
       }
       work.sort((x, y) => weight(y) - weight(x))
-      // review A n-1: the owner's wallet is writable only when the section may shrink
-      const defaultMoved =
-        !!section &&
-        !ccvSchedulesEqual(mintScheduleAt(section.sets[section.defaultSet]!, now), defaultNow)
-      for (let i = 0; i === 0 || i < work.length; i += MEMBER_CCV_SLICE) {
-        const part = work.slice(i, i + MEMBER_CCV_SLICE)
+      // review A n-1, recheck R-M1: the owner's wallet is writable whenever the section may shrink
+      const memberShrinks = sectionMayShrink(section, foreign, defaultNow, now)
+      // recheck R-M2: slices sized by the heap model, at most MEMBER_CCV_SLICE chains and at least 1
+      const heapShape = {
+        ...shape,
+        defaultMoves: foreign || !section || defaultMoved(section, defaultNow, now),
+      }
+      for (const part of memberSlices(work, heapShape, groupChains)) {
         slices.push({
           request: {
             mint,
             owner: pool.state.owner,
-            ownerWritable: foreign || defaultMoved || part.some((w) => w.shrinks),
+            ownerWritable: memberShrinks || part.some((w) => w.shrinks),
             lanes: part.flatMap((w) => (w.lane ? [{ chain: w.chain, off: w.lane.off }] : [])),
             evict: part.flatMap((w) => (w.evict ? [w.chain] : [])),
           },
@@ -666,11 +757,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             const r = w.record ? records.get(w.chain) : undefined
             return r ? [{ chain: w.chain, address: r.address, owed: r.owed }] : []
           }),
-          section: {
-            bodyLength: section?.bodyLength ?? 0,
-            entries: section?.chains.length ?? 0,
-            sets: section?.sets.length ?? 0,
-          },
+          section: heapShape,
           laneCopySyncs: part
             .filter((w) => w.lane?.off && w.record)
             .map((w) => ({ chain: w.chain, mint, owner: pool.state.owner })),
@@ -756,7 +843,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
                     evict: s.request.evict.length,
                     ...s.section,
                   })),
-                  group.chainSelectors.length,
+                  groupChains,
                 )),
             preludeOf: (chunk) => [
               ...chunkRecords(chunk).flatMap((r) => {

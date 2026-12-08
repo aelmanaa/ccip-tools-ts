@@ -402,11 +402,17 @@ describe('S11i: sync_member_ccvs', () => {
     const at256 = (n: number) => ({ lanes: n, bodyLength: 2_476, entries: 256, sets: 2 })
     // the estimate is conservative: at 256 entries it packs half a measured page; a lone slice
     // (6 records and lanes, R.4) is always tried and the simulation decides
-    assert.ok(memberCcvHeapFits(3, [at256(3)], 256))
-    // fe831ec's second check (the changed list and event: 16 B per changed chain, bounded by the
-    // 256 entries plus the lanes, + 32 B per lane + 1 KB) is what stops a fourth at 256 entries
-    assert.ok(!memberCcvHeapFits(4, [at256(4)], 256))
+    // fe831ec at 256 entries and 2 sets: the model admits 4 records and lanes (the program lands
+    // 6 + 6, refuses 12 + 12); 3 when the default moves (every entry may change)
+    assert.ok(memberCcvHeapFits(4, [at256(4)], 256))
+    assert.ok(!memberCcvHeapFits(5, [at256(5)], 256))
+    assert.ok(!memberCcvHeapFits(4, [{ ...at256(4), defaultMoves: true }], 256))
     assert.ok(!memberCcvHeapFits(12, [at256(12)], 256))
+    // the largest section (8 maximal sets, 256 entries, ~10.9 KB): 1 + 1, as the program pages it
+    // (tokenpool_mint_ccvs_2i_b3a_fu_test: 4 + 4 refused MintCcvBatchTooLarge)
+    const max = (n: number) => ({ lanes: n, bodyLength: 10_870, entries: 256, sets: 8 })
+    assert.ok(memberCcvHeapFits(1, [max(1)], 256))
+    assert.ok(!memberCcvHeapFits(2, [max(2)], 256))
     assert.deepEqual(
       memberSectionHeap({ lanes: 2, evict: 1, bodyLength: 1_000, entries: 10, sets: 2 }),
       [
@@ -414,7 +420,7 @@ describe('S11i: sync_member_ccvs', () => {
           need: 1_000 + 23 * 10 + 128 * 2 + 16 * 3 + 1_024,
           used: 1_000 + 70 + 160 + 16 * 13 + 1_024,
         },
-        { need: 16 * 13 + 32 * 3 + 1_024, used: 16 * 13 + 32 * 3 },
+        { need: 16 * 3 + 32 * 3 + 1_024, used: 16 * 3 + 32 * 3 },
       ],
     )
     assert.equal(MEMBER_CCV_SLICE, 6)
