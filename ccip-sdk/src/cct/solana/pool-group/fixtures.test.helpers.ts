@@ -279,6 +279,8 @@ export type GroupChainOpts = {
     allowlist?: PublicKey
     blocklist?: PublicKey
     engine?: { program: PublicKey; statics: PublicKey[]; onSend: boolean; onReceive: boolean }
+    /** `SecurityPolicy.hook_flags` (2i P-H; bit 0: the blocklist is an external list's commitment). */
+    flags?: number
   }
   /** CONNECTION's allowed finality (default: full finality only). */
   allowedFinality?: { flags: number; blockDepth: number }
@@ -369,6 +371,7 @@ export function groupChainData(opts: GroupChainOpts = {}): Buffer {
               }
             : null,
         },
+        ...(opts.hook.flags !== undefined && { hookFlags: opts.hook.flags }),
       })
     policy.connection.poolDataFormat = opts.format ? { long: {} } : { legacy32: {} }
     policy.connection.remotePools = (opts.remotePools ?? [POLICY_POOL]).map((pool) => ({

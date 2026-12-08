@@ -551,6 +551,43 @@ describe('hook lists', () => {
       /SECURITY record/,
     )
   })
+  it('getPoolGroupHooks (gate 40 item 8): an external blocklist is read as its commitment, not a hook list', async () => {
+    const accounts = lists()
+    const record = poolGroupPdas.groupChain(PROGRAM, GROUP, SEPOLIA)
+    const listProgram = Keypair.generate().publicKey
+    const list = Keypair.generate().publicKey
+    const commitment = poolGroupPdas.externalBlocklist(PROGRAM, listProgram, list)
+    const gcp = Buffer.alloc(GROUP_CHAIN_POLICY_FIXED_LEN)
+    encode('GroupChainPolicy', (v) => {
+      Object.assign(v, { version: 1, group: GROUP, remoteChainSelector: bn(SEPOLIA) })
+      const security = (v.policy as { security: Record<string, unknown> }).security
+      security.hook = { allowlist, blocklist: commitment, policyEngine: null }
+      security.hookFlags = 1 // HOOK_FLAG_EXTERNAL_BLOCKLIST
+    }).copy(gcp)
+    accounts.set(record.toBase58(), { data: gcp, owner: PROGRAM })
+    // `ExternalBlocklist`: discriminator, version, bump, program, list
+    accounts.set(commitment.toBase58(), {
+      owner: PROGRAM,
+      data: Buffer.concat([
+        Buffer.alloc(8),
+        Buffer.from([1, 255]),
+        listProgram.toBuffer(),
+        list.toBuffer(),
+      ]),
+    })
+    const hooks = await new GetPoolGroupHooks().query(chainWith(accounts), {
+      ...p,
+      record: record.toBase58(),
+    })
+    // before the fix the commitment was read as a pool list and the read threw "not a hook list"
+    assert.deepEqual(
+      hooks.lists.map((l) => l.kind),
+      ['allowlist'],
+    )
+    assert.ok(hooks.external, 'the external list is read')
+    assert.equal(hooks.external.list, list.toBase58())
+    assert.equal(hooks.external.program, listProgram.toBase58())
+  })
 })
 
 describe('decoders', () => {

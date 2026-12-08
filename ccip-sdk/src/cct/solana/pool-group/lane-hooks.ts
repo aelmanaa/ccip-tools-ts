@@ -17,7 +17,7 @@ import type { SolanaChain } from '../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../solana/utils.ts'
 import type { MultiTokenPoolLaneFinding } from '../../multi-token-pool.ts'
 import { decodePoolGroupIdlAccount, poolGroupPdas } from './accounts.ts'
-import { decodeSections } from './decode.ts'
+import { HOOK_FLAG_EXTERNAL_BLOCKLIST, decodeSections } from './decode.ts'
 import { type PoolGroupLaneState, isUnread, laneSectionsFor } from './lane.ts'
 import type { PoolGroupHookConfig } from './types.ts'
 
@@ -26,6 +26,17 @@ export function laneHook(state: PoolGroupLaneState): PoolGroupHookConfig | null 
   const sections = laneSectionsFor(state, 'security')
   if (!sections || isUnread(sections)) return null
   return decodeSections(sections, 0n, state.selector).security.hook
+}
+
+/**
+ * Whether the lane's SECURITY hook names an external blocklist (2i P-H a12): its `blocklist` is then
+ * the commitment PDA (a pool account a `set_hook_config.external` creates), not a pool list.
+ * @internal
+ */
+export function laneHookHasExternalBlocklist(state: PoolGroupLaneState): boolean {
+  const sections = laneSectionsFor(state, 'security')
+  if (!sections || isUnread(sections)) return false
+  return (sections.security.hookFlags & HOOK_FLAG_EXTERNAL_BLOCKLIST) !== 0
 }
 
 /**
@@ -111,9 +122,14 @@ export async function checkLaneHooks(
   const infos = await getMultipleAccountsInfoPaged(chain.connection, keys)
   const sev = (directions: ('outbound' | 'inbound')[]) =>
     directions.some((d) => open.has(d) && severity(d) === 'error') ? 'error' : 'warning'
+  const external = laneHookHasExternalBlocklist(state)
   lists.forEach((list, i) => {
     const info = infos[i]
     const kind = list === hook.allowlist ? 'allowlist' : 'blocklist'
+    // an external blocklist's commitment is created by the write that sets it (`set_hook_config`
+    // with `external`), so the post-state judged after a write may not hold it yet; the program
+    // checks it and its list on every transfer (`ExternalBlocklistInvalid`)
+    if (kind === 'blocklist' && external && !info && afterWrite) return
     if (!info?.owner.equals(state.program)) {
       add(
         'HOOK_CALLER_MISSING',

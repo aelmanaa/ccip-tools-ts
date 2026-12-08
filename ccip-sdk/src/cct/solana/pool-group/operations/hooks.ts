@@ -138,8 +138,10 @@ export class GetPoolGroupHooks extends SolanaQuery<
         throw new CCTParamsInvalidError(this.name, 'record', 'not a pool group SECURITY record')
     }
     const hook = security.hook ? decodeHookConfig(security.hook) : null
+    // 2i P-H a12: with an external blocklist, `blocklist` is the commitment (read below), not a list
+    const externalBlocklist = (security.hookFlags & HOOK_FLAG_EXTERNAL_BLOCKLIST) !== 0
     const lists: PoolGroupHookList[] = await Promise.all(
-      [hook?.allowlist, hook?.blocklist].flatMap((list) =>
+      [hook?.allowlist, externalBlocklist ? null : hook?.blocklist].flatMap((list) =>
         list ? [readHookList(this.name, chain, program, new PublicKey(list), 'record')] : [],
       ),
     )

@@ -719,6 +719,37 @@ describe('S4 review: hook rules (M1) and Squads pauses (M3)', () => {
     )
   })
 
+  it('gate 40 item 8: after a write that sets an external blocklist, its not-yet-created commitment is not a missing list', async () => {
+    const { readPoolGroupLaneStates } = await import('./operations/lane.ts')
+    const { checkLaneHooks } = await import('./lane-hooks.ts')
+    const commitment = Keypair.generate().publicKey
+    // HOOK_FLAG_EXTERNAL_BLOCKLIST: the hook's blocklist is the commitment
+    const record = groupChainData({ hook: { blocklist: commitment, flags: 1 } })
+    const chain = chainWith(linked({ sources: [0, 0, 0, 1] }, record))
+    const [state] = await readPoolGroupLaneStates(chain, PROGRAM, [
+      { mint: MINT, selector: SEPOLIA },
+    ])
+    assert.ok(state && 'chainConfig' in state)
+    const found: string[] = []
+    const run = (afterWrite: boolean) =>
+      checkLaneHooks(
+        chain,
+        state,
+        new Set(['outbound', 'inbound'] as const),
+        () => 'error',
+        (c, _s, r) => found.push(`${c}: ${r}`),
+        afterWrite,
+      )
+    const missingList = (f: string) => /is not a list of the pool program/.test(f)
+    await run(true)
+    // before the fix: HOOK_CALLER_MISSING (the commitment read as a pool list), refusing the write
+    assert.deepEqual(found.filter(missingList), [])
+    // a read of a lane whose commitment is truly missing still reports it
+    found.length = 0
+    await run(false)
+    assert.equal(found.filter(missingList).length, 1)
+  })
+
   it('M3: a one-direction pause under Squads is refused before any RPC', async () => {
     const { POOL_GROUP_PAUSE_OPERATIONS } = await import('./operations/pauses.ts')
     const chain = chainWith(new Map())
