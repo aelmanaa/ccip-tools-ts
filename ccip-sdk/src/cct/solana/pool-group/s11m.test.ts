@@ -269,7 +269,7 @@ describe('2i-c UD-3: the pre-open check', () => {
 })
 
 describe('2i-c UD-2: a joining token inherits its CONNECTION source finality', () => {
-  it('warns per chain where the group record allows another finality than the lane did', () => {
+  it('warns per chain only where the group record is narrower than the lane (FINALITY_INHERITED)', () => {
     const lane = (blockDepth: number): PoolGroupChainConfigV2 => ({
       ...decodePoolGroupChainConfigV2(chainConfigV2Data({ group: GROUP }), 'lane'),
       allowedFinality: { flags: 0, blockDepth },

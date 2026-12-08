@@ -175,6 +175,12 @@ export type PoolGroupPolicyEngine = {
    * scoped whatever this says (`ScopedEngineRequired`); `true` also flips an engine attached before
    * 2i (an edit of the same unscoped instance otherwise stays unscoped). Flip every section of one
    * engine instance in one transaction: a latching engine refuses the 2h signer after the first flip.
+   *
+   * The call's arguments (`CheckTransferParams`, `btp/hooks.rs` at `8468bcc`): a scoped call appends
+   * `policy` (`Some(scope)`, 33 bytes) and, from 2i-c (UD-1), `amount_post_fee` (`Some(u64)`, 9
+   * bytes: on send the amount burned after the pool's BPS fee, EVM `amountPostFee`; on receive equal
+   * to `amount`). `amount` stays the pre-fee amount. An unscoped call keeps the 2h bytes (neither
+   * field). Engines must ignore instruction bytes after the fields they know: the scoped tail may grow.
    */
   scopedAuthority?: boolean
 }
@@ -1358,6 +1364,58 @@ export type GetPoolGroupSyncResult = {
 }
 /** Params of `getPoolGroupChains` (2i b2). */
 export type GetPoolGroupChainsParams = PoolGroupRef
+/**
+ * Where a record type resolves from (the EVM `RecordLevel`): `'inline'` the lane's own value,
+ * `'policy-chain'` a chain record's own section, `'policy-default'` a chain record that follows its
+ * source's default, `'none'` no record (a transfer that reads it reverts: the group has no chain
+ * record, or the named policy no record for the chain or does not carry the type).
+ */
+export type PoolGroupRecordLevel = 'none' | 'inline' | 'policy-chain' | 'policy-default'
+/** One lane's record levels (2i-c G14). */
+export type PoolGroupLaneRecordLevels = {
+  /** Where each record type resolves from. */
+  levels: Record<LaneRecordType, PoolGroupRecordLevel>
+  /** The source of each type: the group's records, a named policy, the lane itself, or none. */
+  sources: Record<LaneRecordType, PoolGroupRecordSource | null>
+  /**
+   * Record types that exist but hold a value a transfer refuses (the pre-open check's codes:
+   * `LaneFeeNotFound`, `DestOverheadNotFound`, `RemotePoolRecordNotFound`).
+   */
+  unusable: PoolGroupUnusableRecord[]
+}
+/** Where a record type resolves from: the group's records, a named policy, or the lane itself. */
+export type PoolGroupRecordSource = {
+  /** `'default'` the group's records, `'policy'` a named policy, `'inline'` the lane's own value. */
+  kind: 'default' | 'policy' | 'inline'
+  /** The named policy's id, for `'policy'`. */
+  policyId?: number
+}
+/** A record type whose record exists but holds a value a transfer refuses. */
+export type PoolGroupUnusableRecord = {
+  /** The record type. */
+  recordType: LaneRecordType
+  /** The program error and why, e.g. `LaneFeeNotFound: the fee is disabled`. */
+  reason: string
+}
+/** Params of `getPoolGroupLaneRecordLevels`. */
+export type GetPoolGroupLaneRecordLevelsParams = PoolGroupRef & {
+  /** The lanes, by token and remote chain (opened or not). */
+  lanes: PoolGroupLaneKey[]
+}
+/**
+ * Result of `getPoolGroupLaneRecordLevels`: one entry per lane, in input order. A linked lane
+ * resolves through its own sources; any other through its member's assignment, as `link_lanes` and
+ * `materialize` will give it.
+ */
+export type GetPoolGroupLaneRecordLevelsResult = (PoolGroupLaneKey &
+  PoolGroupLaneRecordLevels & {
+    /** The lane exists and is linked to this group. */
+    linked: boolean
+    /** The token is a member of the group. */
+    member: boolean
+    /** The group has a chain record for the lane's chain. */
+    groupRecord: boolean
+  })[]
 /** Result of `getPoolGroupChains`: every chain of the group (`observe_group_chains`, 120 per view). */
 export type GetPoolGroupChainsResult = {
   /** The group's chain selectors, in its order. */

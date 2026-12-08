@@ -1220,6 +1220,66 @@ export function laneMintCcvLists(
   return { outbound, inbound }
 }
 
+/**
+ * How a receive converts the amount on this lane (2i-c UD-4 revised; `mint_v2/processor.rs:258-280`,
+ * `btp/groups.rs` `inbound_decimals_rule`, `btp/pool_data.rs` `validate_source_pool_data` at
+ * `8468bcc`):
+ * - `rule`: `'fromPoolData'` on a linked lane that applies no inbound threshold (it converts with
+ *   the decimals the source pool data reports); `'equal'` on an unlinked lane, or a linked lane whose
+ *   SECURITY is inline with an inbound threshold (`get_required_ccvs` sized it with the stored
+ *   decimals, so the data must report those);
+ * - `emptyDataDecimals`: the decimals empty pool data (a 1.5.0 source pool) converts with: the
+ *   mint's own on a linked lane (EVM: same decimals both sides, nothing converted), the stored
+ *   remote decimals on a standard lane;
+ * - `emptyDataRefused`: under `'equal'` the empty-data decimals must equal the stored ones, so a
+ *   linked threshold lane whose mint decimals differ from the stored remote decimals refuses every
+ *   empty-data message (`ConfigAndRemotePoolDisagreeOnDecimals`).
+ * Long and legacy 32-byte pool data carry their own decimals, which win.
+ * @internal
+ */
+export function laneReceiveDecimals(state: PoolGroupLaneState):
+  | {
+      rule: 'fromPoolData' | 'equal'
+      storedRemoteDecimals: number
+      emptyDataDecimals: number
+      emptyDataRefused: boolean
+    }
+  | Unread {
+  const stored = state.chainConfig.base.remote.decimals
+  const linked = !!state.ext?.poolGroupAddress
+  if (!linked)
+    return {
+      rule: 'equal',
+      storedRemoteDecimals: stored,
+      emptyDataDecimals: stored,
+      emptyDataRefused: false,
+    }
+  if (!state.token) return unknown("the mint's pool State cannot be read for its decimals")
+  const securityInline = state.ext!.typeSource.security.kind === 'inline'
+  const thresholds = state.v2?.lane.thresholds
+  const threshold =
+    securityInline && !!thresholds && thresholds.amount > 0n && thresholds.inbound.length > 0
+  const local = state.token.decimals
+  return {
+    rule: threshold ? 'equal' : 'fromPoolData',
+    storedRemoteDecimals: stored,
+    emptyDataDecimals: local,
+    emptyDataRefused: threshold && local !== stored,
+  }
+}
+
+/**
+ * Why a lane refuses every empty-pool-data message (`EMPTY_POOL_DATA_REFUSED`), or `null`.
+ * @internal
+ */
+export function emptyPoolDataRefusal(
+  receive: Exclude<ReturnType<typeof laneReceiveDecimals>, Unread>,
+): string | null {
+  return receive.emptyDataRefused
+    ? `the lane applies an inbound CCV threshold sized with the stored remote decimals (${receive.storedRemoteDecimals}), and empty pool data converts with the mint's (${receive.emptyDataDecimals}): every message from a source pool that sends empty pool data (a 1.5.0 pool) is refused (ConfigAndRemotePoolDisagreeOnDecimals). Messages with pool data reporting ${receive.storedRemoteDecimals} decimals are received`
+    : null
+}
+
 /** A direction of a lane's transfers. @internal */
 export type LaneDirection = 'outbound' | 'inbound'
 

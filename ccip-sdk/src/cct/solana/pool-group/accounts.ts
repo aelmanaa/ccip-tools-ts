@@ -1,6 +1,6 @@
 /**
  * Decoders and PDA derivations for the accounts of the Solana pool-groups program (the
- * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-224494d`, unchanged at `fe831ec`; stage 2h).
+ * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-224494d`, unchanged through `8468bcc` but for docs; stage 2h).
  *
  * The IDL accounts decode with the vendored IDL coder. `GroupMember`, `GroupRegistry`, the
  * `ChainConfigV2` tail and the `State` pause tail are not IDL accounts and are decoded by hand, with

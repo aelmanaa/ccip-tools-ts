@@ -43,7 +43,8 @@ export type SolanaPolicyEngineErrorResolver = (
 
 /**
  * The engines the SDK names without a resolver, by program id. The one entry is the Devnet test
- * engine of the pool-groups program (`test_policy_engine`), from its IDL, with its transfer
+ * engine of the pool-groups program (`test_policy_engine`), from its IDL at `8468bcc` (2i-c adds
+ * `ScopedSignerRequired` 6014 and the verdict `PostFeeCapExceeded` 6015), with its transfer
  * verdicts marked; any other engine is named through a {@link SolanaPolicyEngineErrorResolver}.
  * Not exported from the package root: it may change with the test engine.
  * @internal
@@ -108,6 +109,18 @@ export const KNOWN_SOLANA_POLICY_ENGINE_ERRORS: ReadonlyMap<string, readonly Sol
           code: 6013,
           name: 'SelfAccountMissing',
           msg: 'erase_return_data needs the engine program among its statics',
+        },
+        {
+          code: 6014,
+          name: 'ScopedSignerRequired',
+          msg: 'A scoped attach latched these rules: the unscoped hook authority is refused',
+        },
+        // 2i-c (UD-1): the post-fee cap judges the amount burned after the pool's BPS fee
+        {
+          code: 6015,
+          name: 'PostFeeCapExceeded',
+          msg: "The transfer's post-fee amount exceeds the policy engine's post-fee cap",
+          verdict: true,
         },
       ],
     ],

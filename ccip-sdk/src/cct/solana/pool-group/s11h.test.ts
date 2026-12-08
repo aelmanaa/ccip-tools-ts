@@ -1,5 +1,5 @@
 /**
- * SDK S11 phase 3, b2 (fenced groups, program `fe831ec`): the `2i-b2` stage, the `GroupSync`
+ * SDK S11 phase 3, b2 (fenced groups, program `8468bcc`): the `2i-b2` stage, the `GroupSync`
  * decoder and session rules, the fence and page builders and ops, and each group-wide writer's
  * account convention on a fenced group, on coder-built fixtures.
  */
@@ -662,7 +662,7 @@ describe('S11h: group-wide writers on a fenced group', () => {
   })
 })
 
-describe('S11h: tables derived from the handlers at fe831ec', () => {
+describe('S11h: tables derived from the handlers at 8468bcc', () => {
   it('GRANT_GATED_INSTRUCTIONS: the 45 handlers calling take_role_grants! (b1 added assign_member_policies; b2/b3a none)', () => {
     const derived = [
       'activateGroupCcvsNow',

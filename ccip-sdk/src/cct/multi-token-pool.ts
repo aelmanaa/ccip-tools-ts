@@ -417,6 +417,10 @@ export type MultiTokenPoolLane = {
  * - `FINALITY_INHERITED`: a joining token's existing lane allowed another finality than the pool
  *   group's chain record it inherits CONNECTION from once linked (2i-c UD-2). A warning; a named
  *   CONNECTION policy keeps the token's own.
+ * - `EMPTY_POOL_DATA_REFUSED`: a Solana pool-group lane with an inline inbound CCV threshold, whose
+ *   mint decimals differ from the stored remote decimals: from 2i-c, empty pool data (a 1.5.0
+ *   source pool) converts with the mint's decimals on a linked lane, and the threshold's equality
+ *   rule then refuses it. A warning; data reporting the stored decimals is received.
  * - `RATE_LIMIT_EVENT_MISSING`: a landed transfer on a lane linked to a 2i pool group carries no
  *   rate-limit event (`OutboundRateLimitConsumed` and the three others), which a 2i program always
  *   emits before it: an indexer cannot attribute it to its group.
@@ -495,6 +499,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'GROUP_SYNC_PENDING',
   'FENCE_RECOMMENDED',
   'FINALITY_INHERITED',
+  'EMPTY_POOL_DATA_REFUSED',
 ] as const
 
 /** One lane check code. */

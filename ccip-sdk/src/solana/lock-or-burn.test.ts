@@ -732,6 +732,8 @@ describe('Solana simulateLockOrBurn: a policy engine the pool calls (live 2h F2)
         'VolumeCapExceeded',
         'AdditionalDataRefused',
         'DataTooLong',
+        // 2i-c (UD-1): the post-fee cap judges the transfer; the scoped-signer latch is wiring
+        'PostFeeCapExceeded',
       ],
     )
   })

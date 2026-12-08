@@ -217,6 +217,15 @@ The pool program checks what a provider returns. An engine author must follow th
 - **Return it from the engine itself.** Return data set by a program the engine called fails with `EnginePoolDataInvalid` (6153). More than 512 bytes after the marker fails with `EnginePoolDataTooLong` (6154).
 - **Validate on receive by failing.** On receive the engine gets the whole source pool data. An engine that requires data must refuse empty data and legacy pool data (which carries no additional data), as EVM's factory-UID provider does. The pool does not do it for the engine.
 - **Leave room in the call stack.** A program send runs sender, Router, pool, engine: the engine is at height 4 of Solana's 5, so it can make at most one CPI of its own.
+
+### What a policy engine receives
+
+Every engine gets `check_transfer` with a `CheckTransferParams`: the group, the direction (0 send, 1 receive), the mint, the remote chain, the local and remote party, `amount` (local units, before the pool fee on send), the finality and `data` (the token args on send, the source pool data on receive). A scoped engine (2i, `scopedAuthority`) also gets two appended fields:
+
+- `policy`, an `Option<Pubkey>` (33 bytes): the scope it serves (the group's own records, a named policy, or the lane for its inline hook);
+- `amount_post_fee`, an `Option<u64>` (9 bytes, always `Some` on a scoped call, from 2i-c): on send the amount burned after the pool's BPS fee, which is EVM's `amountPostFee`; on receive the same as `amount`.
+
+An unscoped engine attached before 2i keeps the 2h bytes, with neither field. Decode leniently: an engine must ignore instruction bytes after the fields it knows, because the scoped tail can grow again. Anchor's dispatcher already does this (it decodes with `deserialize`, not `try_from_slice`); a hand-written strict decoder breaks on the next appended field.
 - **Authorize groups.** Any group can name any engine. Account 0 proves which group a call is for, not that the group may use the engine: keep an allowlist of groups, checked at `attach` and on every call, and key every writable state by the group.
 
 Turning a provider on stops every lane of the target that cannot use it until it is acknowledged, as described above. The program's own engine for tests (`test-policy-engine`) follows these rules; the SDK's fork tests run it as a provider.

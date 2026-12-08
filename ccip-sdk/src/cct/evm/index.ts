@@ -5415,7 +5415,7 @@ export class EVMTokenManager extends TokenManager<typeof ChainFamily.EVM> {
    * ```typescript
    * const result = await cct.getMultiTokenPoolLaneRecordLevels({ poolAddress: '0xMultiTokenPool...', lanes: [{ tokenAddress: '0xToken...', remoteChainSelector: 16015286601757825753n }] })
    * ```
-   * @see {@link SolanaTokenManager.getPoolGroupLane} (Solana)
+   * @see {@link SolanaTokenManager.getPoolGroupLaneRecordLevels} (Solana)
    */
   getMultiTokenPoolLaneRecordLevels(
     opts: GetMultiTokenPoolLaneBatchParams,

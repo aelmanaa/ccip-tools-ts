@@ -1,12 +1,14 @@
 /**
  * TEST-ONLY. Anchor 0.29 IDL of `test_policy_engine` (the reference and mock policy engine of the
- * pool-groups program: deny list, amount and volume caps, and the pool-data provider with the `0x01`
- * marker, erase, omit-marker and foreign-return-data modes), for the provider fork tests (design S9
- * §5.2 step 8).
+ * pool-groups program: deny list, amount, volume and post-fee caps, and the pool-data provider with
+ * the `0x01` marker, erase, omit-marker and foreign-return-data modes), for the provider fork tests
+ * (design S9 §5.2 step 8) and the 2i-c post-fee checks (UD-1).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@7b2843b (branch solana-groups-2h),
- * contracts/target/idl/test_policy_engine.json, with the S8a converter (every instruction and account
- * discriminator checked); regenerate rather than edit. The Devnet engine is
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@8468bcc (branch
+ * solana-groups-2i-c), contracts/target/idl/test_policy_engine.json, with the S0 converter (every
+ * instruction and account discriminator checked); regenerate rather than edit. 2i-c adds
+ * `CheckTransferParams.amountPostFee` (`option<u64>`, last), `RulesExt.postFeeCap` (`u64`, last;
+ * in force on rules version 2) and `PostFeeCapExceeded` (6015). The Devnet engine is
  * 6iuNYxUmSvhJUpr7foLyPAeVGK9gbbzUVeMXcYoSxkdb (the IDL's `address` is the upstream id). Never part
  * of the SDK.
  */
@@ -43,6 +45,15 @@ export type TestPolicyEngine = {
       args: [{ name: 'params'; type: { defined: 'EngineAttachParams' } }]
     },
     {
+      name: 'getRemoteToken'
+      docs: [
+        'a11 provider (`get_remote_token`): returns `ext.remote_token_answer` as is (none: no',
+        'return data). Statics: the rules account.',
+      ]
+      accounts: [{ name: 'rules'; isMut: false; isSigner: false }]
+      args: [{ name: 'Query'; type: { defined: 'RemoteTokenQuery' } }]
+    },
+    {
       name: 'initRules'
       docs: ['Creates a rules account; the signer becomes its admin.']
       accounts: [
@@ -53,10 +64,45 @@ export type TestPolicyEngine = {
       args: [{ name: 'params'; type: { defined: 'InitRulesParams' } }]
     },
     {
+      name: 'isBlocked'
+      docs: [
+        'a12 external list (`is_blocked`): the rules account is the list. An address is blocked',
+        "when `ext.blocked` holds its bytes (a Solana key, or a remote party's raw bytes or EVM",
+        'form). Answers `[0x01, count, bitmap]`; `ext.list_answer_override` replaces the answer.',
+      ]
+      accounts: [{ name: 'rules'; isMut: false; isSigner: false }]
+      args: [{ name: 'query'; type: { defined: 'BlocklistQuery' } }]
+    },
+    {
       name: 'noop'
       docs: ['Does nothing (the `erase_return_data` call: it sets no return data).']
       accounts: []
       args: []
+    },
+    {
+      name: 'reassign'
+      docs: [
+        'Hands the rules account to `new_owner` (admin only; tests of a list whose owner changed,',
+        'review 30-A MA-3): its data is zeroed first, as the runtime requires.',
+      ]
+      accounts: [
+        { name: 'rules'; isMut: true; isSigner: false },
+        { name: 'admin'; isMut: false; isSigner: true },
+      ]
+      args: [{ name: 'newOwner'; type: 'publicKey' }]
+    },
+    {
+      name: 'setExt'
+      docs: [
+        "Replaces the rules' increment-2i settings (admin only; the scoped latch is kept unless",
+        '`ext.scoped_latch` sets it); grows a rules account written before them.',
+      ]
+      accounts: [
+        { name: 'rules'; isMut: true; isSigner: false },
+        { name: 'admin'; isMut: true; isSigner: true },
+        { name: 'systemProgram'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'ext'; type: { defined: 'RulesExt' } }]
     },
     {
       name: 'setProvider'
@@ -80,6 +126,14 @@ export type TestPolicyEngine = {
       ]
       args: [{ name: 'settings'; type: { defined: 'RulesSettings' } }]
     },
+    {
+      name: 'tokenAddress'
+      docs: [
+        'a17 factory (`token_address`): returns `ext.uid_answer` as is. Statics: the rules account.',
+      ]
+      accounts: [{ name: 'rules'; isMut: false; isSigner: false }]
+      args: [{ name: 'Query'; type: { defined: 'UidQuery' } }]
+    },
   ]
   accounts: [
     {
@@ -102,11 +156,44 @@ export type TestPolicyEngine = {
             docs: ['Appended after `volume`: earlier rules accounts decode with the default.']
             type: { defined: 'RulesProvider' }
           },
+          {
+            name: 'ext'
+            docs: [
+              'Increment 2i, appended after `provider`: earlier rules accounts decode with the default.',
+            ]
+            type: { defined: 'RulesExt' }
+          },
         ]
       }
     },
   ]
   types: [
+    {
+      name: 'BlocklistAddress'
+      type: {
+        kind: 'enum'
+        variants: [
+          { name: 'Solana'; fields: ['publicKey'] },
+          {
+            name: 'Remote'
+            fields: [
+              { name: 'raw'; type: 'bytes' },
+              { name: 'evm'; type: { option: { array: ['u8', 20] } } },
+            ]
+          },
+        ]
+      }
+    },
+    {
+      name: 'BlocklistQuery'
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'list'; type: 'publicKey' },
+          { name: 'addresses'; type: { vec: { defined: 'BlocklistAddress' } } },
+        ]
+      }
+    },
     {
       name: 'CheckTransferParams'
       docs: [
@@ -145,6 +232,21 @@ export type TestPolicyEngine = {
         "The pool does not restrict it (it cannot), and needs none: the pool's own `emit_cpi!` runs at",
         'height 4 too. Re-entering the pool is impossible (the runtime refuses A → B → A).',
         '',
+        'Scoped engines (a13): the signer is `[HOOK_AUTHORITY_SEED_V2, group, engine program, policy',
+        'scope, chain]` (see [`scoped_hook_authority_address`]); `CheckTransferParams.policy` names the',
+        'scope, and `attach`/`detach` the policy and chain of `EngineAttachParams`. Rules for an engine:',
+        "- authorize by (group, policy scope), never by the attach-time signer: a default section's",
+        "engine is attached with chain 0 and called with each transfer's chain;",
+        '- latch: once it accepted a scoped `attach` for a group, refuse the unscoped signer',
+        '`[HOOK_AUTHORITY_SEED, group]` for that group, with or without `policy`: an unscoped engine',
+        'elsewhere in the group holds that signer and could forward it (B I-2, review M5);',
+        '- a scope flip runs `attach` with the new signer, then `detach` with the old one.',
+        '',
+        'Trailing bytes (2i-c, review 37-A m-3): an engine must ignore instruction bytes after the',
+        "fields it knows (Anchor's dispatcher does: it decodes with `deserialize`, not",
+        '`try_from_slice`). The scoped tail grew in 2i-c (`amount_post_fee`) and may grow again; an',
+        'engine with a strict decoder breaks on such a change.',
+        '',
         'The transfer an engine is asked about (EVM ACE context).',
       ]
       type: {
@@ -170,7 +272,8 @@ export type TestPolicyEngine = {
           {
             name: 'amount'
             docs: [
-              'Local token units (the amount sent before the pool fee, or the amount released).',
+              'Local token units (the amount sent before the pool fee, or the amount released); the',
+              'post-fee amount of a send is `amount_post_fee`.',
             ]
             type: 'u64'
           },
@@ -179,6 +282,28 @@ export type TestPolicyEngine = {
             name: 'data'
             docs: ['`token_args` on send; the source pool data on receive.']
             type: 'bytes'
+          },
+          {
+            name: 'policy'
+            docs: [
+              "Increment 2i (a13): the policy scope of a scoped engine's call (`Pubkey::default()` = the",
+              "group's own records; a named `Policy`; a lane's `ChainConfigV2` for its inline hook).",
+              'Appended and sent only to scoped engines: absent on the wire = an unscoped (2h) call, which',
+              'decodes as `None`.',
+            ]
+            type: { option: 'publicKey' }
+          },
+          {
+            name: 'amountPostFee'
+            docs: [
+              'Increment 2i (2i-c G5, EVM `preflightCheck.amountPostFee`): on send, the amount burned',
+              "after the pool's BPS fee; on receive, equal to `amount` (EVM `postflightCheck.localAmount`:",
+              'no fee on receive). Appended after `policy` and sent only with it (scoped engines): an',
+              'unscoped (2h) call carries neither, and decodes as `None`. A scoped call always carries it',
+              '(`Some`; a scoped call without it is refused, `InvalidInputs`: every call site sets it), so',
+              "its bytes are exactly this type's Borsh encoding.",
+            ]
+            type: { option: 'u64' }
           },
         ]
       }
@@ -230,6 +355,22 @@ export type TestPolicyEngine = {
       }
     },
     {
+      name: 'RemoteTokenQuery'
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'group'; type: 'publicKey' },
+          {
+            name: 'policy'
+            docs: ["`None`: the group's own records; `Some`: a named policy (b1)."]
+            type: { option: 'publicKey' }
+          },
+          { name: 'mint'; type: 'publicKey' },
+          { name: 'remoteChainSelector'; type: 'u64' },
+        ]
+      }
+    },
+    {
       name: 'Rules'
       type: {
         kind: 'struct'
@@ -248,6 +389,58 @@ export type TestPolicyEngine = {
             name: 'provider'
             docs: ['Appended after `volume`: earlier rules accounts decode with the default.']
             type: { defined: 'RulesProvider' }
+          },
+          {
+            name: 'ext'
+            docs: [
+              'Increment 2i, appended after `provider`: earlier rules accounts decode with the default.',
+            ]
+            type: { defined: 'RulesExt' }
+          },
+        ]
+      }
+    },
+    {
+      name: 'RulesExt'
+      docs: ["Increment 2i settings (P-H): the a13 latch and the a11/a12/a17 interfaces' answers."]
+      type: {
+        kind: 'struct'
+        fields: [
+          {
+            name: 'scopedLatch'
+            docs: [
+              'a13: set by a scoped `attach` (rules writable) or the admin; the 2h signer is then refused.',
+            ]
+            type: 'bool'
+          },
+          {
+            name: 'remoteTokenAnswer'
+            docs: ["`get_remote_token`'s return data, as is."]
+            type: { option: 'bytes' }
+          },
+          {
+            name: 'uidAnswer'
+            docs: ["`token_address`'s return data, as is."]
+            type: { option: 'bytes' }
+          },
+          {
+            name: 'blocked'
+            docs: ['`is_blocked`: the addresses this list blocks (exact bytes).']
+            type: { vec: 'bytes' }
+          },
+          {
+            name: 'listAnswerOverride'
+            docs: ['`is_blocked`: return this instead of the computed answer.']
+            type: { option: 'bytes' }
+          },
+          {
+            name: 'postFeeCap'
+            docs: [
+              '2i-c G5: largest `amount_post_fee` allowed when the call carries one (scoped calls); 0 = no',
+              'cap. Appended last; in force only on rules of `RULES_VERSION_POST_FEE` (see',
+              '`Rules::post_fee_cap`).',
+            ]
+            type: 'u64'
           },
         ]
       }
@@ -336,6 +529,10 @@ export type TestPolicyEngine = {
         ]
       }
     },
+    {
+      name: 'UidQuery'
+      type: { kind: 'struct'; fields: [{ name: 'uid'; type: { array: ['u8', 32] } }] }
+    },
   ]
   errors: [
     { code: 6000; name: 'Denied'; msg: 'The policy engine denies this transfer' },
@@ -376,6 +573,16 @@ export type TestPolicyEngine = {
       name: 'SelfAccountMissing'
       msg: 'erase_return_data needs the engine program among its statics'
     },
+    {
+      code: 6014
+      name: 'ScopedSignerRequired'
+      msg: 'A scoped attach latched these rules: the unscoped hook authority is refused'
+    },
+    {
+      code: 6015
+      name: 'PostFeeCapExceeded'
+      msg: "The transfer's post-fee amount exceeds the policy engine's post-fee cap"
+    },
   ]
 }
 
@@ -412,6 +619,15 @@ export const IDL: TestPolicyEngine = {
       args: [{ name: 'params', type: { defined: 'EngineAttachParams' } }],
     },
     {
+      name: 'getRemoteToken',
+      docs: [
+        'a11 provider (`get_remote_token`): returns `ext.remote_token_answer` as is (none: no',
+        'return data). Statics: the rules account.',
+      ],
+      accounts: [{ name: 'rules', isMut: false, isSigner: false }],
+      args: [{ name: 'Query', type: { defined: 'RemoteTokenQuery' } }],
+    },
+    {
       name: 'initRules',
       docs: ['Creates a rules account; the signer becomes its admin.'],
       accounts: [
@@ -422,10 +638,45 @@ export const IDL: TestPolicyEngine = {
       args: [{ name: 'params', type: { defined: 'InitRulesParams' } }],
     },
     {
+      name: 'isBlocked',
+      docs: [
+        'a12 external list (`is_blocked`): the rules account is the list. An address is blocked',
+        "when `ext.blocked` holds its bytes (a Solana key, or a remote party's raw bytes or EVM",
+        'form). Answers `[0x01, count, bitmap]`; `ext.list_answer_override` replaces the answer.',
+      ],
+      accounts: [{ name: 'rules', isMut: false, isSigner: false }],
+      args: [{ name: 'query', type: { defined: 'BlocklistQuery' } }],
+    },
+    {
       name: 'noop',
       docs: ['Does nothing (the `erase_return_data` call: it sets no return data).'],
       accounts: [],
       args: [],
+    },
+    {
+      name: 'reassign',
+      docs: [
+        'Hands the rules account to `new_owner` (admin only; tests of a list whose owner changed,',
+        'review 30-A MA-3): its data is zeroed first, as the runtime requires.',
+      ],
+      accounts: [
+        { name: 'rules', isMut: true, isSigner: false },
+        { name: 'admin', isMut: false, isSigner: true },
+      ],
+      args: [{ name: 'newOwner', type: 'publicKey' }],
+    },
+    {
+      name: 'setExt',
+      docs: [
+        "Replaces the rules' increment-2i settings (admin only; the scoped latch is kept unless",
+        '`ext.scoped_latch` sets it); grows a rules account written before them.',
+      ],
+      accounts: [
+        { name: 'rules', isMut: true, isSigner: false },
+        { name: 'admin', isMut: true, isSigner: true },
+        { name: 'systemProgram', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'ext', type: { defined: 'RulesExt' } }],
     },
     {
       name: 'setProvider',
@@ -449,6 +700,14 @@ export const IDL: TestPolicyEngine = {
       ],
       args: [{ name: 'settings', type: { defined: 'RulesSettings' } }],
     },
+    {
+      name: 'tokenAddress',
+      docs: [
+        'a17 factory (`token_address`): returns `ext.uid_answer` as is. Statics: the rules account.',
+      ],
+      accounts: [{ name: 'rules', isMut: false, isSigner: false }],
+      args: [{ name: 'Query', type: { defined: 'UidQuery' } }],
+    },
   ],
   accounts: [
     {
@@ -471,11 +730,44 @@ export const IDL: TestPolicyEngine = {
             docs: ['Appended after `volume`: earlier rules accounts decode with the default.'],
             type: { defined: 'RulesProvider' },
           },
+          {
+            name: 'ext',
+            docs: [
+              'Increment 2i, appended after `provider`: earlier rules accounts decode with the default.',
+            ],
+            type: { defined: 'RulesExt' },
+          },
         ],
       },
     },
   ],
   types: [
+    {
+      name: 'BlocklistAddress',
+      type: {
+        kind: 'enum',
+        variants: [
+          { name: 'Solana', fields: ['publicKey'] },
+          {
+            name: 'Remote',
+            fields: [
+              { name: 'raw', type: 'bytes' },
+              { name: 'evm', type: { option: { array: ['u8', 20] } } },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      name: 'BlocklistQuery',
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'list', type: 'publicKey' },
+          { name: 'addresses', type: { vec: { defined: 'BlocklistAddress' } } },
+        ],
+      },
+    },
     {
       name: 'CheckTransferParams',
       docs: [
@@ -514,6 +806,21 @@ export const IDL: TestPolicyEngine = {
         "The pool does not restrict it (it cannot), and needs none: the pool's own `emit_cpi!` runs at",
         'height 4 too. Re-entering the pool is impossible (the runtime refuses A → B → A).',
         '',
+        'Scoped engines (a13): the signer is `[HOOK_AUTHORITY_SEED_V2, group, engine program, policy',
+        'scope, chain]` (see [`scoped_hook_authority_address`]); `CheckTransferParams.policy` names the',
+        'scope, and `attach`/`detach` the policy and chain of `EngineAttachParams`. Rules for an engine:',
+        "- authorize by (group, policy scope), never by the attach-time signer: a default section's",
+        "engine is attached with chain 0 and called with each transfer's chain;",
+        '- latch: once it accepted a scoped `attach` for a group, refuse the unscoped signer',
+        '`[HOOK_AUTHORITY_SEED, group]` for that group, with or without `policy`: an unscoped engine',
+        'elsewhere in the group holds that signer and could forward it (B I-2, review M5);',
+        '- a scope flip runs `attach` with the new signer, then `detach` with the old one.',
+        '',
+        'Trailing bytes (2i-c, review 37-A m-3): an engine must ignore instruction bytes after the',
+        "fields it knows (Anchor's dispatcher does: it decodes with `deserialize`, not",
+        '`try_from_slice`). The scoped tail grew in 2i-c (`amount_post_fee`) and may grow again; an',
+        'engine with a strict decoder breaks on such a change.',
+        '',
         'The transfer an engine is asked about (EVM ACE context).',
       ],
       type: {
@@ -539,7 +846,8 @@ export const IDL: TestPolicyEngine = {
           {
             name: 'amount',
             docs: [
-              'Local token units (the amount sent before the pool fee, or the amount released).',
+              'Local token units (the amount sent before the pool fee, or the amount released); the',
+              'post-fee amount of a send is `amount_post_fee`.',
             ],
             type: 'u64',
           },
@@ -548,6 +856,28 @@ export const IDL: TestPolicyEngine = {
             name: 'data',
             docs: ['`token_args` on send; the source pool data on receive.'],
             type: 'bytes',
+          },
+          {
+            name: 'policy',
+            docs: [
+              "Increment 2i (a13): the policy scope of a scoped engine's call (`Pubkey::default()` = the",
+              "group's own records; a named `Policy`; a lane's `ChainConfigV2` for its inline hook).",
+              'Appended and sent only to scoped engines: absent on the wire = an unscoped (2h) call, which',
+              'decodes as `None`.',
+            ],
+            type: { option: 'publicKey' },
+          },
+          {
+            name: 'amountPostFee',
+            docs: [
+              'Increment 2i (2i-c G5, EVM `preflightCheck.amountPostFee`): on send, the amount burned',
+              "after the pool's BPS fee; on receive, equal to `amount` (EVM `postflightCheck.localAmount`:",
+              'no fee on receive). Appended after `policy` and sent only with it (scoped engines): an',
+              'unscoped (2h) call carries neither, and decodes as `None`. A scoped call always carries it',
+              '(`Some`; a scoped call without it is refused, `InvalidInputs`: every call site sets it), so',
+              "its bytes are exactly this type's Borsh encoding.",
+            ],
+            type: { option: 'u64' },
           },
         ],
       },
@@ -602,6 +932,22 @@ export const IDL: TestPolicyEngine = {
       },
     },
     {
+      name: 'RemoteTokenQuery',
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'group', type: 'publicKey' },
+          {
+            name: 'policy',
+            docs: ["`None`: the group's own records; `Some`: a named policy (b1)."],
+            type: { option: 'publicKey' },
+          },
+          { name: 'mint', type: 'publicKey' },
+          { name: 'remoteChainSelector', type: 'u64' },
+        ],
+      },
+    },
+    {
       name: 'Rules',
       type: {
         kind: 'struct',
@@ -620,6 +966,58 @@ export const IDL: TestPolicyEngine = {
             name: 'provider',
             docs: ['Appended after `volume`: earlier rules accounts decode with the default.'],
             type: { defined: 'RulesProvider' },
+          },
+          {
+            name: 'ext',
+            docs: [
+              'Increment 2i, appended after `provider`: earlier rules accounts decode with the default.',
+            ],
+            type: { defined: 'RulesExt' },
+          },
+        ],
+      },
+    },
+    {
+      name: 'RulesExt',
+      docs: ["Increment 2i settings (P-H): the a13 latch and the a11/a12/a17 interfaces' answers."],
+      type: {
+        kind: 'struct',
+        fields: [
+          {
+            name: 'scopedLatch',
+            docs: [
+              'a13: set by a scoped `attach` (rules writable) or the admin; the 2h signer is then refused.',
+            ],
+            type: 'bool',
+          },
+          {
+            name: 'remoteTokenAnswer',
+            docs: ["`get_remote_token`'s return data, as is."],
+            type: { option: 'bytes' },
+          },
+          {
+            name: 'uidAnswer',
+            docs: ["`token_address`'s return data, as is."],
+            type: { option: 'bytes' },
+          },
+          {
+            name: 'blocked',
+            docs: ['`is_blocked`: the addresses this list blocks (exact bytes).'],
+            type: { vec: 'bytes' },
+          },
+          {
+            name: 'listAnswerOverride',
+            docs: ['`is_blocked`: return this instead of the computed answer.'],
+            type: { option: 'bytes' },
+          },
+          {
+            name: 'postFeeCap',
+            docs: [
+              '2i-c G5: largest `amount_post_fee` allowed when the call carries one (scoped calls); 0 = no',
+              'cap. Appended last; in force only on rules of `RULES_VERSION_POST_FEE` (see',
+              '`Rules::post_fee_cap`).',
+            ],
+            type: 'u64',
           },
         ],
       },
@@ -710,6 +1108,10 @@ export const IDL: TestPolicyEngine = {
         ],
       },
     },
+    {
+      name: 'UidQuery',
+      type: { kind: 'struct', fields: [{ name: 'uid', type: { array: ['u8', 32] } }] },
+    },
   ],
   errors: [
     { code: 6000, name: 'Denied', msg: 'The policy engine denies this transfer' },
@@ -749,6 +1151,16 @@ export const IDL: TestPolicyEngine = {
       code: 6013,
       name: 'SelfAccountMissing',
       msg: 'erase_return_data needs the engine program among its statics',
+    },
+    {
+      code: 6014,
+      name: 'ScopedSignerRequired',
+      msg: 'A scoped attach latched these rules: the unscoped hook authority is refused',
+    },
+    {
+      code: 6015,
+      name: 'PostFeeCapExceeded',
+      msg: "The transfer's post-fee amount exceeds the policy engine's post-fee cap",
     },
   ],
 }

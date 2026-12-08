@@ -35,7 +35,7 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `getMultiTokenPoolTokenProfiles` | `getPoolGroupTokenMembership` |  | Reads token profiles from the connection store, with pause flags and deregistered profiles. |
 | `getMultiTokenPoolLaneConnections` | `getPoolGroupLanes` |  | Reads `getLaneConnectionBatch`: connection, pauses, pool data format, remote token and trusted remote pools per lane. |
 | `findMultiTokenPoolRemotePoolTrust` | — |  | Incident containment's scans for a compromised remote pool P on chain X (spec "Remote pool compromise", step 5): every remote pool policy record, inline remote pool record, issuer legacy pool and resolved lane that still trusts P. |
-| `getMultiTokenPoolLaneRecordLevels` | `getPoolGroupLane` |  | Reads `getLaneRecordLevelBatch`: where each record type resolves from; works before a lane exists. |
+| `getMultiTokenPoolLaneRecordLevels` | `getPoolGroupLaneRecordLevels` |  | Reads `getLaneRecordLevelBatch`: where each record type resolves from; works before a lane exists. |
 | `getMultiTokenPoolLaneFees` | `getPoolGroupLane` |  | Reads `getFeeBatch` for one finality, marking lanes whose finality is not allowed instead of failing the batch. |
 | `getMultiTokenPoolLaneTokenTransferFeeConfigs` | `getPoolGroupLanes` |  | Reads `getTokenTransferFeeConfigBatch`, both tiers per lane. |
 | `getMultiTokenPoolLaneRateLimiterStates` | `getPoolGroupLanes` |  | Reads `getCurrentRateLimiterStateBatch`: four raw buckets per lane. |

@@ -86,6 +86,7 @@ import { POOL_GROUP_PAUSE_OPERATIONS } from './pool-group/operations/pauses.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from './pool-group/operations/policies.ts'
 import { POOL_GROUP_PROVIDER_OPERATIONS } from './pool-group/operations/providers.ts'
 import { POOL_GROUP_RECORD_OPERATIONS } from './pool-group/operations/record-entries.ts'
+import { GetPoolGroupLaneRecordLevels } from './pool-group/operations/record-levels.ts'
 import { POOL_GROUP_MEMBER_STATE_OPERATIONS } from './pool-group/operations/router-rmn.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from './pool-group/operations/security.ts'
 import {
@@ -135,6 +136,8 @@ import type {
   GetPoolGroupHooksParams,
   GetPoolGroupHooksResult,
   GetPoolGroupLaneParams,
+  GetPoolGroupLaneRecordLevelsParams,
+  GetPoolGroupLaneRecordLevelsResult,
   GetPoolGroupLaneResult,
   GetPoolGroupLanesParams,
   GetPoolGroupListEntriesParams,
@@ -787,6 +790,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   readonly #getPoolGroupGovernanceDelays = new GetPoolGroupGovernanceDelays()
   readonly #getPoolGroupSync = new GetPoolGroupSync()
   readonly #getPoolGroupChains = new GetPoolGroupChains()
+  readonly #getPoolGroupLaneRecordLevels = new GetPoolGroupLaneRecordLevels()
   readonly #getPoolGroupRoleHolders = new GetPoolGroupRoleHolders()
   readonly #getPoolGroupTokenPausePlan = new GetPoolGroupTokenPausePlan()
   readonly #getPoolGroupUnresyncableExitPlan = new GetPoolGroupUnresyncableExitPlan()
@@ -3790,6 +3794,27 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
 
   /**
+   * Where each record type of each lane resolves from, before the lane opens or after (2i-c G14):
+   * the group's chain record, a named policy's record (following its default or not), the lane's
+   * own value, or none. A lane not linked yet resolves through its member's assignment, as
+   * `link_lanes` and `materialize` will give it; `observe_lane_group` answers only for an existing
+   * lane. `unusable` lists the types whose record holds a value a transfer refuses (fee disabled,
+   * no destination gas, no remote pools).
+   * @remarks Read-only: account reads, no simulation.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @example
+   * ```ts
+   * const [lane] = await cct.getPoolGroupLaneRecordLevels({ poolGroupId, lanes: [{ tokenAddress: mint, remoteChainSelector }] })
+   * ```
+   * @see {@link EVMTokenManager.getMultiTokenPoolLaneRecordLevels} (EVM)
+   */
+  getPoolGroupLaneRecordLevels(
+    opts: GetPoolGroupLaneRecordLevelsParams,
+  ): Promise<GetPoolGroupLaneRecordLevelsResult> {
+    return this.#getPoolGroupLaneRecordLevels.query(this.chain, opts)
+  }
+
+  /**
    * Reads a pool group role's holders: the inline ones, then those holding it through a 2i grant.
    * @remarks On a group with grants the grants are listed with `getProgramAccounts`.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
@@ -3998,7 +4023,6 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * ```ts
    * const result = await cct.getPoolGroupLane({ tokenAddress: mint, remoteChainSelector })
    * ```
-   * @see {@link EVMTokenManager.getMultiTokenPoolLaneRecordLevels} (EVM)
    * @see {@link EVMTokenManager.getMultiTokenPoolLaneFees} (EVM)
    * @see {@link EVMTokenManager.getMultiTokenPoolInlineConfigs} (EVM)
    */

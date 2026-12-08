@@ -4,8 +4,9 @@
  * transfer path and rate-limit events, governance and exits, lane modes on named policies and
  * member assignment, fenced groups with paged group-wide writes, the mint-level CCV copy).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@224494d (branch
- * solana-groups-2i: 15f978b + b2 + b3a), contracts/target/idl/burnmint_token_pool.json. Codes and
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@8468bcc (branch
+ * solana-groups-2i-c: 224494d + the b3a follow-up + 2i-c; the encodings are 224494d's, only docs
+ * changed), contracts/target/idl/burnmint_token_pool.json. Codes and
  * encodings are a superset of `pool-groups-7b2843b` (2h): errors and events are appended, new
  * instruction arguments are trailing bytes a 2h program ignores.
  *
@@ -1131,6 +1132,10 @@ export type BurnmintTokenPoolGroups = {
         '',
         'Permissionless and read-only: meant to be executed through `simulateTransaction`. Fails if',
         'the lane has no CCV config, which callers can read as "not configured".',
+        '',
+        "On a lane flagged `CCV_FROM_MINT` (increment 2i b3a) the CCV lists are the lane's own copy,",
+        'which may lag the set the lane enforces: that is `get_required_ccvs` (2i-c, review 35-A',
+        'M-1).',
       ]
       accounts: [{ name: 'chainConfigV2'; isMut: false; isSigner: false }]
       args: [{ name: 'remoteChainSelector'; type: 'u64' }, { name: 'mint'; type: 'publicKey' }]
@@ -7688,6 +7693,10 @@ export const IDL: BurnmintTokenPoolGroups = {
         '',
         'Permissionless and read-only: meant to be executed through `simulateTransaction`. Fails if',
         'the lane has no CCV config, which callers can read as "not configured".',
+        '',
+        "On a lane flagged `CCV_FROM_MINT` (increment 2i b3a) the CCV lists are the lane's own copy,",
+        'which may lag the set the lane enforces: that is `get_required_ccvs` (2i-c, review 35-A',
+        'M-1).',
       ],
       accounts: [{ name: 'chainConfigV2', isMut: false, isSigner: false }],
       args: [

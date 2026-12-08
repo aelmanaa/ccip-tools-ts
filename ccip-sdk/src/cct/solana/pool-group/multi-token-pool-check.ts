@@ -50,12 +50,14 @@ import { resolvePoolProgramTypeAndVersion } from '../validate.ts'
 import { checkLaneHooks, sendLockDelta } from './lane-hooks.ts'
 import {
   FTF_FAILS_CLOSED_FINDING,
+  emptyPoolDataRefusal,
   isUnread,
   laneCcvSync,
   laneFailsClosed,
   laneFailsClosedFinding,
   laneFailsClosedFtf,
   lanePauses,
+  laneReceiveDecimals,
 } from './lane.ts'
 import {
   type SolanaMultiTokenPoolLaneRead,
@@ -711,6 +713,11 @@ export async function checkSolanaMultiTokenPoolLane(
         `the SECURITY record activates a new CCV set at ${sync.failsClosedAt} that the lane has not copied: transfers fail closed from then until it syncs`,
         'security',
       )
+
+    // 2i-c UD-4 revised: a linked inbound-threshold lane checks the decimals empty pool data falls
+    // back to (the mint's) against the stored ones it sized the threshold with
+    const refusal = emptyPoolDataRefusal(orThrow(laneReceiveDecimals(state), where))
+    if (refusal) add('EMPTY_POOL_DATA_REFUSED', 'warning', refusal, 'connection')
 
     // the SECURITY hooks: the accounts they need, and what they refuse
     const open = new Set(
