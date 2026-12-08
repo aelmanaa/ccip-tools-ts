@@ -468,6 +468,7 @@ describe('S11h: setPoolGroupFence', () => {
         ],
       },
     })
+    put(accounts, POLICY3, policyData(['security', 'rateLimit']))
     const r = await op.generate(chainOf(accounts, '2i-b2'), {
       ...base(OWNER),
       action: 'abandonSession',
@@ -478,6 +479,8 @@ describe('S11h: setPoolGroupFence', () => {
       r.followUps?.map((f) => f.operation),
       ['setPoolGroupPolicyRateLimitBucket', 'resetPoolGroupPolicySecurity'],
     )
+    assert.match(r.followUps?.[1]?.reason ?? '', /cancels every CCV set scheduled/)
+    assert.ok(r.followUps?.[0]?.inputs?.value !== undefined)
     await assert.rejects(
       op.generate(chainOf(accounts, '2i-b2'), { ...base(OWNER), action: 'abandonSession' }),
       /no session of the group's records is open/,

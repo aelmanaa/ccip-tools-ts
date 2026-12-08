@@ -56,7 +56,7 @@ import { POLICY_TYPE_INDEX, toBigInt } from '../decode.ts'
 import { groupSyncMeta, groupSyncOpenSlot, groupSyncSecurityWritePending } from '../fence.ts'
 import { isUnread } from '../lane.ts'
 import {
-  type MintCcvSection,
+  type MintCcvSchedule,
   isMintCcvFailure,
   laneOnMintCopy,
   laneSecuritySource,
@@ -95,6 +95,7 @@ import {
   eventAccounts,
   field,
   fittedItems,
+  laneKeyOf,
   parseGroupWrite,
   parseLaneKeys,
   proposalBase,
@@ -150,8 +151,10 @@ const FIXED_LOCKS = 6
 /** One member's part of a sync: its accounts and what it asks. @internal */
 export type MemberCcvSyncRequest = {
   mint: PublicKey
-  /** The pool owner's wallet (writable: a shrinking section refunds it). */
+  /** The pool owner's wallet (a shrinking section refunds its rent there). */
   owner: PublicKey
+  /** Pass the wallet writable: only when the section may shrink (review A n-1); default true. */
+  ownerWritable?: boolean
   /** Lanes (`ChainConfigV2`) passed, by chain. */
   lanes: { chain: bigint; off: boolean }[]
   /** Chains whose entry is evicted, each proven by the lane PDA (absent or not on the copy). */
@@ -241,7 +244,7 @@ export async function syncMemberCcvsInstruction(
       ...members.flatMap((m) => [
         meta(poolGroupPdas.groupMember(b.program, m.mint), false),
         meta(deriveTokenPoolConfigPda(b.program, m.mint), true),
-        meta(m.owner, true),
+        meta(m.owner, m.ownerWritable ?? true),
         ...m.lanes.map((l) => meta(lanePda(m.mint, l.chain), true)),
         ...m.evict.map((c) => meta(lanePda(m.mint, c), false)),
       ]),
@@ -271,6 +274,41 @@ async function readMembers(
       )
     return member
   })
+}
+
+/** A section schedule as `ccvScheduleAt` reports one (lists in force at `now`, the set to come). */
+function mintScheduleAt(s: MintCcvSchedule, now: bigint): ReturnType<typeof ccvScheduleAt> {
+  const active = s.pending && now >= s.pending.activatesAt
+  const inForce = active && s.pending ? s.pending : s.current
+  return {
+    outbound: [...inForce.outbound],
+    inbound: [...inForce.inbound],
+    upcoming:
+      s.pending && !active
+        ? {
+            outbound: [...s.pending.outbound],
+            inbound: [...s.pending.inbound],
+            activatesAt: s.pending.activatesAt,
+          }
+        : null,
+  }
+}
+
+/** The ids of named `Policy` accounts, by base58 address (unreadable ones left out). */
+async function policyIdsOf(
+  chain: SolanaChain,
+  program: PublicKey,
+  policies: readonly string[],
+): Promise<Map<string, number>> {
+  const keys = [...new Set(policies)].map((k) => new PublicKey(k))
+  const infos = await getMultipleAccountsInfoPaged(chain.connection, keys)
+  const out = new Map<string, number>()
+  keys.forEach((k, i) => {
+    const info = infos[i]
+    if (info?.owner.equals(program))
+      out.set(k.toBase58(), decodeOwned('policy', info, k, program).policyId)
+  })
+  return out
 }
 
 // ─── the crank ───────────────────────────────────────────────────────────────────────────────
@@ -369,7 +407,10 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
       candidates.map(recordOf),
     )
     const slot = sync ? groupSyncOpenSlot(sync, policyId === null ? null : sourceKey) : undefined
-    const records = new Map<bigint, { address: PublicKey; chainSpecific: boolean; owed: boolean }>()
+    const records = new Map<
+      bigint,
+      { address: PublicKey; chainSpecific: boolean; owed: boolean; schedule: string }
+    >()
     candidates.forEach((c, i) => {
       const info = recordInfos[i]
       if (!info) return
@@ -378,15 +419,13 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         policyId === null
           ? decodeOwned('groupChainPolicy', info, address, ref.program)
           : decodeOwned('policyChainRecord', info, address, ref.program)
-      const security =
-        policyId === null
-          ? decodeOwned('groupChainPolicy', info, address, ref.program).policy.security
-          : decodeOwned('policyChainRecord', info, address, ref.program).sections.security
+      const security = 'sections' in r ? r.sections.security : r.policy.security
+      const schedule = ccvScheduleAt(security, now)
       records.set(c, {
         address,
-        chainSpecific: !ccvSchedulesEqual(
-          ccvScheduleAt(security, now),
-          ccvScheduleAt(sourceDefault, now),
+        chainSpecific: !ccvSchedulesEqual(schedule, ccvScheduleAt(sourceDefault, now)),
+        schedule: JSON.stringify(schedule, (_, v: unknown) =>
+          typeof v === 'bigint' ? v.toString() : v,
         ),
         owed:
           !!slot &&
@@ -420,24 +459,14 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
       chain.connection,
       mints.map((m) => deriveTokenPoolConfigPda(ref.program, m)),
     )
-    const laneKeys = mints.flatMap((m) =>
-      candidates.map((c) => deriveTokenPoolChainConfigV2Pda(ref.program, c, m)),
-    )
-    const laneInfos = await getMultipleAccountsInfoPaged(chain.connection, laneKeys)
-    const offWanted = new Set(
-      parsed.lanesOff.map((l) => `${l.tokenAddress}:${l.remoteChainSelector}`),
-    )
-    const slices: Slice[] = []
-    const findings: MultiTokenPoolLaneFinding[] = []
-    const reflagged: PoolGroupLaneKey[] = []
-    const laneCopyFollowUps: PoolGroupLaneKey[] = []
     const groupKey = ref.group.toBase58()
-    assigned.forEach((member, mi) => {
-      const mint = mints[mi]!
+    // every source chain, and each member's entries of chains the source no longer has (review A
+    // m-1: they are evicted with the lane PDA, or the map leaks sets)
+    const sections = assigned.map((member, mi) => {
       const info = stateInfos[mi]
       const pool = info
         ? poolState(
-            deriveTokenPoolConfigPda(ref.program, mint),
+            deriveTokenPoolConfigPda(ref.program, mints[mi]!),
             info,
             `the pool State of ${member.mint}`,
           )
@@ -453,13 +482,45 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
       const memberIndex = tail.layout === 'group64' ? tail.memberIndex : member.memberIndex
       const read = readMintCcvSection(info.data, stdLen, groupKey, memberIndex)
       // a section of another source, group or membership contributes nothing (overwritten)
-      const section: MintCcvSection | null =
+      const ours =
         read && !isMintCcvFailure(read) && read.source === sourceKey.toBase58() ? read : null
+      const gone = (ours?.chains ?? [])
+        .map((c) => c.remoteChainSelector)
+        .filter((c) => !chains.includes(c) && (!parsed.selectors || parsed.selectors.includes(c)))
+      return { pool, section: ours, foreign: read !== null && !ours, gone }
+    })
+    const laneChains = assigned.map((_, mi) => [...candidates, ...sections[mi]!.gone])
+    const laneKeys = mints.flatMap((m, mi) =>
+      laneChains[mi]!.map((c) => deriveTokenPoolChainConfigV2Pda(ref.program, c, m)),
+    )
+    const laneInfos = await getMultipleAccountsInfoPaged(chain.connection, laneKeys)
+    const offWanted = new Set(
+      parsed.lanesOff.map((l) => `${l.tokenAddress}:${l.remoteChainSelector}`),
+    )
+    const offMatched = new Set<string>()
+    const slices: Slice[] = []
+    const findings: MultiTokenPoolLaneFinding[] = []
+    const reflagged: PoolGroupLaneKey[] = []
+    /** Lanes left on (or put back on) their own copy, by the lane's own SECURITY source. */
+    const laneCopyFollowUps: (PoolGroupLaneKey & { source: string })[] = []
+    const firstSections: string[] = []
+    const defaultNow = ccvScheduleAt(sourceDefault, now)
+    let at = 0
+    assigned.forEach((member, mi) => {
+      const mint = mints[mi]!
+      const { pool, section, foreign, gone } = sections[mi]!
       const entries = new Set(section?.chains.map((c) => c.remoteChainSelector) ?? [])
-      const work: { chain: bigint; lane?: { off: boolean }; record: boolean; evict?: boolean }[] =
-        []
-      candidates.forEach((c, ci) => {
-        const laneInfo = laneInfos[mi * candidates.length + ci]
+      type Work = {
+        chain: bigint
+        lane?: { off: boolean }
+        record: boolean
+        evict?: boolean
+        shrinks?: boolean
+      }
+      const work: Work[] = []
+      let flaggedServing = false
+      for (const c of laneChains[mi]!) {
+        const laneInfo = laneInfos[at++]
         let ext: PoolGroupLaneExt | null = null
         if (laneInfo?.owner.equals(ref.program))
           try {
@@ -470,20 +531,39 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         const linked = !!ext && ext.poolGroupAddress === groupKey
         const key = { tokenAddress: member.mint, remoteChainSelector: c }
         const record = records.get(c)
+        const id = `${member.mint}:${c}`
         if (!linked || !ext) {
           // a lane gone (or not linked here) cannot serve an entry: evict it with the lane PDA
-          if (entries.has(c)) work.push({ chain: c, record: false, evict: true })
-          return
+          if (entries.has(c)) work.push({ chain: c, record: false, evict: true, shrinks: true })
+          continue
         }
         const flagged = laneOnMintCopy(ext)
-        const serves = laneSecuritySource(ext) === sourceKey.toBase58()
-        if (offWanted.has(`${member.mint}:${c}`)) {
+        const laneSource = laneSecuritySource(ext)
+        const serves = laneSource === sourceKey.toBase58()
+        if (gone.includes(c)) {
+          // the source no longer has the chain: a lane still flagged is taken off (no record),
+          // an unflagged one proves the eviction
+          if (flagged) {
+            work.push({ chain: c, lane: { off: false }, record: false, shrinks: true })
+            if (laneSource) laneCopyFollowUps.push({ ...key, source: laneSource })
+          } else work.push({ chain: c, record: false, evict: true, shrinks: true })
+          continue
+        }
+        if (offWanted.has(id)) {
+          offMatched.add(id)
           if (!flagged)
             throw new CCTParamsInvalidError(
               this.name,
               'lanesOff',
               `the lane of ${member.mint} toward ${c} is not on the mint copy`,
             )
+          if (!serves) {
+            // review A m-3: a lane whose source moved leaves unconditionally (no lane-copy check
+            // for it); its own source's lane-copy sync is a follow-up
+            work.push({ chain: c, lane: { off: true }, record: false, shrinks: true })
+            if (laneSource) laneCopyFollowUps.push({ ...key, source: laneSource })
+            continue
+          }
           // the lane leaves only onto a current lane copy: its own sync goes first (FR2.3)
           if (!record)
             throw new CCTParamsInvalidError(
@@ -491,49 +571,71 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
               'lanesOff',
               `the source has no record for ${c}: the lane cannot be taken off onto a current copy`,
             )
-          work.push({ chain: c, lane: { off: true }, record: true })
-          return
+          work.push({ chain: c, lane: { off: true }, record: true, shrinks: true })
+          continue
         }
         if (serves && !flagged) {
           if (!record) {
             // MintCcvLaneRecordMissing: it stays on its own lane copy, which must be synced
-            laneCopyFollowUps.push(key)
+            laneCopyFollowUps.push({ ...key, source: sourceKey.toBase58() })
             findings.push({
               check: 'CCVS_NOT_SYNCED',
               severity: 'warning',
               tokenAddress: member.mint,
               remoteChainSelector: c,
-              reason: `the lane is eligible for the mint copy but its source has no record for ${c} (MintCcvLaneRecordMissing): it stays on its own lane copy, keep that synced (syncPoolGroupCCVs)`,
+              reason: `the lane is eligible for the mint copy but its source has no record for ${c} (MintCcvLaneRecordMissing): it stays on its own lane copy, keep that synced`,
             })
-            return
+            continue
           }
           // N3-1: an eligible lane off the copy (never on, taken off, left over capacity) is
           // re-flagged with its record
           reflagged.push(key)
           work.push({ chain: c, lane: { off: false }, record: true })
-          return
+          continue
         }
         if (!serves && flagged) {
-          // its source moved: passed, the program takes it off (and evicts its entry)
-          work.push({ chain: c, lane: { off: false }, record: false })
-          laneCopyFollowUps.push(key)
-          return
+          // its source moved: passed, the program takes it off (and evicts its entry); its own
+          // source's lane-copy sync follows (review B M-2)
+          work.push({ chain: c, lane: { off: false }, record: false, shrinks: true })
+          if (laneSource) laneCopyFollowUps.push({ ...key, source: laneSource })
+          continue
         }
+        if (flagged && serves) flaggedServing = true
         if (flagged && serves && record && (entries.has(c) || record.chainSpecific))
           // an entry to refresh, or a chain gone chain-specific: the lane and record (an entry is
-          // created only with its lane passed)
-          work.push({ chain: c, lane: { off: false }, record: true })
-        else if (!flagged && entries.has(c)) work.push({ chain: c, record: false, evict: true })
-      })
-      // nothing chain-specific: a section is refreshed from the default (no record, no lane); a
-      // member with no section and no lane to move gets none (no rent for nothing)
-      if (!work.length && !section) return
+          // created only with its lane passed); refreshing an entry may collapse it
+          work.push({ chain: c, lane: { off: false }, record: true, shrinks: entries.has(c) })
+        else if (!flagged && entries.has(c))
+          work.push({ chain: c, record: false, evict: true, shrinks: true })
+      }
+      // nothing to pass: a section of this source is refreshed from the default; a flagged
+      // serving lane on a foreign or unreadable section needs one (review A m-4); a member with
+      // neither gets nothing (no rent for nothing)
+      if (!work.length && !section && !flaggedServing) return
+      if (!section) firstSections.push(member.mint)
+      // review A m-5: chains sharing a new schedule first, so an early slice frees old sets
+      // rather than adding new ones
+      const share = new Map<string, number>()
+      for (const w of work) {
+        const key = w.record ? records.get(w.chain)?.schedule : undefined
+        if (key) share.set(key, (share.get(key) ?? 0) + 1)
+      }
+      const weight = (w: Work) => {
+        const key = w.record ? records.get(w.chain)?.schedule : undefined
+        return key ? (share.get(key) ?? 0) : Number.MAX_SAFE_INTEGER
+      }
+      work.sort((x, y) => weight(y) - weight(x))
+      // review A n-1: the owner's wallet is writable only when the section may shrink
+      const defaultMoved =
+        !!section &&
+        !ccvSchedulesEqual(mintScheduleAt(section.sets[section.defaultSet]!, now), defaultNow)
       for (let i = 0; i === 0 || i < work.length; i += MEMBER_CCV_SLICE) {
         const part = work.slice(i, i + MEMBER_CCV_SLICE)
         slices.push({
           request: {
             mint,
             owner: pool.state.owner,
+            ownerWritable: foreign || defaultMoved || part.some((w) => w.shrinks),
             lanes: part.flatMap((w) => (w.lane ? [{ chain: w.chain, off: w.lane.off }] : [])),
             evict: part.flatMap((w) => (w.evict ? [w.chain] : [])),
           },
@@ -547,11 +649,21 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             sets: section?.sets.length ?? 0,
           },
           laneCopySyncs: part
-            .filter((w) => w.lane?.off)
+            .filter((w) => w.lane?.off && w.record)
             .map((w) => ({ chain: w.chain, mint, owner: pool.state.owner })),
         })
       }
     })
+    // review A m-2: a lane asked off that matched nothing is refused, never ignored
+    const unmatched = parsed.lanesOff.filter(
+      (l) => !offMatched.has(`${l.tokenAddress}:${l.remoteChainSelector}`),
+    )
+    if (unmatched.length)
+      throw new CCTParamsInvalidError(
+        this.name,
+        'lanesOff',
+        `no flagged lane of a member assigned to this source matches ${unmatched.map((l) => `${l.tokenAddress} toward ${l.remoteChainSelector}`).join(', ')}: name the member's source (policyId) and its chains`,
+      )
     const b = buildOf(chain, parsed, this.name)
     const fenced = !!sync
     const chunkRecords = (chunk: readonly Slice[]) => {
@@ -633,21 +745,38 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
           },
         )
       : []
-    const followUps: PoolGroupFollowUp[] = laneCopyFollowUps.length
-      ? [...new Set(laneCopyFollowUps.map((l) => l.remoteChainSelector))].map(
-          (remoteChainSelector) => ({
-            operation: policyId === null ? 'syncPoolGroupCCVs' : 'syncPoolGroupPolicyCCVs',
-            reason:
-              'these lanes stay on (or go back to) their own lane copy: keep it synced, or they fail closed at the next activation (GroupCcvsNotSynced)',
-            inputs: {
-              ...(policyId !== null && { policyId }),
-              remoteChainSelector,
-              tokenAddresses: laneCopyFollowUps
-                .filter((l) => l.remoteChainSelector === remoteChainSelector)
-                .map((l) => l.tokenAddress),
-            },
-          }),
-        )
+    // review B M-2: each lane's own source names its lane-copy sync (inline: none)
+    const sourceIds = await policyIdsOf(
+      chain,
+      ref.program,
+      laneCopyFollowUps.map((l) => l.source).filter((k) => k !== PublicKey.default.toBase58()),
+    )
+    const followUps: PoolGroupFollowUp[] = []
+    const bySource = new Map<string, (PoolGroupLaneKey & { source: string })[]>()
+    for (const l of laneCopyFollowUps)
+      bySource.set(l.source, [...(bySource.get(l.source) ?? []), l])
+    for (const [source, lanes] of bySource) {
+      const id = source === PublicKey.default.toBase58() ? null : sourceIds.get(source)
+      if (id === undefined) continue
+      for (const remoteChainSelector of new Set(lanes.map((l) => l.remoteChainSelector)))
+        followUps.push({
+          operation: id === null ? 'syncPoolGroupCCVs' : 'syncPoolGroupPolicyCCVs',
+          reason:
+            'these lanes stay on (or go back to) their own lane copy: keep it synced from their own SECURITY source, or they fail closed at the next activation (GroupCcvsNotSynced)',
+          inputs: {
+            ...(id !== null && { policyId: id }),
+            remoteChainSelector,
+            tokenAddresses: lanes
+              .filter((l) => l.remoteChainSelector === remoteChainSelector)
+              .map((l) => l.tokenAddress),
+          },
+        })
+    }
+    // review B m-10 (FR.6): the first section a mint gets moves the rollback floor past P-L
+    const warnings = firstSections.length
+      ? [
+          `the first member sync of ${firstSections.join(', ')} writes a State section: from then on the burnmint program cannot be rolled back below P-L's layout (FR.6); a 2i binary without b3a stays safe`,
+        ]
       : []
     return {
       group: ref.group,
@@ -658,6 +787,11 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         'memberCcv.source': sourceKey.toBase58(),
         'memberCcv.mints': mints.map((m) => m.toBase58()),
         'memberCcv.records': [...records.values()].map((r) => [r.address.toBase58(), r.owed]),
+        // review B m-8: the re-check re-plans the same request
+        'memberCcv.selectors': parsed.selectors ?? null,
+        'memberCcv.lanesOff': parsed.lanesOff.map(
+          (l) => `${l.tokenAddress}:${l.remoteChainSelector}`,
+        ),
         ...(sync && { 'groupSync.epochCounter': sync.epochCounter }),
       },
       expectedEvents: items.length ? ['MintCcvsSynced'] : [],
@@ -666,6 +800,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         members: mints.map((m) => m.toBase58()),
         reflagged,
         lanesOff: parsed.lanesOff,
+        warnings,
         rentNote:
           'growth of a mint State is paid by the payer; a section that shrinks refunds the pool owner wallet',
       },
@@ -711,11 +846,17 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
       throw new CCTParamsInvalidError(this.name, 'transactions', 'holds no sync_member_ccvs')
     const policyId = bigField(field(first.data, 'params', 'policyId'))
     const mints = sealed['memberCcv.mints']
+    const selectors = sealed['memberCcv.selectors']
+    const off = sealed['memberCcv.lanesOff']
     return {
       ...proposalBase(ref, first.ix.keys[1]!.pubkey, guardOptions),
       policyId: policyId === undefined ? null : Number(policyId),
       mints: (Array.isArray(mints) ? mints : []).map((m) => new PublicKey(String(m))),
-      lanesOff: [],
+      ...(Array.isArray(selectors) && { selectors: selectors.map((c) => BigInt(String(c))) }),
+      lanesOff: (Array.isArray(off) ? off : []).flatMap((id) => {
+        const lane = laneKeyOf(String(id))
+        return lane ? [lane] : []
+      }),
     }
   }
 }

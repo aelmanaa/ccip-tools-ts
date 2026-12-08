@@ -73,6 +73,7 @@ import {
   laneSectionsFor,
   laneTrustSections,
 } from './lane.ts'
+import { laneOnMintCopy } from './mint-ccv.ts'
 import { checkSolanaMultiTokenPoolLane } from './multi-token-pool-check.ts'
 import { listPoolGroupLaneRequests } from './operations/get-pool-group-lane.ts'
 import {
@@ -369,8 +370,15 @@ export type PoolGroupJudgement = {
   goingLive: PoolGroupLaneKey[]
   /** Every finding, errors included (errors refuse the write unless `reportFindings`). */
   findings: MultiTokenPoolLaneFinding[]
-  /** Lanes the write leaves failing closed, with why. */
-  failingClosed: (PoolGroupLaneKey & { reason: string; code: LaneFailsClosed['code'] })[]
+  /**
+   * Lanes the write leaves failing closed, with why; `mintCopy` when the lane reads its CCVs from
+   * the mint-level copy (2i b3a: `syncPoolGroupMemberCCVs` repairs it, not a lane-copy sync).
+   */
+  failingClosed: (PoolGroupLaneKey & {
+    reason: string
+    code: LaneFailsClosed['code']
+    mintCopy?: boolean
+  })[]
   /** Affected lanes that cannot be read after the write (findings at `failsClosedSeverity`). */
   unreadable: PoolGroupLaneKey[]
   /** keccak256 of every input the guard read for the affected lanes. */
@@ -886,6 +894,9 @@ export async function judgePoolGroupWrite(
     const key = { tokenAddress: mint.toBase58(), remoteChainSelector: selector }
     const s0 = statesBefore[i] ?? null
     const s1 = statesAfter[i] ?? null
+    // 2i b3a: a flagged lane is repaired by the member sync (review B M-1)
+    const mintCopy =
+      !!s1 && !isUnread(s1) && !!s1.ext && laneOnMintCopy(s1.ext) ? { mintCopy: true } : {}
     // a listed lane is linked to this group: its PDAs and chain record are known even when its
     // state cannot be read, so an unreadable lane is never skipped (it fails closed below)
     const touches =
@@ -976,7 +987,7 @@ export async function judgePoolGroupWrite(
         ),
     )
     for (const fails of failsNow) {
-      failingClosed.push({ ...key, reason: fails.reason, code: fails.code })
+      failingClosed.push({ ...key, reason: fails.reason, code: fails.code, ...mintCopy })
       const { check, recordType, fix } = laneFailsClosedFinding(fails.code)
       const what =
         fails.directions.length > 1
@@ -1033,7 +1044,7 @@ export async function judgePoolGroupWrite(
       v1.failsClosedAt !== before0.failsClosedAt
     ) {
       const reason = `GroupCcvsNotSynced from ${v1.failsClosedAt}: the lane's CCV copy activates a set its SECURITY record does not (a pending set cancelled or replaced), so every transfer reverts from then until the lane syncs`
-      failingClosed.push({ ...key, reason, code: 'GroupCcvsNotSynced' })
+      failingClosed.push({ ...key, reason, code: 'GroupCcvsNotSynced', ...mintCopy })
       findings.push({
         check: 'CCVS_NOT_SYNCED',
         severity,

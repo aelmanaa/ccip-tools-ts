@@ -49,7 +49,9 @@ import {
   groupSyncSlotFor,
   isFencedGroup,
 } from '../fence.ts'
+import type { IdlPolicySections } from '../lane.ts'
 import { createPoolGroupProgram, requireStage } from '../program.ts'
+import { sectionValue } from '../sections.ts'
 import type {
   GetPoolGroupChainsParams,
   GetPoolGroupChainsResult,
@@ -327,38 +329,49 @@ function sessionOf(
 type ParsedFence = ParsedGroupWrite & { fence: PoolGroupFenceAction }
 
 /** The ops that re-Begin each dirty type of an abandoned session (FR3.7: re-Begin to converge). */
-function reBeginFollowUps(slot: PoolGroupSyncSlot, policyId: number | null): PoolGroupFollowUp[] {
+function reBeginFollowUps(
+  slot: PoolGroupSyncSlot,
+  policyId: number | null,
+  source: IdlPolicySections,
+): PoolGroupFollowUp[] {
   const scope = policyId === null ? {} : { policyId }
   const out: PoolGroupFollowUp[] = []
   const has = (bit: number) => (slot.dirtyTypes & bit) !== 0
   const why = (what: string) =>
-    `the abandoned session left ${what} unstamped on some records: write it again with the source's current value (a new Begin pages it) before any per-chain write on a ${policyId === null ? 'record' : 'named record (its detaching write would start from its own old value)'}`
-  if (has(typeBit('fee')) || has(typeBit('destOverhead')))
-    out.push({
-      operation: policyId === null ? 'setPoolGroupDefault' : 'setPoolGroupPolicyDefault',
-      reason: why('the FEE / DestOverhead default'),
-      inputs: scope,
-    })
+    `the abandoned session left ${what} unstamped on some records: write it again with the source's current value (\`value\`; a new Begin pages it) before any per-chain write on a ${policyId === null ? 'record' : 'named record (its detaching write would start from its own old value)'}`
+  for (const type of ['fee', 'destOverhead'] as const)
+    if (has(typeBit(type)))
+      out.push({
+        operation: policyId === null ? 'setPoolGroupDefault' : 'setPoolGroupPolicyDefault',
+        reason: why(`the ${type} default`),
+        inputs: { ...scope, recordType: type, value: sectionValue(source, type, undefined) },
+      })
   if (has(typeBit('rateLimit')))
     out.push({
       operation: 'setPoolGroupPolicyRateLimitBucket',
-      reason: why('the RATE_LIMIT default'),
-      inputs: scope,
+      reason: why('the RATE_LIMIT default (each bucket)'),
+      inputs: { ...scope, value: sectionValue(source, 'rateLimit', undefined) },
     })
+  // review B m-6: SECURITY re-Begins at once with the same allow-dropping value (no notice, no
+  // change), not with a schedule that would wait out the notice
   if (has(typeBit('security')))
     out.push({
-      operation: 'schedulePoolGroupCCVs',
+      operation: 'setPoolGroupAllowDroppingDefaultCCVs',
       reason: why('the SECURITY default'),
-      inputs: scope,
+      inputs: { ...scope, allow: source.security.allowDroppingDefaultCcvs },
     })
   if (has(GROUP_SYNC_DIRTY_RESET))
     out.push({
       operation: 'resetPoolGroupPolicySecurity',
-      reason: why('the SECURITY reset'),
+      reason: `${why('the SECURITY reset')}. A new reset also cancels every CCV set scheduled on the policy since the abandon: schedule it again after`,
       inputs: scope,
     })
   if (has(GROUP_SYNC_DIRTY_FACTORY))
-    out.push({ operation: 'setPoolGroupProviders', reason: why('the UID factory'), inputs: {} })
+    out.push({
+      operation: 'setPoolGroupProviders',
+      reason: why('the UID factory (set the same factory again)'),
+      inputs: {},
+    })
   return out
 }
 
@@ -453,6 +466,11 @@ export class SetPoolGroupFence extends PoolGroupWriteOperation<
     const warnings: string[] = []
     const followUps: PoolGroupFollowUp[] = []
     let records: AccountMeta[] = []
+    const policyDefaultOf = async (address: PublicKey) => {
+      const [info] = await getMultipleAccountsInfoPaged(chain.connection, [address])
+      if (!info) return refuse(`no policy at ${address.toBase58()}`)
+      return decodeOwned('policy', info, address, ref.program).defaultPolicy
+    }
     const refuse = (reason: string): never => {
       throw new CCTParamsInvalidError(this.name, 'action', reason)
     }
@@ -527,7 +545,8 @@ export class SetPoolGroupFence extends PoolGroupWriteOperation<
           'records the session did not stamp keep their own values and open again; for each abandoned type the records that follow the default keep diverging from it until a new Begin of that type pages them',
           "after the abandon a per-chain detaching write (a CCV schedule or activate-now, a rate-limit bucket) on an unstamped follower starts from the group default for a group record, but from the record's own pre-session value for a named policy record: re-Begin the type first to converge",
         )
-        followUps.push(...reBeginFollowUps(slot!, policyId))
+        const source = policyId === null ? group.defaultPolicy : await policyDefaultOf(policy!)
+        followUps.push(...reBeginFollowUps(slot!, policyId, source))
         break
       }
     }
@@ -681,6 +700,8 @@ export class SyncPoolGroupRecords extends PoolGroupWriteOperation<
       expected: {
         'groupSync.epochCounter': sync.epochCounter,
         'groupSync.sessions': sessions.map((s) => [s.policyId, s.epoch, s.unstamped]),
+        // review B m-8: the target the re-check re-plans (every open session, or one)
+        'groupSync.target': parsed.policyId === undefined ? 'all' : parsed.policyId,
       },
       expectedEvents: items.length ? ['GroupSyncCompleted'] : [],
       extra: { sessions, pages: items.length, pagesLeft: left },
@@ -717,13 +738,15 @@ export class SyncPoolGroupRecords extends PoolGroupWriteOperation<
     ref: ParsedPoolGroupRef,
     instructions: readonly TransactionInstruction[],
     guardOptions: PoolGroupGuardOptions,
+    sealed: Readonly<Record<string, unknown>>,
   ): ParsedSync {
     const decoded = decodeOne(this.name, instructions, ['syncGroupRecords'], false)
     const first = decoded[0]!
-    const policyId = bigField(field(first.data, 'policyId'))
+    const target = sealed['groupSync.target']
+    const policyId = bigField(field(first.data, 'params', 'policyId'))
     return {
       ...proposalBase(ref, first.ix.keys[2]!.pubkey, guardOptions),
-      policyId: policyId === undefined ? null : Number(policyId),
+      ...(target === 'all' ? {} : { policyId: policyId === undefined ? null : Number(policyId) }),
     }
   }
 }

@@ -188,9 +188,9 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
     MintCcvCopyMissing:
       "the lane reads its CCVs from the mint's State and the mint has no CCV section: run syncPoolGroupMemberCCVs (permissionless); the CCV view reverts until then, it never answers no CCVs",
     MintCcvCopyWrongSource:
-      "the mint's CCV section was copied from another SECURITY source than the lane's: run syncPoolGroupMemberCCVs for the lane's source with the lane (it moves it on, or off the copy)",
+      "the mint's CCV section was copied from another SECURITY source than the lane's: run syncPoolGroupMemberCCVs for the member's assigned source with the lane (it moves a lane that follows the member on, and takes any other off its copy; the program refuses a sync for another source than the member's)",
     MintCcvMapFull:
-      'the mint copy holds 8 distinct CCV sets and an entry kept must change set: sync that lane copy and take it off in the same transaction (lanesOff), take a newcomer off, or leave its record out',
+      "the mint copy holds 8 distinct CCV sets and an entry kept must change set: sync that lane's own copy and take it off in the same transaction (lanesOff), take a newcomer off, or leave its record out; the SDK slices a member's chains so chains sharing a schedule go first. On a fenced group the lane-copy syncs wait for the open SECURITY session to end",
     MintCcvLaneRecordMissing:
       "a lane moves onto the mint copy only with its own chain record passed in the same instruction: pass the record of the lane's chain",
     MintCcvLaneCopyStale:

@@ -729,7 +729,7 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
     source: 'lane-copy' | 'mint-copy'
     /**
      * b3a: the mint copy cannot serve the lane (`get_required_ccvs` reverts with this program
-     * error, transfers fail closed): run `syncPoolGroupMemberCcvs`.
+     * error, transfers fail closed): run `syncPoolGroupMemberCCVs`.
      */
     failure?: {
       /** The program error (`MintCcvCopyMissing`, `MintCcvCopyWrongSource`, …). */
@@ -1146,6 +1146,8 @@ export type PoolGroupLane2iState = PoolGroupLaneKey & {
   pinnedDriven2h: boolean
   /** 2i b3a: the lane reads its CCVs from the mint's `State` section (`CCV_FROM_MINT`). */
   ccvFromMint: boolean
+  /** The lane takes SECURITY from a record (the group's or a named policy's), not inline. */
+  securityFromRecord?: boolean
   /**
    * 2i b3a: the mint's `State` carries sections past its 64-byte tail (the mint CCV copy): the
    * program cannot be rolled back below P-L's layout once one exists (FR.6). Absent when the

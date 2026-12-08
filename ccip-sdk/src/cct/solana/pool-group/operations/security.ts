@@ -41,7 +41,7 @@ import {
   isFencedGroup,
 } from '../fence.ts'
 import { type IdlPolicySections, classBit, isUnread, laneCcvSync } from '../lane.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
 import { activateNowGate, policyRole, requireGate } from '../roles.ts'
 import { sectionValue } from '../sections.ts'
@@ -339,12 +339,27 @@ const single = (
 })
 
 /** The follow-ups of a CCV change: sync the lanes it leaves failing closed. */
-const syncFollowUps = (target: Target) => (judgement: PoolGroupJudgement | null) =>
-  ccvSyncFollowUps(
-    judgement,
-    'these lanes have not copied the new CCV set: they fail closed from its activation until synced',
-    target.policyId,
-  )
+const syncFollowUps =
+  (target: Target, stage: PoolGroupProgramStage) => (judgement: PoolGroupJudgement | null) => {
+    const out = ccvSyncFollowUps(
+      judgement,
+      'these lanes have not copied the new CCV set: they fail closed from its activation until synced',
+      target.policyId,
+    )
+    // 2i b3a (FR3.3 / N3-1, review B M-1): after every CCV change on a source, before it
+    // activates, the member sync refreshes every member's copy and re-flags lanes taken off since
+    if (
+      stageAtLeast(stage, '2i-b3a') &&
+      !out.some((f) => f.operation === 'syncPoolGroupMemberCCVs')
+    )
+      out.unshift({
+        operation: 'syncPoolGroupMemberCCVs',
+        reason:
+          "run the member sync for this SECURITY source before the change activates (permissionless): it refreshes every member's mint-level copy and re-flags eligible lanes taken off since (N3-1); lanes left on their own copy need the lane-copy syncs",
+        inputs: { ...(target.policyId !== undefined && { policyId: target.policyId }) },
+      })
+    return out
+  }
 
 /**
  * The syncs an activation needs when its lanes could not be listed: every lane of each chain the
@@ -483,7 +498,7 @@ export class SchedulePoolGroupCCVs extends PoolGroupWriteOperation<
       extra: { activatesAt },
       followUps: (judgement): PoolGroupFollowUp[] => [
         ...replaced,
-        ...syncFollowUps(target)(judgement),
+        ...syncFollowUps(target, parsed.programStage)(judgement),
       ],
     }
   }
@@ -578,7 +593,7 @@ export class ActivatePoolGroupCCVsNow extends PoolGroupWriteOperation<
       expected: securityExpected(target, t),
       extra: {},
       followUps: (judgement): PoolGroupFollowUp[] => [
-        ...syncFollowUps(target)(judgement),
+        ...syncFollowUps(target, parsed.programStage)(judgement),
         ...(judgement?.unlisted ? activateUnlistedFollowUps(target, t, judgement.unlisted) : []),
         {
           operation: 'checkMultiTokenPoolLane',
@@ -736,7 +751,7 @@ export class ResetPoolGroupPolicySecurity extends PoolGroupWriteOperation<
         [`policy.${policyId}.records`]: t.metas.slice(1).map((m) => m.pubkey.toBase58()),
       },
       extra: {},
-      followUps: syncFollowUps({ policyId }),
+      followUps: syncFollowUps({ policyId }, parsed.programStage),
     }
   }
 

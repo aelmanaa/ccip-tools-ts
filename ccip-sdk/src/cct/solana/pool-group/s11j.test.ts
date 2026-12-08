@@ -8,7 +8,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { type VersionedTransaction, PublicKey } from '@solana/web3.js'
+import type { PublicKey, VersionedTransaction } from '@solana/web3.js'
 
 import '../../../all-chains.ts'
 import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts'
@@ -23,11 +23,11 @@ import {
   GCP,
   GROUP,
   MINT,
+  NOW,
   PROGRAM,
   SEPOLIA,
   chainConfigData,
   chainConfigV2Data,
-  NOW,
   chainWith,
   encodeType,
   groupChainData,

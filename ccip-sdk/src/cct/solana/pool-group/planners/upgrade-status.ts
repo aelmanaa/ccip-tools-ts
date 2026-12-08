@@ -34,7 +34,7 @@ import {
 import { readPoolGroupLaneStates } from '../operations/lane.ts'
 import { GROUP_HAS_REMOTE_TOKEN_SOURCE } from '../operations/providers.ts'
 import { poolGroupLaneStale } from '../operations/resync.ts'
-import { poolGroupProgramStage } from '../program.ts'
+import { poolGroupProgramStage, stageAtLeast } from '../program.ts'
 import type {
   GetPoolGroup2iStateParams,
   GetPoolGroup2iStateResult,
@@ -177,7 +177,9 @@ export async function readPoolGroup2iState(
     maxBpsFee10000: group.maxBpsFee >= 10_000,
     records: records.map(({ remotePoolEntryCount: _e, ...r }) => r),
     lanes: laneStates,
-    steps: runbookSteps(records, laneStates, v1PolicyIds),
+    steps: runbookSteps(records, laneStates, v1PolicyIds, {
+      memberSync: stageAtLeast(programStage, '2i-b3a'),
+    }),
     rollbackWindow:
       group.ext.extRevision === GROUP_EXT_2I_REVISION ||
       records.some(
@@ -222,6 +224,7 @@ export function lane2iState(
       // follow-member admission
       POOL_GROUP_POLICY_TYPES.some((type) => ext.typeSource[type].kind !== 'default'),
     ccvFromMint: laneOnMintCopy(ext),
+    securityFromRecord: ext.typeSource.security.kind !== 'inline',
     ...(s.token && {
       stale: poolGroupLaneStale(ext, s.token.slot),
       stateSections: (s.token.slot?.suffixBytes ?? 0) > 0,
@@ -241,6 +244,7 @@ export function runbookSteps(
   records: readonly { remoteChainSelector: bigint; version: number }[],
   lanes: readonly PoolGroupLane2iState[],
   v1PolicyIds: readonly number[] = [],
+  opts: { memberSync?: boolean } = {},
 ): PoolGroupFollowUp[] {
   const byChain = (
     operation: string,
@@ -291,6 +295,26 @@ export function runbookSteps(
       'these linked lanes are not stamped: they keep the 2h no-refill rule until stamped; stamp them before any older client resets their buckets',
       lanes.filter((l) => !l.synced),
     ),
+    // 2i b3a (36-B S11 item 8, review B m-11): the first flagging is the member sync; lanes with
+    // SECURITY from a record not yet on the mint copy
+    ...(opts.memberSync
+      ? memberSyncStep(
+          lanes.filter((l) => l.securityFromRecord && !l.ccvFromMint && l.revision > 0),
+        )
+      : []),
+  ]
+}
+
+/** The first member sync of the lanes' members (one per SECURITY source; permissionless). */
+function memberSyncStep(lanes: readonly PoolGroupLane2iState[]): PoolGroupFollowUp[] {
+  if (!lanes.length) return []
+  return [
+    {
+      operation: 'syncPoolGroupMemberCCVs',
+      reason:
+        "these lanes take SECURITY from a record and still read their own lane copy: run the member sync for each SECURITY source their members are assigned (the group's records, then each named policy) to move them onto the mint-level copy (one crank per source per change instead of one per lane). The first sync raises the rollback floor past P-L (FR.6)",
+      inputs: { tokenAddresses: [...new Set(lanes.map((l) => l.tokenAddress))] },
+    },
   ]
 }
 

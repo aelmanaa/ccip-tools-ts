@@ -1815,7 +1815,7 @@ const FAILS_CLOSED_FINDINGS: Record<
   MintCcvCopyWrongSource: {
     check: 'CCVS_NOT_SYNCED',
     recordType: 'security',
-    fix: "run syncPoolGroupMemberCCVs for the lane's SECURITY source with the lane: it moves it on or off the copy",
+    fix: "run syncPoolGroupMemberCCVs for the member's assigned SECURITY source with the lane: it moves the lane on if it follows the member, off otherwise",
   },
   StateSectionWrongGroup: {
     check: 'CCVS_NOT_SYNCED',
@@ -1825,7 +1825,7 @@ const FAILS_CLOSED_FINDINGS: Record<
   InvalidStateLayout: {
     check: 'STATE_LAYOUT_INVALID',
     recordType: 'security',
-    fix: "the mint's State sections are malformed: take the lane off the mint copy (lanesOff with its lane copy synced)",
+    fix: "the mint's State sections are malformed and every section writer refuses them (the member sync too): move the lane's SECURITY (assignPoolGroupLanePolicies, which drops the flag) or report it for a program fix",
   },
   LaneNotMigrated: {
     check: 'LANE_NOT_MIGRATED',

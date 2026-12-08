@@ -406,8 +406,9 @@ export type MultiTokenPoolLane = {
  *   detach or cutover), acknowledged by the caller: its transfers revert from then on.
  * - `STATE_LAYOUT_INVALID`: a mint's pool `State` has bytes no 2h layout explains: every group-tail
  *   path refuses it (`InvalidStateLayout`).
- * - `GROWTH_RENT`: enabling the 25th chain grows the pool group (and a named policy) to the 48-chain
- *   length once, 192 bytes each, with the rent topped up from the step's signer (the Squads vault
+ * - `GROWTH_RENT`: enabling a chain past the account's room grows the pool group (and a named
+ *   policy): the 25th to the 48-chain length once (192 bytes) before 2i b2, then 64-chain steps from
+ *   b2 (at chains 25, 65, 129, 193); the rent is topped up from the step's signer (the Squads vault
  *   under Squads); a warning with the amount. Whole-set writers above 24 records then need the
  *   group's record lookup table.
  * - `RATE_LIMIT_EVENT_MISSING`: a landed transfer on a lane linked to a 2i pool group carries no

@@ -35,6 +35,7 @@ import {
 } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
+import { isMintCcvFailureCode } from '../mint-ccv.ts'
 import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
 import { poolGroupProgramError } from '../program-errors.ts'
 import type { PoolGroupProgramStage, createPoolGroupProgram } from '../program.ts'
@@ -495,27 +496,51 @@ export const laneItems = (
  */
 export function ccvSyncFollowUps(
   judgement: {
-    failingClosed: (PoolGroupLaneKey & { code?: string })[]
+    failingClosed: (PoolGroupLaneKey & { code?: string; mintCopy?: boolean })[]
   } | null,
   reason: string,
   policyId?: number,
 ): PoolGroupFollowUp[] {
   const bySelector = new Map<bigint, string[]>()
-  for (const l of judgement?.failingClosed ?? [])
-    if (l.code === undefined || l.code === 'GroupCcvsNotSynced')
+  // 2i b3a (review B M-1, FR3.3): lanes on the mint copy are repaired by one member sync of the
+  // source, before `activates_at`; a lane-copy sync changes nothing for them
+  const members = new Set<string>()
+  const selectors = new Set<bigint>()
+  for (const l of judgement?.failingClosed ?? []) {
+    const ccv = l.code === undefined || l.code === 'GroupCcvsNotSynced'
+    if (l.mintCopy && (ccv || isMintCcvFailureCode(l.code ?? ''))) {
+      members.add(l.tokenAddress)
+      selectors.add(l.remoteChainSelector)
+    } else if (ccv)
       bySelector.set(l.remoteChainSelector, [
         ...(bySelector.get(l.remoteChainSelector) ?? []),
         l.tokenAddress,
       ])
-  return [...bySelector].map(([remoteChainSelector, tokenAddresses]) => ({
-    operation: policyId === undefined ? 'syncPoolGroupCCVs' : 'syncPoolGroupPolicyCCVs',
-    reason,
-    inputs: {
-      ...(policyId !== undefined && { policyId }),
-      remoteChainSelector,
-      tokenAddresses,
-    },
-  }))
+  }
+  return [
+    ...(members.size
+      ? [
+          {
+            operation: 'syncPoolGroupMemberCCVs',
+            reason: `${reason} (these lanes read the mint-level copy: sync their members for the source, permissionless; it also re-flags lanes taken off)`,
+            inputs: {
+              ...(policyId !== undefined && { policyId }),
+              tokenAddresses: [...members],
+              remoteChainSelectors: [...selectors],
+            },
+          },
+        ]
+      : []),
+    ...[...bySelector].map(([remoteChainSelector, tokenAddresses]) => ({
+      operation: policyId === undefined ? 'syncPoolGroupCCVs' : 'syncPoolGroupPolicyCCVs',
+      reason,
+      inputs: {
+        ...(policyId !== undefined && { policyId }),
+        remoteChainSelector,
+        tokenAddresses,
+      },
+    })),
+  ]
 }
 
 /**

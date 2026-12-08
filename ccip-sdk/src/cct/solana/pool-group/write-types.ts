@@ -3367,6 +3367,8 @@ export type SyncPoolGroupMemberCCVsResult = {
   reflagged: PoolGroupLaneKey[]
   /** Lanes taken off, as asked. */
   lanesOff: PoolGroupLaneKey[]
+  /** What the sync changes beyond the copies (the first section a mint gets raises the rollback floor, FR.6). */
+  warnings: string[]
   /** Who pays: growth by the payer, a shrinking section refunds the pool owner. */
   rentNote: string
   /** Signed path: lanes left on their lane copy over capacity (`lanes_over_capacity`). */

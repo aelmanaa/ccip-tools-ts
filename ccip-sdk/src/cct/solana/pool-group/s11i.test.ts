@@ -22,7 +22,6 @@ import {
   POLICY3,
   POOL_OWNER,
   base,
-  boundState,
   chainOf,
   groupAccounts,
   key,
@@ -31,6 +30,14 @@ import {
   programIxs,
   put,
 } from './__tests__/b1-fixtures.ts'
+import {
+  STD_LEN,
+  ccvSet,
+  flaggedLane,
+  section,
+  sectionBody,
+  stateWith,
+} from './__tests__/b3a-fixtures.ts'
 import { LANE_LINKED_MARKER, poolGroupPdas, poolGroupsCoder } from './accounts.ts'
 import { typeBit } from './decode.ts'
 import { encodePoolGroupSync } from './fence.ts'
@@ -45,15 +52,12 @@ import {
   V2_ADDR,
   bn,
   chainConfigData,
-  chainConfigV2Data,
   chainWith,
   groupChainData,
   lane,
 } from './fixtures.test.helpers.ts'
 import { isUnread, laneCcvSync, laneFailsClosed, readPoolGroupLaneState } from './lane.ts'
 import {
-  MINT_CCV_SECTION_MARKER,
-  STATE_SECTION_HEADER_LEN,
   decodeMintCcvSection,
   isMintCcvFailure,
   laneMintCcvSchedule,
@@ -74,61 +78,6 @@ import { bigField, field } from './operations/write-common.ts'
 
 const SYNC = poolGroupPdas.groupSync(PROGRAM, GROUP)
 const OTHER = key(77)
-const ccvSet = (outbound: PublicKey[], inbound: PublicKey[] = [], epoch = 1n) => ({
-  current: { outbound, inbound, epoch: bn(epoch) },
-  pending: null,
-})
-
-/** A `MintCcvSection` body: `sets` (the first the default), `chains` entries. */
-function sectionBody(
-  o: {
-    source?: PublicKey
-    sets?: ReturnType<typeof ccvSet>[]
-    defaultSet?: number
-    chains?: [bigint, number][]
-  } = {},
-) {
-  return Buffer.from(
-    poolGroupsCoder.types.encode('MintCcvSection', {
-      version: 1,
-      source: o.source ?? PublicKey.default,
-      sets: o.sets ?? [ccvSet([CCV])],
-      defaultSet: o.defaultSet ?? 0,
-      chains: (o.chains ?? []).map(([c, set]) => ({ remoteChainSelector: bn(c), set })),
-    }),
-  )
-}
-
-/** A section header + body after the tail: marker, group, member index, length. */
-function section(
-  body: Buffer,
-  o: { group?: PublicKey; memberIndex?: number; marker?: Buffer } = {},
-) {
-  const header = Buffer.alloc(STATE_SECTION_HEADER_LEN)
-  ;(o.marker ?? MINT_CCV_SECTION_MARKER).copy(header, 0)
-  ;(o.group ?? GROUP).toBuffer().copy(header, 8)
-  header.writeUInt32LE(o.memberIndex ?? 0, 40)
-  header.writeUInt16LE(body.length, 44)
-  return Buffer.concat([header, body])
-}
-
-/** A bound `State` of `MINT` (member 0) followed by `sections`. */
-const stateWith = (...sections: Buffer[]) => Buffer.concat([boundState(1), ...sections])
-const STD_LEN = boundState(1).length - 64
-
-/** A flagged (or not) hand-linked lane of `MINT` on Sepolia, every type from the group record. */
-function flaggedLane(o: { flagged?: boolean; sources?: [number, number, number, number] } = {}) {
-  const v2 = chainConfigV2Data({
-    group: GROUP,
-    sources: o.sources ?? [1, 1, 1, 1],
-    counted: true,
-    rev1: { remotePool: 1, destOverhead: 1 },
-  })
-  const at = chainConfigV2Data().length + 202
-  if (o.flagged ?? true) v2.writeUInt8(v2.readUInt8(at) | (1 << 1), at)
-  return v2
-}
-
 /** The lane, its group record (SECURITY `[CCV]`), and the mint's `State` with `stateSections`. */
 function laneAccounts(
   o: {
