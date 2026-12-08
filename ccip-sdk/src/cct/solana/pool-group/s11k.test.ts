@@ -279,20 +279,29 @@ describe('S11k: the member crank, behaviour', () => {
     )
     const r = await op.generate(chainOf(accounts, '2i-b3a'), params([B, A]))
     const ixs = programIxs(r).filter((i) => nameOf(i) === 'syncMemberCcvs')
-    // B's first slice (its chain-1 refresh, writable) alone, then B's re-flag slice with A
-    const mixed = ixs.find((ix) =>
-      ix.keys.some((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, A))),
-    )!
-    const members = field(paramsOf(mixed), 'members')
-    assert.ok(Array.isArray(members) && members.length === 2, 'B and A share an instruction')
-    // per member: GroupMember, State, owner wallet. B's own slice only re-flags (growth), but A's
-    // chain-1 record reaches B's entry: B's wallet writable; A has no entry: read only
-    const ownerOf = (mint: PublicKey) =>
-      mixed.keys[
-        mixed.keys.findIndex((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, mint))) + 1
+    // gate 40 item 32: B's re-flag slice is B's second, so it no longer shares an instruction
+    // with A (a later slice merges into the section its first slice grew, which the heap model
+    // does not size; the local validator refused such a batch with MintCcvBatchTooLarge). The
+    // R2-m1 rule itself (a chunk's records reach another member's entries) is pinned by the
+    // chunkRequests test below.
+    const membersOf = (ix: (typeof ixs)[number]) =>
+      [A, B].filter((m) =>
+        ix.keys.some((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, m))),
+      )
+    assert.ok(
+      ixs.every((ix) => membersOf(ix).length === 1),
+      'one member per instruction',
+    )
+    const ownerOf = (ix: (typeof ixs)[number], mint: PublicKey) =>
+      ix.keys[
+        ix.keys.findIndex((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, mint))) + 1
       ]!
-    assert.equal(ownerOf(B).isWritable, true)
-    assert.equal(ownerOf(A).isWritable, false)
+    // B's first slice refreshes its chain-1 entry (a shrink): its wallet writable there
+    const bFirst = ixs.find((ix) => membersOf(ix)[0] === B)!
+    assert.equal(ownerOf(bFirst, B).isWritable, true)
+    // A has no entry: read only
+    const aIx = ixs.find((ix) => membersOf(ix)[0] === A)!
+    assert.equal(ownerOf(aIx, A).isWritable, false)
   })
 
   it('recheck R2-m1: chunkRequests marks a member writable when the chunk passes a record of its entries', () => {
@@ -497,6 +506,53 @@ describe('S11k: the member crank, behaviour', () => {
       params(),
     )
     assert.ok(Math.max(...sizesOf(foreign)) < 6, `slices of ${sizesOf(foreign).join(', ')}`)
+  })
+
+  it('gate 40 item 32: a member slice after its first goes alone (its section grew; the heap model sizes the stored one)', async () => {
+    // a mid-size section: each member slices into two (7 chains: 6 + 1)
+    const chains = Array.from({ length: 7 }, (_, i) => BigInt(i + 1))
+    const sets = Array.from({ length: 3 }, (_, i) =>
+      ccvSet(
+        Array.from({ length: 3 }, (_, j) => key(100 + 10 * i + j)),
+        Array.from({ length: 3 }, (_, j) => key(105 + 10 * i + j)),
+      ),
+    )
+    const r = await op.generate(
+      chainOf(
+        crank({
+          chains,
+          mints: [MINT, MINT2, MINT3],
+          ccvs: (c) => [key(900 + Number(c))],
+          lanes: () => ({ flagged: true }),
+          sections: [
+            section(sectionBody({ sets, chains: chains.slice(0, 3).map((c, i) => [c, i + 1]) })),
+          ],
+        }),
+        '2i-b3a',
+      ),
+      params([MINT, MINT2, MINT3]),
+    )
+    const seen = new Set<string>()
+    let shared = 0
+    for (const ix of programIxs(r).filter((i) => nameOf(i) === 'syncMemberCcvs')) {
+      // each member passes its pool State
+      const mints = [MINT, MINT2, MINT3]
+        .filter((m) => ix.keys.some((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, m))))
+        .map((m) => m.toBase58())
+      console.log(
+        'ix members',
+        mints.map((m) => m.slice(0, 4)),
+      )
+      if (mints.length > 1) {
+        shared++
+        // on 6d2c71c7 a member's second slice shared an instruction with another member's slice
+        // (landed refused MintCcvBatchTooLarge on the local validator)
+        for (const m of mints) assert.ok(!seen.has(m), `a later slice of ${m} is batched`)
+      }
+      for (const m of mints) seen.add(m)
+    }
+    assert.equal(seen.size, 3)
+    assert.equal(shared, 0)
   })
 
   it('admits: two small members share one instruction; three heavy sections do not (fe831ec heap)', async () => {

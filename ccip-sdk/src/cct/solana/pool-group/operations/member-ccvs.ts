@@ -429,6 +429,11 @@ type Slice = {
   entryChains: ReadonlySet<bigint>
   /** Lanes going off whose own copy is synced first (the `lanes_off` bundle). */
   laneCopySyncs: { chain: bigint; mint: PublicKey; owner: PublicKey }[]
+  /**
+   * Not the member's first slice: it merges into the section its earlier slices grew, which the
+   * heap model (sized on the stored section) does not see, so it is sent alone (gate 40, item 32).
+   */
+  later: boolean
 }
 
 /**
@@ -767,8 +772,9 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         ...shape,
         defaultMoves: foreign || !section || defaultMoved(section, defaultNow, now),
       }
-      for (const part of memberSlices(work, heapShape, groupChains)) {
+      for (const [index, part] of memberSlices(work, heapShape, groupChains).entries()) {
         slices.push({
+          later: index > 0,
           request: {
             mint,
             owner: pool.state.owner,
@@ -853,7 +859,8 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             // a lone slice is always tried (the simulation decides, and a refused batch splits)
             admits: (chunk) =>
               chunk.length === 1 ||
-              (new Set(chunk.map((s) => s.request.mint.toBase58())).size === chunk.length &&
+              (chunk.every((s) => !s.later) &&
+                new Set(chunk.map((s) => s.request.mint.toBase58())).size === chunk.length &&
                 memberCcvLocks(
                   policyId !== null,
                   fenced,
