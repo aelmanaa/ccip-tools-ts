@@ -37,7 +37,8 @@ import {
   decodeHookConfig,
   toBigInt,
 } from '../decode.ts'
-import { SQUADS_EXECUTE_LOCKS, transactionLockBudget } from '../packer.ts'
+import { pagedBeginMetas } from '../fence.ts'
+import { SQUADS_EXECUTE_LOCKS, oneTransactionChecks, transactionLockBudget } from '../packer.ts'
 import {
   type PoolGroupProgramStage,
   createPoolGroupProgram,
@@ -1356,7 +1357,7 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
     parsed: StagedPoolGroupWrite<ParsedEngine>,
   ): Promise<PoolGroupWritePlan<SetPoolGroupPolicyEngineResult>> {
     const { ref, authority, target, engine: requested } = parsed
-    const t = await readTarget(this.name, chain, ref, target)
+    let t = await readTarget(this.name, chain, ref, target)
     // 2i a6: `skip_detach` is the group owner's (or CONFIG's once renounced)
     if (parsed.skipDetach)
       requireSkipDetachAllowed(this.name, parsed.programStage, t.group, authority)
@@ -1425,18 +1426,39 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
       const k = m.pubkey.toBase58()
       byKey.set(k, { ...m, isWritable: m.isWritable || !!byKey.get(k)?.isWritable })
     }
-    const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
-      .methods.setPolicyEngine({
-        ...targetArgs(target),
-        engine,
-        skipDetach: parsed.skipDetach,
-        recordCount: t.metas.length,
-      })
-      .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
-      .remainingAccounts([...t.metas, ...byKey.values()])
-      .instruction()
+    const build = (metas: readonly AccountMeta[]) =>
+      createPoolGroupProgram(chain, ref.program, parsed.payer)
+        .methods.setPolicyEngine({
+          ...targetArgs(target),
+          engine,
+          skipDetach: parsed.skipDetach,
+          recordCount: metas.length,
+        })
+        .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
+        .remainingAccounts([...metas, ...byKey.values()])
+        .instruction()
+    let ix = await build(t.metas)
+    // review B m-1: a fenced Begin that inlined its records but breaks the lock or size budget falls back
+    // to the O(1) Begin (no record; the pages follow), which the program takes on a fenced group
+    const paged = pagedBeginMetas(t.metas, ref.program, ref.group)
+    const tx = engineTx(parsed)
+    if (
+      paged &&
+      !(await (
+        await oneTransactionChecks({
+          operation: this.name,
+          chain,
+          payer: parsed.payer,
+          items: [],
+          ...(tx.budget && { budget: tx.budget }),
+        })
+      ).fits([{ tokenAddresses: [], instructions: [ix] }]))
+    ) {
+      t = { ...t, metas: paged, pagedBegin: { policyId: target.policyId ?? null } }
+      ix = await build(paged)
+    }
     // the lock budget, counted before any send (M5)
-    requireEngineSwapFits(this.name, ix, parsed.payer, engineTx(parsed), {
+    requireEngineSwapFits(this.name, ix, parsed.payer, tx, {
       records: t.metas.length,
       old,
       next: engine,

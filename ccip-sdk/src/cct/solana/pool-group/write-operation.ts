@@ -853,7 +853,7 @@ export abstract class PoolGroupWriteOperation<
     const parseable =
       this.name === 'syncPoolGroupRecords'
         ? instructions
-        : instructions.filter((ix) => !isSyncGroupRecordsInstruction(ix))
+        : instructions.filter((ix) => !isSyncGroupRecordsInstruction(ix, ref.program))
     const parsed = await this.stage(
       chain,
       this.fromInstructions(ref, parseable, guardOptions, snapshot.expected),

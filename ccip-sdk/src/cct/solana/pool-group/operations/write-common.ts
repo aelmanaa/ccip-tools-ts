@@ -880,3 +880,45 @@ export function parseKeyList(
     throw new CCTParamsInvalidError(operation, param, `must be an array of at most ${max} accounts`)
   return v.map((k: unknown, i) => parsePublicKey(operation, `${param}[${i}]`, k))
 }
+
+/** Solana's address lookup table capacity (`LOOKUP_TABLE_MAX_ADDRESSES`). @internal */
+export const LOOKUP_TABLE_MAX_ADDRESSES = 256
+
+/**
+ * The follow-ups that keep the caller's record lookup tables complete when `addresses` join the
+ * group (review B m-9): each of `tables` that holds one of `records` is extended, or, when it is
+ * full (256 keys: a fenced group past about 250 chains), a second table holds the rest. At 256
+ * chains the group's records, `GroupSync`, registry, event authority and program take two tables.
+ * @internal
+ */
+export async function recordTableFollowUps(
+  chain: SolanaChain,
+  tables: readonly string[] | undefined,
+  records: ReadonlySet<string>,
+  addresses: readonly PublicKey[],
+  why: string,
+): Promise<PoolGroupFollowUp[]> {
+  const out: PoolGroupFollowUp[] = []
+  const add = addresses.map((a) => a.toBase58())
+  for (const lookupTable of tables ?? []) {
+    const { value } = await chain.connection.getAddressLookupTable(new PublicKey(lookupTable))
+    if (!value?.state.addresses.some((a) => records.has(a.toBase58()))) continue
+    const held = new Set(value.state.addresses.map((a) => a.toBase58()))
+    const missing = add.filter((a) => !held.has(a))
+    if (!missing.length) continue
+    const room = LOOKUP_TABLE_MAX_ADDRESSES - value.state.addresses.length
+    if (room > 0)
+      out.push({
+        operation: 'extendLookupTable',
+        reason: `the lookup table ${lookupTable} holds the pool group's records: ${why}`,
+        inputs: { lookupTable, addresses: missing.slice(0, room) },
+      })
+    if (missing.length > room)
+      out.push({
+        operation: 'createLookupTable',
+        reason: `the lookup table ${lookupTable} is full (${LOOKUP_TABLE_MAX_ADDRESSES} addresses): create a second record table with these and pass both in budget.lookupTableAddresses (${why})`,
+        inputs: { addresses: missing.slice(Math.max(room, 0)) },
+      })
+  }
+  return out
+}

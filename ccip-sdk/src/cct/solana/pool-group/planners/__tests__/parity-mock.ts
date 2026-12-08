@@ -83,6 +83,8 @@ export function contextOf(landed: string[] = []): PlannerContext {
   const chain = {
     connection: {
       getProgramAccounts: () => Promise.reject(new Error('no RPC in units')),
+      // the record table's GroupSync probe (review B m-9): no group of the mock has one
+      getMultipleAccountsInfo: (keys: readonly unknown[]) => Promise.resolve(keys.map(() => null)),
     },
     logger: silent,
     network: networkInfo('solana-devnet'),

@@ -756,6 +756,34 @@ describe('enablement goldens', () => {
     assert.deepEqual(warnings, [])
   })
 
+  it('review B m-3: the fence is recommended from chain 25 and required at 49 (2i b2), never before b2', () => {
+    const ms = mints(1)
+    const at = (chainCount: number, fenced = false) => {
+      const bare = stateOf(
+        undefined,
+        ms.map((m, i) => member(m, i)),
+        [],
+        ms,
+      )
+      return {
+        ...bare,
+        group: { ...bare.group!, defaultPolicy: record().policy, chainCount, fenced },
+      }
+    }
+    const run = (state: PlanState, fenceable = true) =>
+      expandEnablementFrom(ctxOf(), enable({}), { ...enableInputs(state, ms), fenceable })
+    const warned = (x: ReturnType<typeof run>) =>
+      x.findings.some((f) => f.check === 'FENCE_RECOMMENDED')
+    assert.ok(!warned(run(at(23))))
+    assert.ok(warned(run(at(24))))
+    const blocked = run(at(48))
+    assert.match(blocked.blockedBy?.reason ?? '', /fenceRequired: chain 49.*createSync.*enable/s)
+    assert.ok(blocked.blockedBy?.steps?.includes(id('addPoolGroupChain', SEPOLIA)))
+    assert.ok(!run(at(48, true)).blockedBy)
+    assert.ok(!warned(run(at(30, true))))
+    assert.ok(!warned(run(at(30), false)) && !run(at(48), false).blockedBy)
+  })
+
   it('live P7-S2: a record this run added needs no detach on the next call', () => {
     const ms = mints(1)
     const noDetach = enable({ solana: {} })

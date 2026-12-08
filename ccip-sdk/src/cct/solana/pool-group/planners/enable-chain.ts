@@ -32,6 +32,11 @@ import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate
 import { U64_MAX, parsePublicKey, validateBigInt, validateInteger } from '../../validate.ts'
 import { LEGACY_MAX_POOL_GROUP_CHAINS, poolGroupGrowthLen, poolGroupPdas } from '../accounts.ts'
 import { POOL_GROUP_POLICY_TYPES } from '../decode.ts'
+import {
+  MAX_ATOMIC_POOL_GROUP_CHAINS,
+  MAX_FENCED_POOL_GROUP_CHAINS,
+  POOL_GROUP_FENCE_RECOMMENDED_CHAINS,
+} from '../fence.ts'
 import { POOL_GROUP_CHAIN_OPERATIONS } from '../operations/chains.ts'
 import { decodeOwned, parsePoolGroupRef } from '../operations/common.ts'
 import { GetPoolGroupMembers } from '../operations/get-pool-group-members.ts'
@@ -43,7 +48,7 @@ import { parseMemberChains } from '../operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from '../operations/membership.ts'
 import { POOL_GROUP_POLICY_OPERATIONS } from '../operations/policies.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from '../operations/security.ts'
-import { poolGroupProgramStage } from '../program.ts'
+import { poolGroupProgramStage, stageAtLeast } from '../program.ts'
 import { policyTypes } from '../roles.ts'
 import { DEFAULT_TYPES } from '../sections.ts'
 import type { PoolGroupLaneKey, PoolGroupSections } from '../types.ts'
@@ -281,6 +286,8 @@ export type EnablementInputs = {
   }
   /** The given lookup tables, as read (absent: no table at that address). */
   lookupTables: { table: string; addresses: string[]; authority?: string }[]
+  /** The program has the fence (2i b2): the planner recommends it past 24 chains, requires it at 49. */
+  fenceable?: boolean
   /**
    * 2h group 4 (G19): the top-up the 25th chain costs (the account grows once to its 48-chain
    * length, rent from the signer), for the group (a new chain record) and the named policy (a new
@@ -353,7 +360,16 @@ export async function readEnablementInputs(
     })
   }
   const growth = await growthOf(ctx, parsed, state)
-  return { state, mints, ...(policy && { policy }), lookupTables, ...(growth && { growth }) }
+  // the fence exists from 2i b2 (review B m-3)
+  const fenceable = stageAtLeast(await poolGroupProgramStage(ctx.chain, ctx.ref.program), '2i-b2')
+  return {
+    state,
+    mints,
+    ...(policy && { policy }),
+    lookupTables,
+    ...(growth && { growth }),
+    fenceable,
+  }
 }
 
 /**
@@ -999,6 +1015,26 @@ export function expandEnablementFrom(
             ['addPoolGroupChain', 'initPoolGroupPolicyChainRecord'].includes(sp.step.name),
           )
           .map((sp) => sp.step.id),
+      })
+  }
+  // review B m-3 (34-B SDK impact 5): an unfenced group is recommended the fence past 24 chains and
+  // must be fenced for a 49th; the fence is two steps with one inbound execution window between
+  if (!record && inputs.fenceable && !state.group.fenced) {
+    const chains = state.group.chainCount + 1
+    if (chains > MAX_ATOMIC_POOL_GROUP_CHAINS)
+      blocks.push({
+        reason: `fenceRequired: chain ${chains} needs a fenced pool group (GroupFenceRequired: an unfenced group holds at most ${MAX_ATOMIC_POOL_GROUP_CHAINS}; a fenced one ${MAX_FENCED_POOL_GROUP_CHAINS}). As the group owner run setPoolGroupFence { action: 'createSync' }, wait one inbound execution window, then setPoolGroupFence { action: 'enable' } (one way), then plan again`,
+        actor: groupSigner(ctx, policyTypes(POOL_GROUP_POLICY_TYPES)),
+        steps: specs.map((sp) => sp.step.id),
+        remoteChainSelector: C,
+      })
+    else if (chains > POOL_GROUP_FENCE_RECOMMENDED_CHAINS)
+      findings.push({
+        check: 'FENCE_RECOMMENDED',
+        severity: 'warning',
+        tokenAddress: '',
+        remoteChainSelector: C,
+        reason: `chain ${chains} of an unfenced pool group: every group-wide write takes all ${chains} records in one transaction (a lookup table above 24) and the group stops at ${MAX_ATOMIC_POOL_GROUP_CHAINS}; fencing it (setPoolGroupFence createSync, one window, enable; one way) makes those writes paged and lifts the cap to ${MAX_FENCED_POOL_GROUP_CHAINS}`,
       })
   }
   const blockedBy = mergeBlocks(blocks)

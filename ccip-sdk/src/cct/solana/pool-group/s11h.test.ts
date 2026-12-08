@@ -383,7 +383,8 @@ describe('S11h: group_fence and the page builders', () => {
   it('sync_group_records: GroupSync (w), the cranker; [Policy (r)] then records (w)', async () => {
     const ix = await syncGroupRecordsInstruction(b(), HOLDER, GROUP, 3, [RECORD3])
     assert.equal(nameOf(ix), 'syncGroupRecords')
-    assert.ok(isSyncGroupRecordsInstruction(ix))
+    assert.ok(isSyncGroupRecordsInstruction(ix, PROGRAM))
+    assert.ok(!isSyncGroupRecordsInstruction({ programId: HOLDER, data: ix.data }, PROGRAM))
     assert.equal(ix.keys[1]!.pubkey.toBase58(), SYNC.toBase58())
     assert.ok(ix.keys[1]!.isWritable && ix.keys[2]!.isSigner)
     const rest = ix.keys.slice(5)
@@ -479,8 +480,8 @@ describe('S11h: setPoolGroupFence', () => {
       r.followUps?.map((f) => f.operation),
       ['setPoolGroupPolicyRateLimitBucket', 'resetPoolGroupPolicySecurity'],
     )
-    assert.match(r.followUps?.[1]?.reason ?? '', /cancels every CCV set scheduled/)
-    assert.ok(r.followUps?.[0]?.inputs?.value !== undefined)
+    assert.match(r.followUps[1]?.reason ?? '', /cancels every CCV set scheduled/)
+    assert.ok(r.followUps[0]?.inputs?.value !== undefined)
     await assert.rejects(
       op.generate(chainOf(accounts, '2i-b2'), { ...base(OWNER), action: 'abandonSession' }),
       /no session of the group's records is open/,
@@ -729,6 +730,11 @@ describe('S11h: tables derived from the handlers at 224494d', () => {
     const names = BASE_2I.errors.filter((e) => e.code >= 6203 && e.code <= 6214).map((e) => e.name)
     assert.equal(names.length, 12)
     for (const n of names) assert.ok(n in POOL_GROUP_PROGRAM_ERROR_RECOVERY, n)
+    // review B nit 9: the texts B m-5 corrected say what the program takes
+    const r = POOL_GROUP_PROGRAM_ERROR_RECOVERY
+    assert.match(r.MintCcvCopyWrongSource ?? '', /member's assigned source/)
+    assert.match(r.MintCcvMapFull ?? '', /slices a member's chains/)
+    assert.match(r.MintCcvMapFull ?? '', /open SECURITY session/)
   })
 
   it('a member sync refused MintCcvBatchTooLarge is split like an out-of-memory batch', async () => {

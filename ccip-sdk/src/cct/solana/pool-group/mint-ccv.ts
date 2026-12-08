@@ -148,8 +148,11 @@ const scheduleOf = (c: Types['CcvCopy']): MintCcvSchedule => ({
 })
 
 /**
- * `MintCcvSectionView::parse`: the body as the program accepts it (version 1, 1-8 sets, a default
- * index inside them, chains sorted, unique and pointing at a set, no trailing byte).
+ * `MintCcvSection::decode` (`btp/mint_ccv.rs:169` at `224494d`): the body as the program's writers
+ * accept it (version 1, 1-8 sets, a default index inside them, chains sorted, unique and pointing at
+ * a set, no trailing byte). The transfer path's `MintCcvSectionView::parse` (`:557`) checks less (no
+ * sort or per-entry set check), so on bytes no writer produces the SDK may report
+ * `InvalidStateLayout` where a transfer still reads the section (review A n-3: fails closed, kept).
  * @internal
  */
 export function decodeMintCcvSection(body: Buffer): MintCcvSection | MintCcvFailure {

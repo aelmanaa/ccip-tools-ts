@@ -23,7 +23,6 @@ import {
   VersionedTransaction,
 } from '@solana/web3.js'
 import bs58 from 'bs58'
-import { sha256, toUtf8Bytes } from 'ethers'
 
 import { ChainFamily } from '../../../networks.ts'
 import {
@@ -47,6 +46,7 @@ import { CCTParamsInvalidError, CCTTxFailedError, CCTTxNotConfirmedError } from 
 import type { SolanaDurableNonce } from '../serialize.ts'
 import { createCCTSubmitError } from '../submit.ts'
 import { parsePublicKey } from '../validate.ts'
+import { poolGroupInstructionDiscriminator, poolGroupInstructionIn } from './accounts.ts'
 import { poolGroupErrorContext, poolGroupProgramError } from './program-errors.ts'
 import type {
   PoolGroupExecuteResult,
@@ -651,8 +651,7 @@ export async function oneTransactionChecks(input: PackPoolGroupInput): Promise<{
 
 /**
  * The instructions whose cost grows with the group's record bytes (S8 §2.6: they parse every chain
- * record in place, 200-290k CU on 24 full records), by Anchor discriminator
- * (`sha256("global:<name>")[..8]`).
+ * record in place, 200-290k CU on 24 full records), by Anchor discriminator.
  */
 const WHOLE_SET_WRITERS = new Set(
   [
@@ -671,12 +670,12 @@ const WHOLE_SET_WRITERS = new Set(
     'group_fence',
     'sync_group_records',
     'sync_member_ccvs',
-  ].map((name) => sha256(toUtf8Bytes(`global:${name}`)).slice(2, 18)),
+  ].map(poolGroupInstructionDiscriminator),
 )
 
 /** Whether an instruction list holds a whole-set writer. */
 const hasWholeSetWriter = (body: readonly TransactionInstruction[]) =>
-  body.some((ix) => WHOLE_SET_WRITERS.has(Buffer.from(ix.data.subarray(0, 8)).toString('hex')))
+  body.some((ix) => poolGroupInstructionIn(ix, WHOLE_SET_WRITERS))
 
 /**
  * The fix a whole-set writer that does not fit names (S8 §2.6 item 4): the record lookup table.

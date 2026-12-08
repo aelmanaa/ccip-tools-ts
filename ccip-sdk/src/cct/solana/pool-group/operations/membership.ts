@@ -119,6 +119,7 @@ import {
   requireAdmissionAcknowledged,
   requireDrained,
   requireJoinFees,
+  requireMemberChainCap,
   requireOwnRemoteTokens,
   requireRentReceiver,
   tokenAccountAmount,
@@ -299,6 +300,12 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
     parsed: StagedPoolGroupWrite<ParsedJoin>,
   ): Promise<PoolGroupWritePlan<JoinExtra>> {
     const { ref, authority, entries } = parsed
+    requireMemberChainCap(
+      this.name,
+      'poolGroupMembers',
+      entries.map((e) => ({ mint: e.mint.toBase58(), chains: e.chains })),
+      parsed.programStage,
+    )
     const rentReceiver = parsed.rentReceiver ?? authority
     const registryAddress = poolGroupPdas.groupRegistry(ref.program, ref.group)
     const memberAddresses = entries.map((e) => poolGroupPdas.groupMember(ref.program, e.mint))
@@ -981,6 +988,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       for (const [s, t] of u.upsert) next.set(s, t)
       return { mint, member, before: chains, chains: next }
     })
+    requireMemberChainCap(this.name, 'upsert', after, parsed.programStage)
     requireOwnRemoteTokens(
       this.name,
       'upsert',

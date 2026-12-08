@@ -13,7 +13,7 @@ import { type PublicKey, type VersionedTransaction, Keypair } from '@solana/web3
 
 import '../../../all-chains.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
-import { CCTParamsInvalidError } from '../../errors.ts'
+import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../errors.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import {
   HOLDER,
@@ -35,6 +35,7 @@ import { SYNC, fencedGroup } from './__tests__/b2-fixtures.ts'
 import { ccvSet, flaggedLane, section, sectionBody } from './__tests__/b3a-fixtures.ts'
 import { poolGroupPdas, poolGroupsCoder } from './accounts.ts'
 import { typeBit } from './decode.ts'
+import { pagedBeginMetas } from './fence.ts'
 import {
   type Accounts,
   CCV,
@@ -47,9 +48,11 @@ import {
   groupChainData,
 } from './fixtures.test.helpers.ts'
 import { GetPoolGroupChains, POOL_GROUP_FENCE_OPERATIONS } from './operations/group-sync.ts'
+import { POOL_GROUP_HOOK_OPERATIONS } from './operations/hook-writes.ts'
 import { POOL_GROUP_MEMBER_CCV_OPERATIONS } from './operations/member-ccvs.ts'
+import { memberRemoteChainCap, requireMemberChainCap } from './operations/members-common.ts'
 import { POOL_GROUP_SECURITY_OPERATIONS } from './operations/security.ts'
-import { ccvSyncFollowUps, field } from './operations/write-common.ts'
+import { ccvSyncFollowUps, field, recordTableFollowUps } from './operations/write-common.ts'
 import { runbookSteps } from './planners/upgrade-status.ts'
 
 const op = POOL_GROUP_MEMBER_CCV_OPERATIONS.syncPoolGroupMemberCCVs
@@ -385,6 +388,7 @@ describe('S11k: getPoolGroupChains pages observe_group_chains by 120', () => {
     const all = Array.from({ length: n }, (_, i) => BigInt(i + 1))
     let calls = 0
     const chain = chainWith(new Map(), {
+      features: '2i-b2',
       simulate: async (tx: VersionedTransaction) => {
         calls++
         const data = Buffer.from(tx.message.compiledInstructions.at(-1)!.data)
@@ -408,6 +412,15 @@ describe('S11k: getPoolGroupChains pages observe_group_chains by 120', () => {
     })
     return { chain, calls: () => calls }
   }
+  it('refused before 2i b2 without a simulation', async () => {
+    await assert.rejects(
+      new GetPoolGroupChains().query(chainOf(new Map(), '2i-b1'), {
+        poolProgramAddress: PROGRAM.toBase58(),
+        poolGroupAddress: GROUP.toBase58(),
+      }),
+      (e) => e instanceof CCTOperationUnsupportedError,
+    )
+  })
   for (const [n, views] of [
     [256, 3],
     [120, 2],
@@ -429,3 +442,132 @@ describe('S11k: getPoolGroupChains pages observe_group_chains by 120', () => {
 function flaggedLaneWithSlot() {
   return flaggedLane({ flagged: true, sources: [1, 1, 1, 2], slots: [POLICY3] })
 }
+
+describe('S11k: phase 3 fix round, b2 others', () => {
+  it('B m-1 / A m-7: a fenced detaching engine write that breaks the lock budget inline falls back to the O(1) Begin', async () => {
+    const chains = Array.from({ length: 48 }, (_, i) => BigInt(i + 1))
+    const statics = (from: number) => Array.from({ length: 8 }, (_, i) => key(from + i))
+    const accounts = fencedGroup({
+      chains,
+      patch: (g) => {
+        const security = (g.defaultPolicy as { security: Record<string, unknown> }).security
+        security.hook = {
+          allowlist: null,
+          blocklist: null,
+          policyEngine: {
+            program: key(50),
+            staticAccounts: statics(60),
+            writableStatics: 0,
+            onSend: true,
+            onReceive: true,
+          },
+        }
+      },
+    })
+    const r = await POOL_GROUP_HOOK_OPERATIONS.setPoolGroupPolicyEngine.generate(
+      chainOf(accounts, '2i-b2'),
+      {
+        ...base(OWNER),
+        // removing the engine detaches the old one (its program and 8 statics)
+        engine: null,
+      },
+    )
+    const [ix] = programIxs(r)
+    assert.equal(nameOf(ix!), 'setPolicyEngine')
+    assert.equal(
+      Number(field(poolGroupsCoder.instruction.decode(ix!.data)!.data, 'params', 'recordCount')),
+      1,
+    )
+    assert.ok(ix!.keys.some((k) => k.pubkey.equals(SYNC) && k.isWritable))
+    assert.ok(!ix!.keys.some((k) => k.pubkey.equals(poolGroupPdas.groupChain(PROGRAM, GROUP, 1n))))
+  })
+
+  it('pagedBeginMetas: up to the writable GroupSync; null when nothing is inlined', () => {
+    const w = (pubkey: PublicKey, isWritable = true) => ({ pubkey, isSigner: false, isWritable })
+    const rec = poolGroupPdas.groupChain(PROGRAM, GROUP, 1n)
+    assert.deepEqual(pagedBeginMetas([w(POLICY3), w(SYNC), w(rec)], PROGRAM, GROUP), [
+      w(POLICY3),
+      w(SYNC),
+    ])
+    assert.equal(pagedBeginMetas([w(SYNC)], PROGRAM, GROUP), null)
+    assert.equal(pagedBeginMetas([w(rec), w(SYNC, false)], PROGRAM, GROUP), null)
+  })
+
+  it('B M-3: a member lists up to 256 chains from 2i b2, 48 before', () => {
+    const chains = new Map(
+      Array.from({ length: 100 }, (_, i) => [
+        BigInt(i + 1),
+        { token: Buffer.alloc(32, 1), decimals: 9 },
+      ]),
+    )
+    const m = [{ mint: MINT.toBase58(), chains }]
+    requireMemberChainCap('op', 'upsert', m, '2i-b2')
+    assert.throws(
+      () => requireMemberChainCap('op', 'upsert', m, '2i-b1'),
+      (e) => e instanceof CCTParamsInvalidError && /at most 48.*raises it to 256/.test(e.message),
+    )
+    assert.equal(memberRemoteChainCap('2i-b3a'), 256)
+  })
+
+  it('B m-9: a full record table gets a second table, a table with room an extension', async () => {
+    const records = Array.from({ length: 256 }, (_, i) =>
+      poolGroupPdas.groupChain(PROGRAM, GROUP, BigInt(i + 1)),
+    )
+    const full = key(90)
+    const room = key(91)
+    const chain = {
+      connection: {
+        getAddressLookupTable: async (t: PublicKey) => ({
+          value: { state: { addresses: t.equals(full) ? records : records.slice(0, 10) } },
+        }),
+      },
+    } as never
+    const out = await recordTableFollowUps(
+      chain,
+      [full.toBase58(), room.toBase58()],
+      new Set(records.map((r) => r.toBase58())),
+      [SYNC],
+      'why',
+    )
+    assert.deepEqual(
+      out.map((f) => [f.operation, f.inputs?.lookupTable]),
+      [
+        ['createLookupTable', undefined],
+        ['extendLookupTable', room.toBase58()],
+      ],
+    )
+  })
+
+  it('B m-2: enable restates the one-window wait', async () => {
+    const r = await POOL_GROUP_FENCE_OPERATIONS.setPoolGroupFence.generate(
+      chainOf(fencedGroup({ fenced: false }), '2i-b2'),
+      { ...base(OWNER), action: 'enable' },
+    )
+    assert.ok(r.warnings.some((w) => /never batch createSync and enable/.test(w)))
+  })
+
+  it('B nit 5: a truncated crank expects no GroupSyncCompleted', async () => {
+    const accounts = fencedGroup({
+      record: { syncedEpoch: 4, inherits: SECURITY },
+      sync: { group: { active: true, epoch: 5, dirtyTypes: SECURITY } },
+    })
+    const crankOp = POOL_GROUP_FENCE_OPERATIONS.syncPoolGroupRecords
+    const all = await crankOp.generate(chainOf(accounts, '2i-b2'), base(HOLDER))
+    assert.deepEqual(all.expectedEvents, ['GroupSyncCompleted'])
+    // 30 owed records: two pages without a table; one page sent leaves the session open
+    const chains = Array.from({ length: 30 }, (_, i) => BigInt(i + 1))
+    const many = fencedGroup({
+      chains,
+      sync: { group: { active: true, epoch: 5, dirtyTypes: SECURITY } },
+    })
+    for (const c of chains)
+      put(
+        many,
+        poolGroupPdas.groupChain(PROGRAM, GROUP, c),
+        groupChainData({ selector: c, fenced: true, syncedEpoch: 4, inherits: SECURITY }),
+      )
+    const one = await crankOp.generate(chainOf(many, '2i-b2'), { ...base(HOLDER), maxPages: 1 })
+    assert.equal(one.pagesLeft, 1)
+    assert.ok(!one.expectedEvents?.length)
+  })
+})

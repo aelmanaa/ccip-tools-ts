@@ -411,6 +411,9 @@ export type MultiTokenPoolLane = {
  *   b2 (at chains 25, 65, 129, 193); the rent is topped up from the step's signer (the Squads vault
  *   under Squads); a warning with the amount. Whole-set writers above 24 records then need the
  *   group's record lookup table.
+ * - `FENCE_RECOMMENDED`: enabling chain 25 to 48 on an unfenced pool group (2i b2): every group-wide
+ *   write takes all records at once and the group stops at 48; fencing makes those writes paged and
+ *   lifts the cap to 256. A warning; at chain 49 the plan is blocked (`fenceRequired`) until fenced.
  * - `RATE_LIMIT_EVENT_MISSING`: a landed transfer on a lane linked to a 2i pool group carries no
  *   rate-limit event (`OutboundRateLimitConsumed` and the three others), which a 2i program always
  *   emits before it: an indexer cannot attribute it to its group.
@@ -487,6 +490,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'RATE_LIMIT_EVENT_MISSING',
   'LANE_ASSIGNMENT_STALE',
   'GROUP_SYNC_PENDING',
+  'FENCE_RECOMMENDED',
 ] as const
 
 /** One lane check code. */

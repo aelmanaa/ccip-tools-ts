@@ -32,15 +32,45 @@ import {
   poolGroupPdas,
 } from '../accounts.ts'
 import { POLICY_TYPE_INDEX } from '../decode.ts'
+import { MAX_FENCED_POOL_GROUP_CHAINS } from '../fence.ts'
 import type { PoolGroupLaneState } from '../lane.ts'
+import { type PoolGroupProgramStage, stageAtLeast } from '../program.ts'
 import type { PoolGroupLaneKey, PoolGroupMemberRemoteToken } from '../types.ts'
 import { type ParsedPoolGroupRef, listPoolGroupMembers, validateSelector } from './common.ts'
 import { meta } from './lanes.ts'
 import { followsMember } from './resync.ts'
 import { laneId } from './write-common.ts'
 
-/** `MAX_MEMBER_REMOTE_CHAINS` (`btp/groups.rs:2602` at `7b2843b`: `= MAX_GROUP_CHAINS`, 2h group 4). */
-const MAX_MEMBER_REMOTE_CHAINS = MAX_POOL_GROUP_CHAINS
+/**
+ * `MAX_MEMBER_REMOTE_CHAINS` (`btp/groups.rs:3276` at `224494d`: `= MAX_GROUP_CHAINS`): 48 before
+ * 2i b2, 256 from b2 (review B M-3; the program checks it whether or not the group is fenced, but
+ * an unfenced group holds at most 48 chains, so more listed chains only matter on a fenced one).
+ * @internal
+ */
+export function memberRemoteChainCap(stage: PoolGroupProgramStage): number {
+  return stageAtLeast(stage, '2i-b2') ? MAX_FENCED_POOL_GROUP_CHAINS : MAX_POOL_GROUP_CHAINS
+}
+
+/**
+ * Refuses a member whose list (after the write) exceeds the program's cap at `stage`.
+ * @throws {@link CCTParamsInvalidError} (`InvalidMemberRemoteTokens`)
+ * @internal
+ */
+export function requireMemberChainCap(
+  operation: string,
+  param: string,
+  members: readonly { mint: string; chains: MemberChains }[],
+  stage: PoolGroupProgramStage,
+): void {
+  const cap = memberRemoteChainCap(stage)
+  for (const m of members)
+    if (m.chains.size > cap)
+      throw new CCTParamsInvalidError(
+        operation,
+        param,
+        `${m.mint} would list ${m.chains.size} chains, at most ${cap} at this program (InvalidMemberRemoteTokens)${cap < MAX_FENCED_POOL_GROUP_CHAINS ? ': 2i b2 raises it to 256' : ''}`,
+      )
+}
 /** `MAX_REMOTE_ADDRESS_LEN` (groups.rs:1017). */
 const MAX_REMOTE_ADDRESS_LEN = 64
 
@@ -52,7 +82,8 @@ export type MemberChains = Map<bigint, MemberChainToken>
 
 /**
  * Parses a member's remote-token entries into per-chain tokens: each entry names chains of one
- * family, each chain once across the entries, at most 32 chains; the token is parsed for each chain
+ * family, each chain once across the entries, at most 256 chains (the stage's cap is checked by
+ * {@link requireMemberChainCap}); the token is parsed for each chain
  * and stored as the lane stores it (`encodeAddressToAny`, so an EVM token is 32 bytes padded).
  * @throws {@link CCTParamsInvalidError} if an entry is malformed (`InvalidMemberRemoteTokens`)
  * @internal
@@ -108,11 +139,11 @@ export function parseMemberChains(operation: string, param: string, value: unkno
         'an entry names chains of one family (one token spelling): split it',
       )
   })
-  if (out.size > MAX_MEMBER_REMOTE_CHAINS)
+  if (out.size > MAX_FENCED_POOL_GROUP_CHAINS)
     throw new CCTParamsInvalidError(
       operation,
       param,
-      `a member lists at most ${MAX_MEMBER_REMOTE_CHAINS} chains (InvalidMemberRemoteTokens)`,
+      `a member lists at most ${MAX_FENCED_POOL_GROUP_CHAINS} chains (InvalidMemberRemoteTokens)`,
     )
   for (const [selector, t] of out)
     if (t.token.length > MAX_REMOTE_ADDRESS_LEN)

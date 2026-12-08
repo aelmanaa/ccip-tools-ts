@@ -20,13 +20,19 @@
 import { Buffer } from 'buffer'
 
 import { type IdlTypes, BorshAccountsCoder } from '@coral-xyz/anchor'
-import { type AccountMeta, PublicKey } from '@solana/web3.js'
-import { sha256, toUtf8Bytes } from 'ethers'
+import type { AccountMeta, PublicKey } from '@solana/web3.js'
 
-import type { LaneRecordType } from '../../../chain.ts'
 import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
 import { CCTDataDecodeError, CCTParamsInvalidError } from '../../errors.ts'
-import { type GroupAccount, groupExt2i, poolGroupPdas, poolGroupsCoder } from './accounts.ts'
+import {
+  type GroupAccount,
+  MAX_FENCED_POOL_GROUP_CHAINS,
+  groupExt2i,
+  poolGroupInstructionDiscriminator,
+  poolGroupInstructionIn,
+  poolGroupPdas,
+  poolGroupsCoder,
+} from './accounts.ts'
 import { toBigInt, typeBit } from './decode.ts'
 import { type PoolGroupProgramStage, stageAtLeast } from './program.ts'
 
@@ -40,10 +46,7 @@ export const GROUP_FENCED = 1 << 0
  * @internal
  */
 export const MAX_ATOMIC_POOL_GROUP_CHAINS = 48
-/** `MAX_GROUP_CHAINS` (b2): the chain cap of a fenced group and of its named policies. @internal */
-export const MAX_FENCED_POOL_GROUP_CHAINS = 256
-/** `GROUP_CHAIN_GROWTH_STEP` (b2): a `Group` or `Policy` past 24 chains grows by 64-chain steps. @internal */
-export const POOL_GROUP_CHAIN_GROWTH_STEP = 64
+export { MAX_FENCED_POOL_GROUP_CHAINS } from './accounts.ts'
 /**
  * Above this many chains the SDK recommends fencing (b2 §7 planner duties): whole-set writers need
  * a lookup table above 24 records.
@@ -75,8 +78,6 @@ export const MAX_GROUP_SYNC_GRACE = 3_600
 export const SYNC_PAGE_RECORDS = 56
 /** Records per page without a lookup table. @internal */
 export const SYNC_PAGE_RECORDS_WITHOUT_TABLE = 25
-/** `OBSERVE_GROUP_CHAINS_INLINE`: the chains `observe_group` lists inline (b2). @internal */
-export const OBSERVE_GROUP_CHAINS_INLINE = 64
 /** `OBSERVE_GROUP_CHAINS_PAGE`: the chains one `observe_group_chains` call returns. @internal */
 export const OBSERVE_GROUP_CHAINS_PAGE = 120
 
@@ -299,6 +300,22 @@ export function fencedRecordMetas(
 }
 
 /**
+ * The paged form of a fenced whole-set writer's accounts that inlined its records (review B m-1):
+ * everything up to and including the writable `GroupSync`, no record (an O(1) Begin; the pages
+ * follow). `null` when `metas` inline nothing behind a `GroupSync` (unfenced, or already paged).
+ * @internal
+ */
+export function pagedBeginMetas(
+  metas: readonly AccountMeta[],
+  program: PublicKey,
+  group: PublicKey,
+): AccountMeta[] | null {
+  const sync = poolGroupPdas.groupSync(program, group)
+  const at = metas.findIndex((m) => m.pubkey.equals(sync) && m.isWritable)
+  return at >= 0 && at < metas.length - 1 ? metas.slice(0, at + 1) : null
+}
+
+/**
  * The records an O(1) group-level writer passes (b2 W1, W2, W10: the pause, the cap, the
  * cutover): every record on an unfenced group, only the `GroupSync` (writable) on a fenced one.
  * @internal
@@ -311,9 +328,6 @@ export const flagWriterMetas = (
 ): AccountMeta[] => (fenced ? [groupSyncMeta(program, group, true)] : [...records])
 
 // ─── the session rules (`btp/group_sync.rs`) ────────────────────────────────────────────────────
-
-/** The policy-type bit of a type (`PolicyType::bit`). @internal */
-export const groupSyncTypeBit = (type: LaneRecordType): number => typeBit(type)
 
 /**
  * `record_stale`: whether a record not stamped in the slot's epoch fails closed for what it
@@ -484,19 +498,14 @@ export function foldGroupSync<
   }
 }
 
-/** `sync_group_records`'s Anchor discriminator. */
-const SYNC_GROUP_RECORDS_DISCRIMINATOR = Buffer.from(
-  sha256(toUtf8Bytes('global:sync_group_records')).slice(2, 18),
-  'hex',
-)
+/** `sync_group_records`'s discriminator. */
+const SYNC_GROUP_RECORDS = new Set([poolGroupInstructionDiscriminator('sync_group_records')])
 
-/** Whether `ix` is a `sync_group_records` page (2i b2). @internal */
-export const isSyncGroupRecordsInstruction = (ix: { data: Buffer }): boolean =>
-  ix.data.subarray(0, 8).equals(SYNC_GROUP_RECORDS_DISCRIMINATOR)
-
-/** The `GroupSync` key as base58, for account maps. @internal */
-export const groupSyncAddress = (program: PublicKey, group: PublicKey): string =>
-  poolGroupPdas.groupSync(program, group).toBase58()
+/** Whether `ix` is a `sync_group_records` page of `program` (2i b2). @internal */
+export const isSyncGroupRecordsInstruction = (
+  ix: { programId: PublicKey; data: Buffer },
+  program: PublicKey,
+): boolean => ix.programId.equals(program) && poolGroupInstructionIn(ix, SYNC_GROUP_RECORDS)
 
 /** A `Buffer` of the IDL `GroupSync` (tests and fixtures), discriminator included. @internal */
 export function encodePoolGroupSync(sync: Types['GroupSync']): Buffer {
@@ -506,6 +515,3 @@ export function encodePoolGroupSync(sync: Types['GroupSync']): Buffer {
   Buffer.from(body).copy(out, 8)
   return out
 }
-
-/** The group key a `GroupSync` belongs to, at its fixed offset (discriminator, version, bump). @internal */
-export const groupSyncGroupOf = (data: Buffer): PublicKey => new PublicKey(data.subarray(10, 42))

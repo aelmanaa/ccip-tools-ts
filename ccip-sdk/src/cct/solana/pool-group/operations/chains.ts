@@ -12,7 +12,7 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
-import { type TransactionInstruction, PublicKey, SystemProgram } from '@solana/web3.js'
+import { type TransactionInstruction, SystemProgram } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
@@ -68,6 +68,7 @@ import {
   idlPolicyType,
   parseGroupWrite,
   proposalBase,
+  recordTableFollowUps,
   requireRecordMigrated,
   signerRole,
 } from './write-common.ts'
@@ -175,11 +176,13 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
         m.pubkey.toBase58(),
       ),
     )
-    const tables: string[] = []
-    for (const table of parsed.budget?.lookupTableAddresses ?? []) {
-      const { value } = await chain.connection.getAddressLookupTable(new PublicKey(table))
-      if (value?.state.addresses.some((a) => others.has(a.toBase58()))) tables.push(table)
-    }
+    const tableFollowUps = await recordTableFollowUps(
+      chain,
+      parsed.budget?.lookupTableAddresses,
+      others,
+      [record],
+      'add the new chain record, or setPoolGroupDefault will not find it there',
+    )
     const followUps: PoolGroupFollowUp[] = [
       // 2h (G14): Connection and RemotePool have no default: the record starts with no pools,
       // `Legacy32` and full finality, so its lanes need both written before they carry transfers
@@ -188,11 +191,7 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
         reason: `the new chain record has no remote pools and full finality (Connection and RemotePool have no default): write recordType 'remotePool' (pools in 'long') and, if needed, 'connection' for chain ${selector}; a long record needs an enabled fee with destBytesOverhead >= 192 (224 when a member lane has a factory UID) first, or the RemotePool write is refused (LongPoolDataNeedsDestBytesOverhead)`,
         inputs: { remoteChainSelector: selector },
       },
-      ...tables.map((lookupTable) => ({
-        operation: 'extendLookupTable',
-        reason: `the lookup table ${lookupTable} holds the pool group's chain records: add the new one, or setPoolGroupDefault will not find it there`,
-        inputs: { lookupTable, addresses: [record.toBase58()] },
-      })),
+      ...tableFollowUps,
     ]
     return {
       group: ref.group,

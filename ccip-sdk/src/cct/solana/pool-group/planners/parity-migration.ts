@@ -18,6 +18,7 @@
 
 import { PublicKey, TransactionInstruction } from '@solana/web3.js'
 
+import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type {
   MultiTokenPoolLaneFinding,
@@ -1183,6 +1184,11 @@ async function recordTable(
   if (!wholeSetWriterRemains(status, g)) return undefined
   const G = g.poolGroupAddress
   const records = status.records.filter((r) => r.poolGroupAddress === G)
+  // review B m-9: a group with a GroupSync (b2 createSync on) has it in every transfer and Begin
+  const [syncInfo] = await getMultipleAccountsInfoPaged(ctx.chain.connection, [
+    poolGroupPdas.groupSync(ctx.ref.program, ctx.ref.group),
+  ])
+  const groupSync = !!syncInfo
   const keys = poolGroupRecordTableAddresses(
     ctx.ref.program,
     ctx.ref.group,
@@ -1195,6 +1201,7 @@ async function recordTable(
           .filter((r) => r.policyId === p.policyId)
           .map((r) => r.remoteChainSelector),
       })),
+    { groupSync },
   )
   if (await wholeSetWriterFits(ctx, keys)) return undefined
   // review S8f m3: a table any known signer of the run created (the table payer, the payer, the

@@ -18,7 +18,7 @@ import { Buffer } from 'buffer'
 
 import { type IdlAccounts, type IdlTypes, BN, BorshAccountsCoder } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
-import { getBytes, sha256 } from 'ethers'
+import { getBytes, sha256, toUtf8Bytes } from 'ethers'
 
 import type { LaneRecordType, TokenTransferFeeConfig } from '../../../chain.ts'
 import { sizedCoder } from '../../../solana/coder.ts'
@@ -43,6 +43,21 @@ export const uniqueKeys = (keys: readonly PublicKey[]): PublicKey[] => [
 
 /** Borsh coder of the pool-groups program's IDL. @internal */
 export const poolGroupsCoder = sizedCoder(POOL_GROUPS_BURN_MINT_IDL)
+
+/**
+ * The Anchor discriminator of a pool-program instruction (`sha256("global:<snake_name>")[..8]`, as
+ * the coder derives it), hex: the one place the SDK matches instructions by discriminator alone
+ * (data of any length, args not decoded).
+ * @internal
+ */
+export const poolGroupInstructionDiscriminator = (snakeName: string): string =>
+  sha256(toUtf8Bytes(`global:${snakeName}`)).slice(2, 18)
+
+/** Whether `ix` carries one of `discriminators` ({@link poolGroupInstructionDiscriminator}). @internal */
+export const poolGroupInstructionIn = (
+  ix: { data: Buffer | Uint8Array },
+  discriminators: ReadonlySet<string>,
+): boolean => discriminators.has(Buffer.from(ix.data.subarray(0, 8)).toString('hex'))
 
 // the lane markers live in core, which detects a pool-group lane without the cct code
 export { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-group-hook.ts'
@@ -1347,8 +1362,8 @@ export const LEGACY_MAX_POOL_GROUP_CHAINS = 24
 const GROUP_V3_FULL_LEN = 4422
 /** `Policy::INIT_SPACE` + discriminator at {@link MAX_POOL_GROUP_CHAINS} (a version-2 policy). */
 const POLICY_V2_FULL_LEN = 2452
-/** b2 (`MAX_GROUP_CHAINS` 256): the chain capacity a fenced group's accounts grow to. */
-const MAX_FENCED_CHAINS = 256
+/** `MAX_GROUP_CHAINS` (b2): the chain cap of a fenced group and of its named policies. @internal */
+export const MAX_FENCED_POOL_GROUP_CHAINS = 256
 /** b2 `GROUP_CHAIN_GROWTH_STEP`: past 24 chains an account grows by 64-chain steps. */
 const CHAIN_GROWTH_STEP = 64
 
@@ -1373,7 +1388,7 @@ export function poolGroupAccountLenForChains(kind: 'group' | 'policy', chains: n
  */
 export function poolGroupChainCapacity(kind: 'group' | 'policy', dataLength: number): number {
   const room = Math.floor((dataLength - poolGroupAccountLenForChains(kind, 0)) / 8)
-  return Math.min(MAX_FENCED_CHAINS, Math.max(LEGACY_MAX_POOL_GROUP_CHAINS, room))
+  return Math.min(MAX_FENCED_POOL_GROUP_CHAINS, Math.max(LEGACY_MAX_POOL_GROUP_CHAINS, room))
 }
 
 /**
@@ -1383,7 +1398,10 @@ export function poolGroupChainCapacity(kind: 'group' | 'policy', dataLength: num
  */
 export function poolGroupGrownChainCapacity(stage: PoolGroupProgramStage, chains: number): number {
   if (!stageAtLeast(stage, '2i-b2')) return MAX_POOL_GROUP_CHAINS
-  return Math.min(MAX_FENCED_CHAINS, Math.ceil(chains / CHAIN_GROWTH_STEP) * CHAIN_GROWTH_STEP)
+  return Math.min(
+    MAX_FENCED_POOL_GROUP_CHAINS,
+    Math.ceil(chains / CHAIN_GROWTH_STEP) * CHAIN_GROWTH_STEP,
+  )
 }
 
 /**

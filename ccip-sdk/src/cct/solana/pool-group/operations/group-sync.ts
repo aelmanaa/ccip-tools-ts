@@ -28,7 +28,7 @@ import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import { SolanaQuery } from '../../query.ts'
 import { validateInteger } from '../../validate.ts'
-import { type GroupAccount, poolGroupPdas } from '../accounts.ts'
+import { poolGroupPdas } from '../accounts.ts'
 import { deriveV1Inherits, toBigInt, typeBit } from '../decode.ts'
 import {
   type GroupSyncRecordStamp,
@@ -50,7 +50,7 @@ import {
   isFencedGroup,
 } from '../fence.ts'
 import type { IdlPolicySections } from '../lane.ts'
-import { createPoolGroupProgram, requireStage } from '../program.ts'
+import { createPoolGroupProgram, poolGroupProgramStage, requireStage } from '../program.ts'
 import { sectionValue } from '../sections.ts'
 import type {
   GetPoolGroupChainsParams,
@@ -92,6 +92,7 @@ import {
   fittedItems,
   parseGroupWrite,
   proposalBase,
+  recordTableFollowUps,
   requireMigratedRecords,
   requireOwner,
   singleItem,
@@ -375,24 +376,6 @@ function reBeginFollowUps(
   return out
 }
 
-/** The caller's lookup tables that hold one of the group's chain records. */
-async function recordTablesOf(
-  chain: SolanaChain,
-  tables: readonly string[] | undefined,
-  ref: Pick<ParsedPoolGroupRef, 'program' | 'group'>,
-  group: Pick<GroupAccount, 'chainSelectors'>,
-): Promise<string[]> {
-  const records = new Set(
-    chainRecordMetas(ref.program, ref.group, group.chainSelectors).map((m) => m.pubkey.toBase58()),
-  )
-  const out: string[] = []
-  for (const table of tables ?? []) {
-    const { value } = await chain.connection.getAddressLookupTable(new PublicKey(table))
-    if (value?.state.addresses.some((a) => records.has(a.toBase58()))) out.push(table)
-  }
-  return out
-}
-
 /**
  * The group owner's fence actions (2i b2 `group_fence`): create the `GroupSync` (step 1), enable the
  * fence (step 2, one way), set the grace of routine writes, or abandon an open session.
@@ -490,20 +473,19 @@ export class SetPoolGroupFence extends PoolGroupWriteOperation<
           inputs: { action: 'enable' },
         })
         // a lookup table the caller passes that holds the group's records takes the GroupSync too
-        for (const table of await recordTablesOf(
-          chain,
-          parsed.budget?.lookupTableAddresses,
-          ref,
-          group,
-        ))
-          followUps.push({
-            operation: 'extendLookupTable',
-            reason: `the lookup table ${table} holds the pool group's records: add its GroupSync (transfers and Begins carry it from now on)`,
-            inputs: {
-              lookupTable: table,
-              addresses: [poolGroupPdas.groupSync(ref.program, ref.group).toBase58()],
-            },
-          })
+        followUps.push(
+          ...(await recordTableFollowUps(
+            chain,
+            parsed.budget?.lookupTableAddresses,
+            new Set(
+              chainRecordMetas(ref.program, ref.group, group.chainSelectors).map((m) =>
+                m.pubkey.toBase58(),
+              ),
+            ),
+            [poolGroupPdas.groupSync(ref.program, ref.group)],
+            'add its GroupSync (transfers and Begins carry it from now on)',
+          )),
+        )
         break
       case 'enable': {
         if (!sync)
@@ -524,6 +506,9 @@ export class SetPoolGroupFence extends PoolGroupWriteOperation<
         )
         warnings.push(
           'the fence is one way: from now on the group pause, cutover and BPS cap are O(1) writes in the GroupSync, every group-wide copy write is paged (permissionless syncPoolGroupRecords), and the group may grow to 256 chains',
+          // review B m-2: createSync's wait, restated for a caller that runs enable on its own (or
+          // in one batch with createSync)
+          'send this only once one inbound execution window has passed since createSync landed: a transfer resolved before the GroupSync existed that lands after this fails GroupSyncMissing (resolve it again or execute it manually); never batch createSync and enable together',
         )
         break
       }
@@ -656,9 +641,22 @@ export class SyncPoolGroupRecords extends PoolGroupWriteOperation<
         'the pool group is not fenced: it has no paged sessions (GroupSyncMissing)',
       )
     const targets = await sessionTargets(chain, ref, group, sync, parsed.policyId)
-    const perPage = parsed.budget?.lookupTableAddresses?.length
-      ? SYNC_PAGE_RECORDS
-      : SYNC_PAGE_RECORDS_WITHOUT_TABLE
+    // review B nit 7: the full page only with a table that holds the session's records
+    const due = new Set(
+      targets.flatMap(({ target, stamps }) =>
+        groupSyncPages(target.slot, stamps, Number.MAX_SAFE_INTEGER)
+          .flat()
+          .map((k) => k.toBase58()),
+      ),
+    )
+    let perPage = SYNC_PAGE_RECORDS_WITHOUT_TABLE
+    for (const table of parsed.budget?.lookupTableAddresses ?? []) {
+      const { value } = await chain.connection.getAddressLookupTable(new PublicKey(table))
+      if (value?.state.addresses.some((a) => due.has(a.toBase58()))) {
+        perPage = SYNC_PAGE_RECORDS
+        break
+      }
+    }
     const b = buildOf(chain, parsed, this.name)
     const sessions = targets.map(({ target, stamps }) => sessionOf(target, stamps, now))
     const entries = targets.flatMap(({ target, stamps }) =>
@@ -703,7 +701,9 @@ export class SyncPoolGroupRecords extends PoolGroupWriteOperation<
         // review B m-8: the target the re-check re-plans (every open session, or one)
         'groupSync.target': parsed.policyId === undefined ? 'all' : parsed.policyId,
       },
-      expectedEvents: items.length ? ['GroupSyncCompleted'] : [],
+      // review B nit 5: the session completes only when every page is sent (another cranker may
+      // still complete it first: the event is then in its transaction, not this one)
+      expectedEvents: items.length && !left ? ['GroupSyncCompleted'] : [],
       extra: { sessions, pages: items.length, pagesLeft: left },
       followUps: () =>
         left > 0
@@ -867,6 +867,15 @@ export class GetPoolGroupChains extends SolanaQuery<
     chain: SolanaChain,
     { ref }: { ref: ParsedPoolGroupRef },
   ): Promise<GetPoolGroupChainsResult> {
+    // review B nit 6: the view exists from 2i b2 (getPoolGroup decodes the same list from the
+    // account; this is the program's own paged view of it)
+    requireStage(
+      await poolGroupProgramStage(chain, ref.program),
+      '2i-b2',
+      ref.program,
+      this.name,
+      'observe_group_chains',
+    )
     const program = createPoolGroupProgram(chain, ref.program)
     const chains: bigint[] = []
     for (let offset = 0; ; offset += OBSERVE_GROUP_CHAINS_PAGE) {
