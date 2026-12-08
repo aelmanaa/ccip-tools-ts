@@ -1,5 +1,5 @@
 /**
- * SDK S11 phase 3, b3a (the mint-level CCV copy, program `224494d`): the `State` sections and the
+ * SDK S11 phase 3, b3a (the mint-level CCV copy, program `fe831ec`): the `State` sections and the
  * CCV section decoder, what a flagged lane is served, the CCV view's typed refusal (never "no
  * CCVs"), the transfer error order, the `sync_member_ccvs` builder, its batch rules, and the crank.
  */
@@ -72,6 +72,7 @@ import {
   POOL_GROUP_MEMBER_CCV_OPERATIONS,
   memberCcvHeapFits,
   memberCcvLocks,
+  memberSectionHeap,
   syncMemberCcvsInstruction,
 } from './operations/member-ccvs.ts'
 import { bigField, field } from './operations/write-common.ts'
@@ -402,7 +403,20 @@ describe('S11i: sync_member_ccvs', () => {
     // the estimate is conservative: at 256 entries it packs half a measured page; a lone slice
     // (6 records and lanes, R.4) is always tried and the simulation decides
     assert.ok(memberCcvHeapFits(3, [at256(3)], 256))
+    // fe831ec's second check (the changed list and event: 16 B per changed chain, bounded by the
+    // 256 entries plus the lanes, + 32 B per lane + 1 KB) is what stops a fourth at 256 entries
+    assert.ok(!memberCcvHeapFits(4, [at256(4)], 256))
     assert.ok(!memberCcvHeapFits(12, [at256(12)], 256))
+    assert.deepEqual(
+      memberSectionHeap({ lanes: 2, evict: 1, bodyLength: 1_000, entries: 10, sets: 2 }),
+      [
+        {
+          need: 1_000 + 23 * 10 + 128 * 2 + 16 * 3 + 1_024,
+          used: 1_000 + 70 + 160 + 16 * 13 + 1_024,
+        },
+        { need: 16 * 13 + 32 * 3 + 1_024, used: 16 * 13 + 32 * 3 },
+      ],
+    )
     assert.equal(MEMBER_CCV_SLICE, 6)
     // locks: 6 fixed, Policy, GroupSync, records, 3 per member + lanes + proofs
     assert.equal(

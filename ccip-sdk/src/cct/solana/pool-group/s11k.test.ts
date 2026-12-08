@@ -58,6 +58,7 @@ import { runbookSteps } from './planners/upgrade-status.ts'
 const op = POOL_GROUP_MEMBER_CCV_OPERATIONS.syncPoolGroupMemberCCVs
 const OTHER = key(77)
 const MINT2 = Keypair.generate().publicKey
+const MINT3 = Keypair.generate().publicKey
 const SECURITY = typeBit('security')
 const params = (mints: PublicKey[] = [MINT]) => ({
   ...base(HOLDER),
@@ -248,13 +249,14 @@ describe('S11k: the member crank, behaviour', () => {
     assert.equal(ixs[1]!.keys[5]!.isWritable, false)
   })
 
-  it('admits: two small members share one instruction; two heavy sections do not', async () => {
+  it('admits: two small members share one instruction; three heavy sections do not (fe831ec heap)', async () => {
     const two = await op.generate(
       chainOf(crank({ mints: [MINT, MINT2] }), '2i-b3a'),
       params([MINT, MINT2]),
     )
     assert.equal(programIxs(two).filter((i) => nameOf(i) === 'syncMemberCcvs').length, 1)
-    // 8 sets of 18 + 18 CCVs: ~9.3 KB each, the program's old-section check holds one per call
+    // 8 sets of 18 + 18 CCVs: ~9.3 KB each; fe831ec's merge check (body + 23 B per entry + 128 B
+    // per set + 1 KB) and the decode it measures fit two per call, not three
     const big = Array.from({ length: 8 }, (_, i) =>
       ccvSet(
         Array.from({ length: 18 }, (_, j) => key(i * 40 + j + 1)),
@@ -264,16 +266,21 @@ describe('S11k: the member crank, behaviour', () => {
     const heavy = await op.generate(
       chainOf(
         crank({
-          mints: [MINT, MINT2],
+          mints: [MINT, MINT2, MINT3],
           ccvs: () => [],
           lanes: () => ({ flagged: true }),
           sections: [section(sectionBody({ sets: big }))],
         }),
         '2i-b3a',
       ),
-      params([MINT, MINT2]),
+      params([MINT, MINT2, MINT3]),
     )
-    assert.equal(programIxs(heavy).filter((i) => nameOf(i) === 'syncMemberCcvs').length, 2)
+    assert.deepEqual(
+      programIxs(heavy)
+        .filter((i) => nameOf(i) === 'syncMemberCcvs')
+        .map((ix) => field(paramsOf(ix), 'members', 'length')),
+      [2, 1],
+    )
   })
 
   it('the re-check re-plans a filtered sync (remoteChainSelectors sealed: B m-8)', async () => {

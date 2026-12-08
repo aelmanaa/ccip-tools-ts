@@ -1,5 +1,5 @@
 /**
- * SDK S11 phase 3, b2 (fenced groups, program `224494d`): the `2i-b2` stage, the `GroupSync`
+ * SDK S11 phase 3, b2 (fenced groups, program `fe831ec`): the `2i-b2` stage, the `GroupSync`
  * decoder and session rules, the fence and page builders and ops, and each group-wide writer's
  * account convention on a fenced group, on coder-built fixtures.
  */
@@ -45,6 +45,7 @@ import {
   GROUP_SYNC_DIRTY_FACTORY,
   GROUP_SYNC_DIRTY_RESET,
   GROUP_SYNC_LEN,
+  ccvCrankRecordRefused,
   counterHookMetas,
   decodePoolGroupSync,
   fencedRecordMetas,
@@ -52,7 +53,6 @@ import {
   foldGroupSync,
   groupSyncCopyPending,
   groupSyncPages,
-  groupSyncRecordSecurityStale,
   groupSyncRecordStale,
   groupSyncResetPending,
   groupSyncSecurityWritePending,
@@ -196,10 +196,8 @@ describe('S11h: the session rules (btp/group_sync.rs)', () => {
     assert.ok(groupSyncSecurityWritePending(reset, 3, false))
     assert.ok(groupSyncSecurityWritePending(copy, 5, true))
     assert.ok(!groupSyncSecurityWritePending(slot({ dirtyTypes: FEE }), 5, true), 'a FEE session')
-    assert.ok(
-      groupSyncRecordSecurityStale(reset, 4, 0),
-      'record_security_stale keeps refusing a reached record',
-    )
+    // fe831ec (Nit-R2): the CCV crank uses the same rule, so a reached record is no longer refused
+    assert.ok(!ccvCrankRecordRefused(reset, 4, 0), 'the crank takes a record the reset reached')
   })
 
   it('choose_slot: slot 3 is SECURITY-only, a second reset is GroupSyncInProgress', () => {
@@ -664,7 +662,7 @@ describe('S11h: group-wide writers on a fenced group', () => {
   })
 })
 
-describe('S11h: tables derived from the handlers at 224494d', () => {
+describe('S11h: tables derived from the handlers at fe831ec', () => {
   it('GRANT_GATED_INSTRUCTIONS: the 45 handlers calling take_role_grants! (b1 added assign_member_policies; b2/b3a none)', () => {
     const derived = [
       'activateGroupCcvsNow',

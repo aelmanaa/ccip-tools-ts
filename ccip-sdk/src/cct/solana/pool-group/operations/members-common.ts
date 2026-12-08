@@ -42,7 +42,7 @@ import { followsMember } from './resync.ts'
 import { laneId } from './write-common.ts'
 
 /**
- * `MAX_MEMBER_REMOTE_CHAINS` (`btp/groups.rs:3276` at `224494d`: `= MAX_GROUP_CHAINS`): 48 before
+ * `MAX_MEMBER_REMOTE_CHAINS` (`btp/groups.rs:3276` at `fe831ec`: `= MAX_GROUP_CHAINS`): 48 before
  * 2i b2, 256 from b2 (review B M-3; the program checks it whether or not the group is fenced, but
  * an unfenced group holds at most 48 chains, so more listed chains only matter on a fenced one).
  * @internal

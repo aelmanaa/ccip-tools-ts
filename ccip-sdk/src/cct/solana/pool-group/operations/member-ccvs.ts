@@ -16,7 +16,7 @@
  *   record, 1,856 B per lane, the old section's decode and merge per member): about 18 one-set
  *   members, 2-3 large ones, 1 maximal one; at 256 entries 6 records and lanes. A batch the
  *   program refuses `MintCcvBatchTooLarge` is split. The packer always sets a compute-unit limit
- *   (256-entry calls take 315k-380k CU).
+ *   (256-entry calls take about 131k-196k CU at `fe831ec`).
  * - **N3-1 (FR3.3)**: after each schedule, before it activates, every eligible lane that is off
  *   (taken off, or left over capacity) is re-flagged here (passed with its record) or its own lane
  *   copy is synced (the follow-ups name it).
@@ -108,7 +108,7 @@ const meta = (pubkey: PublicKey, isWritable: boolean): AccountMeta => ({
   isWritable,
 })
 
-// ─── heap and locks (`bmg/mint_ccvs.rs` at 224494d) ──────────────────────────────────────────
+// ─── heap and locks (`bmg/mint_ccvs.rs` at fe831ec) ──────────────────────────────────────────
 
 /** Heap free at the handler's start (FR2 measure: 27,008 B, minus ~330 B before the decodes). */
 const HEAP_FREE = 26_678
@@ -120,28 +120,59 @@ const LANE_HEAP = 1_856
 const LANE_USED = 1_790
 /** `MEMBER_HEAP`. */
 const MEMBER_HEAP = 1_024
-/** `HEAP_RESERVE`: kept free after each check. */
+/** `HEAP_RESERVE`: kept free after the record and lane checks. */
 const HEAP_RESERVE = 3_072
+/** `MERGE_ENTRY_HEAP` (7 + 16), `MERGE_SET_HEAP`, `MERGE_LANE_HEAP` (follow-up N-R1). */
+const MERGE_ENTRY_HEAP = 23
+const MERGE_SET_HEAP = 128
+const MERGE_LANE_HEAP = 16
+/** What the old section's decode measured: ~7 B per entry and ~80 B per set over its body. */
+const DECODE_ENTRY_USED = 7
+const DECODE_SET_USED = 80
+/** `CHANGED_HEAP`, `LANE_LISTS_HEAP`, `CHANGED_RESERVE`: the changed list and the event. */
+const CHANGED_HEAP = 16
+const LANE_LISTS_HEAP = 32
+const CHANGED_RESERVE = 1_024
+
 /**
- * The heap the program checks before decoding a member's old section (`require_heap` at
- * `224494d`: `old_len + old_len / 2 + MEMBER_HEAP`), and what the decode takes (~1.13 × the body,
- * FR2). The b3a follow-up (`fe831ec`, not merged) adds per-entry, per-set and per-lane terms (N-R1):
- * the one function to swap at the reconcile.
+ * The heap checks the program makes for one member after its lanes (`sync_member_ccvs` at
+ * `fe831ec`, follow-up N-R1), in order, each with what it then spends:
+ * 1. `merge_heap`: the old section's body + 23 B per old entry + 128 B per old set + 16 B per lane
+ *    entry (lanes and evicted chains) + `MEMBER_HEAP`, with no reserve; the decode then takes the
+ *    body + ~7 B per entry + ~80 B per set, the merge 16 B per entry it places;
+ * 2. the changed list and the event: 16 B per changed chain + 32 B per lane entry + 1 KB. The
+ *    changed count is bounded by the old entries plus the lane entries.
+ * The one function to swap when the program's checks move.
  * @internal
  */
-export function oldSectionHeap(m: {
+export function memberSectionHeap(m: {
   lanes: number
+  evict?: number
   bodyLength: number
   entries: number
   sets: number
-}): {
-  need: number
-  used: number
-} {
-  return {
-    need: m.bodyLength + Math.floor(m.bodyLength / 2) + MEMBER_HEAP,
-    used: Math.ceil(m.bodyLength * 1.13) + MEMBER_HEAP,
-  }
+}): { need: number; used: number }[] {
+  const laneEntries = m.lanes + (m.evict ?? 0)
+  const changed = m.entries + laneEntries
+  const merge =
+    m.bodyLength +
+    MERGE_ENTRY_HEAP * m.entries +
+    MERGE_SET_HEAP * m.sets +
+    MERGE_LANE_HEAP * laneEntries +
+    MEMBER_HEAP
+  const lists = CHANGED_HEAP * changed + LANE_LISTS_HEAP * laneEntries
+  return [
+    {
+      need: merge,
+      used:
+        m.bodyLength +
+        DECODE_ENTRY_USED * m.entries +
+        DECODE_SET_USED * m.sets +
+        MERGE_LANE_HEAP * (m.entries + laneEntries) +
+        MEMBER_HEAP,
+    },
+    { need: lists + CHANGED_RESERVE, used: lists },
+  ]
 }
 
 /** Chains of one member slice (a 256-entry page measured 6 records and 6 lanes: R.4). */
@@ -163,27 +194,35 @@ export type MemberCcvSyncRequest = {
 }
 
 /**
- * The heap a chunk needs (`require_heap` at each step: records, then per member its lanes and the
- * old section's decode and merge), walked as the program spends it.
- * @param sections - Per member: its old section's body length, entries and sets (0 for none).
+ * The heap a chunk needs (`require_heap` at each step: records, then per member its lanes and
+ * {@link memberSectionHeap}'s two checks), walked as the program spends it (a bump allocator: what
+ * one member takes stays taken for the next).
+ * @param members - Per member: lanes and evicted chains passed, its old section's body length,
+ *   entries and sets (0 for none).
  * @internal
  */
 export function memberCcvHeapFits(
   records: number,
-  members: readonly { lanes: number; bodyLength: number; entries: number; sets: number }[],
+  members: readonly {
+    lanes: number
+    evict?: number
+    bodyLength: number
+    entries: number
+    sets: number
+  }[],
   groupChains = 0,
 ): boolean {
   // the `Group` decode holds 8 B per chain selector past the 48 the measure had
   let free = HEAP_FREE - 8 * Math.max(0, groupChains - 48)
-  const need = (bytes: number) => bytes + HEAP_RESERVE <= free
-  if (!need(RECORD_HEAP * records)) return false
+  if (RECORD_HEAP * records + HEAP_RESERVE > free) return false
   free -= RECORD_USED * records
   for (const m of members) {
-    if (!need(LANE_HEAP * m.lanes)) return false
+    if (LANE_HEAP * m.lanes + HEAP_RESERVE > free) return false
     free -= LANE_USED * m.lanes
-    const section = oldSectionHeap(m)
-    if (!need(section.need)) return false
-    free -= section.used
+    for (const stage of memberSectionHeap(m)) {
+      if (stage.need > free) return false
+      free -= stage.used
+    }
   }
   return true
 }
@@ -712,7 +751,11 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
                 ) <= 64 &&
                 memberCcvHeapFits(
                   chunkRecords(chunk).length,
-                  chunk.map((s) => ({ lanes: s.request.lanes.length, ...s.section })),
+                  chunk.map((s) => ({
+                    lanes: s.request.lanes.length,
+                    evict: s.request.evict.length,
+                    ...s.section,
+                  })),
                   group.chainSelectors.length,
                 )),
             preludeOf: (chunk) => [

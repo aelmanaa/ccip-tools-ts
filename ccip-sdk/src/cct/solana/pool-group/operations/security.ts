@@ -940,7 +940,7 @@ abstract class SyncCCVs<P extends SyncPoolGroupCCVsParams> extends PoolGroupWrit
       }
     })
     // 2i b2 (review m7): on a fenced group the GroupSync (read only) leads the lanes, and a record
-    // the program refuses (`ccvCrankRecordRefused`: `record_security_stale` at 224494d,
+    // the program refuses (`ccvCrankRecordRefused`: `security_write_pending` at fe831ec,
     // GroupSyncPending) is paged first in each transaction (permissionless, idempotent)
     const sync = await readFenceOf(this.name, chain, ref, group)
     const decodedRecord = policy

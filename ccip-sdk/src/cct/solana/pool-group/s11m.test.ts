@@ -2,10 +2,10 @@
  * Review 35 phase 3 A M-1 (its PoC, kept as the regression test): the write guard takes a
  * CCV_FROM_MINT lane's "before" CCVs from what it enforces (the mint copy), not its own
  * `ChainConfigV2.ccv_config`, which is stale by design on a flagged lane (2i b3a). "After" is the
- * simulated post-state, what the program writes: at `fe831ec` a record → inline move writes the old
- * record's set in force (`release_ccvs`, `assign.rs:940-949`), so nothing changes and nothing is
- * asked; a program that kept the stale copy (`224494d`) shows a change, and the guard asks for
- * `confirmCCVChanges`.
+ * simulated post-state, what the program writes: a record → inline move writes the old record's
+ * set in force (`release_ccvs`, `assign.rs:940-949` at `fe831ec`, already at `224494d`), so nothing
+ * changes and nothing is asked. A post-state that kept the stale copy (the review's premise, which
+ * the program does not do) shows a change, and the guard asks for `confirmCCVChanges`.
  */
 
 import assert from 'node:assert/strict'
@@ -165,7 +165,7 @@ describe('review 35 p3 A M-1: a flagged lane moved inline', () => {
     })
   }
 
-  it('a program that keeps the stale (empty) ccv_config (224494d): the guard asks', async () => {
+  it('a post-state that kept the stale (empty) ccv_config: the guard asks', async () => {
     await assert.rejects(
       moveInline(new Map([[V2, laneV2({ security: 0, flagged: false })]])),
       (e: unknown) =>
@@ -174,7 +174,7 @@ describe('review 35 p3 A M-1: a flagged lane moved inline', () => {
     )
   })
 
-  it("fe831ec release_ccvs writes the record's set in force: nothing changes, nothing is asked", async () => {
+  it("release_ccvs writes the record's set in force: nothing changes, nothing is asked", async () => {
     await moveInline(new Map([[V2, laneV2({ security: 0, flagged: false, outbound: [CCV] })]]))
   })
 })

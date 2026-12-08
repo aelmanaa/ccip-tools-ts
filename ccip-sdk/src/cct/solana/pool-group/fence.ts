@@ -12,7 +12,7 @@
  * (`GroupSyncPending`). Unfenced groups keep every 2h/2i shape.
  *
  * The rules here are ports of `base_token_pool::group_sync` (`btp/group_sync.rs` at
- * chainlink-ccip-solana `224494d`) so the planners can predict the program's refusals.
+ * chainlink-ccip-solana `fe831ec`) so the planners can predict the program's refusals.
  *
  * @packageDocumentation
  */
@@ -352,37 +352,20 @@ export function groupSyncRecordStale(
 }
 
 /**
- * `record_security_stale` (`sync_group_ccvs` / `sync_policy_ccvs`, review m7): a record a session
- * will rewrite for SECURITY, whatever `effective_at`.
- * @internal
- */
-export function groupSyncRecordSecurityStale(
-  slot: PoolGroupSyncSlot,
-  syncedEpoch: number,
-  inherits: number,
-): boolean {
-  const security = typeBit('security')
-  return (
-    slot.active &&
-    syncedEpoch !== slot.epoch &&
-    ((inherits & slot.dirtyTypes & security) !== 0 ||
-      (slot.dirtyTypes & GROUP_SYNC_DIRTY_RESET) !== 0)
-  )
-}
-
-/**
  * The CCV crank's record rule (`sync_group_ccvs` / `sync_policy_ccvs` on a fenced group,
  * `require_security_synced`): whether the program refuses the record (`GroupSyncPending`), so its
- * page must go first. At `224494d` this is `record_security_stale` (every record not stamped in the
- * open epoch while SECURITY or a reset is dirty); the b3a follow-up (`fe831ec`, not merged) changes
- * it to `security_write_pending`. The one function to swap at the reconcile.
+ * page must go first. At `fe831ec` (recheck Nit-R2) it is `security_write_pending`
+ * (`SecurityOwed`), the rule of `sync_member_ccvs` and the per-record SECURITY writers: a record the
+ * open reset already reached, or that does not follow SECURITY, is not refused. Before, at
+ * `224494d`, it was `record_security_stale`. The one function to swap when the rule moves.
  * @internal
  */
 export const ccvCrankRecordRefused = (
   slot: PoolGroupSyncSlot,
   syncedEpoch: number,
   inherits: number,
-): boolean => groupSyncRecordSecurityStale(slot, syncedEpoch, inherits)
+): boolean =>
+  groupSyncSecurityWritePending(slot, syncedEpoch, (inherits & typeBit('security')) !== 0)
 
 /** `reset_pending`: the open reset has not reached the record (`synced_epoch < reset_epoch`). @internal */
 export const groupSyncResetPending = (slot: PoolGroupSyncSlot, syncedEpoch: number): boolean =>

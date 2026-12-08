@@ -173,7 +173,7 @@ describe('S11j: the session as transfers see it', () => {
     assert.match(pending?.reason ?? '', /a quote can pass while the send fails/)
   })
 
-  it('the CCV crank rule at 224494d is record_security_stale (one function to swap)', () => {
+  it('the CCV crank rule at fe831ec is security_write_pending (one function to swap)', () => {
     const slot = {
       slot: 'group' as const,
       policy: null,
@@ -189,6 +189,11 @@ describe('S11j: the session as transfers see it', () => {
     assert.equal(ccvCrankRecordRefused(slot, 5, SECURITY), true)
     assert.equal(ccvCrankRecordRefused(slot, 6, SECURITY), false)
     assert.equal(ccvCrankRecordRefused(slot, 5, FEE), false)
+    // a reset session: refused until the reset reaches the record, whatever it follows; once
+    // reached (synced_epoch >= reset_epoch) taken, though not stamped in the open epoch
+    const reset = { ...slot, dirtyTypes: 1 << 14, epoch: 7, resetEpoch: 5 }
+    assert.equal(ccvCrankRecordRefused(reset, 4, FEE), true)
+    assert.equal(ccvCrankRecordRefused(reset, 5, FEE), false)
   })
 })
 

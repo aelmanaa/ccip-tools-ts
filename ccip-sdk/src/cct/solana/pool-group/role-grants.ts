@@ -119,7 +119,7 @@ export async function readRoleGrants(
 
 /**
  * The instructions whose handler takes trailing role grants (`take_role_grants!`, re-derived from
- * the handlers at `224494d`: b1 added `assign_member_policies`; b2's `group_fence` (owner by
+ * the handlers at `fe831ec`: b1 added `assign_member_policies`; b2's `group_fence` (owner by
  * address), `sync_group_records` and b3a's `sync_member_ccvs` (permissionless) take none).
  * Another instruction parses its remaining accounts positionally, so a grant appended to it would be
  * read as one of them: never append there.

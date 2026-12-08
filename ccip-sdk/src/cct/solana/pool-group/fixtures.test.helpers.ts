@@ -449,7 +449,7 @@ function probeAnswer(accounts: Accounts, tx: VersionedTransaction, features: Pro
   if (at < 0 || !first || accounts.has(first.toBase58())) return undefined
   // a program answers InstructionFallbackNotFound to every probe of a later stage than its own: a
   // 2g program (61671e4) to parity2h, a 2h one (the default, `'all'`) to parity2i, 6b40498 to
-  // parity2iB1, 15f978b to parity2iB2, b2 without b3a to parity2iB3a; 224494d answers every probe
+  // parity2iB1, 15f978b to parity2iB2, b2 without b3a to parity2iB3a; 224494d and fe831ec answer every probe
   const code = at > STAGE_PROBE[features] ? 101 : 3012
   return {
     context: { slot: 100 },
@@ -482,7 +482,7 @@ export function chainWith(
     /**
      * What the feature probes of `PROGRAM` answer: a 2h program (default, every feature up to
      * `parity2h`), a 2i program of a stage (`'2i'` 6b40498, `'2i-b1'` 15f978b, `'2i-b2'` b2,
-     * `'2i-b3a'` 224494d: every feature up to that stage's), a 2g program (no `parity2h`), or `'none'`: no
+     * `'2i-b3a'` fe831ec: every feature up to that stage's), a 2g program (no `parity2h`), or `'none'`: no
      * program data and no probe answers (the test mocks them itself). A test that puts
      * `PROGRAM`'s program data in `accounts` probes on its own too.
      */
