@@ -172,6 +172,31 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
       'move every member off the policy first (assignPoolGroupMemberPolicies to another source)',
     MemberPolicyMissing:
       'pass every named Policy the leaving member is assigned (the SDK does, from a b1-aware release)',
+    // 2i b2 (fenced groups): matched by name, never by number
+    GroupFenceRequired:
+      'an unfenced pool group holds at most 48 chains: fence it first (setPoolGroupFence createSync, wait one inbound execution window, then enable), then add the chain',
+    GroupSyncMissing:
+      "the group is fenced and its GroupSync is not among the accounts (or it is another group's): resolve the transaction again (the resolver adds it), or build it with a b2-aware SDK",
+    GroupSyncPending:
+      "a record the group's open paged session has not stamped yet: page it (syncPoolGroupRecords, permissionless), in the same transaction as the write when a write was refused; a transfer fails closed until then",
+    GroupSyncInProgress:
+      "every session slot this write could use is open, or the policy's reset is still open: page the open session to completion (syncPoolGroupRecords), or the owner abandons it (setPoolGroupFence abandonSession), then write again",
+    BindingFinishStarted:
+      "the paged binding Finish has started: the target's records are frozen until its last page (setPoolGroupRateLimitDecimals finish with the remaining records); only the group owner may cancel it now",
+    GroupAlreadyFenced: 'the group is fenced already (the fence is one way): nothing to do',
+    // 2i b3a (the mint-level CCV copy)
+    MintCcvCopyMissing:
+      "the lane reads its CCVs from the mint's State and the mint has no CCV section: run syncPoolGroupMemberCCVs (permissionless); the CCV view reverts until then, it never answers no CCVs",
+    MintCcvCopyWrongSource:
+      "the mint's CCV section was copied from another SECURITY source than the lane's: run syncPoolGroupMemberCCVs for the lane's source with the lane (it moves it on, or off the copy)",
+    MintCcvMapFull:
+      'the mint copy holds 8 distinct CCV sets and an entry kept must change set: sync that lane copy and take it off in the same transaction (lanesOff), take a newcomer off, or leave its record out',
+    MintCcvLaneRecordMissing:
+      "a lane moves onto the mint copy only with its own chain record passed in the same instruction: pass the record of the lane's chain",
+    MintCcvLaneCopyStale:
+      "a lane leaves the mint copy only onto a current lane copy: run syncPoolGroupCCVs (or syncPoolGroupPolicyCCVs) for the lane first in the same transaction, with the lane's record",
+    MintCcvBatchTooLarge:
+      "the member sync would exhaust the instruction heap: split the batch (fewer members, or a member's lanes over two calls)",
   }
 
 /** Anchor's `AccountDidNotDeserialize`. */

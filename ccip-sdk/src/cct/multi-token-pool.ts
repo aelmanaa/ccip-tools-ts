@@ -415,6 +415,9 @@ export type MultiTokenPoolLane = {
  *   emits before it: an indexer cannot attribute it to its group.
  * - `LANE_ASSIGNMENT_STALE`: a lane of a 2i (b1) pool group does not follow its member's current
  *   policy assignment yet, or cannot (its new record is missing): it fails closed until resynced.
+ * - `GROUP_SYNC_PENDING`: a lane of a fenced 2i (b2) pool group reads a record its group's open
+ *   paged session has not stamped yet, past the session's effective time: it fails closed
+ *   (`GroupSyncPending`) until the record is paged (`syncPoolGroupRecords`, permissionless).
  */
 export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TOKEN_NOT_REGISTERED',
@@ -482,6 +485,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'GROWTH_RENT',
   'RATE_LIMIT_EVENT_MISSING',
   'LANE_ASSIGNMENT_STALE',
+  'GROUP_SYNC_PENDING',
 ] as const
 
 /** One lane check code. */

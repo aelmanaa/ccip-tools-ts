@@ -16,7 +16,7 @@ import {
   SystemProgram,
 } from '@solana/web3.js'
 
-import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-15f978b/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
 import { toLeArray } from '../../../../utils.ts'
@@ -25,6 +25,7 @@ import type { SolanaGenerateParams } from '../../operation.ts'
 import { parsePublicKey, validateInteger } from '../../validate.ts'
 import { type GroupAccount, groupExt2i, poolGroupPdas, poolGroupsCoder } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
+import { MAX_ATOMIC_POOL_GROUP_CHAINS, fencedRecordMetas, isFencedGroup } from '../fence.ts'
 import { isUnread } from '../lane.ts'
 import {
   type PoolGroupProgramStage,
@@ -94,6 +95,11 @@ export type GroupProvidersRequest =
       factory: { program: PublicKey; statics: PublicKey[]; perUidEntry: boolean } | null
       /** The group's chain selectors: every group record is rewritten (`IncompleteGroupChainSet`). */
       chainSelectors: readonly bigint[]
+      /**
+       * 2i b2: the group is fenced: the factory change is a Begin (`[GroupSync, records…]`, the
+       * records inline up to 48, paged above).
+       */
+      fenced?: boolean
     }
 
 /**
@@ -150,9 +156,14 @@ export async function setGroupProvidersInstruction(
     }
     rest = [
       ...(f ? [meta(f.program, false)] : []),
-      ...request.chainSelectors.map((s) =>
-        meta(poolGroupPdas.groupChain(b.program, group, s), true),
-      ),
+      ...fencedRecordMetas(
+        !!request.fenced,
+        b.program,
+        group,
+        request.chainSelectors.map((s) =>
+          meta(poolGroupPdas.groupChain(b.program, group, s), true),
+        ),
+      ).metas,
     ]
   }
   const ix = await createPoolGroupProgram(b.chain, b.program, b.payer)
@@ -417,15 +428,20 @@ export class SetPoolGroupProviders extends PoolGroupWriteOperation<
       )
     }
     const selectors = group.chainSelectors.map(toBigInt)
+    // 2i b2 (P-H a17, FR1 mn-1): on a fenced group a factory change is a Begin with grace 0 (set or
+    // changed: unstamped records close at once); removal keeps the routine grace
+    const fenced = update.kind === 'uidFactory' && isFencedGroup(group)
+    const paged = fenced && selectors.length > MAX_ATOMIC_POOL_GROUP_CHAINS
     const ix = await setGroupProvidersInstruction(
       buildOf(chain, parsed, this.name),
       ref.group,
       authority,
-      update.kind === 'uidFactory' ? { ...update, chainSelectors: selectors } : update,
+      update.kind === 'uidFactory' ? { ...update, chainSelectors: selectors, fenced } : update,
     )
     return {
       group: ref.group,
       items: [singleItem(ix, authority, signerRole(group.owner, authority))],
+      ...(paged && { pagedBegin: { policyId: null } }),
       // a source changes only what later materializations resolve; a factory stops lanes not yet
       // proved: judged so a live lane left failing closed is reported
       judge: update.kind === 'uidFactory' ? { failsClosedSeverity: 'warning' } : null,

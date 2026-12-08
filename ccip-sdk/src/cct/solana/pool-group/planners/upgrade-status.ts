@@ -21,7 +21,9 @@ import {
   poolGroupPdas,
 } from '../accounts.ts'
 import { POOL_GROUP_POLICY_TYPES, toBigInt } from '../decode.ts'
+import { isFencedGroup } from '../fence.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
+import { laneOnMintCopy } from '../mint-ccv.ts'
 import {
   type ParsedPoolGroupRef,
   decodeOwned,
@@ -89,6 +91,26 @@ export const POOL_GROUP_2I_WRITERS = [
     leaves: 'PolicyRemotePoolEntry accounts',
   },
   { instruction: 'group_exit', permissionless: false, leaves: 'exit notices, released slots' },
+  // 2i b1
+  {
+    instruction: 'assign_member_policies',
+    permissionless: false,
+    leaves: 'version-2 GroupMember policy refs, assignment epochs',
+  },
+  {
+    instruction: 'set_group_chain_lanes (policy_id)',
+    permissionless: false,
+    leaves: 'named records in a lane mode',
+  },
+  // 2i b2
+  { instruction: 'group_fence', permissionless: false, leaves: 'GroupSync, a fenced group' },
+  { instruction: 'sync_group_records', permissionless: true, leaves: 'stamped fenced records' },
+  // 2i b3a: past P-L's layout for good (FR.6 rollback floor)
+  {
+    instruction: 'sync_member_ccvs',
+    permissionless: true,
+    leaves: 'State sections (mint CCV copy), CCV_FROM_MINT lanes',
+  },
 ] as const
 
 /** @internal */
@@ -147,7 +169,9 @@ export async function readPoolGroup2iState(
       roleGrantCount: ext.roleGrantCount,
       uidFactoryGeneration: ext.uidFactoryGeneration,
       providerFlags: ext.providerFlags,
+      fenceFlags: ext.fenceFlags,
     },
+    fenced: isFencedGroup(group),
     hasRoleGrants: ext.roleGrantCount > 0,
     hasRemoteTokenSource: (ext.providerFlags & GROUP_HAS_REMOTE_TOKEN_SOURCE) !== 0,
     maxBpsFee10000: group.maxBpsFee >= 10_000,
@@ -159,11 +183,12 @@ export async function readPoolGroup2iState(
       records.some(
         (r) => r.remotePoolEntryCount || r.sendBudgetMode === 'wide' || r.uidFactoryGeneration,
       ) ||
-      laneStates.some((l) => l.synced || l.revision >= 2)
+      laneStates.some((l) => l.synced || l.revision >= 2 || l.ccvFromMint || l.stateSections)
         ? 'closed'
         : laneStates.length
           ? 'open'
           : 'unknown',
+    rollbackFloor: laneStates.some((l) => l.stateSections) ? 'P-L' : null,
     pinnedDrivenLanes: laneStates
       .filter((l) => l.pinnedDriven2h)
       .map((l) => ({ tokenAddress: l.tokenAddress, remoteChainSelector: l.remoteChainSelector })),
@@ -196,7 +221,11 @@ export function lane2iState(
       // review 33-B m-2: any type not on the group default (a named slot or inline) loses the
       // follow-member admission
       POOL_GROUP_POLICY_TYPES.some((type) => ext.typeSource[type].kind !== 'default'),
-    ...(s.token && { stale: poolGroupLaneStale(ext, s.token.slot) }),
+    ccvFromMint: laneOnMintCopy(ext),
+    ...(s.token && {
+      stale: poolGroupLaneStale(ext, s.token.slot),
+      stateSections: (s.token.slot?.suffixBytes ?? 0) > 0,
+    }),
   }
 }
 

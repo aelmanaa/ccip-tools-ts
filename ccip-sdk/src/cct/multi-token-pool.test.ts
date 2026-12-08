@@ -102,9 +102,9 @@ describe('shared runtime tuples', () => {
     // (remote), then RAMP_CHANGED (a Router change, E8 review M4), then the six Solana 2h codes
     // (S8 Q10, routed in S8e), then the Solana 2h groups 3-4 codes (S9 Q12, routed in S9c), then
     // the S9d codes (the S9c review's routed warnings and the migration's stops), then the S9d
-    // review's GROWTH_RENT, then S11's RATE_LIMIT_EVENT_MISSING (2i P-T) and
-    // LANE_ASSIGNMENT_STALE (b1)
-    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-31, -23), [
+    // review's GROWTH_RENT, then S11's RATE_LIMIT_EVENT_MISSING (2i P-T), LANE_ASSIGNMENT_STALE
+    // (b1) and GROUP_SYNC_PENDING (b2)
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-32, -24), [
       'LANE_UNREADABLE',
       'RAMP_CHANGED',
       'LANE_NOT_MIGRATED',
@@ -114,7 +114,7 @@ describe('shared runtime tuples', () => {
       'FTF_BUCKET_MISSING',
       'REMOTE_POOL_RECORD_EMPTY',
     ])
-    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-23, -9), [
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-24, -10), [
       'MEMBER_LANE_UNLINKED',
       'MINT_NOT_MEMBER',
       'MEMBER_LANE_UNCOUNTED',
@@ -130,7 +130,7 @@ describe('shared runtime tuples', () => {
       'FEE_LIST_MOVES_BALANCE',
       'RECORD_TABLE_STALE',
     ])
-    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-9, -2), [
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-10, -3), [
       'V1_LANES_UNCHECKED',
       'LANE_COUNT_DRIFT',
       'DECIMALS_BOUND',
@@ -139,8 +139,9 @@ describe('shared runtime tuples', () => {
       'STATE_LAYOUT_INVALID',
       'GROWTH_RENT',
     ])
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-2), 'RATE_LIMIT_EVENT_MISSING')
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-1), 'LANE_ASSIGNMENT_STALE')
+    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-3), 'RATE_LIMIT_EVENT_MISSING')
+    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-2), 'LANE_ASSIGNMENT_STALE')
+    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-1), 'GROUP_SYNC_PENDING')
     assert.ok(
       MULTI_TOKEN_POOL_LANE_CHECKS.indexOf('REMOTE_UNREADABLE') <
         MULTI_TOKEN_POOL_LANE_CHECKS.indexOf('LANE_UNREADABLE'),

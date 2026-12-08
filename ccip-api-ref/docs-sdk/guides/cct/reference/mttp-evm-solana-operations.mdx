@@ -132,6 +132,8 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | --- | --- |
 | `getPoolGroup2iState` | Reads where a pool group and its lanes stand between 2h and 2i (the program stage, the group's shape, the records, each lane's revision and stamp) and the runbook steps left, in order. |
 | `getPoolGroupGovernanceDelays` | Reads the exit and release delays the deployed pool program enforces (2i P-G `get_governance_delays`). |
+| `getPoolGroupSync` | Reads a pool group's `GroupSync` and its open paged sessions (2i b2 fenced groups). |
+| `getPoolGroupChains` | Lists every chain of a pool group through `observe_group_chains` (2i b2: `observe_group` lists at most 64). |
 | `getPoolGroupTokenPausePlan` | Plans a token pause for the pool group over the token's one pause slot (2i P-G a3, a5): free, held by this group, or contested, with the ways forward (the token owner's co-signature, a join or bind, lane pauses, a left-slot release). |
 | `getPoolGroupUnresyncableExitPlan` | Plans the exit of a member whose lanes no resync can make current (2i b1: a record a following type would read is missing): the token owner drops those chains and closes their lanes in one signed write, then, with `leave`, leaves (the leave passes every assigned `Policy`). |
 | `getPoolGroupTransactionEvents` | Reads the pool-group events a landed transaction emitted, decoded with the vendored IDL (S9 §2.11): the self-CPI events and the log events (`LaneReleaseSaturated`, `MemberLaneCountSaturated`), in log order. |
@@ -158,6 +160,9 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `filePoolGroupExitNotice` ✓ | The token owner files an exit notice against a pause of the pool group that covers its token (2i P-G a1). |
 | `closePoolGroupExitNotice` ✓ | Closes an exit notice; the rent returns to the filer (2i P-G a1). |
 | `releasePoolGroupLeftSlot` ✓ | The token owner frees the slot of a group its token left (2i P-G a2). |
+| `setPoolGroupFence` ✓ | Creates the pool group's `GroupSync`, enables the fence (one way), sets the paged writes' grace, or abandons an open paged session (2i b2). |
+| `syncPoolGroupRecords` ✓ | Stamps the records a fenced pool group's open paged sessions have not reached (2i b2). |
+| `syncPoolGroupMemberCCVs` ✓ | Copies a SECURITY source into its members' mint-level CCV sections and moves their eligible lanes onto it (2i b3a). |
 | `provePoolGroupLaneUid` ✓ | Proves a linked lane's UID against the pool group's factory (2i P-H a17). |
 | `setPoolGroupSendBudget` ✓ | Sets a chain record's send-budget mode, or the owner's recount of its wide lanes (2i P-L §8A). |
 | `resyncPoolGroupMemberLanes` ✓ | Resyncs members' lanes to their current policy assignment (2i b1, permissionless). |

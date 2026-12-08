@@ -1,19 +1,20 @@
 /**
  * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2i groups
- * P-L, P-H, P-T, P-G and b1 merged: layouts and role grants, hooks and providers, the transfer path
- * and rate-limit events, governance and exits, lane modes on named policies and member assignment).
+ * P-L, P-H, P-T, P-G, b1, b2 and b3a merged: layouts and role grants, hooks and providers, the
+ * transfer path and rate-limit events, governance and exits, lane modes on named policies and
+ * member assignment, fenced groups with paged group-wide writes, the mint-level CCV copy).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@15f978b (branch
- * solana-groups-2i: 6b40498 + b1), contracts/target/idl/burnmint_token_pool.json.
- * Codes and encodings are a superset of `pool-groups-7b2843b` (2h): errors and events are
- * appended, new instruction arguments are trailing bytes a 2h program ignores.
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@224494d (branch
+ * solana-groups-2i: 15f978b + b2 + b3a), contracts/target/idl/burnmint_token_pool.json. Codes and
+ * encodings are a superset of `pool-groups-7b2843b` (2h): errors and events are appended, new
+ * instruction arguments are trailing bytes a 2h program ignores.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * instruction and account discriminator checked against the IDL's; regenerate rather than edit.
- * Newtypes are inlined as their single field (identical Borsh layout). `GroupMember` and
- * `GroupRegistry` are not IDL accounts in the program and are decoded by hand. The `event_cpi`
- * instruction (the `emit_cpi!` self-CPI target, discriminator = Anchor's event tag) is left out:
- * clients never call it.
+ * Newtypes are inlined as their single field (identical Borsh layout). `GroupMember`,
+ * `GroupRegistry` and `GroupSync` are not IDL accounts in the program and are decoded by hand. The
+ * `event_cpi` instruction (the `emit_cpi!` self-CPI target, discriminator = Anchor's event tag) is
+ * left out: clients never call it.
  */
 export type BurnmintTokenPoolGroups = {
   version: '2.1.0'
@@ -653,6 +654,28 @@ export type BurnmintTokenPoolGroups = {
       args: [{ name: 'action'; type: { defined: 'GroupExitAction' } }]
     },
     {
+      name: 'groupFence'
+      docs: [
+        "Increment 2i b2: the group owner's fence (`GroupFenceAction`): create the group's",
+        '`GroupSync`, fence every chain record (one way; required above 48 chains), or set the',
+        "routine writes' grace.",
+      ]
+      accounts: [
+        { name: 'group'; isMut: true; isSigner: false },
+        { name: 'groupSync'; isMut: true; isSigner: false },
+        {
+          name: 'authority'
+          isMut: true
+          isSigner: true
+          docs: ['The group owner; pays the `GroupSync` rent.']
+        },
+        { name: 'systemProgram'; isMut: false; isSigner: false },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'action'; type: { defined: 'GroupFenceAction' } }]
+    },
+    {
       name: 'inheritGroupDefault'
       docs: ['Makes one chain record follow the group default again for one class.']
       accounts: [
@@ -1128,6 +1151,13 @@ export type BurnmintTokenPoolGroups = {
       returns: { defined: 'GroupChainPolicyObservation' }
     },
     {
+      name: 'observeGroupChains'
+      docs: ["Increment 2i b2: the group's chains from `offset`, at most 120 (read-only)."]
+      accounts: [{ name: 'group'; isMut: false; isSigner: false }]
+      args: [{ name: 'params'; type: { defined: 'ObserveGroupChainsParams' } }]
+      returns: { vec: 'u64' }
+    },
+    {
       name: 'observeGroupRole'
       docs: [
         'Returns the holders of one group role: inline, then the holders of the `GroupRoleGrant`s',
@@ -1143,6 +1173,16 @@ export type BurnmintTokenPoolGroups = {
       accounts: [{ name: 'group'; isMut: false; isSigner: false }]
       args: [{ name: 'params'; type: { defined: 'ObserveGroupRoleParams' } }]
       returns: { defined: 'GroupRoleHolders' }
+    },
+    {
+      name: 'observeGroupSync'
+      docs: ["Increment 2i b2: the group's `GroupSync` (read-only)."]
+      accounts: [
+        { name: 'group'; isMut: false; isSigner: false },
+        { name: 'groupSync'; isMut: false; isSigner: false },
+      ]
+      args: []
+      returns: { defined: 'GroupSync' }
     },
     {
       name: 'observeHooks'
@@ -2002,6 +2042,52 @@ export type BurnmintTokenPoolGroups = {
         { name: 'program'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'params'; type: { defined: 'SyncGroupCcvsParams' } }]
+    },
+    {
+      name: 'syncGroupRecords'
+      docs: [
+        "Increment 2i b2: one permissionless page of a fenced group's paged write: stamps the",
+        "records passed (any subset of the target's) from the current source; the session closes",
+        'itself once every record is stamped.',
+      ]
+      accounts: [
+        { name: 'group'; isMut: false; isSigner: false },
+        { name: 'groupSync'; isMut: true; isSigner: false },
+        {
+          name: 'cranker'
+          isMut: false
+          isSigner: true
+          docs: [
+            'Anyone: a page only makes records match a source an authorized Begin already wrote.',
+          ]
+        },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'params'; type: { defined: 'SyncGroupRecordsParams' } }]
+    },
+    {
+      name: 'syncMemberCcvs'
+      docs: [
+        "b3a: copies the members' SECURITY source (the group's records or one named policy) into",
+        'their `State` CCV section, and moves their passed lanes on or off that copy',
+        '(permissionless, batched).',
+      ]
+      accounts: [
+        { name: 'group'; isMut: false; isSigner: false },
+        {
+          name: 'payer'
+          isMut: true
+          isSigner: true
+          docs: [
+            'Anyone: the copy is group-authorized data. Pays any growth of the `State` accounts.',
+          ]
+        },
+        { name: 'systemProgram'; isMut: false; isSigner: false },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'params'; type: { defined: 'SyncMemberCcvsParams' } }]
     },
     {
       name: 'syncPolicyCcvs'
@@ -2919,7 +3005,8 @@ export type BurnmintTokenPoolGroups = {
               "every member's `connection_subset_count` is 0, else all of the old policy's records (bounded",
               "by the transaction's account limit, about 55 with one member; b2 pages above). SECURITY by",
               "a non-owner under a notice: all of the old source's records, then all of the new source's",
-              '(either may have none), at most 48 in all. Otherwise none.',
+              "(either may have none), at most 48 in all (b2: a fenced group's `GroupSync` first, counted).",
+              'Otherwise none.',
             ]
             type: 'u8'
           },
@@ -3030,6 +3117,20 @@ export type BurnmintTokenPoolGroups = {
           { name: 'thresholdOutboundCcvs'; type: { vec: 'publicKey' } },
           { name: 'inboundCcvs'; type: { vec: 'publicKey' } },
           { name: 'thresholdInboundCcvs'; type: { vec: 'publicKey' } },
+        ]
+      }
+    },
+    {
+      name: 'CcvCopy'
+      docs: [
+        'One CCV schedule: the set in force and a set still pending with its activation time. Its Borsh',
+        "encoding is a prefix of [`SecurityPolicy`]'s, so it is read from a record in place.",
+      ]
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'current'; type: { defined: 'CcvSet' } },
+          { name: 'pending'; type: { option: { defined: 'PendingCcvSet' } } },
         ]
       }
     },
@@ -3812,6 +3913,23 @@ export type BurnmintTokenPoolGroups = {
           },
           { name: 'bindingProved'; type: 'u32' },
           { name: 'bindingStranded'; type: 'u32' },
+          {
+            name: 'fenced'
+            docs: [
+              'The record is fenced: `group_paused`, `parity_cutover` and `max_bps_fee` above are the',
+              "values in force (the group's `GroupSync` folded in; it must be passed as a remaining",
+              "account), not the record's mirrors.",
+            ]
+            type: 'bool'
+          },
+          { name: 'syncedEpoch'; type: 'u32' },
+          {
+            name: 'maxBpsFee'
+            docs: [
+              'The BPS cap in force on the record (`None`: a record written before the mirror existed).',
+            ]
+            type: { option: 'u16' }
+          },
         ]
       }
     },
@@ -3892,7 +4010,28 @@ export type BurnmintTokenPoolGroups = {
             ]
             type: 'u8'
           },
-          { name: 'reserved'; type: { array: ['u8', 209] } },
+          {
+            name: 'fenceFlags'
+            docs: [
+              'b2 (28 §4.1): [`GROUP_FENCED`] once `enable_group_fence` ran (one way). Carved from',
+              '`reserved`: zero (unfenced) on every group before b2.',
+            ]
+            type: 'u8'
+          },
+          { name: 'reserved'; type: { array: ['u8', 208] } },
+        ]
+      }
+    },
+    {
+      name: 'GroupFenceAction'
+      docs: ['What `group_fence` does.']
+      type: {
+        kind: 'enum'
+        variants: [
+          { name: 'CreateSync'; fields: [{ name: 'graceSecs'; type: { option: 'u32' } }] },
+          { name: 'Enable' },
+          { name: 'SetGrace'; fields: [{ name: 'graceSecs'; type: 'u32' }] },
+          { name: 'AbandonSession'; fields: [{ name: 'policyId'; type: { option: 'u32' } }] },
         ]
       }
     },
@@ -4004,6 +4143,14 @@ export type BurnmintTokenPoolGroups = {
             ]
             type: { defined: 'GroupParity2h' }
           },
+          {
+            name: 'chainCount'
+            docs: [
+              "b2 (appended, 28 §5): the group's chain count. `chain_selectors` lists at most the first",
+              '`OBSERVE_GROUP_CHAINS_INLINE` (64) chains; `observe_group_chains` pages the rest.',
+            ]
+            type: 'u16'
+          },
         ]
       }
     },
@@ -4029,7 +4176,15 @@ export type BurnmintTokenPoolGroups = {
           { name: 'bindingFinishStarted'; type: 'bool' },
           { name: 'bindingAcceptProved'; type: 'bool' },
           { name: 'bindingFinished'; type: 'u16' },
-          { name: 'reserved'; type: { array: ['u8', 45] } },
+          {
+            name: 'bindingStrandedTotal'
+            docs: [
+              'b2 (28 §4.6): the stranded lanes counted by the paged `Finish` so far, reported by',
+              '`RateLimitDecimalsSet` when the last page binds the target. Carved from `reserved`.',
+            ]
+            type: 'u32'
+          },
+          { name: 'reserved'; type: { array: ['u8', 41] } },
         ]
       }
     },
@@ -4163,13 +4318,52 @@ export type BurnmintTokenPoolGroups = {
           { name: 'version'; type: 'u8' },
           { name: 'bump'; type: 'u8' },
           { name: 'group'; type: 'publicKey' },
-          { name: 'paused'; type: 'bool' },
+          {
+            name: 'paused'
+            docs: [
+              "The group's pause, cutover and BPS cap: on a fenced group the transfer path folds them into",
+              'the chain record it reads (28 §4.7), so their writers are O(1).',
+            ]
+            type: 'bool'
+          },
           { name: 'parityCutover'; type: 'bool' },
           { name: 'maxBpsFee'; type: 'u16' },
-          { name: 'epochCounter'; type: 'u32' },
+          {
+            name: 'epochCounter'
+            docs: ["Every Begin takes the next value (never reused): the sessions' epochs."]
+            type: 'u32'
+          },
           { name: 'groupSlot'; type: { defined: 'GroupSyncSlot' } },
           { name: 'policySlots'; type: { array: [{ defined: 'GroupSyncPolicySlot' }, 4] } },
-          { name: 'reserved'; type: { array: ['u8', 64] } },
+          {
+            name: 'graceSecs'
+            docs: [
+              'b2: the grace of routine Begins, in seconds (at most `MAX_GROUP_SYNC_GRACE`), carved from',
+              '`reserved`.',
+            ]
+            type: 'u32'
+          },
+          {
+            name: 'resetAt'
+            docs: [
+              "b2 fix round 1 (review 34-A CR-1): per policy slot, the time its session's reset applies at:",
+              'the `now` of the Begin that first brought `DIRTY_RESET` into the active slot (the source was',
+              'reset then). Pages reset records at this time, never at an earlier `effective_at` that came',
+              'from another Begin sharing the slot. Carved from `reserved`.',
+            ]
+            type: { array: ['i64', 4] }
+          },
+          {
+            name: 'resetEpoch'
+            docs: [
+              'b2 fix round 3 (recheck 34-FR2 R-1): per policy slot, the epoch of the Begin that brought',
+              'the open reset. A page resets only a record last stamped before it (`synced_epoch <',
+              'reset_epoch`), so a later supersede (new epoch) never resets a record the reset already',
+              'reached. Carved from `reserved`.',
+            ]
+            type: { array: ['u32', 4] }
+          },
+          { name: 'reserved'; type: { array: ['u8', 12] } },
         ]
       }
     },
@@ -4636,6 +4830,36 @@ export type BurnmintTokenPoolGroups = {
       }
     },
     {
+      name: 'MemberCcvSync'
+      docs: [
+        'One member of `sync_member_ccvs`: after its `GroupMember`, `State` (writable) and the pool',
+        "owner's wallet (writable only when its section shrinks: it gets the rent back), `lane_count`",
+        'of its `ChainConfigV2` lanes (writable), then one lane PDA (read only) per `evict_chains`.',
+      ]
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'laneCount'; type: 'u8' },
+          {
+            name: 'lanesOff'
+            docs: [
+              'Bit `i`: lane `i` leaves the mint copy (back to its own lane copy, which burn and mint',
+              'check by contents), whatever its source. Anyone may ask (36-B M-1).',
+            ]
+            type: 'u64'
+          },
+          {
+            name: 'evictChains'
+            docs: [
+              "Chains whose entry goes: each proven by the member's lane PDA on that chain, which must be",
+              'uninitialized or not on the mint copy.',
+            ]
+            type: { vec: 'u64' }
+          },
+        ]
+      }
+    },
+    {
       name: 'MemberExt2i'
       docs: [
         "b1's per-member assignment (27 L2, L-B5): one policy per type, stored as `policy_id + 1` (0 = the",
@@ -4786,6 +5010,54 @@ export type BurnmintTokenPoolGroups = {
       }
     },
     {
+      name: 'MintCcvChain'
+      docs: [
+        "A chain whose record does not follow the source's default: its set's index in",
+        '[`MintCcvSection::sets`].',
+      ]
+      type: {
+        kind: 'struct'
+        fields: [{ name: 'remoteChainSelector'; type: 'u64' }, { name: 'set'; type: 'u8' }]
+      }
+    },
+    {
+      name: 'MintCcvSection'
+      docs: [
+        "The body of a mint's CCV section (study 27 §4.2, 26 §8.6 L-B6), after the section header",
+        '(`StateSections`), written only by `sync_member_ccvs`.',
+      ]
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'version'; type: 'u8' },
+          {
+            name: 'source'
+            docs: [
+              "The SECURITY source the copy was taken from: `Pubkey::default()` = the group's own records,",
+              "else the named `Policy` account. The member's assignment at sync time (27 L-B3: compared",
+              "with the lane's SECURITY source, which a lane names by key, not by id).",
+            ]
+            type: 'publicKey'
+          },
+          {
+            name: 'sets'
+            docs: ['Distinct schedules, at most [`MAX_MINT_CCV_SETS`].']
+            type: { vec: { defined: 'CcvCopy' } }
+          },
+          {
+            name: 'defaultSet'
+            docs: ["Index of the source default's schedule in `sets`."]
+            type: 'u8'
+          },
+          {
+            name: 'chains'
+            docs: ['Chains served by another set than the default, sorted by selector, each once.']
+            type: { vec: { defined: 'MintCcvChain' } }
+          },
+        ]
+      }
+    },
+    {
       name: 'NestedResolveAccountsParams'
       docs: [
         'Resolution parameters used by nested resolvers. Rather than the full ix_data and a metadata',
@@ -4858,6 +5130,10 @@ export type BurnmintTokenPoolGroups = {
           },
         ]
       }
+    },
+    {
+      name: 'ObserveGroupChainsParams'
+      type: { kind: 'struct'; fields: [{ name: 'offset'; type: 'u16' }] }
     },
     {
       name: 'ObserveGroupRoleParams'
@@ -6073,6 +6349,53 @@ export type BurnmintTokenPoolGroups = {
       type: { kind: 'struct'; fields: [{ name: 'remoteChainSelector'; type: 'u64' }] }
     },
     {
+      name: 'SyncGroupRecordsParams'
+      type: {
+        kind: 'struct'
+        fields: [
+          {
+            name: 'policyId'
+            docs: [
+              "`None`: the group's chain records; `Some(id)`: named policy `id`'s (its `Policy` is the",
+              'first remaining account, then its records).',
+            ]
+            type: { option: 'u32' }
+          },
+        ]
+      }
+    },
+    {
+      name: 'SyncMemberCcvsParams'
+      type: {
+        kind: 'struct'
+        fields: [
+          {
+            name: 'policyId'
+            docs: [
+              "`None`: the group's own SECURITY records. `Some(id)`: named policy `id`, which must carry",
+              'SECURITY; its `Policy` account is the first remaining account.',
+            ]
+            type: { option: 'u32' }
+          },
+          {
+            name: 'recordCount'
+            docs: [
+              'How many chain records of the source follow (read only): `GroupChainPolicy` accounts for',
+              'the group, `PolicyChainRecord` accounts for a named policy, each chain once. A record',
+              'creates an entry only for a chain whose lane of the member is passed and moves on, and',
+              'updates an existing entry; any other record changes nothing (fix round 1, 36-A MJ-1).',
+            ]
+            type: 'u8'
+          },
+          {
+            name: 'members'
+            docs: ["One per member, in the order of the members' accounts."]
+            type: { vec: { defined: 'MemberCcvSync' } }
+          },
+        ]
+      }
+    },
+    {
       name: 'SyncPolicyCcvsParams'
       type: {
         kind: 'struct'
@@ -6188,6 +6511,10 @@ export type BurnmintTokenPoolGroups = {
         { name: 'member'; type: { defined: 'GroupMember' }; index: false },
         { name: 'ext'; type: { defined: 'MemberExt2i' }; index: false },
       ]
+    },
+    {
+      name: 'MintCcvSectionLayout'
+      fields: [{ name: 'section'; type: { defined: 'MintCcvSection' }; index: false }]
     },
   ]
   errors: [
@@ -6878,6 +7205,28 @@ export const IDL: BurnmintTokenPoolGroups = {
       args: [{ name: 'action', type: { defined: 'GroupExitAction' } }],
     },
     {
+      name: 'groupFence',
+      docs: [
+        "Increment 2i b2: the group owner's fence (`GroupFenceAction`): create the group's",
+        '`GroupSync`, fence every chain record (one way; required above 48 chains), or set the',
+        "routine writes' grace.",
+      ],
+      accounts: [
+        { name: 'group', isMut: true, isSigner: false },
+        { name: 'groupSync', isMut: true, isSigner: false },
+        {
+          name: 'authority',
+          isMut: true,
+          isSigner: true,
+          docs: ['The group owner; pays the `GroupSync` rent.'],
+        },
+        { name: 'systemProgram', isMut: false, isSigner: false },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'action', type: { defined: 'GroupFenceAction' } }],
+    },
+    {
       name: 'inheritGroupDefault',
       docs: ['Makes one chain record follow the group default again for one class.'],
       accounts: [
@@ -7362,6 +7711,13 @@ export const IDL: BurnmintTokenPoolGroups = {
       returns: { defined: 'GroupChainPolicyObservation' },
     },
     {
+      name: 'observeGroupChains',
+      docs: ["Increment 2i b2: the group's chains from `offset`, at most 120 (read-only)."],
+      accounts: [{ name: 'group', isMut: false, isSigner: false }],
+      args: [{ name: 'params', type: { defined: 'ObserveGroupChainsParams' } }],
+      returns: { vec: 'u64' },
+    },
+    {
       name: 'observeGroupRole',
       docs: [
         'Returns the holders of one group role: inline, then the holders of the `GroupRoleGrant`s',
@@ -7377,6 +7733,16 @@ export const IDL: BurnmintTokenPoolGroups = {
       accounts: [{ name: 'group', isMut: false, isSigner: false }],
       args: [{ name: 'params', type: { defined: 'ObserveGroupRoleParams' } }],
       returns: { defined: 'GroupRoleHolders' },
+    },
+    {
+      name: 'observeGroupSync',
+      docs: ["Increment 2i b2: the group's `GroupSync` (read-only)."],
+      accounts: [
+        { name: 'group', isMut: false, isSigner: false },
+        { name: 'groupSync', isMut: false, isSigner: false },
+      ],
+      args: [],
+      returns: { defined: 'GroupSync' },
     },
     {
       name: 'observeHooks',
@@ -8244,6 +8610,52 @@ export const IDL: BurnmintTokenPoolGroups = {
         { name: 'program', isMut: false, isSigner: false },
       ],
       args: [{ name: 'params', type: { defined: 'SyncGroupCcvsParams' } }],
+    },
+    {
+      name: 'syncGroupRecords',
+      docs: [
+        "Increment 2i b2: one permissionless page of a fenced group's paged write: stamps the",
+        "records passed (any subset of the target's) from the current source; the session closes",
+        'itself once every record is stamped.',
+      ],
+      accounts: [
+        { name: 'group', isMut: false, isSigner: false },
+        { name: 'groupSync', isMut: true, isSigner: false },
+        {
+          name: 'cranker',
+          isMut: false,
+          isSigner: true,
+          docs: [
+            'Anyone: a page only makes records match a source an authorized Begin already wrote.',
+          ],
+        },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'params', type: { defined: 'SyncGroupRecordsParams' } }],
+    },
+    {
+      name: 'syncMemberCcvs',
+      docs: [
+        "b3a: copies the members' SECURITY source (the group's records or one named policy) into",
+        'their `State` CCV section, and moves their passed lanes on or off that copy',
+        '(permissionless, batched).',
+      ],
+      accounts: [
+        { name: 'group', isMut: false, isSigner: false },
+        {
+          name: 'payer',
+          isMut: true,
+          isSigner: true,
+          docs: [
+            'Anyone: the copy is group-authorized data. Pays any growth of the `State` accounts.',
+          ],
+        },
+        { name: 'systemProgram', isMut: false, isSigner: false },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'params', type: { defined: 'SyncMemberCcvsParams' } }],
     },
     {
       name: 'syncPolicyCcvs',
@@ -9167,7 +9579,8 @@ export const IDL: BurnmintTokenPoolGroups = {
               "every member's `connection_subset_count` is 0, else all of the old policy's records (bounded",
               "by the transaction's account limit, about 55 with one member; b2 pages above). SECURITY by",
               "a non-owner under a notice: all of the old source's records, then all of the new source's",
-              '(either may have none), at most 48 in all. Otherwise none.',
+              "(either may have none), at most 48 in all (b2: a fenced group's `GroupSync` first, counted).",
+              'Otherwise none.',
             ],
             type: 'u8',
           },
@@ -9281,6 +9694,20 @@ export const IDL: BurnmintTokenPoolGroups = {
           { name: 'thresholdOutboundCcvs', type: { vec: 'publicKey' } },
           { name: 'inboundCcvs', type: { vec: 'publicKey' } },
           { name: 'thresholdInboundCcvs', type: { vec: 'publicKey' } },
+        ],
+      },
+    },
+    {
+      name: 'CcvCopy',
+      docs: [
+        'One CCV schedule: the set in force and a set still pending with its activation time. Its Borsh',
+        "encoding is a prefix of [`SecurityPolicy`]'s, so it is read from a record in place.",
+      ],
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'current', type: { defined: 'CcvSet' } },
+          { name: 'pending', type: { option: { defined: 'PendingCcvSet' } } },
         ],
       },
     },
@@ -10071,6 +10498,23 @@ export const IDL: BurnmintTokenPoolGroups = {
           },
           { name: 'bindingProved', type: 'u32' },
           { name: 'bindingStranded', type: 'u32' },
+          {
+            name: 'fenced',
+            docs: [
+              'The record is fenced: `group_paused`, `parity_cutover` and `max_bps_fee` above are the',
+              "values in force (the group's `GroupSync` folded in; it must be passed as a remaining",
+              "account), not the record's mirrors.",
+            ],
+            type: 'bool',
+          },
+          { name: 'syncedEpoch', type: 'u32' },
+          {
+            name: 'maxBpsFee',
+            docs: [
+              'The BPS cap in force on the record (`None`: a record written before the mirror existed).',
+            ],
+            type: { option: 'u16' },
+          },
         ],
       },
     },
@@ -10151,7 +10595,28 @@ export const IDL: BurnmintTokenPoolGroups = {
             ],
             type: 'u8',
           },
-          { name: 'reserved', type: { array: ['u8', 209] } },
+          {
+            name: 'fenceFlags',
+            docs: [
+              'b2 (28 §4.1): [`GROUP_FENCED`] once `enable_group_fence` ran (one way). Carved from',
+              '`reserved`: zero (unfenced) on every group before b2.',
+            ],
+            type: 'u8',
+          },
+          { name: 'reserved', type: { array: ['u8', 208] } },
+        ],
+      },
+    },
+    {
+      name: 'GroupFenceAction',
+      docs: ['What `group_fence` does.'],
+      type: {
+        kind: 'enum',
+        variants: [
+          { name: 'CreateSync', fields: [{ name: 'graceSecs', type: { option: 'u32' } }] },
+          { name: 'Enable' },
+          { name: 'SetGrace', fields: [{ name: 'graceSecs', type: 'u32' }] },
+          { name: 'AbandonSession', fields: [{ name: 'policyId', type: { option: 'u32' } }] },
         ],
       },
     },
@@ -10263,6 +10728,14 @@ export const IDL: BurnmintTokenPoolGroups = {
             ],
             type: { defined: 'GroupParity2h' },
           },
+          {
+            name: 'chainCount',
+            docs: [
+              "b2 (appended, 28 §5): the group's chain count. `chain_selectors` lists at most the first",
+              '`OBSERVE_GROUP_CHAINS_INLINE` (64) chains; `observe_group_chains` pages the rest.',
+            ],
+            type: 'u16',
+          },
         ],
       },
     },
@@ -10288,7 +10761,15 @@ export const IDL: BurnmintTokenPoolGroups = {
           { name: 'bindingFinishStarted', type: 'bool' },
           { name: 'bindingAcceptProved', type: 'bool' },
           { name: 'bindingFinished', type: 'u16' },
-          { name: 'reserved', type: { array: ['u8', 45] } },
+          {
+            name: 'bindingStrandedTotal',
+            docs: [
+              'b2 (28 §4.6): the stranded lanes counted by the paged `Finish` so far, reported by',
+              '`RateLimitDecimalsSet` when the last page binds the target. Carved from `reserved`.',
+            ],
+            type: 'u32',
+          },
+          { name: 'reserved', type: { array: ['u8', 41] } },
         ],
       },
     },
@@ -10422,13 +10903,52 @@ export const IDL: BurnmintTokenPoolGroups = {
           { name: 'version', type: 'u8' },
           { name: 'bump', type: 'u8' },
           { name: 'group', type: 'publicKey' },
-          { name: 'paused', type: 'bool' },
+          {
+            name: 'paused',
+            docs: [
+              "The group's pause, cutover and BPS cap: on a fenced group the transfer path folds them into",
+              'the chain record it reads (28 §4.7), so their writers are O(1).',
+            ],
+            type: 'bool',
+          },
           { name: 'parityCutover', type: 'bool' },
           { name: 'maxBpsFee', type: 'u16' },
-          { name: 'epochCounter', type: 'u32' },
+          {
+            name: 'epochCounter',
+            docs: ["Every Begin takes the next value (never reused): the sessions' epochs."],
+            type: 'u32',
+          },
           { name: 'groupSlot', type: { defined: 'GroupSyncSlot' } },
           { name: 'policySlots', type: { array: [{ defined: 'GroupSyncPolicySlot' }, 4] } },
-          { name: 'reserved', type: { array: ['u8', 64] } },
+          {
+            name: 'graceSecs',
+            docs: [
+              'b2: the grace of routine Begins, in seconds (at most `MAX_GROUP_SYNC_GRACE`), carved from',
+              '`reserved`.',
+            ],
+            type: 'u32',
+          },
+          {
+            name: 'resetAt',
+            docs: [
+              "b2 fix round 1 (review 34-A CR-1): per policy slot, the time its session's reset applies at:",
+              'the `now` of the Begin that first brought `DIRTY_RESET` into the active slot (the source was',
+              'reset then). Pages reset records at this time, never at an earlier `effective_at` that came',
+              'from another Begin sharing the slot. Carved from `reserved`.',
+            ],
+            type: { array: ['i64', 4] },
+          },
+          {
+            name: 'resetEpoch',
+            docs: [
+              'b2 fix round 3 (recheck 34-FR2 R-1): per policy slot, the epoch of the Begin that brought',
+              'the open reset. A page resets only a record last stamped before it (`synced_epoch <',
+              'reset_epoch`), so a later supersede (new epoch) never resets a record the reset already',
+              'reached. Carved from `reserved`.',
+            ],
+            type: { array: ['u32', 4] },
+          },
+          { name: 'reserved', type: { array: ['u8', 12] } },
         ],
       },
     },
@@ -10900,6 +11420,36 @@ export const IDL: BurnmintTokenPoolGroups = {
       },
     },
     {
+      name: 'MemberCcvSync',
+      docs: [
+        'One member of `sync_member_ccvs`: after its `GroupMember`, `State` (writable) and the pool',
+        "owner's wallet (writable only when its section shrinks: it gets the rent back), `lane_count`",
+        'of its `ChainConfigV2` lanes (writable), then one lane PDA (read only) per `evict_chains`.',
+      ],
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'laneCount', type: 'u8' },
+          {
+            name: 'lanesOff',
+            docs: [
+              'Bit `i`: lane `i` leaves the mint copy (back to its own lane copy, which burn and mint',
+              'check by contents), whatever its source. Anyone may ask (36-B M-1).',
+            ],
+            type: 'u64',
+          },
+          {
+            name: 'evictChains',
+            docs: [
+              "Chains whose entry goes: each proven by the member's lane PDA on that chain, which must be",
+              'uninitialized or not on the mint copy.',
+            ],
+            type: { vec: 'u64' },
+          },
+        ],
+      },
+    },
+    {
       name: 'MemberExt2i',
       docs: [
         "b1's per-member assignment (27 L2, L-B5): one policy per type, stored as `policy_id + 1` (0 = the",
@@ -11050,6 +11600,57 @@ export const IDL: BurnmintTokenPoolGroups = {
       },
     },
     {
+      name: 'MintCcvChain',
+      docs: [
+        "A chain whose record does not follow the source's default: its set's index in",
+        '[`MintCcvSection::sets`].',
+      ],
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'remoteChainSelector', type: 'u64' },
+          { name: 'set', type: 'u8' },
+        ],
+      },
+    },
+    {
+      name: 'MintCcvSection',
+      docs: [
+        "The body of a mint's CCV section (study 27 §4.2, 26 §8.6 L-B6), after the section header",
+        '(`StateSections`), written only by `sync_member_ccvs`.',
+      ],
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'version', type: 'u8' },
+          {
+            name: 'source',
+            docs: [
+              "The SECURITY source the copy was taken from: `Pubkey::default()` = the group's own records,",
+              "else the named `Policy` account. The member's assignment at sync time (27 L-B3: compared",
+              "with the lane's SECURITY source, which a lane names by key, not by id).",
+            ],
+            type: 'publicKey',
+          },
+          {
+            name: 'sets',
+            docs: ['Distinct schedules, at most [`MAX_MINT_CCV_SETS`].'],
+            type: { vec: { defined: 'CcvCopy' } },
+          },
+          {
+            name: 'defaultSet',
+            docs: ["Index of the source default's schedule in `sets`."],
+            type: 'u8',
+          },
+          {
+            name: 'chains',
+            docs: ['Chains served by another set than the default, sorted by selector, each once.'],
+            type: { vec: { defined: 'MintCcvChain' } },
+          },
+        ],
+      },
+    },
+    {
       name: 'NestedResolveAccountsParams',
       docs: [
         'Resolution parameters used by nested resolvers. Rather than the full ix_data and a metadata',
@@ -11122,6 +11723,10 @@ export const IDL: BurnmintTokenPoolGroups = {
           },
         ],
       },
+    },
+    {
+      name: 'ObserveGroupChainsParams',
+      type: { kind: 'struct', fields: [{ name: 'offset', type: 'u16' }] },
     },
     {
       name: 'ObserveGroupRoleParams',
@@ -12355,6 +12960,53 @@ export const IDL: BurnmintTokenPoolGroups = {
       type: { kind: 'struct', fields: [{ name: 'remoteChainSelector', type: 'u64' }] },
     },
     {
+      name: 'SyncGroupRecordsParams',
+      type: {
+        kind: 'struct',
+        fields: [
+          {
+            name: 'policyId',
+            docs: [
+              "`None`: the group's chain records; `Some(id)`: named policy `id`'s (its `Policy` is the",
+              'first remaining account, then its records).',
+            ],
+            type: { option: 'u32' },
+          },
+        ],
+      },
+    },
+    {
+      name: 'SyncMemberCcvsParams',
+      type: {
+        kind: 'struct',
+        fields: [
+          {
+            name: 'policyId',
+            docs: [
+              "`None`: the group's own SECURITY records. `Some(id)`: named policy `id`, which must carry",
+              'SECURITY; its `Policy` account is the first remaining account.',
+            ],
+            type: { option: 'u32' },
+          },
+          {
+            name: 'recordCount',
+            docs: [
+              'How many chain records of the source follow (read only): `GroupChainPolicy` accounts for',
+              'the group, `PolicyChainRecord` accounts for a named policy, each chain once. A record',
+              'creates an entry only for a chain whose lane of the member is passed and moves on, and',
+              'updates an existing entry; any other record changes nothing (fix round 1, 36-A MJ-1).',
+            ],
+            type: 'u8',
+          },
+          {
+            name: 'members',
+            docs: ["One per member, in the order of the members' accounts."],
+            type: { vec: { defined: 'MemberCcvSync' } },
+          },
+        ],
+      },
+    },
+    {
       name: 'SyncPolicyCcvsParams',
       type: {
         kind: 'struct',
@@ -12473,6 +13125,10 @@ export const IDL: BurnmintTokenPoolGroups = {
         { name: 'member', type: { defined: 'GroupMember' }, index: false },
         { name: 'ext', type: { defined: 'MemberExt2i' }, index: false },
       ],
+    },
+    {
+      name: 'MintCcvSectionLayout',
+      fields: [{ name: 'section', type: { defined: 'MintCcvSection' }, index: false }],
     },
   ],
   errors: [

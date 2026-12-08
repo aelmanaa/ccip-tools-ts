@@ -251,6 +251,10 @@ export type GroupChainOpts = {
   inherits?: number
   /** The cap the record mirrors (`max_bps_fee`, set). */
   maxBpsFee?: number
+  /** 2i b2: the record is fenced by its group's `GroupSync`. */
+  fenced?: boolean
+  /** 2i b2: the epoch it was last stamped with (fenced records). */
+  syncedEpoch?: number
   /** The record's FEE BPS (finality tier). */
   feeBps?: number
   /** The record's CONNECTION remote pools; defaults to `[POLICY_POOL]`. */
@@ -292,6 +296,8 @@ export function groupChainData(opts: GroupChainOpts = {}): Buffer {
     })
     if (opts.maxBpsFee !== undefined)
       Object.assign(v, { maxBpsFee: opts.maxBpsFee, maxBpsFeeSet: true })
+    // 2i b2: a fenced record and the epoch it was last stamped with
+    if (opts.fenced) Object.assign(v, { fenced: true, syncedEpoch: opts.syncedEpoch ?? 0 })
     if (opts.longFee)
       Object.assign(
         (v.policy as { fee: { tokenTransferFeeConfig: Record<string, unknown> } }).fee
@@ -416,21 +422,20 @@ const PROBE_TAGS = [
   'bind_group_member', // `parity2h` since S9a (Q1)
   'set_group_providers', // `parity2i` (2i P-H), S11
   'assign_member_policies', // `parity2iB1` (2i b1), S11 phase 2
+  'group_fence', // `parity2iB2` (2i b2), S11 phase 3
+  'sync_member_ccvs', // `parity2iB3a` (2i b3a), S11 phase 3
 ].map((n) => sighash('global', n))
-const PARITY_2H_PROBE = 5
-const PARITY_2I_PROBE = 6
-const PARITY_2I_B1_PROBE = 7
+/** The probe index of each stage's feature (`2h` from `parity2h` on). */
+const STAGE_PROBE = { '2g': 4, all: 5, '2i': 6, '2i-b1': 7, '2i-b2': 8, '2i-b3a': 9 } as const
+/** What the feature probes answer: a stage, or `'all'` (a 2h program). */
+export type ProbeFeatures = keyof typeof STAGE_PROBE
 
 /**
  * A `simulateTransaction` answer for a feature probe (`AccountNotInitialized`: present), or
  * `undefined` when the transaction is no probe: its last instruction carries a probe tag and its
  * first account (the fresh group) is not among `accounts`.
  */
-function probeAnswer(
-  accounts: Accounts,
-  tx: VersionedTransaction,
-  features: 'all' | '2g' | '2i' | '2i-b1',
-) {
+function probeAnswer(accounts: Accounts, tx: VersionedTransaction, features: ProbeFeatures) {
   const ixs = tx.message.compiledInstructions
   const ix = ixs[ixs.length - 1]
   if (!ix) return undefined
@@ -438,15 +443,10 @@ function probeAnswer(
   const at = PROBE_TAGS.findIndex((t) => t.equals(tag))
   const first = tx.message.staticAccountKeys[ix.accountKeyIndexes[0] ?? -1]
   if (at < 0 || !first || accounts.has(first.toBase58())) return undefined
-  // a 2g program (61671e4) answers the parity2h probe with InstructionFallbackNotFound, a 2h one
-  // (the default, `'all'`) the parity2i probe, a 2i one before b1 (6b40498) the parity2iB1 probe;
-  // a 2i program with b1 (15f978b) answers every probe
-  const is2i = features === '2i' || features === '2i-b1'
-  const absent =
-    (at === PARITY_2I_B1_PROBE && features !== '2i-b1') ||
-    (at === PARITY_2I_PROBE && !is2i) ||
-    (at === PARITY_2H_PROBE && features === '2g')
-  const code = absent ? 101 : 3012
+  // a program answers InstructionFallbackNotFound to every probe of a later stage than its own: a
+  // 2g program (61671e4) to parity2h, a 2h one (the default, `'all'`) to parity2i, 6b40498 to
+  // parity2iB1, 15f978b to parity2iB2, b2 without b3a to parity2iB3a; 224494d answers every probe
+  const code = at > STAGE_PROBE[features] ? 101 : 3012
   return {
     context: { slot: 100 },
     value: { err: { InstructionError: [ixs.length - 1, { Custom: code }] }, logs: [] },
@@ -476,13 +476,13 @@ export function chainWith(
     /** Counts `getMultipleAccountsInfo` calls. */
     calls?: { multi: number }
     /**
-     * What the feature probes of `PROGRAM` answer: a 2h program (default, every feature but
-     * `parity2i` and `parity2iB1`), a 2i program before b1 (`'2i'`: all but `parity2iB1`), a 2i
-     * program with b1 (`'2i-b1'`: every feature), a 2g program (no `parity2h`), or `'none'`: no
+     * What the feature probes of `PROGRAM` answer: a 2h program (default, every feature up to
+     * `parity2h`), a 2i program of a stage (`'2i'` 6b40498, `'2i-b1'` 15f978b, `'2i-b2'` b2,
+     * `'2i-b3a'` 224494d: every feature up to that stage's), a 2g program (no `parity2h`), or `'none'`: no
      * program data and no probe answers (the test mocks them itself). A test that puts
      * `PROGRAM`'s program data in `accounts` probes on its own too.
      */
-    features?: 'all' | '2g' | '2i' | '2i-b1' | 'none'
+    features?: ProbeFeatures | 'none'
   } = {},
 ): SolanaChain {
   const programData = deriveTokenPoolProgramDataPda(PROGRAM).toBase58()

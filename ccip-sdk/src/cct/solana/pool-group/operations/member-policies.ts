@@ -10,7 +10,12 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
-import { type TransactionInstruction, PublicKey, SystemProgram } from '@solana/web3.js'
+import {
+  type AccountMeta,
+  type TransactionInstruction,
+  PublicKey,
+  SystemProgram,
+} from '@solana/web3.js'
 
 import type { LaneRecordType } from '../../../../chain.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
@@ -30,11 +35,13 @@ import {
   subsetBitSet,
 } from '../accounts.ts'
 import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, toBigInt } from '../decode.ts'
+import { groupSyncDirtiesSecurity, groupSyncMeta, groupSyncOpenSlot } from '../fence.ts'
 import type { IdlPolicySections } from '../lane.ts'
 import {
   createPoolGroupProgram,
   poolGroupProgramStage,
   requireStage,
+  stageAtLeast,
   withWritableKey,
 } from '../program.ts'
 import {
@@ -75,6 +82,7 @@ import {
   validateSelector,
 } from './common.ts'
 import { LANE_MODES, idlMode, modeOf, namedMembers } from './driven-lanes.ts'
+import { readFenceOf } from './group-sync.ts'
 import { meta } from './lanes.ts'
 import { requireCarried } from './policies.ts'
 import { memberResyncLanes, resyncInstructions, staleFinding } from './resync.ts'
@@ -390,8 +398,22 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
     // own subset lists (index-addressed, not checked by the program) are offered for clearing
     const groupBits =
       connection && policyId === null ? await groupSubsetBits(chain, ref, groupChains, members) : []
+    // 2i b2 (note 34 O-1): on a fenced group the notice move takes the GroupSync before the records
+    // (counted in `record_count`) and is refused while either source has a SECURITY session open
+    const sync = notice ? await readFenceOf(this.name, chain, ref, group) : null
+    if (sync)
+      for (const id of [previous, policyId]) {
+        const slot = groupSyncOpenSlot(sync, id === null ? null : policyAt(id))
+        if (slot && groupSyncDirtiesSecurity(slot.dirtyTypes))
+          throw new CCTParamsInvalidError(
+            this.name,
+            'policyId',
+            `${id === null ? "the group's records" : `policy ${id}`} have an open paged SECURITY session (GroupSyncPending): page it to completion (syncPoolGroupRecords, permissionless), then move the members`,
+          )
+      }
+    const fence: AccountMeta[] = sync ? [groupSyncMeta(ref.program, ref.group, false)] : []
     const grants = parsed.signerGrants.size
-    const perTransaction = assignMembersPerTransaction(records.length, grants)
+    const perTransaction = assignMembersPerTransaction(records.length + fence.length, grants)
     if (perTransaction < 1)
       throw new CCTParamsInvalidError(
         this.name,
@@ -406,13 +428,14 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
             policyType: idlPolicyType(type),
             policyId,
             previousPolicyId: previous,
-            recordCount: records.length,
+            recordCount: records.length + fence.length,
           })
           .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
           .remainingAccounts([
             meta(SystemProgram.programId, false),
             ...(policyId !== null ? [meta(policyAt(policyId), true)] : []),
             ...(previous !== null ? [meta(policyAt(previous), true)] : []),
+            ...fence,
             ...records.map((r) => meta(r, false)),
             ...chunk.flatMap((m) => [
               meta(poolGroupPdas.groupMember(ref.program, new PublicKey(m.mint)), true),
@@ -500,6 +523,7 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
     // reported when a lane is left stale on purpose (resync: false, an unbundled chunk, a missing
     // record); CCV changes need `confirmCCVChanges`
     const leftStale = !parsed.resync || unbundled.length > 0 || resync.unresyncable.length > 0
+    const mintCopyMoved = type === 'security' && stageAtLeast(parsed.programStage, '2i-b3a')
     return {
       group: ref.group,
       items,
@@ -511,13 +535,30 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
         'assign.mints': members.map((m) => m.mint),
         'assign.records': records.map((r) => r.toBase58()),
       },
-      ...(groupBits.length && {
-        followUps: () =>
-          groupBits.map(({ selector, mints }) => ({
+      ...((groupBits.length || mintCopyMoved) && {
+        followUps: () => [
+          ...groupBits.map(({ selector, mints }) => ({
             operation: 'setPoolGroupChainLanes',
             reason: `the members back on the group's records are still listed in the group's subset for chain ${selector} from before: their lanes there are admitted as listed; remove them if that is not wanted (FR2.3)`,
             inputs: { remoteChainSelector: selector, removeTokens: mints },
           })),
+          // 2i b3a (FR.5 crank order after a SECURITY move): the move dropped the members' lanes
+          // off the mint copy (P-L); the member sync for the new source refreshes the copy, moves
+          // the resynced lanes back on with their records and takes the others off
+          ...(mintCopyMoved
+            ? [
+                {
+                  operation: 'syncPoolGroupMemberCCVs',
+                  reason:
+                    "a SECURITY move takes the members' lanes off the mint-level CCV copy: sync the members for their new source (permissionless) so the lanes read it again; lanes it leaves on their own copy need syncPoolGroupCCVs",
+                  inputs: {
+                    ...(policyId !== null && { policyId }),
+                    tokenAddresses: members.map((m) => m.mint),
+                  },
+                },
+              ]
+            : []),
+        ],
       }),
       expectedEvents: [
         'MemberPoliciesAssigned',

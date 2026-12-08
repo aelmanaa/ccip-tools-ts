@@ -2,6 +2,7 @@ import type { SolanaChain } from '../../../../solana/index.ts'
 import { SolanaQuery } from '../../query.ts'
 import { groupExt2i, legacyRolesOf, poolGroupChainCapacity, poolGroupPdas } from '../accounts.ts'
 import { decodeParity, decodeSections, keyOrNull, toBigInt } from '../decode.ts'
+import { isFencedGroup } from '../fence.ts'
 import { getPoolGroupProgramFeatures } from '../program.ts'
 import {
   decodeAdminRules,
@@ -85,6 +86,7 @@ export class GetPoolGroup extends SolanaQuery<
       // versions 1 and 2 are never grown (`migrate_group` writes version 3 at 24-chain room)
       chainCapacity:
         group.version === 3 ? poolGroupChainCapacity('group', account.data.length) : 24,
+      fenced: isFencedGroup(group),
       registry: registryView(registryAccount, registryAddress, ref.program),
       features: await getPoolGroupProgramFeatures(chain, ref.program, { groupExists: true }),
     }

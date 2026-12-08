@@ -55,10 +55,31 @@ import {
   poolGroupRecordView,
   poolStateAllowListLen,
   poolStateDecimals,
+  poolStateStdLen,
   readStateGroupTail,
   stateTailPause,
 } from './accounts.ts'
-import { decodeFeeConfig, decodeRateLimitConfig, decodeSections } from './decode.ts'
+import {
+  decodeFeeConfig,
+  decodeRateLimitConfig,
+  decodeSections,
+  deriveV1Inherits,
+  typeBit,
+} from './decode.ts'
+import {
+  type PoolGroupSync,
+  decodePoolGroupSync,
+  foldGroupSync,
+  groupSyncOpenSlot,
+  groupSyncRecordStale,
+} from './fence.ts'
+import {
+  type MintCcvFailure,
+  isMintCcvFailure,
+  laneMintCcvSchedule,
+  laneOnMintCopy,
+  mintCcvEffective,
+} from './mint-ccv.ts'
 
 /** A fact that could not be read: absent, or not as the program writes it. @internal */
 export type Unread = { status: 'missing' | 'unknown'; reason: string }
@@ -124,13 +145,30 @@ export type PoolGroupLaneState = {
   /** Cluster unix time, read with the records of a linked lane. */
   now?: bigint
   /**
+   * 2i b2: the group's `GroupSync`, read with the records of a lane linked to a fenced group (its
+   * pause, cutover and cap are folded into `groupChain.record`, as transfers read it).
+   */
+  groupSync?: PoolGroupSync
+  /**
+   * 2i b2: the group has a `GroupSync` (from `group_fence{CreateSync}` on, fenced or not): the
+   * resolver adds it to every linked lane's transfer (one more read-only account).
+   */
+  groupSyncExists?: boolean
+  /**
    * The mint's pool `State` as transfers read it, read with the records of a linked lane: its
    * decimals (`State.config.decimals`, the G2 check), its token pause tail (`pause_tail`, G9),
    * `null` when it carries none, and the whole 64-byte group slot (`StateGroupTail`: the bound
    * membership the seven membership rules read), `null` without one. Absent when it was not read or
    * cannot be read.
    */
-  token?: { decimals: number; pause: PoolGroupTokenPause | null; slot: PoolGroupStateSlot | null }
+  token?: {
+    decimals: number
+    pause: PoolGroupTokenPause | null
+    slot: PoolGroupStateSlot | null
+    /** 2i b3a: the raw `State` and its standard length, for the mint-level CCV copy. */
+    data?: Buffer
+    stdLen?: number
+  }
   /**
    * The mint's `State` was read for the lane (S9c: on every lane, linked or not, since the
    * membership rules read its slot): `token` unset after a read means it cannot be read, and the
@@ -257,6 +295,8 @@ type LaneRecordKeys = {
   group: PublicKey
   gcpAddress: PublicKey
   entries: { slot: number; policy: PublicKey; address: PublicKey }[]
+  /** 2i b2: the group's `GroupSync` PDA, read with the records (folded when the record is fenced). */
+  syncAddress: PublicKey
 }
 
 /**
@@ -288,7 +328,7 @@ export function poolGroupLaneRecordKeys(state: PoolGroupLaneState): LaneRecordKe
     policy,
     address: poolGroupPdas.policyChain(program, policy, selector),
   }))
-  return { group, gcpAddress, entries }
+  return { group, gcpAddress, entries, syncAddress: poolGroupPdas.groupSync(program, group) }
 }
 
 /**
@@ -321,7 +361,28 @@ export function attachPoolGroupLaneRecords(
     return unknown(`the group chain record ${gcpAddress.toBase58()} is not the lane's`)
   if (record.version > POOL_GROUP_MAX_ACCOUNT_VERSION.groupChainPolicy)
     return unknown(`the group chain record has version ${record.version}, newer than this SDK`)
-  state.groupChain = { address: gcpAddress, data: gcpAccount.data, record }
+  // 2i b2: a fenced record folds its group's `GroupSync` (`fold_group_sync`), so every rule below
+  // reads the pause, cutover and cap in force, never the record's stale mirrors
+  if (accounts.get(keys.syncAddress.toBase58())?.owner.equals(program)) state.groupSyncExists = true
+  let folded = record
+  if (record.fenced) {
+    const syncInfo = accounts.get(keys.syncAddress.toBase58())
+    if (!syncInfo?.owner.equals(program))
+      return unknown(
+        `GroupSyncMissing: the group chain record is fenced and the group's GroupSync ${keys.syncAddress.toBase58()} cannot be read`,
+      )
+    const sync = tryDecode(`the GroupSync ${keys.syncAddress.toBase58()}`, () =>
+      decodePoolGroupSync(syncInfo.data, keys.syncAddress.toBase58()),
+    )
+    if (isUnread(sync)) return sync
+    if (sync.group !== group.toBase58())
+      return unknown(
+        `GroupSyncMissing: ${keys.syncAddress.toBase58()} is not the group's GroupSync`,
+      )
+    state.groupSync = sync
+    folded = foldGroupSync(record, sync)
+  }
+  state.groupChain = { address: gcpAddress, data: gcpAccount.data, record: folded }
 
   for (const [i, { slot, policy, address }] of entries.entries()) {
     const acc = owned(namedInfos[i], address, program, `policy slot ${slot} chain record`)
@@ -375,6 +436,7 @@ export async function readPoolGroupLaneState(
     ...keys.entries.map((e) => e.address),
     token.state,
     token.override,
+    keys.syncAddress,
   ]
   const [clock, ...infos] = await connection.getMultipleAccountsInfo([
     SYSVAR_CLOCK_PUBKEY,
@@ -440,6 +502,8 @@ export function attachPoolGroupLaneToken(
           decimals: poolStateDecimals(info.data),
           pause: stateTailPause(tail),
           slot: tail.layout === 'group64' ? tail : null,
+          data: info.data,
+          stdLen: poolStateStdLen(poolStateAllowListLen(info.data)),
         }
     } catch {
       // too short to hold its decimals: left unset
@@ -965,49 +1029,64 @@ const sameList = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((v, i) => v === b[i])
 const keys = (ks: readonly PublicKey[]) => ks.map((k) => k.toBase58())
 
-/**
- * The lane's CCV copy against its SECURITY record at the cluster clock
- * (`require_lane_ccvs_synced`): `null` when SECURITY is inline or the lane is unlinked. `synced` is
- * whether transfers enforce the same set now; `failsClosedAt` is the earliest time from which they
- * will not, until the lane syncs: the activation of a pending set of the record that the lane has
- * not copied, or of a pending set the lane copied that the record no longer schedules (cancelled by
- * `reset_security` on an ownership accept, or replaced): at its `activates_at` the lane switches to
- * its copy (`lane_ccvs_at`, groups.rs:728-741) while the record keeps its set.
- * @internal
- */
-export function laneCcvSync(
-  state: PoolGroupLaneState,
-): { epoch: bigint; synced: boolean; failsClosedAt?: bigint } | null | Unread {
-  const sections = laneSectionsFor(state, 'security')
-  if (isUnread(sections)) return sections
-  const { ext, v2, now } = state
-  if (!sections || !ext || now === undefined) return null
-  if (!v2) return unknown('the lane takes SECURITY from a policy but has no ChainConfigV2')
-  const { security } = sections
-  const pendingActive = ext.ccvPending && now >= ext.ccvPending.activatesAt
-  const copy =
-    pendingActive && ext.ccvPending ? ext.ccvPending : { ...v2.lane.ccvs, epoch: ext.ccvEpoch }
+/** A CCV copy as a schedule: the lists in force and a set still to come (lane or mint copy). */
+type CcvCopySchedule = {
+  current: { outbound: readonly string[]; inbound: readonly string[]; epoch: bigint }
+  pending: {
+    outbound: readonly string[]
+    inbound: readonly string[]
+    epoch: bigint
+    activatesAt: bigint
+  } | null
+}
+
+/** What {@link laneCcvSync} reports. @internal */
+export type LaneCcvSync = {
+  /** The served copy's epoch. */
+  epoch: bigint
+  /** Whether transfers enforce the same set now. */
+  synced: boolean
+  /** The earliest time from which they will not, until a sync. */
+  failsClosedAt?: bigint
+  /**
+   * Which copy transfers read: the lane's own (`ChainConfigV2.ccv_config`) or, on a lane flagged
+   * `LANE_FLAG_CCV_FROM_MINT` (2i b3a), the mint's `State` section.
+   */
+  source: 'lane-copy' | 'mint-copy'
+  /**
+   * b3a: the mint copy cannot serve the lane (`get_required_ccvs` reverts, transfers fail closed):
+   * the program error and why. `synced` is false.
+   */
+  failure?: MintCcvFailure
+}
+
+/** A copy's schedule against the record's at `now` (`require_lane_ccvs_synced` + the upcoming switch). */
+function copySync(
+  copy: CcvCopySchedule,
+  security: IdlPolicySections['security'],
+  now: bigint,
+): { epoch: bigint; synced: boolean; failsClosedAt?: bigint } {
+  const pendingActive = copy.pending && now >= copy.pending.activatesAt
+  const inForce = pendingActive && copy.pending ? copy.pending : copy.current
   const recordPending = security.pending
   const recordActive =
     recordPending && now >= BigInt(recordPending.activatesAt.toString())
       ? recordPending
       : security.current
   const synced =
-    sameList(copy.outbound, keys(recordActive.outbound)) &&
-    sameList(copy.inbound, keys(recordActive.inbound))
+    sameList(inForce.outbound, keys(recordActive.outbound)) &&
+    sameList(inForce.inbound, keys(recordActive.inbound))
   const upcoming =
     recordPending && now < BigInt(recordPending.activatesAt.toString()) ? recordPending : null
   const copied =
     upcoming &&
-    ext.ccvPending &&
-    ext.ccvPending.activatesAt === BigInt(upcoming.activatesAt.toString()) &&
-    sameList(ext.ccvPending.outbound, keys(upcoming.outbound)) &&
-    sameList(ext.ccvPending.inbound, keys(upcoming.inbound))
-  // the lane's own pending copy, still to come, that the record no longer schedules
+    copy.pending &&
+    copy.pending.activatesAt === BigInt(upcoming.activatesAt.toString()) &&
+    sameList(copy.pending.outbound, keys(upcoming.outbound)) &&
+    sameList(copy.pending.inbound, keys(upcoming.inbound))
+  // the copy's own pending set, still to come, that the record no longer schedules
   const orphaned =
-    ext.ccvPending && now < ext.ccvPending.activatesAt && !copied
-      ? ext.ccvPending.activatesAt
-      : undefined
+    copy.pending && now < copy.pending.activatesAt && !copied ? copy.pending.activatesAt : undefined
   const recordAt = upcoming && !copied ? BigInt(upcoming.activatesAt.toString()) : undefined
   const at =
     orphaned !== undefined && recordAt !== undefined
@@ -1015,7 +1094,75 @@ export function laneCcvSync(
         ? orphaned
         : recordAt
       : (orphaned ?? recordAt)
-  return { epoch: copy.epoch, synced, ...(at !== undefined && { failsClosedAt: at }) }
+  return { epoch: inForce.epoch, synced, ...(at !== undefined && { failsClosedAt: at }) }
+}
+
+/**
+ * b3a: the schedule the mint's `State` section serves a flagged lane (`mint_ccv_copy`), or the
+ * program's refusal; unread when the `State` was not read.
+ * @internal
+ */
+export function laneMintCcvCopy(
+  state: PoolGroupLaneState,
+): ReturnType<typeof laneMintCcvSchedule> | Unread {
+  const { ext, token } = state
+  if (!ext) return unknown('the lane has no pool-group tail')
+  if (!token?.data || token.stdLen === undefined)
+    return unknown(`the pool State of ${state.mint.toBase58()} was not read`)
+  // without a group slot there is no section to find (`StateSections::find` → none)
+  if (!token.slot)
+    return {
+      code: 'MintCcvCopyMissing',
+      reason: "the lane reads its CCVs from the mint's State and it has no group tail",
+    }
+  return laneMintCcvSchedule(token.data, token.stdLen, ext, token.slot.memberIndex, state.selector)
+}
+
+/**
+ * The CCV copy transfers read against the lane's SECURITY record at the cluster clock
+ * (`require_lane_ccvs_synced`): `null` when SECURITY is inline or the lane is unlinked. The copy is
+ * the lane's own, or the mint's (2i b3a) on a lane flagged `LANE_FLAG_CCV_FROM_MINT` (`copy:
+ * 'lane'` reads the lane's own copy whatever the flag: the CCV sync crank keeps it current for a
+ * `lanes_off`). `synced` is whether transfers enforce the same set now; `failsClosedAt` is the
+ * earliest time from which they will not, until a sync: the activation of a pending set of the
+ * record that the copy lacks, or of a pending set the copy holds that the record no longer
+ * schedules (cancelled by `reset_security` on an ownership accept, or replaced). A mint copy that
+ * cannot serve (`MintCcvCopyMissing`, `MintCcvCopyWrongSource`, `StateSectionWrongGroup`,
+ * `InvalidStateLayout`) is reported as `failure`, never as "no CCVs".
+ * @internal
+ */
+export function laneCcvSync(
+  state: PoolGroupLaneState,
+  opts: { copy?: 'served' | 'lane' } = {},
+): LaneCcvSync | null | Unread {
+  const sections = laneSectionsFor(state, 'security')
+  if (isUnread(sections)) return sections
+  const { ext, v2, now } = state
+  if (!sections || !ext || now === undefined) return null
+  if (opts.copy !== 'lane' && laneOnMintCopy(ext)) {
+    const schedule = laneMintCcvCopy(state)
+    if (isUnread(schedule)) return schedule
+    if (isMintCcvFailure(schedule))
+      return { epoch: 0n, synced: false, source: 'mint-copy', failure: schedule }
+    return { ...copySync(schedule, sections.security, now), source: 'mint-copy' }
+  }
+  if (!v2) return unknown('the lane takes SECURITY from a policy but has no ChainConfigV2')
+  const laneCopy: CcvCopySchedule = {
+    current: { ...v2.lane.ccvs, epoch: ext.ccvEpoch },
+    pending: ext.ccvPending,
+  }
+  return { ...copySync(laneCopy, sections.security, now), source: 'lane-copy' }
+}
+
+/** The lists a flagged lane's mint copy serves at `now` (b3a), for views. @internal */
+export function laneMintCcvLists(
+  state: PoolGroupLaneState,
+): { outbound: string[]; inbound: string[] } | MintCcvFailure | Unread | null {
+  if (!state.ext || !laneOnMintCopy(state.ext) || state.now === undefined) return null
+  const schedule = laneMintCcvCopy(state)
+  if (isUnread(schedule) || isMintCcvFailure(schedule)) return schedule
+  const { outbound, inbound } = mintCcvEffective(schedule, state.now)
+  return { outbound, inbound }
 }
 
 /** A direction of a lane's transfers. @internal */
@@ -1034,6 +1181,8 @@ export type LaneFailsClosedCode =
   | 'DestOverheadNotFound'
   | 'InvalidTokenTransferFeeBps'
   | 'InvalidTokenTransferFeeDestBytesOverhead'
+  | 'GroupSyncPending'
+  | MintCcvFailure['code']
   | MembershipFailureCode
   | ProviderFailureCode
 
@@ -1247,16 +1396,75 @@ function notMigratedFailure(state: PoolGroupLaneState): Failure {
     : undefined
 }
 
-/** The lane's CCV copy out of step with its SECURITY record (`GroupCcvsNotSynced`). */
+/**
+ * The CCV copy transfers read out of step with the lane's SECURITY record (`GroupCcvsNotSynced`);
+ * on a flagged lane (b3a) a mint copy that cannot serve comes first (`MintCcvCopyMissing`,
+ * `MintCcvCopyWrongSource`, `StateSectionWrongGroup`, `InvalidStateLayout`: `state_mint_ccv_copy`
+ * runs before `require_lane_ccvs_synced`).
+ */
 function ccvSyncFailure(state: PoolGroupLaneState): Failure {
   const sync = laneCcvSync(state)
   if (isUnread(sync)) return sync
+  if (sync?.failure)
+    return { code: sync.failure.code, reason: `${sync.failure.code}: ${sync.failure.reason}` }
   return sync && !sync.synced
     ? {
         code: 'GroupCcvsNotSynced',
-        reason: "GroupCcvsNotSynced: the lane's CCV copy differs from its SECURITY record",
+        reason:
+          sync.source === 'mint-copy'
+            ? "GroupCcvsNotSynced: the mint's CCV copy differs from the lane's SECURITY record: run syncPoolGroupMemberCCVs with the chain's record"
+            : "GroupCcvsNotSynced: the lane's CCV copy differs from its SECURITY record",
       }
     : undefined
+}
+
+/** `SEND_TYPES` / `RECEIVE_TYPES` (`btp/groups.rs`): the types each direction's stale check reads. */
+const TRANSFER_TYPES: Record<LaneDirection, readonly LaneRecordType[]> = {
+  outbound: ['connection', 'fee', 'rateLimit', 'security', 'remotePool', 'destOverhead'],
+  inbound: ['remotePool', 'rateLimit', 'security'],
+}
+
+/** A record's six-type `inherits_default` (`inherits_v2`). */
+const inheritsBits = (record: { version: number; inheritsDefault: number }): number =>
+  record.version < 2 ? deriveV1Inherits(record.inheritsDefault) : record.inheritsDefault & 0b11_1111
+
+/**
+ * 2i b2 (`SyncView::require_lane_synced`, before the security generation and every hook): on a
+ * lane of a fenced group, a record not stamped by its open session from `effective_at` for a type
+ * the lane reads from it (`GroupSyncPending`, both directions; the UID factory too).
+ */
+function groupSyncFailure(direction: LaneDirection): (state: PoolGroupLaneState) => Failure {
+  return (state) => {
+    const { groupSync: sync, ext, now } = state
+    const gcp = state.groupChain?.record
+    if (!sync || !gcp?.fenced || !ext || now === undefined) return undefined
+    let groupSupplies = 0
+    const namedSupplies = new Map<number, number>()
+    for (const type of TRANSFER_TYPES[direction]) {
+      const source = ext.typeSource[type]
+      if (source.kind === 'default') groupSupplies |= typeBit(type)
+      else if (source.kind === 'policy')
+        namedSupplies.set(source.slot, (namedSupplies.get(source.slot) ?? 0) | typeBit(type))
+    }
+    const stale = (
+      slot: PoolGroupSync['groupSlot'] | undefined,
+      record: { version: number; inheritsDefault: number; syncedEpoch: number },
+      supplies: number,
+    ) =>
+      !!slot &&
+      groupSyncRecordStale(slot, now, record.syncedEpoch, inheritsBits(record), supplies, true)
+    const pending = (what: string) => ({
+      code: 'GroupSyncPending' as const,
+      reason: `GroupSyncPending: ${what} is owed a paged write of its group's open session and the session's effective time has passed: page it (syncPoolGroupRecords, permissionless)`,
+    })
+    if (stale(sync.groupSlot, gcp, groupSupplies)) return pending('the group chain record')
+    for (const [slot, supplies] of namedSupplies) {
+      const named = state.named.get(slot)
+      if (named && stale(groupSyncOpenSlot(sync, named.policy), named.record, supplies))
+        return pending(`the policy slot ${slot} record`)
+    }
+    return undefined
+  }
 }
 
 /**
@@ -1423,6 +1631,7 @@ function providerFailure(state: PoolGroupLaneState): Failure {
  */
 const CHECKS: Record<LaneDirection, readonly ((state: PoolGroupLaneState) => Failure)[]> = {
   outbound: [
+    groupSyncFailure('outbound'),
     staleSecurityFailure,
     notMigratedFailure,
     feeCapFailure,
@@ -1433,6 +1642,7 @@ const CHECKS: Record<LaneDirection, readonly ((state: PoolGroupLaneState) => Fai
     laneFeeFailure,
   ],
   inbound: [
+    groupSyncFailure('inbound'),
     staleSecurityFailure,
     notMigratedFailure,
     remotePoolFailure,
@@ -1525,6 +1735,31 @@ const FAILS_CLOSED_FINDINGS: Record<
   },
   PolicySecurityStale: { check: 'CCVS_NOT_SYNCED', recordType: 'security', fix: 'sync the lane' },
   GroupCcvsNotSynced: { check: 'CCVS_NOT_SYNCED', recordType: 'security', fix: 'sync the lane' },
+  GroupSyncPending: {
+    check: 'GROUP_SYNC_PENDING',
+    recordType: 'security',
+    fix: 'page the open session to completion (syncPoolGroupRecords, permissionless)',
+  },
+  MintCcvCopyMissing: {
+    check: 'CCVS_NOT_SYNCED',
+    recordType: 'security',
+    fix: "run syncPoolGroupMemberCCVs for the member's SECURITY source (permissionless)",
+  },
+  MintCcvCopyWrongSource: {
+    check: 'CCVS_NOT_SYNCED',
+    recordType: 'security',
+    fix: "run syncPoolGroupMemberCCVs for the lane's SECURITY source with the lane: it moves it on or off the copy",
+  },
+  StateSectionWrongGroup: {
+    check: 'CCVS_NOT_SYNCED',
+    recordType: 'security',
+    fix: "run syncPoolGroupMemberCCVs: it rewrites the section for the mint's current membership",
+  },
+  InvalidStateLayout: {
+    check: 'STATE_LAYOUT_INVALID',
+    recordType: 'security',
+    fix: "the mint's State sections are malformed: take the lane off the mint copy (lanesOff with its lane copy synced)",
+  },
   LaneNotMigrated: {
     check: 'LANE_NOT_MIGRATED',
     recordType: 'connection',

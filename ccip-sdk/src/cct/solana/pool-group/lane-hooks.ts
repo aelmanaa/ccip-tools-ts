@@ -30,7 +30,8 @@ export function laneHook(state: PoolGroupLaneState): PoolGroupHookConfig | null 
 
 /**
  * The accounts a send of the lane resolves through its pool group, beyond a standard lane's
- * (`with_lane_config`, `with_hooks`): the group chain record and the named records, then the send
+ * (`with_lane_config`, `with_hooks`): the group chain record and the named records, the group's
+ * `GroupSync` once it exists (2i b2), then the send
  * hook accounts (`send_hook_accounts`: the sender's allowlist entry, the sender's and the
  * receiver's blocklist entries, the engine program, the hook authority and the statics). Entries
  * that depend on the sender or receiver are counted by kind (one each), as a send has one of each.
@@ -40,6 +41,11 @@ export function laneSendFootprint(state: PoolGroupLaneState): Set<string> {
   const keys = new Set<string>()
   if (state.groupChain) keys.add(state.groupChain.address.toBase58())
   for (const n of state.named.values()) keys.add(n.address.toBase58())
+  // 2i b2: the resolver adds the group's GroupSync (read only) once it exists (`CreateSync`)
+  if (state.groupSyncExists && state.ext?.poolGroupAddress)
+    keys.add(
+      poolGroupPdas.groupSync(state.program, new PublicKey(state.ext.poolGroupAddress)).toBase58(),
+    )
   const hook = laneHook(state)
   const group = state.ext?.poolGroupAddress
   if (!hook || !group) return keys

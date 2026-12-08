@@ -36,7 +36,6 @@ import {
   type PolicyChainRecordAccount,
   type PoolGroupClassSourceByte,
   type PoolGroupLaneExt,
-  MAX_POOL_GROUP_CHAINS,
   classSourceByte,
   decodePoolGroupIdlAccount,
   poolGroupPdas,
@@ -52,6 +51,16 @@ import {
   toBigInt,
   typeBit,
 } from '../decode.ts'
+import {
+  counterHookMetas,
+  fencedRecordMetas,
+  groupSyncCopyPending,
+  groupSyncMeta,
+  groupSyncOpenSlot,
+  isFencedGroup,
+  requireBindingTargetOpen,
+  requireChainRoom,
+} from '../fence.ts'
 import {
   type IdlPolicySections,
   type PoolGroupLaneState,
@@ -113,6 +122,7 @@ import {
   readPoolGroup,
   validateSelector,
 } from './common.ts'
+import { readFenceOf, requireSyncSlot, withTargetPage } from './group-sync.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import {
   bindingSessionOf,
@@ -190,13 +200,13 @@ export async function readPolicy(
 
 /** The single owner-or-policy-admin item of a write. */
 const item = (
-  ix: TransactionInstruction,
+  ix: TransactionInstruction | TransactionInstruction[],
   owner: PublicKey,
   authority: PublicKey,
   created?: PublicKey,
 ) => ({
   tokenAddresses: [],
-  instructions: [ix],
+  instructions: Array.isArray(ix) ? ix : [ix],
   ...(created && { createdPdas: [created] }),
   signerRoles: { [authority.toBase58()]: signerRole(owner, authority) },
 })
@@ -501,12 +511,12 @@ export class InitPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
         'remoteChainSelector',
         `policy ${policyId} already has a record for chain ${selector}`,
       )
-    if (chains.length >= MAX_POOL_GROUP_CHAINS)
-      throw new CCTParamsInvalidError(
-        this.name,
-        'remoteChainSelector',
-        `policy ${policyId} has ${chains.length} chain records, the most it can (TooManyPolicyChains)`,
-      )
+    const fenced = isFencedGroup(group)
+    requireChainRoom(this.name, parsed.programStage, fenced, chains.length, {
+      kind: 'policy',
+      policyId,
+    })
+    requireBindingTargetOpen(this.name, group, policyId)
     if (poolGroupRecordView(policy).recordTypes.includes('fee')) {
       const fee = policy.defaultPolicy.fee.tokenTransferFeeConfig
       const bps = Math.max(fee.finalityBpsFee, fee.fastFinalityBpsFee)
@@ -528,6 +538,8 @@ export class InitPoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
         systemProgram: SystemProgram.programId,
         ...eventAccounts(ref.program),
       })
+      // b2 (review M1): the create hook on a fenced group
+      .remainingAccounts(counterHookMetas(fenced, ref.program, ref.group))
       .instruction()
     return {
       group: ref.group,
@@ -608,6 +620,7 @@ export class ClosePoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
         'remoteChainSelector',
         `${record.laneRefCount} lane(s) still take classes from the record (PolicyInUse): reassign them with assignPoolGroupLanePolicies first`,
       )
+    requireBindingTargetOpen(this.name, group, policyId)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.closePolicyChainRecord({
         policyId,
@@ -621,6 +634,8 @@ export class ClosePoolGroupPolicyChainRecord extends PoolGroupWriteOperation<
         rentReceiver: group.owner,
         ...eventAccounts(ref.program),
       })
+      // b2 (review M1): the close hook on a fenced group
+      .remainingAccounts(counterHookMetas(isFencedGroup(group), ref.program, ref.group))
       .instruction()
     return {
       group: ref.group,
@@ -898,6 +913,10 @@ export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
       isSigner: false,
       isWritable: true,
     }))
+    // 2i b2: a fenced group's policy default write is a Begin in the policy's slot
+    const sync = await readFenceOf(this.name, chain, ref, group)
+    requireSyncSlot(this.name, sync, address, typeBit(type))
+    const fenced = fencedRecordMetas(!!sync, ref.program, ref.group, records)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setPolicyDefault({
         policyId,
@@ -909,11 +928,12 @@ export class SetPoolGroupPolicyDefault extends PoolGroupWriteOperation<
         authority,
         ...eventAccounts(ref.program),
       })
-      .remainingAccounts(records)
+      .remainingAccounts(fenced.metas)
       .instruction()
     return {
       group: ref.group,
       items: [item(ix, group.owner, authority)],
+      ...(fenced.paged && { pagedBegin: { policyId } }),
       judge: sectionJudge(section),
       ...(r9.length && { findings: r9 }),
       expected: {
@@ -2216,6 +2236,10 @@ export class SetPoolGroupPolicyRateLimitBucket extends PoolGroupWriteOperation<
       (selector === undefined ? 'default' : `record for ${selector}`)
     let metas: AccountMeta[]
     let current: unknown
+    // 2i b2: the GroupSync of a fenced group; the page a named record is owed; a paged Begin
+    const sync = await readFenceOf(this.name, chain, ref, group)
+    let pageFirst: { policyId: number; record: PublicKey } | undefined
+    let paged: { policyId: number | null } | undefined
     if (policy) {
       if (!extras[0])
         throw new CCTParamsInvalidError(
@@ -2234,18 +2258,35 @@ export class SetPoolGroupPolicyRateLimitBucket extends PoolGroupWriteOperation<
           )
         const r = decodeOwned('policyChainRecord', extras[1], record, ref.program)
         requireRecordMigrated(this.name, r, what)
-        requireDetach(this.name, what, poolGroupRecordView(r).inherits.rateLimit, parsed.detach)
+        const inherits = poolGroupRecordView(r).inherits.rateLimit
+        requireDetach(this.name, what, inherits, parsed.detach)
         metas = [{ pubkey: record, isSigner: false, isWritable: true }]
         current = r.sections.rateLimit[key]
+        // 2i b2 FR3 (N-2 for RATE_LIMIT): on a fenced group the GroupSync follows the record, and
+        // a follower the open session still owes the RATE_LIMIT copy is paged first, in this
+        // transaction (`require_rate_limit_copied`, else GroupSyncPending)
+        if (sync) {
+          metas.push(groupSyncMeta(ref.program, ref.group, false))
+          const slot = groupSyncOpenSlot(sync, policy)
+          if (slot && groupSyncCopyPending(slot, r.syncedEpoch, inherits, typeBit('rateLimit'))) {
+            pageFirst = { policyId: policyId!, record }
+            current = p.defaultPolicy.rateLimit[key]
+          }
+        }
       } else {
-        metas = [
-          { pubkey: policy, isSigner: false, isWritable: true },
-          ...p.chainSelectors.map((c) => ({
+        requireSyncSlot(this.name, sync, policy, typeBit('rateLimit'))
+        const fenced = fencedRecordMetas(
+          !!sync,
+          ref.program,
+          ref.group,
+          p.chainSelectors.map((c) => ({
             pubkey: poolGroupPdas.policyChain(ref.program, policy, toBigInt(c)),
             isSigner: false,
             isWritable: true,
           })),
-        ]
+        )
+        metas = [{ pubkey: policy, isSigner: false, isWritable: true }, ...fenced.metas]
+        if (fenced.paged) paged = { policyId: policyId! }
         current = p.defaultPolicy.rateLimit[key]
       }
     } else if (record) {
@@ -2257,11 +2298,20 @@ export class SetPoolGroupPolicyRateLimitBucket extends PoolGroupWriteOperation<
         )
       const r = decodeOwned('groupChainPolicy', extras[0], record, ref.program)
       requireRecordMigrated(this.name, r, what)
-      requireDetach(this.name, what, poolGroupRecordView(r).inherits.rateLimit, parsed.detach)
+      const inherits = poolGroupRecordView(r).inherits.rateLimit
+      requireDetach(this.name, what, inherits, parsed.detach)
       metas = [{ pubkey: record, isSigner: false, isWritable: true }]
-      current = r.policy.rateLimit[key]
+      // b2 FR3: a fenced group follower's detaching write starts from the group default
+      current = sync && inherits ? group.defaultPolicy.rateLimit[key] : r.policy.rateLimit[key]
     } else {
-      metas = chainRecordMetas(ref.program, ref.group, group.chainSelectors)
+      const fenced = fencedRecordMetas(
+        !!sync,
+        ref.program,
+        ref.group,
+        chainRecordMetas(ref.program, ref.group, group.chainSelectors),
+      )
+      metas = fenced.metas
+      if (fenced.paged) paged = { policyId: null }
       current = group.defaultPolicy.rateLimit[key]
     }
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
@@ -2277,7 +2327,14 @@ export class SetPoolGroupPolicyRateLimitBucket extends PoolGroupWriteOperation<
       .instruction()
     return {
       group: ref.group,
-      items: [item(ix, group.owner, authority)],
+      items: [
+        item(
+          await withTargetPage(chain, parsed, this.name, pageFirst ? { pageFirst } : {}, ix),
+          group.owner,
+          authority,
+        ),
+      ],
+      ...(paged && { pagedBegin: paged }),
       judge: { scope: 'loosened', failsClosedSeverity: 'error' },
       expected: {
         [`rateLimitBucket.${policyId ?? 'group'}.${selector ?? 'default'}.${key}`]: current,

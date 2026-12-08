@@ -7,7 +7,7 @@
 import { type VersionedTransaction, Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 import bs58 from 'bs58'
 
-import { IDL as BASE_2I } from '../../../../solana/idl/pool-groups-15f978b/BASE_TOKEN_POOL.ts'
+import { IDL as BASE_2I } from '../../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts'
 import {
   LANE_DRIVEN_MARKER,
   POLICY_CHAIN_RECORD_FIXED_LEN,
@@ -18,6 +18,7 @@ import {
 import { typeBit } from '../decode.ts'
 import {
   type Accounts,
+  type ProbeFeatures,
   GCP,
   GROUP,
   MINT,
@@ -184,7 +185,7 @@ export function groupAccounts(o: GroupOpts = {}): Accounts {
 export const put = (a: Accounts, k: PublicKey, data: Buffer) =>
   a.set(k.toBase58(), { data, owner: PROGRAM })
 
-export function chainOf(accounts: Accounts, features: '2i' | '2i-b1' = '2i-b1') {
+export function chainOf(accounts: Accounts, features: ProbeFeatures = '2i-b1') {
   const chain = chainWith(accounts, {
     features,
     getProgramAccounts: async () => [],

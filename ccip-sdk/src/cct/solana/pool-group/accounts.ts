@@ -1,6 +1,6 @@
 /**
  * Decoders and PDA derivations for the accounts of the Solana pool-groups program (the
- * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-15f978b`, stage 2h).
+ * `burnmint_token_pool 2.1.0` fork, IDL `pool-groups-224494d`, stage 2h).
  *
  * The IDL accounts decode with the vendored IDL coder. `GroupMember`, `GroupRegistry`, the
  * `ChainConfigV2` tail and the `State` pause tail are not IDL accounts and are decoded by hand, with
@@ -25,7 +25,7 @@ import { sizedCoder } from '../../../solana/coder.ts'
 import {
   type BurnmintTokenPoolGroups,
   IDL as POOL_GROUPS_BURN_MINT_IDL,
-} from '../../../solana/idl/pool-groups-15f978b/BURN_MINT_TOKEN_POOL.ts'
+} from '../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
 import { LANE_DRIVEN_MARKER, LANE_LINKED_MARKER } from '../../../solana/pool-group-hook.ts'
 import { toLeArray } from '../../../utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
@@ -746,7 +746,8 @@ const unsetParity = (): GroupAccount['parity'] => ({
   bindingFinishStarted: false,
   bindingAcceptProved: false,
   bindingFinished: 0,
-  reserved: Array.from({ length: 45 }, () => 0),
+  bindingStrandedTotal: 0,
+  reserved: Array.from({ length: 41 }, () => 0),
 })
 
 /** What a version-1 group reads for the fields it lacks: an empty role table, unset admin rules. */
@@ -775,7 +776,8 @@ const unsetGroupExt2i = (): GroupExt2iAccount => ({
   roleGrantCount: 0,
   uidFactoryGeneration: 0,
   providerFlags: 0,
-  reserved: Array.from({ length: 209 }, () => 0),
+  fenceFlags: 0,
+  reserved: Array.from({ length: 208 }, () => 0),
 })
 
 /** `GroupExt2i::REVISION`: the only revision whose fields the program trusts (`effective()`). */
@@ -1112,6 +1114,12 @@ export const poolGroupPdas = {
       ],
       program,
     )[0],
+  /** 2i b2: a fenced group's paged-session state (`GroupSync`, `[ccip_tokenpool_group_sync, group]`). */
+  groupSync: (program: PublicKey, group: PublicKey) =>
+    PublicKey.findProgramAddressSync(
+      [seed('ccip_tokenpool_group_sync'), group.toBuffer()],
+      program,
+    )[0],
   /** 2i P-G a1: the token owner's exit notice against a group (`GroupExitNotice`). */
   exitNotice: (program: PublicKey, group: PublicKey, mint: PublicKey) =>
     PublicKey.findProgramAddressSync(
@@ -1339,13 +1347,17 @@ export const LEGACY_MAX_POOL_GROUP_CHAINS = 24
 const GROUP_V3_FULL_LEN = 4422
 /** `Policy::INIT_SPACE` + discriminator at {@link MAX_POOL_GROUP_CHAINS} (a version-2 policy). */
 const POLICY_V2_FULL_LEN = 2452
+/** b2 (`MAX_GROUP_CHAINS` 256): the chain capacity a fenced group's accounts grow to. */
+const MAX_FENCED_CHAINS = 256
+/** b2 `GROUP_CHAIN_GROWTH_STEP`: past 24 chains an account grows by 64-chain steps. */
+const CHAIN_GROWTH_STEP = 64
 
 /**
  * `Group::account_len_for_chains` / `Policy::account_len_for_chains` (`bm/state.rs:474-478`,
  * `:1005-1007`): the length a version-3 `Group` or version-2 `Policy` needs to hold `chains` chains
- * (8 bytes per chain selector below {@link MAX_POOL_GROUP_CHAINS}). A group or policy created on 2h
- * has the length for 24 chains (`Group` 4,230 B, `Policy` 2,260 B); the 25th chain grows it to the
- * full length (4,422 B, 2,452 B).
+ * (8 bytes per chain selector). A group or policy created on 2h has the length for 24 chains
+ * (`Group` 4,230 B, `Policy` 2,260 B); before b2 the 25th chain grows it to the 48-chain length
+ * (4,422 B, 2,452 B), from b2 by 64-chain steps up to 256 ({@link poolGroupGrownChainCapacity}).
  * @internal
  */
 export function poolGroupAccountLenForChains(kind: 'group' | 'policy', chains: number): number {
@@ -1355,13 +1367,38 @@ export function poolGroupAccountLenForChains(kind: 'group' | 'policy', chains: n
 
 /**
  * How many chains a version-3 `Group` or version-2 `Policy` account of `dataLength` bytes holds
- * without growing: 48 once grown, else 24 (an older or shorter account reads as 24).
+ * without growing: 24 for a 2h-created or shorter account, else its room in 8-byte selectors (48
+ * once grown before b2; 64, 128, 192 or 256 from b2).
  * @internal
  */
-export function poolGroupChainCapacity(kind: 'group' | 'policy', dataLength: number): 24 | 48 {
-  return dataLength >= poolGroupAccountLenForChains(kind, MAX_POOL_GROUP_CHAINS)
-    ? MAX_POOL_GROUP_CHAINS
-    : LEGACY_MAX_POOL_GROUP_CHAINS
+export function poolGroupChainCapacity(kind: 'group' | 'policy', dataLength: number): number {
+  const room = Math.floor((dataLength - poolGroupAccountLenForChains(kind, 0)) / 8)
+  return Math.min(MAX_FENCED_CHAINS, Math.max(LEGACY_MAX_POOL_GROUP_CHAINS, room))
+}
+
+/**
+ * The chain capacity an account holding `chains` chains grows to (`chain_growth_step`, b2: rounded
+ * up to a 64-chain step, at most 256); before b2 every growth is to 48 (2h group 4, G19).
+ * @internal
+ */
+export function poolGroupGrownChainCapacity(stage: PoolGroupProgramStage, chains: number): number {
+  if (!stageAtLeast(stage, '2i-b2')) return MAX_POOL_GROUP_CHAINS
+  return Math.min(MAX_FENCED_CHAINS, Math.ceil(chains / CHAIN_GROWTH_STEP) * CHAIN_GROWTH_STEP)
+}
+
+/**
+ * The length an account of `dataLength` bytes grows to when it takes its `chains`-th chain
+ * (`grow_for_chains`), or `undefined` when it already has the room.
+ * @internal
+ */
+export function poolGroupGrowthLen(
+  stage: PoolGroupProgramStage,
+  kind: 'group' | 'policy',
+  dataLength: number,
+  chains: number,
+): number | undefined {
+  if (dataLength >= poolGroupAccountLenForChains(kind, chains)) return undefined
+  return poolGroupAccountLenForChains(kind, poolGroupGrownChainCapacity(stage, chains))
 }
 
 /**
@@ -1377,9 +1414,12 @@ export function poolGroupRecordTableAddresses(
   group: PublicKey,
   selectors: readonly bigint[],
   policies: readonly { policyId: number; selectors: readonly bigint[] }[],
+  opts: { groupSync?: boolean } = {},
 ): PublicKey[] {
   const out = [
     group,
+    // 2i b2: a group with a GroupSync (from CreateSync on): every transfer and Begin carries it
+    ...(opts.groupSync ? [poolGroupPdas.groupSync(program, group)] : []),
     ...selectors.map((s) => poolGroupPdas.groupChain(program, group, s)),
     ...policies.flatMap((p) => {
       const policy = poolGroupPdas.policy(program, group, p.policyId)

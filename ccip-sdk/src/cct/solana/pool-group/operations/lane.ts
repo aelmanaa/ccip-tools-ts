@@ -10,7 +10,7 @@ import {
 } from '@solana/web3.js'
 
 import type { LaneRecordType } from '../../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-15f978b/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
   deriveTokenPoolChainConfigOverridePda,
@@ -59,6 +59,7 @@ import {
   poolGroupLaneRecordKeys,
   poolGroupLaneTokenKeys,
 } from '../lane.ts'
+import { laneOnMintCopy } from '../mint-ccv.ts'
 import { createPoolGroupProgram, hasParity2h } from '../program.ts'
 import {
   type GetPoolGroupLaneResult,
@@ -442,6 +443,7 @@ function toLaneResult(
     uid: ext?.uid ?? null,
     ...(state.kind === 'driven' && ext && { memberIndex: ext.memberIndex, admitted }),
     ccvCopy,
+    ...(ext && { ccvFromMint: laneOnMintCopy(ext) }),
     remoteToken: decode(remote.tokenAddress.address),
     remoteTokenDecimals: remote.decimals,
     ownRemotePools,
@@ -504,7 +506,13 @@ export async function readPoolGroupLaneStates(
       return
     }
     // a linked lane's mint State (decimals, token pause) and FTF override, read with its records
-    for (const a of [k.gcpAddress, ...k.entries.map((e) => e.address), token.state, token.override])
+    for (const a of [
+      k.gcpAddress,
+      ...k.entries.map((e) => e.address),
+      token.state,
+      token.override,
+      k.syncAddress,
+    ])
       addresses.set(a.toBase58(), a)
   })
   if (!addresses.size) return states.map((s, i) => (isUnread(recordKeys[i]) ? recordKeys[i]! : s))

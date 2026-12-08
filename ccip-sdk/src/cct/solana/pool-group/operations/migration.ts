@@ -39,6 +39,7 @@ import {
   poolGroupRecordView,
 } from '../accounts.ts'
 import { POOL_GROUP_POLICY_TYPES, decodeParity, toBigInt } from '../decode.ts'
+import { flagWriterMetas, isFencedGroup } from '../fence.ts'
 import {
   type IdlPolicySections,
   type PoolGroupLaneState,
@@ -1417,7 +1418,16 @@ export class SetPoolGroupParityCutover extends PoolGroupWriteOperation<
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setParityCutover()
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
-      .remainingAccounts([...gcps.map((k) => meta(k, true)), meta(registryAddress, false)])
+      // b2 W10: a fenced group's cutover is one GroupSync write (the registry still last)
+      .remainingAccounts([
+        ...flagWriterMetas(
+          isFencedGroup(group),
+          ref.program,
+          ref.group,
+          gcps.map((k) => meta(k, true)),
+        ),
+        meta(registryAddress, false),
+      ])
       .instruction()
     const acknowledged = lanes.length > 0 || targets.length > 0
     return {

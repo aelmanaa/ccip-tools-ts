@@ -30,7 +30,7 @@ import {
   SystemProgram,
 } from '@solana/web3.js'
 
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-15f978b/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../solana/utils.ts'
 import {
@@ -118,7 +118,9 @@ export async function readRoleGrants(
 }
 
 /**
- * The instructions whose handler takes trailing role grants (`take_role_grants!`, `6b40498`).
+ * The instructions whose handler takes trailing role grants (`take_role_grants!`, re-derived from
+ * the handlers at `224494d`: b1 added `assign_member_policies`; b2's `group_fence` (owner by
+ * address), `sync_group_records` and b3a's `sync_member_ccvs` (permissionless) take none).
  * Another instruction parses its remaining accounts positionally, so a grant appended to it would be
  * read as one of them: never append there.
  * @internal
@@ -127,6 +129,7 @@ export const GRANT_GATED_INSTRUCTIONS: ReadonlySet<string> = new Set([
   'activateGroupCcvsNow',
   'addGroupChain',
   'assignLanePolicies',
+  'assignMemberPolicies',
   'bindGroupMember',
   'clearRecordLegacyPools',
   'closeGroupLanes',

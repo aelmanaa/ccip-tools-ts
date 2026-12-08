@@ -34,6 +34,7 @@ import type {
   PoolGroupRef,
   PoolGroupRole,
   PoolGroupRoles,
+  PoolGroupSyncSession,
 } from './types.ts'
 
 /** Who executes the transactions; sets byte, lock and instruction-placement defaults. */
@@ -3253,3 +3254,133 @@ export type ExecuteSetPoolGroupPolicyChainLanesParams =
   SolanaExecuteParams<SetPoolGroupPolicyChainLanesParams>
 /** Signed result of `setPoolGroupPolicyChainLanes`. */
 export type ExecuteSetPoolGroupPolicyChainLanesResult = PoolGroupExecuteResult
+
+/** A `group_fence` action (2i b2, the group owner). */
+export type PoolGroupFenceAction =
+  | {
+      /**
+       * Step 1: creates the group's `GroupSync` (the owner pays), copying its pause, cutover and
+       * cap. From here every linked lane's transfer carries it (one more read-only account).
+       */
+      action: 'createSync'
+      /** Grace of routine paged writes, in seconds (0 to 3,600; default 120). */
+      graceSecs?: number
+    }
+  | {
+      /**
+       * Step 2, one way: fences every chain record (at most 48, all passed). Wait one inbound
+       * execution window after `createSync`.
+       */
+      action: 'enable'
+    }
+  | {
+      /** Sets the grace of later routine Begins (0 to 3,600 s). */
+      action: 'setGrace'
+      /** Seconds (0 to 3,600). */
+      graceSecs: number
+    }
+  | {
+      /**
+       * Frees the open session of the group's records (`policyId` omitted) or of a named policy:
+       * records not stamped keep their values. Re-Begin each abandoned type to converge.
+       */
+      action: 'abandonSession'
+      /** The named policy whose session is abandoned; omitted, the group's records'. */
+      policyId?: number
+    }
+/**
+ * Params of `setPoolGroupFence` (2i b2 `group_fence`). Signer: the pool group owner.
+ */
+export type SetPoolGroupFenceParams = PoolGroupWriteParams & PoolGroupFenceAction
+/** What `setPoolGroupFence` adds to its result. */
+export type SetPoolGroupFenceResult = {
+  /** What the action changes for the group's lanes and senders (the fence is one way). */
+  warnings: string[]
+}
+/** Unsigned params of `setPoolGroupFence`. */
+export type GenerateSetPoolGroupFenceParams = SolanaGenerateParams<SetPoolGroupFenceParams>
+/** Unsigned result of `setPoolGroupFence`. */
+export type GenerateSetPoolGroupFenceResult = PoolGroupUnsignedResult & SetPoolGroupFenceResult
+/** Signed params of `setPoolGroupFence`. */
+export type ExecuteSetPoolGroupFenceParams = SolanaExecuteParams<SetPoolGroupFenceParams>
+/** Signed result of `setPoolGroupFence`. */
+export type ExecuteSetPoolGroupFenceResult = PoolGroupExecuteResult & SetPoolGroupFenceResult
+
+/** Params of `syncPoolGroupRecords` (2i b2, permissionless). */
+export type SyncPoolGroupRecordsParams = PoolGroupWriteParams & {
+  /**
+   * The session to page: a named policy's id, `null` for the group's own records; omitted, every
+   * open session.
+   */
+  policyId?: number | null
+  /** At most this many pages (transactions); the rest is a follow-up. */
+  maxPages?: number
+}
+/** What `syncPoolGroupRecords` adds to its result. */
+export type SyncPoolGroupRecordsResult = {
+  /** The open sessions it pages, as read. */
+  sessions: PoolGroupSyncSession[]
+  /** Pages built. */
+  pages: number
+  /** Pages left out by `maxPages`. */
+  pagesLeft: number
+  /** Signed path: records a page rejected (`GroupSyncRecordRejected`: detach or supersede them). */
+  rejectedRecords?: string[]
+  /** Signed path: the sessions that completed (`GroupSyncCompleted`; `null` = the group's records). */
+  completed?: (string | null)[]
+}
+/** Unsigned params of `syncPoolGroupRecords`. */
+export type GenerateSyncPoolGroupRecordsParams = SolanaGenerateParams<SyncPoolGroupRecordsParams>
+/** Unsigned result of `syncPoolGroupRecords`. */
+export type GenerateSyncPoolGroupRecordsResult = PoolGroupUnsignedResult &
+  SyncPoolGroupRecordsResult
+/** Signed params of `syncPoolGroupRecords`. */
+export type ExecuteSyncPoolGroupRecordsParams = SolanaExecuteParams<SyncPoolGroupRecordsParams>
+/** Signed result of `syncPoolGroupRecords`. */
+export type ExecuteSyncPoolGroupRecordsResult = PoolGroupExecuteResult & SyncPoolGroupRecordsResult
+
+/** Params of `syncPoolGroupMemberCCVs` (2i b3a, permissionless). */
+export type SyncPoolGroupMemberCCVsParams = PoolGroupWriteParams & {
+  /**
+   * The SECURITY source to copy: a named policy carrying SECURITY; omitted, the group's own
+   * records. One call per source.
+   */
+  policyId?: number
+  /** The members (mints) to sync; omitted, every member assigned SECURITY from the source. */
+  tokenAddresses?: string[]
+  /**
+   * Only these chains (after a chain-specific CCV write); omitted, every chain of the source. A
+   * member section is refreshed from the default either way.
+   */
+  remoteChainSelectors?: bigint[]
+  /**
+   * Lanes to take off the mint copy, back to their own lane copy: each is bundled after its lane
+   * copy's sync in the same transaction (`MintCcvLaneCopyStale` otherwise).
+   */
+  lanesOff?: PoolGroupLaneKey[]
+}
+/** What `syncPoolGroupMemberCCVs` adds to its result. */
+export type SyncPoolGroupMemberCCVsResult = {
+  /** The members synced. */
+  members: string[]
+  /** Eligible lanes moved (back) onto the copy, with their record (N3-1). */
+  reflagged: PoolGroupLaneKey[]
+  /** Lanes taken off, as asked. */
+  lanesOff: PoolGroupLaneKey[]
+  /** Who pays: growth by the payer, a shrinking section refunds the pool owner. */
+  rentNote: string
+  /** Signed path: lanes left on their lane copy over capacity (`lanes_over_capacity`). */
+  lanesOverCapacity?: PoolGroupLaneKey[]
+}
+/** Unsigned params of `syncPoolGroupMemberCCVs`. */
+export type GenerateSyncPoolGroupMemberCCVsParams =
+  SolanaGenerateParams<SyncPoolGroupMemberCCVsParams>
+/** Unsigned result of `syncPoolGroupMemberCCVs`. */
+export type GenerateSyncPoolGroupMemberCCVsResult = PoolGroupUnsignedResult &
+  SyncPoolGroupMemberCCVsResult
+/** Signed params of `syncPoolGroupMemberCCVs`. */
+export type ExecuteSyncPoolGroupMemberCCVsParams =
+  SolanaExecuteParams<SyncPoolGroupMemberCCVsParams>
+/** Signed result of `syncPoolGroupMemberCCVs`. */
+export type ExecuteSyncPoolGroupMemberCCVsResult = PoolGroupExecuteResult &
+  SyncPoolGroupMemberCCVsResult

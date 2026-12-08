@@ -49,6 +49,7 @@ import {
   poolGroupsCoder,
 } from '../accounts.ts'
 import { keyOrNull, toBigInt } from '../decode.ts'
+import { flagWriterMetas, isFencedGroup } from '../fence.ts'
 import { clockUnixTimestamp } from '../lane.ts'
 import { type PoolGroupPackItem, firstTransactionItemCount } from '../packer.ts'
 import {
@@ -190,6 +191,39 @@ export function groupFeeCapWrite(
       `the fee cap can only be lowered on this 2h program: it is ${current} bps (MaxBpsFeeCanOnlyDecrease); a 2i program raises it`,
     )
   return { passRecords: current !== undefined && next < current }
+}
+/**
+ * b2 W2 pre-check: refuses a lowered cap while a group chain record charges more
+ * (`BpsFeeAboveGroupMax`), as the unfenced program does; a fenced group's program would accept it
+ * and fail those records' transfers closed.
+ * @throws {@link CCTParamsInvalidError} naming the chains
+ * @internal
+ */
+export async function requireRecordsUnderCap(
+  operation: string,
+  chain: SolanaChain,
+  program: PublicKey,
+  records: readonly AccountMeta[],
+  cap: number,
+): Promise<void> {
+  const infos = await getMultipleAccountsInfoPaged(
+    chain.connection,
+    records.map((r) => r.pubkey),
+  )
+  const over: string[] = []
+  infos.forEach((info, i) => {
+    if (!info) return
+    const record = decodeOwned('groupChainPolicy', info, records[i]!.pubkey, program)
+    const { finalityBpsFee, fastFinalityBpsFee } = record.policy.fee.tokenTransferFeeConfig
+    const bps = Math.max(finalityBpsFee, fastFinalityBpsFee)
+    if (bps > cap) over.push(`${toBigInt(record.remoteChainSelector)} (${bps} bps)`)
+  })
+  if (over.length)
+    throw new CCTParamsInvalidError(
+      operation,
+      'maxBpsFee',
+      `chain records charge above ${cap} bps: ${over.join(', ')} (BpsFeeAboveGroupMax). On a fenced pool group the program would accept the cap and fail those chains' transfers closed: lower their fees first`,
+    )
 }
 /** `DEFAULT_GROUP_MAX_BPS_FEE` (`groups.rs:37`). */
 const DEFAULT_MAX_BPS_FEE = 1_000
@@ -539,7 +573,14 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
               })
               .accountsStrict({ group, authority, ...eventAccounts(program) })
               .remainingAccounts(
-                lowering ? chainRecordMetas(program, group, decoded.chainSelectors) : [],
+                lowering
+                  ? flagWriterMetas(
+                      isFencedGroup(decoded),
+                      program,
+                      group,
+                      chainRecordMetas(program, group, decoded.chainSelectors),
+                    )
+                  : [],
               )
               .instruction(),
           ],
@@ -1213,9 +1254,14 @@ export class SetPoolGroupSettings extends PoolGroupWriteOperation<
       group.maxBpsFee,
       maxBpsFee,
     )
-    const remaining: AccountMeta[] = lowering
-      ? chainRecordMetas(ref.program, ref.group, group.chainSelectors)
-      : []
+    const records = lowering ? chainRecordMetas(ref.program, ref.group, group.chainSelectors) : []
+    // 2i b2 (W2, deviation 4): a fenced group's cap is one GroupSync write; the program then fails
+    // a record charging above a lowered cap closed instead of refusing the change, so the SDK
+    // refuses it here as the unfenced program does
+    const fenced = lowering && isFencedGroup(group)
+    if (fenced && maxBpsFee < group.maxBpsFee)
+      await requireRecordsUnderCap(this.name, chain, ref.program, records, maxBpsFee)
+    const remaining: AccountMeta[] = flagWriterMetas(fenced, ref.program, ref.group, records)
     if (parsed.hookLookupTable) {
       const table = parsed.hookLookupTable
       const { value } = await chain.connection.getAddressLookupTable(table)

@@ -38,6 +38,7 @@ import {
 import type { SolanaDurableNonce } from '../serialize.ts'
 import { parsePublicKey } from '../validate.ts'
 import { type PoolGroupEvent, landedPoolGroupEvents } from './events.ts'
+import { isSyncGroupRecordsInstruction } from './fence.ts'
 import { type ParsedPoolGroupRef, decodeOwned } from './operations/common.ts'
 import {
   type PoolGroupPackItem,
@@ -161,6 +162,12 @@ export type PoolGroupWritePlan<X extends object> = {
   /** Follow-ups, from the judgement (`null` when the plan skips the lane guard). */
   followUps?: (judgement: PoolGroupJudgement | null) => PoolGroupFollowUp[]
   /**
+   * 2i b2: the write is a Begin on a fenced group above 48 records: it passes none and pages
+   * follow (`syncPoolGroupRecords`, permissionless); `null` for the group's records, a policy id,
+   * or omitted for every open session (several Begins). The base adds the follow-up.
+   */
+  pagedBegin?: { policyId?: number | null }
+  /**
    * Runs on the judgement before packing (`null` when the plan skips the lane guard): it may refuse
    * the write (throw), and the fields it returns are merged into `extra` (a make-fail write lists the
    * lanes it leaves failing closed, checked against what the caller acknowledged). It may be async
@@ -205,6 +212,17 @@ export type PoolGroupWritePlan<X extends object> = {
     findings?: MultiTokenPoolLaneFinding[]
   }
 }
+
+/**
+ * The page crank a paged Begin needs (2i b2): page its records to completion before its
+ * `effective_at`, and watch `GroupSyncCompleted`.
+ * @internal
+ */
+export const pagedBeginFollowUp = (policyId?: number | null): PoolGroupFollowUp => ({
+  operation: 'syncPoolGroupRecords',
+  reason: `this write began a paged session on ${policyId === undefined ? 'the targets' : policyId === null ? "the group's records" : `policy ${policyId}'s records`} (a fenced group above 48 records): page every record (permissionless, up to 56 records per transaction with the group's record lookup table) before the session's effective time and watch GroupSyncCompleted; records not paged by then fail closed for the types it changed (GroupSyncPending)`,
+  inputs: policyId === undefined ? {} : { policyId },
+})
 
 /** Lanes, each once, in order. */
 const uniqueLanes = <T extends PoolGroupLaneKey>(lanes: readonly T[]): T[] =>
@@ -697,6 +715,7 @@ export abstract class PoolGroupWriteOperation<
       ...(plan.followUps ? plan.followUps(judgement) : []),
       ...partitioned.followUps,
       ...unbound.followUps,
+      ...(plan.pagedBegin ? [pagedBeginFollowUp(plan.pagedBegin.policyId)] : []),
     ]
     return {
       result: {
@@ -830,9 +849,14 @@ export abstract class PoolGroupWriteOperation<
       confirmDropped: Reflect.get(options, 'confirmDropped'),
       confirmCCVChanges: Reflect.get(options, 'confirmCCVChanges'),
     })
+    // 2i b2: a record page a write carries first ("page then write") is not part of its parse
+    const parseable =
+      this.name === 'syncPoolGroupRecords'
+        ? instructions
+        : instructions.filter((ix) => !isSyncGroupRecordsInstruction(ix))
     const parsed = await this.stage(
       chain,
-      this.fromInstructions(ref, instructions, guardOptions, snapshot.expected),
+      this.fromInstructions(ref, parseable, guardOptions, snapshot.expected),
     )
     let plan: PoolGroupWritePlan<X>
     let judgement: PoolGroupJudgement | null

@@ -304,6 +304,14 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
     async () => (await import('./record-entries.ts')).POOL_GROUP_RECORD_OPERATIONS,
   ),
   ...lazyRechecks(
+    ['setPoolGroupFence', 'syncPoolGroupRecords'],
+    async () => (await import('./group-sync.ts')).POOL_GROUP_FENCE_OPERATIONS,
+  ),
+  ...lazyRechecks(
+    ['syncPoolGroupMemberCCVs'],
+    async () => (await import('./member-ccvs.ts')).POOL_GROUP_MEMBER_CCV_OPERATIONS,
+  ),
+  ...lazyRechecks(
     ['assignPoolGroupMemberPolicies', 'resyncPoolGroupMemberLanes', 'setPoolGroupPolicyChainLanes'],
     async () => (await import('./member-policies.ts')).POOL_GROUP_MEMBER_POLICY_OPERATIONS,
   ),

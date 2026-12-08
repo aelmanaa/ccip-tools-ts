@@ -5,7 +5,8 @@ import { toBeArray } from 'ethers'
 import { encodeFinality } from '../../../../extra-args.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
-import { CCTParamsInvalidError } from '../../../errors.ts'
+import { customInstructionErrorCode } from '../../../../solana/utils.ts'
+import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../../errors.ts'
 import {
   deriveTokenPoolChainConfigPda,
   deriveTokenPoolConfigPda,
@@ -19,6 +20,11 @@ import {
 } from '../../validate.ts'
 import { decodeCCVs } from '../decode.ts'
 import { laneCcvSync, readPoolGroupLaneState } from '../lane.ts'
+import {
+  type PoolGroupProgramErrorName,
+  POOL_GROUP_PROGRAM_ERROR_RECOVERY,
+  poolGroupProgramError,
+} from '../program-errors.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import type { GetPoolGroupRequiredCCVsParams, GetPoolGroupRequiredCCVsResult } from '../types.ts'
 import { orThrow, simulationRefused, validateSelector } from './common.ts'
@@ -33,6 +39,36 @@ type Parsed = {
 }
 
 const U256_MAX = (1n << 256n) - 1n
+
+/** The program errors a flagged lane's CCV view reverts with when the mint copy cannot serve (b3a). */
+const MINT_COPY_REFUSALS = [
+  'MintCcvCopyMissing',
+  'MintCcvCopyWrongSource',
+  'StateSectionWrongGroup',
+  'InvalidStateLayout',
+] as const
+
+/**
+ * The typed refusal of a flagged lane's CCV view (2i b3a): the program error by name and its
+ * recovery, so a caller never reads the revert as "no CCVs".
+ */
+function mintCopyRefusal(
+  operation: string,
+  p: Parsed,
+  code: string,
+  reason: string,
+): CCTOperationUnsupportedError {
+  const recovery = POOL_GROUP_PROGRAM_ERROR_RECOVERY[code as PoolGroupProgramErrorName]
+  return new CCTOperationUnsupportedError(operation, 'unknown', {
+    context: {
+      tokenAddress: p.mint.toBase58(),
+      remoteChainSelector: p.selector,
+      programError: code,
+      reason: `get_required_ccvs reverts on this lane (${code}): ${reason}. The lane reads its CCVs from the mint's State; transfers fail closed until syncPoolGroupMemberCCVs runs. This is not an empty CCV list`,
+      ...(recovery && { recovery }),
+    },
+  })
+}
 
 /** Simulates `get_required_ccvs` for a lane, and says where the answer came from. */
 export class GetPoolGroupRequiredCCVs extends SolanaQuery<
@@ -79,7 +115,11 @@ export class GetPoolGroupRequiredCCVs extends SolanaQuery<
 
   /**
    * Simulates the view with the lane's `State`, `ChainConfig` and `ChainConfigV2`. With SECURITY
-   * from the pool group the answer is the lane's synced copy, and the CCV sync state is reported.
+   * from the pool group the answer is the lane's synced copy, or on a lane flagged `CCV_FROM_MINT`
+   * (2i b3a) the mint's `State` section, and the CCV sync state is reported against the record.
+   * @throws {@link CCTOperationUnsupportedError} (`context.programError`) when a flagged lane's
+   *   mint copy cannot serve: the view reverts (`MintCcvCopyMissing`, `MintCcvCopyWrongSource`,
+   *   `StateSectionWrongGroup`, `InvalidStateLayout`), which is never "no CCVs"
    */
   protected async read(chain: SolanaChain, p: Parsed): Promise<GetPoolGroupRequiredCCVsResult> {
     const program = await resolveExistingPoolProgram(this.name, chain, p.mint, p.program)
@@ -93,6 +133,10 @@ export class GetPoolGroupRequiredCCVs extends SolanaQuery<
     const state = orThrow(read, `the lane of ${p.mint.toBase58()} toward ${p.selector}`)
     const ext = state.ext?.poolGroupAddress ? state.ext : null
     const fromGroup = !!ext && ext.classSource.security.kind !== 'inline'
+    const sync = fromGroup ? orThrow(laneCcvSync(state), p.mint.toBase58()) : null
+    // 2i b3a: a flagged lane whose mint copy cannot serve makes the view revert; that is a
+    // fail-closed state until a member sync, never "no CCVs" (36-B, matrix row 25)
+    if (sync?.failure) throw mintCopyRefusal(this.name, p, sync.failure.code, sync.failure.reason)
     const finality = encodeFinality(p.finality ?? 'finalized')
     const amount = toBeArray(p.amount, 32)
     const { requiredCcvs } = await createPoolGroupProgram(chain, program)
@@ -109,12 +153,23 @@ export class GetPoolGroupRequiredCCVs extends SolanaQuery<
         chainConfigV2: deriveTokenPoolChainConfigV2Pda(program, p.selector, p.mint),
       })
       .view()
-      .catch((err: unknown) => simulationRefused(this.name, err, 'get_required_ccvs'))
-    const sync = fromGroup ? orThrow(laneCcvSync(state), p.mint.toBase58()) : null
+      .catch((err: unknown) => {
+        // the account reads and the simulation may land on different slots: a copy refusal the
+        // reads did not see is still reported by name
+        const code = customInstructionErrorCode(err)
+        const named = code === undefined ? undefined : poolGroupProgramError(code).name
+        if (named && (MINT_COPY_REFUSALS as readonly string[]).includes(named))
+          throw mintCopyRefusal(this.name, p, named, 'the simulation reverted')
+        return simulationRefused(this.name, err, 'get_required_ccvs')
+      })
     const feeInline = !ext || ext.classSource.fee.kind === 'inline'
     return {
       ccvs: decodeCCVs(requiredCcvs),
-      source: fromGroup ? 'pool-group-copy' : 'inline',
+      source: !fromGroup
+        ? 'inline'
+        : sync?.source === 'mint-copy'
+          ? 'mint-copy'
+          : 'pool-group-copy',
       ...(sync && {
         epoch: sync.epoch,
         synced: sync.synced,

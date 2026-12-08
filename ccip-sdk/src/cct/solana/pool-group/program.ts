@@ -20,8 +20,8 @@ import {
 import { memoize } from 'micro-memoize'
 
 import { newProgram } from '../../../solana/coder.ts'
-import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-15f978b/BASE_TOKEN_POOL.ts'
-import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-15f978b/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import {
   SIMULATION_PAYER,
@@ -191,6 +191,33 @@ async function probeInstruction(
           program: poolProgram,
         })
         .instruction()
+    case 'parity2iB2':
+      // `group_fence` (2i b2): the group is its first account, so a b2 program answers
+      // AccountNotInitialized; a program before b2 has no such instruction
+      return program.methods
+        .groupFence({ createSync: { graceSecs: null } })
+        .accountsStrict({
+          group,
+          groupSync: Keypair.generate().publicKey,
+          authority: SIMULATION_PAYER,
+          systemProgram: SystemProgram.programId,
+          eventAuthority,
+          program: poolProgram,
+        })
+        .instruction()
+    case 'parity2iB3a':
+      // `sync_member_ccvs` (2i b3a): the group is its first account; a program before b3a has no
+      // such instruction
+      return program.methods
+        .syncMemberCcvs({ policyId: null, recordCount: 0, members: [] })
+        .accountsStrict({
+          group,
+          payer: SIMULATION_PAYER,
+          systemProgram: SystemProgram.programId,
+          eventAuthority,
+          program: poolProgram,
+        })
+        .instruction()
     case 'parity2i':
       // `set_group_providers` (2i P-H, on `GroupWrite`): the group is its first account, so a 2i
       // program answers AccountNotInitialized; a 2h program has no such instruction
@@ -334,6 +361,8 @@ const STAGE_FEATURE: Readonly<Record<PoolGroupProgramStage, PoolGroupFeature>> =
   '2h': 'parity2h',
   '2i': 'parity2i',
   '2i-b1': 'parity2iB1',
+  '2i-b2': 'parity2iB2',
+  '2i-b3a': 'parity2iB3a',
 }
 
 /** Whether `stage` is `min` or later ({@link POOL_GROUP_PROGRAM_STAGES} order). @internal */
@@ -370,6 +399,8 @@ const STAGE_REMEDY: Readonly<Record<PoolGroupProgramStage, string>> = {
   '2h': 'upgrade it to 2h, or write with an SDK release from before pool-group 2h support',
   '2i': 'upgrade it to 2i first',
   '2i-b1': 'upgrade it to the 2i release with b1 (named lane modes and member assignment) first',
+  '2i-b2': 'upgrade it to the 2i release with b2 (fenced groups and paged group-wide writes) first',
+  '2i-b3a': 'upgrade it to the 2i release with b3a (the mint-level CCV copy) first',
 }
 
 /**

@@ -1,12 +1,11 @@
 /**
  * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2i groups P-L,
- * P-H, P-T, P-G and b1 merged): the shared types, events and errors of the pool-groups burn-mint
- * program. Has no instructions.
+ * P-H, P-T, P-G, b1, b2 and b3a merged): the shared types, events and errors of the pool-groups
+ * burn-mint program. Has no instructions.
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@15f978b (branch
- * solana-groups-2i: 6b40498 + b1), contracts/target/idl/base_token_pool.json.
- * Error codes and events are a superset of `pool-groups-7b2843b` (2h): every 2h code keeps its
- * name.
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@224494d (branch
+ * solana-groups-2i: 15f978b + b2 + b3a), contracts/target/idl/base_token_pool.json. Error codes and
+ * events are a superset of `pool-groups-7b2843b` (2h): every 2h code keeps its name.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * event discriminator checked against the IDL's; regenerate rather than edit. Newtypes are inlined
@@ -924,6 +923,13 @@ export type BaseTokenPoolGroups = {
       ]
     },
     {
+      name: 'GroupFenceEnabled'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'chains'; type: 'u16'; index: false },
+      ]
+    },
+    {
       name: 'GroupLaneClosed'
       fields: [
         { name: 'group'; type: 'publicKey'; index: false },
@@ -1157,6 +1163,63 @@ export type BaseTokenPoolGroups = {
           index: false
         },
         { name: 'hookLookupTable'; type: { option: 'publicKey' }; index: false },
+      ]
+    },
+    {
+      name: 'GroupSyncAbandoned'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'policy'; type: { option: 'publicKey' }; index: false },
+        { name: 'epoch'; type: 'u32'; index: false },
+        { name: 'dirtyTypes'; type: 'u16'; index: false },
+        { name: 'done'; type: 'u16'; index: false },
+      ]
+    },
+    {
+      name: 'GroupSyncBegun'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'policy'; type: { option: 'publicKey' }; index: false },
+        { name: 'kind'; type: 'u8'; index: false },
+        { name: 'epoch'; type: 'u32'; index: false },
+        { name: 'dirtyTypes'; type: 'u16'; index: false },
+        { name: 'effectiveAt'; type: 'i64'; index: false },
+        { name: 'done'; type: 'u16'; index: false },
+        { name: 'chains'; type: 'u16'; index: false },
+      ]
+    },
+    {
+      name: 'GroupSyncCompleted'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'policy'; type: { option: 'publicKey' }; index: false },
+        { name: 'epoch'; type: 'u32'; index: false },
+        { name: 'chains'; type: 'u16'; index: false },
+      ]
+    },
+    {
+      name: 'GroupSyncCreated'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'groupSync'; type: 'publicKey'; index: false },
+        { name: 'graceSecs'; type: 'u32'; index: false },
+      ]
+    },
+    {
+      name: 'GroupSyncGraceSet'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'graceSecs'; type: 'u32'; index: false },
+      ]
+    },
+    {
+      name: 'GroupSyncRecordRejected'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'policy'; type: { option: 'publicKey' }; index: false },
+        { name: 'record'; type: 'publicKey'; index: false },
+        { name: 'epoch'; type: 'u32'; index: false },
+        { name: 'error'; type: 'u32'; index: false },
       ]
     },
     {
@@ -1580,6 +1643,60 @@ export type BaseTokenPoolGroups = {
         { name: 'mint'; type: 'publicKey'; index: false },
         { name: 'oldMintAuthority'; type: 'publicKey'; index: false },
         { name: 'newMintAuthority'; type: 'publicKey'; index: false },
+      ]
+    },
+    {
+      name: 'MintCcvsSynced'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'mint'; type: 'publicKey'; index: false },
+        {
+          name: 'policy'
+          docs: ["The named policy synced from; `None`: the group's own records."]
+          type: { option: 'publicKey' }
+          index: false
+        },
+        {
+          name: 'changedChains'
+          docs: [
+            'Chains whose entry was added, changed or removed by this sync (fix round 1, 36-A Nit-4).',
+          ]
+          type: { vec: 'u64' }
+          index: false
+        },
+        {
+          name: 'setCount'
+          docs: ['Distinct CCV sets in the section after the sync (the default included).']
+          type: 'u8'
+          index: false
+        },
+        {
+          name: 'chainEntries'
+          docs: ['Chains served by another set than the default.']
+          type: 'u16'
+          index: false
+        },
+        {
+          name: 'lanesOnMintCopy'
+          docs: ['Lanes (by chain) now reading the mint copy (`CCV_FROM_MINT` set).']
+          type: { vec: 'u64' }
+          index: false
+        },
+        {
+          name: 'lanesOffMintCopy'
+          docs: [
+            'Lanes passed that are on their own lane copy after the sync: another SECURITY source,',
+            'asked off, or over capacity.',
+          ]
+          type: { vec: 'u64' }
+          index: false
+        },
+        {
+          name: 'lanesOverCapacity'
+          docs: ['Of those, the lanes whose chain did not fit the section (`MAX_MINT_CCV_SETS`).']
+          type: { vec: 'u64' }
+          index: false
+        },
       ]
     },
     {
@@ -2713,6 +2830,62 @@ export type BaseTokenPoolGroups = {
       name: 'MemberPolicyMissing'
       msg: 'A policy the leaving member is assigned was not passed (pass every assigned Policy after the members)'
     },
+    {
+      code: 6203
+      name: 'GroupFenceRequired'
+      msg: 'A group past 48 chains must be fenced first (group_fence: CreateSync, then Enable)'
+    },
+    {
+      code: 6204
+      name: 'GroupSyncMissing'
+      msg: "The fenced group's GroupSync account is missing or not the group's"
+    },
+    {
+      code: 6205
+      name: 'GroupSyncPending'
+      msg: "The chain record is not synced yet with its group's paged write"
+    },
+    {
+      code: 6206
+      name: 'GroupSyncInProgress'
+      msg: 'No paged-write session slot is free for this target'
+    },
+    {
+      code: 6207
+      name: 'BindingFinishStarted'
+      msg: "The binding's Finish has started: the target's records are frozen"
+    },
+    { code: 6208; name: 'GroupAlreadyFenced'; msg: 'The group is already fenced' },
+    {
+      code: 6209
+      name: 'MintCcvCopyMissing'
+      msg: "The lane reads its CCVs from the mint's State section, which is missing or unreadable"
+    },
+    {
+      code: 6210
+      name: 'MintCcvCopyWrongSource'
+      msg: "The mint's CCV section was written for another SECURITY source than the lane's"
+    },
+    {
+      code: 6211
+      name: 'MintCcvMapFull'
+      msg: "The mint's CCV section would hold more than 8 distinct CCV sets"
+    },
+    {
+      code: 6212
+      name: 'MintCcvLaneRecordMissing'
+      msg: 'A lane moves to the mint CCV copy only with its own chain record passed'
+    },
+    {
+      code: 6213
+      name: 'MintCcvLaneCopyStale'
+      msg: 'A lane leaves the mint CCV copy only when its own lane copy is current (sync it first)'
+    },
+    {
+      code: 6214
+      name: 'MintCcvBatchTooLarge'
+      msg: 'The member batch would exceed the instruction heap: pass fewer members, lanes or records'
+    },
   ]
 }
 
@@ -3636,6 +3809,13 @@ export const IDL: BaseTokenPoolGroups = {
       ],
     },
     {
+      name: 'GroupFenceEnabled',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'chains', type: 'u16', index: false },
+      ],
+    },
+    {
       name: 'GroupLaneClosed',
       fields: [
         { name: 'group', type: 'publicKey', index: false },
@@ -3869,6 +4049,63 @@ export const IDL: BaseTokenPoolGroups = {
           index: false,
         },
         { name: 'hookLookupTable', type: { option: 'publicKey' }, index: false },
+      ],
+    },
+    {
+      name: 'GroupSyncAbandoned',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'policy', type: { option: 'publicKey' }, index: false },
+        { name: 'epoch', type: 'u32', index: false },
+        { name: 'dirtyTypes', type: 'u16', index: false },
+        { name: 'done', type: 'u16', index: false },
+      ],
+    },
+    {
+      name: 'GroupSyncBegun',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'policy', type: { option: 'publicKey' }, index: false },
+        { name: 'kind', type: 'u8', index: false },
+        { name: 'epoch', type: 'u32', index: false },
+        { name: 'dirtyTypes', type: 'u16', index: false },
+        { name: 'effectiveAt', type: 'i64', index: false },
+        { name: 'done', type: 'u16', index: false },
+        { name: 'chains', type: 'u16', index: false },
+      ],
+    },
+    {
+      name: 'GroupSyncCompleted',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'policy', type: { option: 'publicKey' }, index: false },
+        { name: 'epoch', type: 'u32', index: false },
+        { name: 'chains', type: 'u16', index: false },
+      ],
+    },
+    {
+      name: 'GroupSyncCreated',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'groupSync', type: 'publicKey', index: false },
+        { name: 'graceSecs', type: 'u32', index: false },
+      ],
+    },
+    {
+      name: 'GroupSyncGraceSet',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'graceSecs', type: 'u32', index: false },
+      ],
+    },
+    {
+      name: 'GroupSyncRecordRejected',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'policy', type: { option: 'publicKey' }, index: false },
+        { name: 'record', type: 'publicKey', index: false },
+        { name: 'epoch', type: 'u32', index: false },
+        { name: 'error', type: 'u32', index: false },
       ],
     },
     {
@@ -4292,6 +4529,60 @@ export const IDL: BaseTokenPoolGroups = {
         { name: 'mint', type: 'publicKey', index: false },
         { name: 'oldMintAuthority', type: 'publicKey', index: false },
         { name: 'newMintAuthority', type: 'publicKey', index: false },
+      ],
+    },
+    {
+      name: 'MintCcvsSynced',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'mint', type: 'publicKey', index: false },
+        {
+          name: 'policy',
+          docs: ["The named policy synced from; `None`: the group's own records."],
+          type: { option: 'publicKey' },
+          index: false,
+        },
+        {
+          name: 'changedChains',
+          docs: [
+            'Chains whose entry was added, changed or removed by this sync (fix round 1, 36-A Nit-4).',
+          ],
+          type: { vec: 'u64' },
+          index: false,
+        },
+        {
+          name: 'setCount',
+          docs: ['Distinct CCV sets in the section after the sync (the default included).'],
+          type: 'u8',
+          index: false,
+        },
+        {
+          name: 'chainEntries',
+          docs: ['Chains served by another set than the default.'],
+          type: 'u16',
+          index: false,
+        },
+        {
+          name: 'lanesOnMintCopy',
+          docs: ['Lanes (by chain) now reading the mint copy (`CCV_FROM_MINT` set).'],
+          type: { vec: 'u64' },
+          index: false,
+        },
+        {
+          name: 'lanesOffMintCopy',
+          docs: [
+            'Lanes passed that are on their own lane copy after the sync: another SECURITY source,',
+            'asked off, or over capacity.',
+          ],
+          type: { vec: 'u64' },
+          index: false,
+        },
+        {
+          name: 'lanesOverCapacity',
+          docs: ['Of those, the lanes whose chain did not fit the section (`MAX_MINT_CCV_SETS`).'],
+          type: { vec: 'u64' },
+          index: false,
+        },
       ],
     },
     {
@@ -5424,6 +5715,62 @@ export const IDL: BaseTokenPoolGroups = {
       code: 6202,
       name: 'MemberPolicyMissing',
       msg: 'A policy the leaving member is assigned was not passed (pass every assigned Policy after the members)',
+    },
+    {
+      code: 6203,
+      name: 'GroupFenceRequired',
+      msg: 'A group past 48 chains must be fenced first (group_fence: CreateSync, then Enable)',
+    },
+    {
+      code: 6204,
+      name: 'GroupSyncMissing',
+      msg: "The fenced group's GroupSync account is missing or not the group's",
+    },
+    {
+      code: 6205,
+      name: 'GroupSyncPending',
+      msg: "The chain record is not synced yet with its group's paged write",
+    },
+    {
+      code: 6206,
+      name: 'GroupSyncInProgress',
+      msg: 'No paged-write session slot is free for this target',
+    },
+    {
+      code: 6207,
+      name: 'BindingFinishStarted',
+      msg: "The binding's Finish has started: the target's records are frozen",
+    },
+    { code: 6208, name: 'GroupAlreadyFenced', msg: 'The group is already fenced' },
+    {
+      code: 6209,
+      name: 'MintCcvCopyMissing',
+      msg: "The lane reads its CCVs from the mint's State section, which is missing or unreadable",
+    },
+    {
+      code: 6210,
+      name: 'MintCcvCopyWrongSource',
+      msg: "The mint's CCV section was written for another SECURITY source than the lane's",
+    },
+    {
+      code: 6211,
+      name: 'MintCcvMapFull',
+      msg: "The mint's CCV section would hold more than 8 distinct CCV sets",
+    },
+    {
+      code: 6212,
+      name: 'MintCcvLaneRecordMissing',
+      msg: 'A lane moves to the mint CCV copy only with its own chain record passed',
+    },
+    {
+      code: 6213,
+      name: 'MintCcvLaneCopyStale',
+      msg: 'A lane leaves the mint CCV copy only when its own lane copy is current (sync it first)',
+    },
+    {
+      code: 6214,
+      name: 'MintCcvBatchTooLarge',
+      msg: 'The member batch would exceed the instruction heap: pass fewer members, lanes or records',
     },
   ],
 }

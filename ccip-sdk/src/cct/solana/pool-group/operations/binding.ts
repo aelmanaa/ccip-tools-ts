@@ -21,8 +21,9 @@ import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { validateInteger } from '../../validate.ts'
 import { decodePoolGroupChainConfigV2, poolGroupPdas, poolGroupRecordView } from '../accounts.ts'
 import { POLICY_TYPE_INDEX, toBigInt } from '../decode.ts'
+import { MAX_ATOMIC_POOL_GROUP_CHAINS, SYNC_PAGE_RECORDS } from '../fence.ts'
 import { isUnread } from '../lane.ts'
-import { createPoolGroupProgram } from '../program.ts'
+import { createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { type PoolGroupGate, policyRole, requireGate } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import {
@@ -391,10 +392,12 @@ export class SetPoolGroupRateLimitDecimals extends PoolGroupWriteOperation<
         }
       }
       case 'cancel': {
-        const gate: PoolGroupGate = {
-          kind: 'either',
-          gates: [RATE_LIMIT_GATE, { kind: 'owner' }],
-        }
+        // 2i b2 (fix round 1, M-1): once the paged Finish started, only the group owner cancels
+        const started =
+          stageAtLeast(parsed.programStage, '2i-b2') && group.parity.bindingFinishStarted
+        const gate: PoolGroupGate = started
+          ? { kind: 'owner' }
+          : { kind: 'either', gates: [RATE_LIMIT_GATE, { kind: 'owner' }] }
         requireGate(this.name, group, authority, gate, 'set_rate_limit_decimals')
         requireOurs()
         return { group: ref.group, items: await one([]), judge: null, expected, extra }
@@ -501,13 +504,19 @@ export class SetPoolGroupRateLimitDecimals extends PoolGroupWriteOperation<
         }
       }
       case 'finish': {
-        requireGate(
-          this.name,
-          group,
-          authority,
-          step.acceptProved ? { kind: 'owner' } : RATE_LIMIT_GATE,
-          'set_rate_limit_decimals',
-        )
+        // 2i b2 (§4.6): `Finish` is paged; the first page is role-gated (the owner's with
+        // `acceptProved`), later pages are anyone's, and any owner-signed page may turn the repair
+        // on (fix round 1)
+        const paged = stageAtLeast(parsed.programStage, '2i-b2')
+        const started = paged && group.parity.bindingFinishStarted
+        if (step.acceptProved || !started)
+          requireGate(
+            this.name,
+            group,
+            authority,
+            step.acceptProved ? { kind: 'owner' } : RATE_LIMIT_GATE,
+            'set_rate_limit_decimals',
+          )
         const s = requireOurs()
         const records = await readRecords(selectors)
         requireV2(records)
@@ -540,10 +549,30 @@ export class SetPoolGroupRateLimitDecimals extends PoolGroupWriteOperation<
             'step.strandedLanes',
             `the session stranded ${stranded} lane(s) (forced): binding makes them fail every transfer at once, before any cutover (InvalidRateLimitPolicyDecimals); list exactly them in strandedLanes with confirmFailClosed: true, or cancel and move them inline first`,
           )
-        const metas = [...(policy ? [w(policy)] : []), ...selectors.map((sel) => w(recordOf(sel)))]
+        const recordMetas = selectors.map((sel) => w(recordOf(sel)))
+        // b2: above the 48 records one transaction holds (a fenced group), pages of records, each
+        // with the Policy first; the last page binds the target (the program skips records bound
+        // in this session already)
+        const items =
+          paged && recordMetas.length > MAX_ATOMIC_POOL_GROUP_CHAINS
+            ? await fittedItems(
+                this.name,
+                chain,
+                parsed,
+                recordMetas,
+                (chunk) => ix([...(policy ? [w(policy)] : []), ...chunk]),
+                {
+                  signerRoles: roles,
+                  describe: (m) => `the record ${m.pubkey.toBase58()}`,
+                  admits: (chunk) => chunk.length <= SYNC_PAGE_RECORDS,
+                },
+              )
+            : await one([...(policy ? [w(policy)] : []), ...recordMetas])
         return {
           group: ref.group,
-          items: await one(metas),
+          items,
+          // b2: pages do not fit one simulated transaction together: each is judged on its own
+          ...(items.length > 1 && { judgeEach: true }),
           // binding is a make-fail write for the stranded lanes only (A22/A23)
           judge: {
             failsClosedSeverity: stranded > 0 ? 'warning' : 'error',

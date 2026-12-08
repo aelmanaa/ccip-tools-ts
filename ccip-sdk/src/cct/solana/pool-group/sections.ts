@@ -17,7 +17,7 @@ import { Buffer } from 'buffer'
 import { type IdlTypes, BN } from '@coral-xyz/anchor'
 
 import type { LaneRecordType } from '../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-15f978b/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
 import { getAddressBytes } from '../../../utils.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { type MultiTokenPoolLaneFinding, longPoolDataBytes } from '../../multi-token-pool.ts'

@@ -31,6 +31,14 @@ import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { parsePublicKey, validateInteger } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
+import {
+  GROUP_SYNC_DIRTY_RESET,
+  fencedRecordMetas,
+  groupSyncMeta,
+  groupSyncOpenSlot,
+  groupSyncSecurityWritePending,
+  isFencedGroup,
+} from '../fence.ts'
 import { type IdlPolicySections, classBit, isUnread, laneCcvSync } from '../lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
@@ -61,11 +69,19 @@ import {
   validateSelector,
 } from './common.ts'
 import { listPoolGroupLaneRequests } from './get-pool-group-lane.ts'
+import {
+  pageRecordInstruction,
+  readFenceOf,
+  requireSyncSlot,
+  withTargetPage,
+} from './group-sync.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { readPolicy, requireCarried } from './policies.ts'
 import {
   type ParsedGroupWrite,
+  type PoolGroupBuild,
   bigField,
+  buildOf,
   ccvSyncFollowUps,
   chainRecordMetas,
   decodeOne,
@@ -157,14 +173,30 @@ export type ReadTarget = {
   inherits: boolean
   /** The remaining accounts, in order. */
   metas: AccountMeta[]
+  /**
+   * 2i b2, a default on a fenced group: the Begin passes no record (above 48) and the pages follow
+   * (`syncPoolGroupRecords`); `null` for the group's records, else the policy id.
+   */
+  pagedBegin?: { policyId: number | null }
+  /**
+   * 2i b2, a named record on a fenced group still owed the open session's reset or SECURITY copy
+   * (`security_write_pending`): the write must follow that record's page in the same transaction,
+   * or the program refuses it (`GroupSyncPending`).
+   */
+  pageFirst?: { policyId: number; record: PublicKey }
 }
 
 /**
  * Reads a SECURITY target and builds its remaining accounts: the group default with every chain
  * record; a chain record alone; a named policy's default as the `Policy` then all its records; a
- * policy chain record alone.
+ * policy chain record alone. On a fenced group (2i b2) a default takes the `GroupSync` before its
+ * records (all of them up to 48: the session completes in the Begin, none above: paged), and a
+ * named record takes it after itself (read only), paged first in the same transaction when the open
+ * session still owes it.
+ * @param dirty - The `dirty_types` the write's Begin brings (SECURITY, or a reset), for the slot
+ *   check.
  * @throws {@link CCTParamsInvalidError} if the chain record, policy or policy record is missing, or
- *   the policy does not carry SECURITY
+ *   the policy does not carry SECURITY, or no session slot can take the Begin
  * @internal
  */
 export async function readTarget(
@@ -172,17 +204,27 @@ export async function readTarget(
   chain: SolanaChain,
   ref: ParsedPoolGroupRef,
   target: Target,
+  dirty: number = SECURITY,
 ): Promise<ReadTarget> {
   const w = (pubkey: PublicKey): AccountMeta => ({ pubkey, isSigner: false, isWritable: true })
   if (target.policyId === undefined) {
     if (target.selector === undefined) {
       const { group, now } = await readPoolGroup(operation, chain, ref)
+      const sync = await readFenceOf(operation, chain, ref, group)
+      requireSyncSlot(operation, sync, null, dirty)
+      const fenced = fencedRecordMetas(
+        !!sync,
+        ref.program,
+        ref.group,
+        chainRecordMetas(ref.program, ref.group, group.chainSelectors),
+      )
       return {
         group,
         now,
         sections: group.defaultPolicy,
         inherits: false,
-        metas: chainRecordMetas(ref.program, ref.group, group.chainSelectors),
+        metas: fenced.metas,
+        ...(fenced.paged && { pagedBegin: { policyId: null } }),
       }
     }
     const address = poolGroupPdas.groupChain(ref.program, ref.group, target.selector)
@@ -194,29 +236,42 @@ export async function readTarget(
         `the pool group has no chain record for ${target.selector}`,
       )
     const record = decodeOwned('groupChainPolicy', extras[0], address, ref.program)
+    // b2 fix round 3: on a fenced group a follower's detaching write starts from the group
+    // default (the program copies it first), so that is the section the write applies to
+    const inherits = (record.inheritsDefault & SECURITY) !== 0
     return {
       group,
       now,
-      sections: record.policy,
-      inherits: (record.inheritsDefault & SECURITY) !== 0,
+      sections:
+        inherits && isFencedGroup(group)
+          ? { ...record.policy, security: group.defaultPolicy.security }
+          : record.policy,
+      inherits,
       metas: [w(address)],
     }
   }
   const { group, now, address, policy } = await readPolicy(operation, chain, ref, target.policyId)
   requireCarried(operation, policy, 'security', target.policyId)
-  if (target.selector === undefined)
+  const sync = await readFenceOf(operation, chain, ref, group)
+  if (target.selector === undefined) {
+    requireSyncSlot(operation, sync, address, dirty)
+    const fenced = fencedRecordMetas(
+      !!sync,
+      ref.program,
+      ref.group,
+      policy.chainSelectors.map((c) =>
+        w(poolGroupPdas.policyChain(ref.program, address, toBigInt(c))),
+      ),
+    )
     return {
       group,
       now,
       sections: policy.defaultPolicy,
       inherits: false,
-      metas: [
-        w(address),
-        ...policy.chainSelectors.map((c) =>
-          w(poolGroupPdas.policyChain(ref.program, address, toBigInt(c))),
-        ),
-      ],
+      metas: [w(address), ...fenced.metas],
+      ...(fenced.paged && { pagedBegin: { policyId: target.policyId } }),
     }
+  }
   const recordAddress = poolGroupPdas.policyChain(ref.program, address, target.selector)
   const [info] = await getMultipleAccountsInfoPaged(chain.connection, [recordAddress])
   if (!info)
@@ -226,12 +281,23 @@ export async function readTarget(
       `policy ${target.policyId} has no record for chain ${target.selector} (PolicyRecordMissing)`,
     )
   const record = decodeOwned('policyChainRecord', info, recordAddress, ref.program)
+  const inherits = (record.inheritsDefault & SECURITY) !== 0
+  const slot = sync ? groupSyncOpenSlot(sync, address) : undefined
+  const owed = !!slot && groupSyncSecurityWritePending(slot, record.syncedEpoch, inherits)
   return {
     group,
     now,
-    sections: record.sections,
-    inherits: (record.inheritsDefault & SECURITY) !== 0,
-    metas: [w(recordAddress)],
+    // a follower the open session still owes the default's SECURITY is paged first: the write
+    // then applies to the default's section
+    sections:
+      owed && inherits
+        ? { ...record.sections, security: policy.defaultPolicy.security }
+        : record.sections,
+    inherits,
+    metas: sync
+      ? [w(recordAddress), groupSyncMeta(ref.program, ref.group, false)]
+      : [w(recordAddress)],
+    ...(owed && { pageFirst: { policyId: target.policyId, record: recordAddress } }),
   }
 }
 
@@ -260,10 +326,14 @@ function requireDefaultsKept(
 /** The CCV writes' gate: `policy_gate(SECURITY)` = `CONFIG_ROLE`, `POLICY_ROLE` or `SECURITY_ROLE` (D4). */
 const SECURITY_GATE = policyRole('SECURITY_ROLE')
 
-/** One single-signer item. */
-const single = (ix: TransactionInstruction, owner: PublicKey, authority: PublicKey) => ({
+/** One single-signer item (a write, after its record's page when one is owed: 2i b2). */
+const single = (
+  ix: TransactionInstruction | TransactionInstruction[],
+  owner: PublicKey,
+  authority: PublicKey,
+) => ({
   tokenAddresses: [],
-  instructions: [ix],
+  instructions: Array.isArray(ix) ? ix : [ix],
   signerRoles: { [authority.toBase58()]: signerRole(owner, authority) },
 })
 
@@ -401,7 +471,10 @@ export class SchedulePoolGroupCCVs extends PoolGroupWriteOperation<
         : []
     return {
       group: ref.group,
-      items: [single(ix, t.group.owner, authority)],
+      items: [
+        single(await withTargetPage(chain, parsed, this.name, t, ix), t.group.owner, authority),
+      ],
+      ...(t.pagedBegin && { pagedBegin: t.pagedBegin }),
       // lanes that have not copied the new set fail closed from its activation: reported, synced;
       // a lane that cannot be read is refused (M2)
       judge: { failsClosedSeverity: 'warning', unreadableSeverity: 'error' },
@@ -489,7 +562,10 @@ export class ActivatePoolGroupCCVsNow extends PoolGroupWriteOperation<
       .instruction()
     return {
       group: ref.group,
-      items: [single(ix, t.group.owner, authority)],
+      items: [
+        single(await withTargetPage(chain, parsed, this.name, t, ix), t.group.owner, authority),
+      ],
+      ...(t.pagedBegin && { pagedBegin: t.pagedBegin }),
       // the emergency swap only closes lanes (every copy goes out of epoch): it never waits on lane
       // listings or reads, which are reported instead (S4 review M4)
       judge: {
@@ -583,7 +659,10 @@ export class SetPoolGroupAllowDroppingDefaultCCVs extends PoolGroupWriteOperatio
       .instruction()
     return {
       group: ref.group,
-      items: [single(ix, t.group.owner, authority)],
+      items: [
+        single(await withTargetPage(chain, parsed, this.name, t, ix), t.group.owner, authority),
+      ],
+      ...(t.pagedBegin && { pagedBegin: t.pagedBegin }),
       judge: { failsClosedSeverity: 'error' },
       expected,
       extra: {},
@@ -634,7 +713,8 @@ export class ResetPoolGroupPolicySecurity extends PoolGroupWriteOperation<
     parsed: StagedPoolGroupWrite<ParsedReset>,
   ): Promise<PoolGroupWritePlan<object>> {
     const { ref, authority, policyId } = parsed
-    const t = await readTarget(this.name, chain, ref, { policyId })
+    // 2i b2: a reset brings DIRTY_RESET (one reset per session on a fenced group)
+    const t = await readTarget(this.name, chain, ref, { policyId }, GROUP_SYNC_DIRTY_RESET)
     requireGate(this.name, t.group, authority, SECURITY_GATE, 'reset_policy_security')
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.resetPolicySecurity({ policyId })
@@ -643,7 +723,10 @@ export class ResetPoolGroupPolicySecurity extends PoolGroupWriteOperation<
       .instruction()
     return {
       group: ref.group,
-      items: [single(ix, t.group.owner, authority)],
+      items: [
+        single(await withTargetPage(chain, parsed, this.name, t, ix), t.group.owner, authority),
+      ],
+      ...(t.pagedBegin && { pagedBegin: t.pagedBegin }),
       // reset re-opens lanes held closed: one that cannot be read is refused, never opened (M2)
       judge: { failsClosedSeverity: 'warning', unreadableSeverity: 'error' },
       expected: {
@@ -671,6 +754,54 @@ export class ResetPoolGroupPolicySecurity extends PoolGroupWriteOperation<
 }
 
 // ─── syncs ───────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * `sync_group_ccvs` / `sync_policy_ccvs` (permissionless): copies a chain record's CCV schedule into
+ * lanes' own copies. Accounts `group`, the payer, the record, the system program, the event CPI;
+ * remaining on a fenced group (2i b2) the `GroupSync` (read only) first, then per lane its `State`
+ * (read only), `ChainConfigV2` (w) and the pool owner (w, a shrinking copy's rent).
+ * @param laneMetas - The lanes' accounts, three per lane.
+ * @internal
+ */
+export async function syncLaneCcvsInstruction(
+  b: PoolGroupBuild,
+  group: PublicKey,
+  policyId: number | null,
+  selector: bigint,
+  laneMetas: readonly AccountMeta[],
+  fenced: boolean,
+): Promise<TransactionInstruction> {
+  const client = createPoolGroupProgram(b.chain, b.program, b.payer)
+  const metas = [...(fenced ? [groupSyncMeta(b.program, group, false)] : []), ...laneMetas]
+  const common = {
+    group,
+    payer: b.payer,
+    systemProgram: SystemProgram.programId,
+    ...eventAccounts(b.program),
+  }
+  const remoteChainSelector = new BN(selector.toString())
+  return policyId === null
+    ? client.methods
+        .syncGroupCcvs({ remoteChainSelector })
+        .accountsStrict({
+          ...common,
+          groupChainPolicy: poolGroupPdas.groupChain(b.program, group, selector),
+        })
+        .remainingAccounts(metas)
+        .instruction()
+    : client.methods
+        .syncPolicyCcvs({ policyId, remoteChainSelector })
+        .accountsStrict({
+          ...common,
+          policyChainRecord: poolGroupPdas.policyChain(
+            b.program,
+            poolGroupPdas.policy(b.program, group, policyId),
+            selector,
+          ),
+        })
+        .remainingAccounts(metas)
+        .instruction()
+}
 
 type ParsedSync = ParsedGroupWrite & {
   selector: bigint
@@ -809,7 +940,7 @@ abstract class SyncCCVs<P extends SyncPoolGroupCCVsParams> extends PoolGroupWrit
           )
         return
       }
-      const sync = laneCcvSync(s)
+      const sync = laneCcvSync(s, { copy: 'lane' })
       const synced = !!sync && !isUnread(sync) && sync.synced && sync.failsClosedAt === undefined
       if (mints || !synced) lanes.push({ mint, synced })
     })
@@ -845,30 +976,41 @@ abstract class SyncCCVs<P extends SyncPoolGroupCCVsParams> extends PoolGroupWrit
         ] satisfies AccountMeta[],
       }
     })
-    const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
-    const build = (chunk: typeof entries) => {
-      const metas = chunk.flatMap((e) => e.metas)
-      const common = {
-        group: ref.group,
-        payer: authority,
-        systemProgram: SystemProgram.programId,
-        ...eventAccounts(ref.program),
-      }
-      return this.ixName === 'syncGroupCcvs'
-        ? client.methods
-            .syncGroupCcvs({ remoteChainSelector: new BN(selector.toString()) })
-            .accountsStrict({ ...common, groupChainPolicy: record })
-            .remainingAccounts(metas)
-            .instruction()
-        : client.methods
-            .syncPolicyCcvs({
-              policyId: parsed.policyId!,
-              remoteChainSelector: new BN(selector.toString()),
-            })
-            .accountsStrict({ ...common, policyChainRecord: record })
-            .remainingAccounts(metas)
-            .instruction()
-    }
+    // 2i b2 (review m7, b3a Nit-R2 at 224494d): on a fenced group the GroupSync (read only) leads
+    // the lanes, and a record the open session still owes SECURITY is refused
+    // (`require_security_synced` = `security_write_pending`, GroupSyncPending): its page goes
+    // first in each transaction (permissionless, idempotent)
+    const sync = await readFenceOf(this.name, chain, ref, group)
+    const decodedRecord = policy
+      ? decodeOwned('policyChainRecord', recordInfo, record, ref.program)
+      : decodeOwned('groupChainPolicy', recordInfo, record, ref.program)
+    const slot = sync ? groupSyncOpenSlot(sync, policy ?? null) : undefined
+    const pageFirst =
+      !!slot &&
+      groupSyncSecurityWritePending(
+        slot,
+        decodedRecord.syncedEpoch,
+        (decodedRecord.inheritsDefault & SECURITY) !== 0,
+      )
+    const page = pageFirst
+      ? await pageRecordInstruction(
+          buildOf(chain, parsed, this.name),
+          parsed.payer,
+          ref.group,
+          parsed.policyId ?? null,
+          record,
+        )
+      : undefined
+    const b = buildOf(chain, parsed, this.name)
+    const build = (chunk: typeof entries) =>
+      syncLaneCcvsInstruction(
+        { ...b, payer: authority },
+        ref.group,
+        parsed.policyId ?? null,
+        selector,
+        chunk.flatMap((e) => e.metas),
+        !!sync,
+      )
     const items = await fittedItems(this.name, chain, parsed, entries, build, {
       signerRoles: {
         [authority.toBase58()]: authority.equals(parsed.payer)
@@ -877,6 +1019,7 @@ abstract class SyncCCVs<P extends SyncPoolGroupCCVsParams> extends PoolGroupWrit
       },
       tokenAddressesOf: (chunk) => chunk.map((e) => e.mint.toBase58()),
       describe: (e) => `the lane of ${e.mint.toBase58()}`,
+      ...(page && { preludeOf: () => [page] }),
     })
     return {
       group: ref.group,
@@ -911,11 +1054,14 @@ abstract class SyncCCVs<P extends SyncPoolGroupCCVsParams> extends PoolGroupWrit
       ...proposalBase(ref, first.ix.keys[2]!.pubkey, guardOptions),
       selector: bigField(field(first.data, 'params', 'remoteChainSelector')) ?? 0n,
       ...(policyId !== undefined && { policyId: Number(policyId) }),
-      // after the 6 fixed accounts, per lane: State, ChainConfigV2, pool owner
+      // after the 6 fixed accounts (and a fenced group's GroupSync), per lane: State,
+      // ChainConfigV2, pool owner
       lanes: {
         states: ixs.flatMap(({ ix }) =>
           ix.keys
-            .slice(6)
+            .slice(
+              ix.keys[6]?.pubkey.equals(poolGroupPdas.groupSync(ref.program, ref.group)) ? 7 : 6,
+            )
             .filter((_, i) => i % 3 === 0)
             .map((k) => k.pubkey),
         ),

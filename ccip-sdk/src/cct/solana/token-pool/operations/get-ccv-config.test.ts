@@ -13,6 +13,7 @@ import {
   CCTOperationUnsupportedError,
   CCTParamsInvalidError,
 } from '../../../errors.ts'
+import { chainConfigV2Data as poolGroupChainConfigV2Data } from '../../pool-group/fixtures.test.helpers.ts'
 import { resolveTokenPoolProgram } from '../../programs/token-pool.ts'
 import { EditChainConfigV2 } from './edit-chain-config-v2.ts'
 import { GetCCVConfig } from './get-ccv-config.ts'
@@ -149,5 +150,39 @@ describe('GetCCVConfig (cct/solana)', () => {
         param,
       )
     }
+  })
+})
+
+describe('GetCCVConfig on a pool-group lane (2i b3a)', () => {
+  /** A pool-group lane's `ChainConfigV2` (version 2 with its tail), flagged `CCV_FROM_MINT` or not. */
+  const groupLane = (flagged: boolean) => {
+    const v2 = poolGroupChainConfigV2Data(
+      {
+        group: Keypair.generate().publicKey,
+        sources: [1, 1, 1, 1],
+        rev1: { remotePool: 1, destOverhead: 1 },
+      },
+      MINT,
+    )
+    const at = poolGroupChainConfigV2Data(undefined, MINT).length + 202
+    if (flagged) v2.writeUInt8(v2.readUInt8(at) | (1 << 1), at)
+    return v2
+  }
+
+  it('refuses a lane on the mint copy: its ccv_config is stale by design', async () => {
+    await assert.rejects(
+      new GetCCVConfig().query(chain({ owner: POOL_PROGRAM, data: groupLane(true) }), params),
+      (e) =>
+        e instanceof CCTOperationUnsupportedError &&
+        /getPoolGroupRequiredCCVs/.test(String(e.context.reason)),
+    )
+  })
+
+  it('reads an unflagged pool-group lane as before', async () => {
+    const config = await new GetCCVConfig().query(
+      chain({ owner: POOL_PROGRAM, data: groupLane(false) }),
+      params,
+    )
+    assert.deepEqual(config.outboundCCVs, [])
   })
 })

@@ -76,6 +76,7 @@ import {
   parsePoolGroupProgram,
   readPoolGroup,
 } from './common.ts'
+import { withTargetPage } from './group-sync.ts'
 import { blocklistKey, readHookList } from './hooks.ts'
 import { simulateProviderSends } from './provider-sends.ts'
 import {
@@ -127,13 +128,13 @@ const NOT_ENGINES = [
 
 /** The single-signer item of a write. */
 const single = (
-  ix: TransactionInstruction,
+  ix: TransactionInstruction | TransactionInstruction[],
   role: 'pool-group-owner' | 'pool-group-role' | 'list-admin' | 'payer',
   authority: PublicKey,
   created?: PublicKey,
 ) => ({
   tokenAddresses: [],
-  instructions: [ix],
+  instructions: Array.isArray(ix) ? ix : [ix],
   ...(created && { createdPdas: [created] }),
   signerRoles: { [authority.toBase58()]: role },
 })
@@ -900,7 +901,14 @@ export class SetPoolGroupHookConfig extends PoolGroupWriteOperation<
       .then((built) => (external ? withWritableKey(built, authority) : built))
     return {
       group: ref.group,
-      items: [single(ix, signerRole(t.group.owner, authority), authority)],
+      items: [
+        single(
+          await withTargetPage(chain, parsed, this.name, t, ix),
+          signerRole(t.group.owner, authority),
+          authority,
+        ),
+      ],
+      ...(t.pagedBegin && { pagedBegin: t.pagedBegin }),
       judge: { failsClosedSeverity: 'error' },
       expected,
       extra: {},
@@ -1442,7 +1450,14 @@ export class SetPoolGroupPolicyEngine extends PoolGroupWriteOperation<
     )
     return {
       group: ref.group,
-      items: [single(ix, 'pool-group-owner', authority)],
+      items: [
+        single(
+          await withTargetPage(chain, parsed, this.name, t, ix),
+          'pool-group-owner',
+          authority,
+        ),
+      ],
+      ...(t.pagedBegin && { pagedBegin: t.pagedBegin }),
       judge: {
         failsClosedSeverity: 'error',
         ...(parsed.expectedPoolDataBytes !== undefined && {
@@ -1646,24 +1661,31 @@ export class FlipPoolGroupEngineScope extends PoolGroupWriteOperation<
     for (const { target, t, old } of found) {
       const scoped = { ...old, writableStatics: old.writableStatics | ENGINE_SCOPED_AUTHORITY }
       const scope = targetEngineScope(ref.program, ref.group, target)
-      const first = !ixs.length
+      const first = !sections.length
       const metas = new Map(
         [
           ...engineMetas(ref.program, ref.group, scoped, scope),
           ...(first ? engineMetas(ref.program, ref.group, old, scope) : []),
         ].map((m) => [m.pubkey.toBase58(), m]),
       )
+      // 2i b2: a named record the open session still owes is paged first, in this transaction
       ixs.push(
-        await client.methods
-          .setPolicyEngine({
-            ...targetArgs(target),
-            engine: scoped,
-            skipDetach: !first,
-            recordCount: t.metas.length,
-          })
-          .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
-          .remainingAccounts([...t.metas, ...metas.values()])
-          .instruction(),
+        ...(await withTargetPage(
+          chain,
+          parsed,
+          this.name,
+          t,
+          await client.methods
+            .setPolicyEngine({
+              ...targetArgs(target),
+              engine: scoped,
+              skipDetach: !first,
+              recordCount: t.metas.length,
+            })
+            .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
+            .remainingAccounts([...t.metas, ...metas.values()])
+            .instruction(),
+        )),
       )
       const section = {
         ...(target.selector !== undefined && { remoteChainSelector: target.selector }),
@@ -1688,6 +1710,7 @@ export class FlipPoolGroupEngineScope extends PoolGroupWriteOperation<
           signerRoles: { [authority.toBase58()]: 'pool-group-owner' },
         },
       ],
+      ...(found.some(({ t }) => t.pagedBegin) && { pagedBegin: {} }),
       judge: { failsClosedSeverity: 'error' },
       expected: { 'flip.sections': sections.length },
       expectedEvents: ['PolicyEngineSet'],

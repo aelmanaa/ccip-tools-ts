@@ -17,6 +17,7 @@ import type {
 } from '../../multi-token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import type { PoolGroupEvent } from './events.ts'
+import type { PoolGroupSync } from './fence.ts'
 import type { PoolGroupFollowUp } from './write-types.ts'
 /**
  * Pool-group features a pool program may have, probed per instruction: `groups` (pool groups and
@@ -32,6 +33,9 @@ import type { PoolGroupFollowUp } from './write-types.ts'
  * program with it (see `poolGroupProgramStage`). `parity2iB1` (2i group b1: lane modes on named
  * policies, member assignment and the lane resync; probed with `assign_member_policies`) selects
  * b1's encodings and account orders (review 33-B m-6: a program before b1 misreads them).
+ * `parity2iB2` (2i group b2: fenced groups, the `GroupSync` and paged group-wide writes; probed with
+ * `group_fence`) selects b2's account conventions on fenced groups. `parity2iB3a` (2i b3a: the
+ * mint-level CCV copy; probed with `sync_member_ccvs`) selects the member CCV sync.
  */
 export const POOL_GROUP_FEATURES = [
   'groups',
@@ -42,16 +46,19 @@ export const POOL_GROUP_FEATURES = [
   'parity2h',
   'parity2i',
   'parity2iB1',
+  'parity2iB2',
+  'parity2iB3a',
 ] as const
 /** One pool-group feature. */
 export type PoolGroupFeature = (typeof POOL_GROUP_FEATURES)[number]
 
 /**
  * The stages of a pool-groups program, oldest first: `2g`, `2h` (`parity2h`), `2i` (`parity2i`: P-L,
- * P-H, P-T, P-G) and `2i-b1` (`parity2iB1`: b1 on 2i). The SDK picks its encodings by the stage the
- * program answers; a later 2i group adds its stage at the end.
+ * P-H, P-T, P-G), `2i-b1` (`parity2iB1`: b1 on 2i), `2i-b2` (`parity2iB2`: b2 on b1, fenced groups)
+ * and `2i-b3a` (`parity2iB3a`: b3a on b2, the mint-level CCV copy). The SDK picks its encodings by
+ * the stage the program answers; a later 2i group adds its stage at the end.
  */
-export const POOL_GROUP_PROGRAM_STAGES = ['2g', '2h', '2i', '2i-b1'] as const
+export const POOL_GROUP_PROGRAM_STAGES = ['2g', '2h', '2i', '2i-b1', '2i-b2', '2i-b3a'] as const
 /** One pool-groups program stage. */
 export type PoolGroupProgramStage = (typeof POOL_GROUP_PROGRAM_STAGES)[number]
 
@@ -359,10 +366,16 @@ export type GetPoolGroupResult = {
   chainCount: number
   /**
    * The chains the account holds without growing: 24 for a group created with 24-chain room (every
-   * version-1 or -2 group, and a version-3 group until its 25th chain), 48 once grown. The 25th
-   * `addPoolGroupChain` grows it by 192 bytes, its signer paying the rent.
+   * version-1 or -2 group, and a version-3 group until its 25th chain), 48 once grown before b2,
+   * and from 2i b2 64, 128, 192 or 256 (64-chain steps). The chain that passes it grows the
+   * account, its signer paying the rent.
    */
-  chainCapacity: 24 | 48
+  chainCapacity: number
+  /**
+   * 2i b2: the group is fenced (`group_fence{Enable}` ran, one way): its pause, cutover and BPS cap
+   * live in its `GroupSync`, group-wide writes are paged, and it may hold up to 256 chains.
+   */
+  fenced: boolean
   /** The group's registry (members, bound members, listed fee tokens); `null` before the first join or fee list. */
   registry: PoolGroupRegistry | null
   /** The program's pool-group features. */
@@ -700,15 +713,33 @@ export type GetPoolGroupLaneResult = PoolGroupLaneKey & {
   memberIndex?: number
   /** Driven lanes: whether the chain record admits the pool group member now (`observe_lane_group` does not check). */
   admitted?: boolean
-  /** The lane's CCV copy; `failsClosedAt` is the pending set's activation when the lane has not synced it. */
+  /**
+   * The CCV copy transfers read; `failsClosedAt` is the pending set's activation when the copy has
+   * not synced it. 2i b3a: on a lane flagged `CCV_FROM_MINT` it is the mint's `State` section
+   * (`source: 'mint-copy'`; the lane's own `ChainConfigV2.ccv_config` is stale by design there).
+   */
   ccvCopy: {
     /** The copy's epoch. */
     epoch: bigint
     /** Whether transfers enforce the same set now. */
     synced: boolean
-    /** When a pending set the lane has not copied activates. */
+    /** When a pending set the copy has not taken activates. */
     failsClosedAt?: bigint
+    /** The lane's own copy, or the mint's (b3a). */
+    source: 'lane-copy' | 'mint-copy'
+    /**
+     * b3a: the mint copy cannot serve the lane (`get_required_ccvs` reverts with this program
+     * error, transfers fail closed): run `syncPoolGroupMemberCcvs`.
+     */
+    failure?: {
+      /** The program error (`MintCcvCopyMissing`, `MintCcvCopyWrongSource`, …). */
+      code: string
+      /** Why, and the fix. */
+      reason: string
+    }
   } | null
+  /** 2i b3a: the lane reads its CCVs from the mint's `State` section (`LANE_FLAG_CCV_FROM_MINT`). */
+  ccvFromMint?: boolean
   /** The remote token, in the remote chain's spelling. */
   remoteToken: string
   /** Its decimals. */
@@ -997,8 +1028,11 @@ export type GetPoolGroupRequiredCCVsParams = PoolGroupProgramRef &
 export type GetPoolGroupRequiredCCVsResult = {
   /** The CCVs; `'default'` for `INCLUDE_DEFAULT_CCVS`. */
   ccvs: string[]
-  /** Where the answer came from. */
-  source: 'inline' | 'pool-group-copy'
+  /**
+   * Where the answer came from: the lane's inline SECURITY, the lane's copy of its pool-group
+   * record, or (2i b3a, a lane flagged `CCV_FROM_MINT`) the mint's `State` section.
+   */
+  source: 'inline' | 'pool-group-copy' | 'mint-copy'
   /** The copy's epoch. */
   epoch?: bigint
   /** Whether the copy matches what transfers enforce. */
@@ -1110,6 +1144,14 @@ export type PoolGroupLane2iState = PoolGroupLaneKey & {
    * is closed and re-materialized. The runbook lists these.
    */
   pinnedDriven2h: boolean
+  /** 2i b3a: the lane reads its CCVs from the mint's `State` section (`CCV_FROM_MINT`). */
+  ccvFromMint: boolean
+  /**
+   * 2i b3a: the mint's `State` carries sections past its 64-byte tail (the mint CCV copy): the
+   * program cannot be rolled back below P-L's layout once one exists (FR.6). Absent when the
+   * `State` was not read.
+   */
+  stateSections?: boolean
 }
 /** Result of `getPoolGroup2iState`: where a pool group stands between 2h and 2i. */
 export type GetPoolGroup2iStateResult = {
@@ -1131,7 +1173,11 @@ export type GetPoolGroup2iStateResult = {
     uidFactoryGeneration: number
     /** Provider flags (bit 0: a remote-token source is set). */
     providerFlags: number
+    /** 2i b2: fence flags (bit 0: the group is fenced, one way). */
+    fenceFlags: number
   }
+  /** 2i b2: the group is fenced (its `GroupSync` holds the pause, cutover and cap). */
+  fenced: boolean
   /** Role writes pass the holder's grant (the group has grants). */
   hasRoleGrants: boolean
   /** A remote-token source is set: closes and materialize pass the `ProviderConfig`. */
@@ -1157,12 +1203,19 @@ export type GetPoolGroup2iStateResult = {
   steps: PoolGroupFollowUp[]
   /**
    * Whether a 2i write was found in what was read: `'closed'` (the group's 2i fields, a record's
-   * remote pool entries, WIDE mode or UID generation, or a stamped or revision-2 lane read), `'open'`
+   * remote pool entries, WIDE mode or UID generation, or a stamped, revision-2 or `CCV_FROM_MINT`
+   * lane, or a mint `State` with sections, read), `'open'`
    * (nothing found, for the linked lanes read: lanes not named are not judged), `'unknown'` (nothing
    * found, no linked lane read). Exit notices, governed FTF overrides and left slots are not read: a rollback decision
    * checks them too.
    */
   rollbackWindow: 'open' | 'closed' | 'unknown'
+  /**
+   * 2i b3a (FR.6): `'P-L'` once a mint `State` read carries sections: a binary below P-L's layout
+   * (the 2h `7b2843b`) would read it as having no tail; a 2i binary without b3a stays safe (it
+   * ignores the flag and checks each lane copy by contents). `null` when none was seen.
+   */
+  rollbackFloor: 'P-L' | null
   /**
    * 2i b1: the lanes read that are 2h-era pinned driven lanes (`pinnedDriven2h`): close and
    * re-materialize each so its member's connection policy admits it.
@@ -1260,4 +1313,46 @@ export type GetPoolGroupUnresyncableExitPlanResult = {
   assignedPolicyIds: number[]
   /** The steps, in order, with their inputs. */
   steps: PoolGroupFollowUp[]
+}
+
+/** Params of `getPoolGroupSync` (2i b2). */
+export type GetPoolGroupSyncParams = PoolGroupRef
+/** One open paged session of a fenced pool group (2i b2). */
+export type PoolGroupSyncSession = {
+  /** The named policy whose records it pages; `null` for the group's own records. */
+  policyId: number | null
+  /** That policy's account, or `null`. */
+  policy: string | null
+  /** The session's epoch: a record stamped with it is synced. */
+  epoch: number
+  /** The policy-type bits it dirties (bit 14 a SECURITY reset, bit 15 the UID factory). */
+  dirtyTypes: number
+  /** It resets the policy's SECURITY (one reset per session: another is refused until it ends). */
+  reset: boolean
+  /** It pages the UID factory generation. */
+  factory: boolean
+  /** From this unix time an unstamped record fails closed for the dirty types it supplies. */
+  effectiveAt: bigint
+  /** The target's records read. */
+  chains: number
+  /** Records not stamped yet (`syncPoolGroupRecords` pages them, permissionless). */
+  unstamped: number
+  /** Past `effectiveAt` with records unstamped: lanes reading them fail closed now (`GroupSyncPending`). */
+  closingNow: boolean
+}
+/** Result of `getPoolGroupSync`. */
+export type GetPoolGroupSyncResult = {
+  /** The group is fenced (`group_fence{Enable}` ran). */
+  fenced: boolean
+  /** Its `GroupSync`, `null` before `group_fence{CreateSync}`. */
+  groupSync: PoolGroupSync | null
+  /** Its open sessions (on a fenced group). */
+  sessions: PoolGroupSyncSession[]
+}
+/** Params of `getPoolGroupChains` (2i b2). */
+export type GetPoolGroupChainsParams = PoolGroupRef
+/** Result of `getPoolGroupChains`: every chain of the group (`observe_group_chains`, 120 per view). */
+export type GetPoolGroupChainsResult = {
+  /** The group's chain selectors, in its order. */
+  chains: bigint[]
 }

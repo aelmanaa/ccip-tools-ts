@@ -42,6 +42,11 @@ import {
   GetPoolGroupGovernanceDelays,
   POOL_GROUP_EXIT_OPERATIONS,
 } from './pool-group/operations/group-exit.ts'
+import {
+  GetPoolGroupChains,
+  GetPoolGroupSync,
+  POOL_GROUP_FENCE_OPERATIONS,
+} from './pool-group/operations/group-sync.ts'
 import { POOL_GROUP_HOOK_OPERATIONS } from './pool-group/operations/hook-writes.ts'
 import {
   CheckMultiTokenPoolLane,
@@ -70,6 +75,7 @@ import {
   runPoolGroupMigrationRunbook,
 } from './pool-group/operations/lifecycle.ts'
 import { POOL_GROUP_MEMBER_ADMIN_OPERATIONS } from './pool-group/operations/member-admin.ts'
+import { POOL_GROUP_MEMBER_CCV_OPERATIONS } from './pool-group/operations/member-ccvs.ts'
 import {
   GetPoolGroupUnresyncableExitPlan,
   POOL_GROUP_MEMBER_POLICY_OPERATIONS,
@@ -121,6 +127,8 @@ import type {
   GetPoolGroup2iStateResult,
   GetPoolGroupChainParams,
   GetPoolGroupChainResult,
+  GetPoolGroupChainsParams,
+  GetPoolGroupChainsResult,
   GetPoolGroupFeaturesParams,
   GetPoolGroupGovernanceDelaysParams,
   GetPoolGroupGovernanceDelaysResult,
@@ -143,6 +151,8 @@ import type {
   GetPoolGroupResult,
   GetPoolGroupRoleHoldersParams,
   GetPoolGroupRoleHoldersResult,
+  GetPoolGroupSyncParams,
+  GetPoolGroupSyncResult,
   GetPoolGroupTokenMembershipParams,
   GetPoolGroupTokenMembershipResult,
   GetPoolGroupTokenPausePlanParams,
@@ -265,6 +275,8 @@ import type {
   ExecuteSetPoolGroupFeeRecipientResult,
   ExecuteSetPoolGroupFeeTokensParams,
   ExecuteSetPoolGroupFeeTokensResult,
+  ExecuteSetPoolGroupFenceParams,
+  ExecuteSetPoolGroupFenceResult,
   ExecuteSetPoolGroupHookConfigParams,
   ExecuteSetPoolGroupHookConfigResult,
   ExecuteSetPoolGroupLanePauseParams,
@@ -305,8 +317,12 @@ import type {
   ExecuteStampPoolGroupLaneRateLimitsResult,
   ExecuteSyncPoolGroupCCVsParams,
   ExecuteSyncPoolGroupCCVsResult,
+  ExecuteSyncPoolGroupMemberCCVsParams,
+  ExecuteSyncPoolGroupMemberCCVsResult,
   ExecuteSyncPoolGroupPolicyCCVsParams,
   ExecuteSyncPoolGroupPolicyCCVsResult,
+  ExecuteSyncPoolGroupRecordsParams,
+  ExecuteSyncPoolGroupRecordsResult,
   ExecuteTransferPoolGroupListAdminParams,
   ExecuteTransferPoolGroupListAdminResult,
   ExecuteTransferPoolGroupOwnershipParams,
@@ -423,6 +439,8 @@ import type {
   GenerateSetPoolGroupFeeRecipientResult,
   GenerateSetPoolGroupFeeTokensParams,
   GenerateSetPoolGroupFeeTokensResult,
+  GenerateSetPoolGroupFenceParams,
+  GenerateSetPoolGroupFenceResult,
   GenerateSetPoolGroupHookConfigParams,
   GenerateSetPoolGroupHookConfigResult,
   GenerateSetPoolGroupLanePauseParams,
@@ -463,8 +481,12 @@ import type {
   GenerateStampPoolGroupLaneRateLimitsResult,
   GenerateSyncPoolGroupCCVsParams,
   GenerateSyncPoolGroupCCVsResult,
+  GenerateSyncPoolGroupMemberCCVsParams,
+  GenerateSyncPoolGroupMemberCCVsResult,
   GenerateSyncPoolGroupPolicyCCVsParams,
   GenerateSyncPoolGroupPolicyCCVsResult,
+  GenerateSyncPoolGroupRecordsParams,
+  GenerateSyncPoolGroupRecordsResult,
   GenerateTransferPoolGroupListAdminParams,
   GenerateTransferPoolGroupListAdminResult,
   GenerateTransferPoolGroupOwnershipParams,
@@ -763,6 +785,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   readonly #getPoolGroupFeatures = new GetPoolGroupFeatures()
   readonly #getPoolGroup2iState = new GetPoolGroup2iState()
   readonly #getPoolGroupGovernanceDelays = new GetPoolGroupGovernanceDelays()
+  readonly #getPoolGroupSync = new GetPoolGroupSync()
+  readonly #getPoolGroupChains = new GetPoolGroupChains()
   readonly #getPoolGroupRoleHolders = new GetPoolGroupRoleHolders()
   readonly #getPoolGroupTokenPausePlan = new GetPoolGroupTokenPausePlan()
   readonly #getPoolGroupUnresyncableExitPlan = new GetPoolGroupUnresyncableExitPlan()
@@ -3738,6 +3762,34 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
 
   /**
+   * Reads a pool group's `GroupSync` and its open paged sessions (2i b2 fenced groups).
+   * @remarks Read-only. `groupSync` is `null` before `setPoolGroupFence` `createSync`. Per open session: the records not stamped yet and whether lanes reading them fail closed now (`closingNow`: past its effective time); page them with `syncPoolGroupRecords` (permissionless).
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @example
+   * ```ts
+   * const { fenced, sessions } = await cct.getPoolGroupSync({ poolGroupId })
+   * ```
+   */
+  getPoolGroupSync(opts: GetPoolGroupSyncParams): Promise<GetPoolGroupSyncResult> {
+    return this.#getPoolGroupSync.query(this.chain, opts)
+  }
+
+  /**
+   * Lists every chain of a pool group through `observe_group_chains` (2i b2: `observe_group` lists at most 64).
+   * @remarks Read-only: one view simulation per 120 chains.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
+   * @throws {@link CCTOperationUnsupportedError} if the pool program refuses the view (before b2)
+   * @example
+   * ```ts
+   * const { chains } = await cct.getPoolGroupChains({ poolGroupId })
+   * ```
+   */
+  getPoolGroupChains(opts: GetPoolGroupChainsParams): Promise<GetPoolGroupChainsResult> {
+    return this.#getPoolGroupChains.query(this.chain, opts)
+  }
+
+  /**
    * Reads a pool group role's holders: the inline ones, then those holding it through a 2i grant.
    * @remarks On a group with grants the grants are listed with `getProgramAccounts`.
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
@@ -6400,6 +6452,124 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     opts: ExecuteSetPoolGroupProvidersParams,
   ): Promise<ExecuteSetPoolGroupProvidersResult> {
     return POOL_GROUP_PROVIDER_OPERATIONS.setPoolGroupProviders.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `group_fence`: creates the pool group's `GroupSync`, enables the fence (one way), sets the paged writes' grace, or abandons an open paged session (2i b2).
+   * @remarks Needs a 2i pool program with b2. Signer: the pool group owner (it pays the `GroupSync`). `createSync`: from then on every linked lane's transfer carries the `GroupSync` (a program sender at 64 locks breaks there); wait one inbound execution window before `enable`; add the `GroupSync` to the record lookup table. `enable` is one way: pause, cutover and cap become O(1) writes and group-wide copy writes are paged, up to 256 chains. `abandonSession`: unstamped records keep their values; re-Begin each abandoned type (the follow-ups) before a per-chain write on a named follower. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at the needed stage
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions, warnings } = await sol.generateUnsignedSetPoolGroupFence({ poolGroupId, action: 'createSync', payer })
+   * ```
+   */
+  generateUnsignedSetPoolGroupFence(
+    opts: GenerateSetPoolGroupFenceParams,
+  ): Promise<GenerateSetPoolGroupFenceResult> {
+    return POOL_GROUP_FENCE_OPERATIONS.setPoolGroupFence.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `group_fence`: creates the pool group's `GroupSync`, enables the fence (one way), sets the paged writes' grace, or abandons an open paged session (2i b2).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSetPoolGroupFence}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at the needed stage
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.setPoolGroupFence({ poolGroupId, action: 'enable', wallet })
+   * ```
+   */
+  setPoolGroupFence(opts: ExecuteSetPoolGroupFenceParams): Promise<ExecuteSetPoolGroupFenceResult> {
+    return POOL_GROUP_FENCE_OPERATIONS.setPoolGroupFence.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `sync_group_records` pages: stamps the records a fenced pool group's open paged sessions have not reached (2i b2).
+   * @remarks Permissionless: the payer signs. Up to 56 records per page with the group's record lookup table (`budget.lookupTableAddresses`), about 25 without; page every session before its effective time and watch `GroupSyncCompleted` (signed path: `completed`); a record the program rejects stays unstamped (`rejectedRecords`). Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at the needed stage
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions, sessions } = await sol.generateUnsignedSyncPoolGroupRecords({ poolGroupId, payer })
+   * ```
+   */
+  generateUnsignedSyncPoolGroupRecords(
+    opts: GenerateSyncPoolGroupRecordsParams,
+  ): Promise<GenerateSyncPoolGroupRecordsResult> {
+    return POOL_GROUP_FENCE_OPERATIONS.syncPoolGroupRecords.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `sync_group_records` pages: stamps the records a fenced pool group's open paged sessions have not reached (2i b2).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSyncPoolGroupRecords}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at the needed stage
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { completed } = await sol.syncPoolGroupRecords({ poolGroupId, wallet })
+   * ```
+   */
+  syncPoolGroupRecords(
+    opts: ExecuteSyncPoolGroupRecordsParams,
+  ): Promise<ExecuteSyncPoolGroupRecordsResult> {
+    return POOL_GROUP_FENCE_OPERATIONS.syncPoolGroupRecords.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `sync_member_ccvs`: copies a SECURITY source into its members' mint-level CCV sections and moves their eligible lanes onto it (2i b3a).
+   * @remarks Needs a 2i pool program with b3a. Permissionless: the payer signs and pays any `State` growth; a shrinking section refunds the pool owner. Run it after each CCV schedule on the source, before it activates (it re-flags eligible lanes taken off since); `lanesOff` lanes go back to their own lane copy, synced first in the same transaction. On a fenced group an owed record is paged first in the same transaction. Batches fit 64 locks, 1,232 bytes and the program heap; a refused batch is split. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or a guard refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at the needed stage
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSyncPoolGroupMemberCCVs({ poolGroupId, payer })
+   * ```
+   */
+  generateUnsignedSyncPoolGroupMemberCCVs(
+    opts: GenerateSyncPoolGroupMemberCCVsParams,
+  ): Promise<GenerateSyncPoolGroupMemberCCVsResult> {
+    return POOL_GROUP_MEMBER_CCV_OPERATIONS.syncPoolGroupMemberCCVs.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `sync_member_ccvs`: copies a SECURITY source into its members' mint-level CCV sections and moves their eligible lanes onto it (2i b3a).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSyncPoolGroupMemberCCVs}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or a guard
+   * refuses the state; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at the needed stage
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails; a partially applied batch carries
+   * `context.committedHashes`
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { reflagged } = await sol.syncPoolGroupMemberCCVs({ poolGroupId, policyId: 2, wallet })
+   * ```
+   */
+  syncPoolGroupMemberCCVs(
+    opts: ExecuteSyncPoolGroupMemberCCVsParams,
+  ): Promise<ExecuteSyncPoolGroupMemberCCVsResult> {
+    return POOL_GROUP_MEMBER_CCV_OPERATIONS.syncPoolGroupMemberCCVs.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `prove_lane_uid`: proves a linked lane's UID against the pool group's factory (2i P-H a17).

@@ -27,6 +27,7 @@ import {
   poolGroupPdas,
 } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
+import { flagWriterMetas, foldGroupSync } from '../fence.ts'
 import { isUnread } from '../lane.ts'
 import { readPoolState } from '../multi-token-pool-lane.ts'
 import { createPoolGroupProgram } from '../program.ts'
@@ -44,6 +45,7 @@ import type {
   SetPoolGroupPauseParams,
 } from '../write-types.ts'
 import { type ParsedPoolGroupRef, decodeOwned, readPoolGroup, validateSelector } from './common.ts'
+import { readFenceOf } from './group-sync.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { reopenedAdmissions, requireAdmissionAcknowledged } from './members-common.ts'
 import {
@@ -211,6 +213,8 @@ export class SetPoolGroupPause extends PoolGroupWriteOperation<
         this.name,
         'the pool group chain list moved while it was read: run it again',
       )
+    // 2i b2: a fenced group's pause lives in its GroupSync (records no longer mirror it): fold it
+    const sync = await readFenceOf(this.name, chain, ref, group)
     const records = read.map((info, i) => {
       if (!info)
         throw new CCTParamsInvalidError(
@@ -218,9 +222,10 @@ export class SetPoolGroupPause extends PoolGroupWriteOperation<
           'poolGroupAddress',
           `the pool group lists chain ${toBigInt(group.chainSelectors[i]!)} but has no record for it`,
         )
+      const record = decodeOwned('groupChainPolicy', info, metas[i]!.pubkey, ref.program)
       return {
         selector: toBigInt(group.chainSelectors[i]!),
-        record: decodeOwned('groupChainPolicy', info, metas[i]!.pubkey, ref.program),
+        record: sync && record.fenced ? foldGroupSync(record, sync) : record,
         data: info.data,
       }
     })
@@ -255,10 +260,11 @@ export class SetPoolGroupPause extends PoolGroupWriteOperation<
           records.map((r) => ({ ...r, after: { ...r.record, groupPaused: false } })),
         )
     requireAdmissionAcknowledged(this.name, reopened, parsed.acknowledged)
+    // b2 W1: a fenced group's pause is one write to its GroupSync, at any chain count
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setGroupPause({ paused })
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
-      .remainingAccounts(metas)
+      .remainingAccounts(flagWriterMetas(!!sync, ref.program, ref.group, metas))
       .instruction()
     const current = [group.paused, ...recordFlags]
     return {

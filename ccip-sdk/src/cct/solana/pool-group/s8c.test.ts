@@ -382,6 +382,7 @@ describe('S8c writer guards (parity-guards.ts)', () => {
       bindingFinishStarted: false,
       bindingAcceptProved: false,
       bindingFinished: 0,
+      bindingStrandedTotal: 0,
       reserved: [],
       ...parity,
     },

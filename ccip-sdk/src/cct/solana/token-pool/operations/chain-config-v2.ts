@@ -298,6 +298,7 @@ export type TokenPoolChainConfigV2Fields = Pick<
 
 /**
  * Reads a 2.0 pool's `ChainConfigV2` for a lane: its allowed finality, fees and CCVs.
+ * `onAccount` sees the raw account first (a pool-group lane's tail, read without another call).
  * @returns The lane's config, or `undefined` if the lane has no `ChainConfigV2`: the pool then
  *   allows full finality only, charges no pool fees and requires no CCVs of its own on it.
  * @throws {@link CCTDataDecodeError} if the account exists but is not a `ChainConfigV2`.
@@ -307,12 +308,14 @@ export async function readTokenPoolChainConfigV2(
   poolProgram: PublicKey,
   mint: PublicKey,
   remoteChainSelector: bigint,
+  onAccount?: (data: Buffer) => void,
 ): Promise<TokenPoolChainConfigV2Fields | undefined> {
   const address = deriveTokenPoolChainConfigV2Pda(poolProgram, remoteChainSelector, mint)
   const account = await chain.connection.getAccountInfo(address)
   // only the pool program can create its PDA; any other owner (e.g. lamports sent to the
   // address) is an uninitialized config, as the program's own `try_load` treats it
   if (!account || !account.owner.equals(poolProgram)) return undefined
+  onAccount?.(account.data)
   let config
   try {
     config = decodeTokenPoolChainConfigV2(account.data)

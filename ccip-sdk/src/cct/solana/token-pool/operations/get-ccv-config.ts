@@ -1,6 +1,9 @@
+import type { Buffer } from 'buffer'
+
 import type { PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
+import { CCTOperationUnsupportedError } from '../../../errors.ts'
 import type { PoolProgramRef } from '../../programs/token-pool.ts'
 import { SolanaQuery } from '../../query.ts'
 import {
@@ -27,6 +30,9 @@ export type GetCCVConfigParams = PoolProgramRef & {
  * requires no CCVs of its own on the lane.
  */
 export type GetCCVConfigResult = Required<TokenPoolCCVConfig>
+
+/** `ChainConfigV2.version` of a pool-group lane (`CHAIN_CONFIG_V2_WITH_EXT`: the tail follows). */
+const POOL_GROUP_CHAIN_CONFIG_V2_VERSION = 2
 
 /** {@link GetCCVConfigParams} with its mint and optional pool program parsed to public keys. */
 type ParsedGetCCVConfigParams = {
@@ -60,15 +66,38 @@ export class GetCCVConfig extends SolanaQuery<
     }
   }
 
-  /** Decodes the lane's `ChainConfigV2`; a lane without one requires no pool CCVs. */
+  /**
+   * Decodes the lane's `ChainConfigV2`; a lane without one requires no pool CCVs.
+   * @throws {@link CCTOperationUnsupportedError} on a pool-group lane flagged `CCV_FROM_MINT` (2i
+   *   b3a): its `ccv_config` is stale by design, the lane's CCVs come from the mint's `State`
+   *   (`getPoolGroupRequiredCCVs`)
+   */
   protected async read(
     chain: SolanaChain,
     { mint, poolProgramAddress, remoteChainSelector }: ParsedGetCCVConfigParams,
   ): Promise<GetCCVConfigResult> {
     const poolProgram = await resolveExistingPoolProgram(this.name, chain, mint, poolProgramAddress)
     await validatePoolProgramAtLeast2(this.name, chain, poolProgram)
-    const config = (await readTokenPoolChainConfigV2(chain, poolProgram, mint, remoteChainSelector))
-      ?.ccvConfig
+    let raw: Buffer | undefined
+    const config = (
+      await readTokenPoolChainConfigV2(chain, poolProgram, mint, remoteChainSelector, (data) => {
+        raw = data
+      })
+    )?.ccvConfig
+    // a pool-group lane's tail (version 2) is decoded only then, so a standard lane never loads
+    // the pool-group code
+    if (raw && raw[9] === POOL_GROUP_CHAIN_CONFIG_V2_VERSION) {
+      const { ccvConfigFromMint } = await import('../../pool-group/mint-ccv-lane.ts')
+      if (ccvConfigFromMint(raw, `the lane of ${mint.toBase58()} toward ${remoteChainSelector}`))
+        throw new CCTOperationUnsupportedError(this.name, 'unknown', {
+          context: {
+            tokenAddress: mint.toBase58(),
+            remoteChainSelector,
+            reason:
+              "the pool-group lane reads its CCVs from the mint's State (CCV_FROM_MINT, 2i b3a): its ChainConfigV2 ccv_config is stale by design; read getPoolGroupRequiredCCVs",
+          },
+        })
+    }
     const toBase58 = (ccvs: PublicKey[] = []) => ccvs.map((ccv) => ccv.toBase58())
     return {
       outboundCCVs: toBase58(config?.outboundCCVs),

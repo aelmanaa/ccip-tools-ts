@@ -18,8 +18,15 @@ import type { SolanaChain } from '../../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
-import { MAX_POOL_GROUP_CHAINS, poolGroupPdas, poolGroupRecordView } from '../accounts.ts'
+import { poolGroupPdas, poolGroupRecordView } from '../accounts.ts'
 import { POOL_GROUP_POLICY_TYPES, toBigInt } from '../decode.ts'
+import {
+  counterHookMetas,
+  fencedRecordMetas,
+  isFencedGroup,
+  requireBindingTargetOpen,
+  requireChainRoom,
+} from '../fence.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import { policyTypes, requireGate, sectionWriteRoles } from '../roles.ts'
 import {
@@ -49,6 +56,7 @@ import type {
   SetPoolGroupDefaultParams,
 } from '../write-types.ts'
 import { type ParsedPoolGroupRef, decodeOwned, readPoolGroup, validateSelector } from './common.ts'
+import { readFenceOf } from './group-sync.ts'
 import { fanOutRemovalItems, flaggedRecordRemovals } from './parity-guards.ts'
 import {
   type ParsedGroupWrite,
@@ -144,12 +152,10 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
         'remoteChainSelector',
         `the pool group already has a chain record for ${selector} (GroupChainAlreadyExists)`,
       )
-    if (selectors.length >= MAX_POOL_GROUP_CHAINS)
-      throw new CCTParamsInvalidError(
-        this.name,
-        'remoteChainSelector',
-        `the pool group has ${selectors.length} chains, the most it can (TooManyGroupChains): remove one first`,
-      )
+    // 2i b2: 48 unfenced (GroupFenceRequired at the 49th), 256 fenced
+    const fenced = isFencedGroup(group)
+    requireChainRoom(this.name, parsed.programStage, fenced, selectors.length, { kind: 'group' })
+    requireBindingTargetOpen(this.name, group, null)
     const record = poolGroupPdas.groupChain(ref.program, ref.group, selector)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.addGroupChain({ remoteChainSelector: new BN(selector.toString()) })
@@ -160,6 +166,8 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
         systemProgram: SystemProgram.programId,
         ...eventAccounts(ref.program),
       })
+      // b2 (review M1): a fenced group's create hook stamps and counts the record
+      .remainingAccounts(counterHookMetas(fenced, ref.program, ref.group))
       .instruction()
     // a table that holds the other chain records (for set_group_default) needs the new one too
     const others = new Set(
@@ -257,6 +265,7 @@ export class RemovePoolGroupChain extends PoolGroupWriteOperation<
         'remoteChainSelector',
         `${record.memberLaneCount} lane(s) still use the chain record (GroupChainHasMembers): pause the chain, drain, turn its lanes off and close them first`,
       )
+    requireBindingTargetOpen(this.name, group, null)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.removeGroupChain({ remoteChainSelector: new BN(selector.toString()) })
       .accountsStrict({
@@ -266,6 +275,8 @@ export class RemovePoolGroupChain extends PoolGroupWriteOperation<
         rentReceiver: group.owner,
         ...eventAccounts(ref.program),
       })
+      // b2 (review M1): a fenced group's close hook uncounts the record (it may complete a session)
+      .remainingAccounts(counterHookMetas(isFencedGroup(group), ref.program, ref.group))
       .instruction()
     // named policies keep their records for the chain: the program does not close them
     const policies = Array.from({ length: group.nextPolicyId }, (_, id) => ({
@@ -672,10 +683,17 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
           .inherits[type]
       )
     })
+    // 2i b2: a fenced group's default write is a Begin (GroupSync, then the records it pages)
+    const fenced = fencedRecordMetas(
+      !!(await readFenceOf(this.name, chain, ref, group)),
+      ref.program,
+      ref.group,
+      records,
+    )
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setGroupDefault({ section: arg })
       .accountsStrict({ group: ref.group, authority, ...eventAccounts(ref.program) })
-      .remainingAccounts(records)
+      .remainingAccounts(fenced.metas)
       .instruction()
     return {
       group: ref.group,
@@ -686,6 +704,7 @@ export class SetPoolGroupDefault extends PoolGroupWriteOperation<
           signerRoles: { [authority.toBase58()]: signerRole(group.owner, authority) },
         },
       ],
+      ...(fenced.paged && { pagedBegin: { policyId: null } }),
       judge: sectionJudge(section),
       ...(r9.length && { findings: r9 }),
       expected: {

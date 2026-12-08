@@ -35,6 +35,7 @@ import {
 import type { Wallet } from '../../../solana/types.ts'
 import {
   MAX_COMPUTE_UNIT_LIMIT,
+  customInstructionErrorCode,
   getInstructionError,
   getMultipleAccountsInfoPaged,
   isComputeBudgetError,
@@ -46,7 +47,7 @@ import { CCTParamsInvalidError, CCTTxFailedError, CCTTxNotConfirmedError } from 
 import type { SolanaDurableNonce } from '../serialize.ts'
 import { createCCTSubmitError } from '../submit.ts'
 import { parsePublicKey } from '../validate.ts'
-import { poolGroupErrorContext } from './program-errors.ts'
+import { poolGroupErrorContext, poolGroupProgramError } from './program-errors.ts'
 import type {
   PoolGroupExecuteResult,
   PoolGroupRequiredSigner,
@@ -462,6 +463,9 @@ export function isBatchTooHeavy(err: unknown): boolean {
   if (!isSimulationFailure(err)) return false
   if (isComputeBudgetError(err)) return true
   if (getInstructionError(err)?.error === 'MaxInstructionTraceLengthExceeded') return true
+  // 2i b3a: the member CCV sync refuses a batch its heap cannot hold by name, before allocating
+  const code = customInstructionErrorCode(err)
+  if (code !== undefined && poolGroupProgramError(code).name === 'MintCcvBatchTooLarge') return true
   const logs = (err instanceof SendTransactionError ? err.logs : undefined) ?? []
   return logs.some((l) => /out of memory|memory allocation failed/i.test(l))
 }
@@ -663,6 +667,10 @@ const WHOLE_SET_WRITERS = new Set(
     'reset_policy_security',
     'migrate_records',
     'clear_record_legacy_pools',
+    // 2i b2/b3a: a page parses every record it stamps; a member sync re-encodes whole sections
+    'group_fence',
+    'sync_group_records',
+    'sync_member_ccvs',
   ].map((name) => sha256(toUtf8Bytes(`global:${name}`)).slice(2, 18)),
 )
 
