@@ -56,7 +56,16 @@ export type ReceiveProbe = {
   /** The source pool's byte length in the message: the length the lane stores its pools in. */
   sourcePoolBytes: number
   format: 'legacy' | 'long'
+  /** The OffRamp that calls the pool; defaults to the stand-in (a real one needs its Router marker). */
+  offRamp?: PublicKey
+  /** The source pool data as sent; overrides `format` (e.g. empty, UD-4). */
+  poolData?: Uint8Array
+  /** The amount in the message, in the remote decimals; defaults to one remote token. */
+  amount?: bigint
 }
+
+/** {@link receiveOutcome}, with the tokens the receiver holds after the simulated release. */
+export type ReceiveResult = { outcome: string; received?: bigint }
 
 /**
  * Writes the router's `allowed_offramp` marker for the stand-in OffRamp and `selector` on the
@@ -99,6 +108,7 @@ async function resolve(
   authority: PublicKey,
   input: Record<string, unknown>,
   payer: PublicKey,
+  offRamp: PublicKey = STAND_IN_OFFRAMP,
 ): Promise<{ accounts: AccountMeta[]; tables: AddressLookupTableAccount[] }> {
   // `TokenPoolCpiResolutionInputs::ReleaseOrMint` is variant 1
   let inputs = Buffer.concat([
@@ -116,7 +126,7 @@ async function resolve(
         NESTED_RESOLVE,
         poolGroupsCoder.types.encode('NestedResolveAccountsParams', {
           caller: authority,
-          callerProgram: STAND_IN_OFFRAMP,
+          callerProgram: offRamp,
           cpiResolutionInputs: inputs,
         }),
       ]),
@@ -157,7 +167,8 @@ async function simulate(
   instructions: TransactionInstruction[],
   tables: AddressLookupTableAccount[],
   payer: PublicKey,
-): Promise<Sim> {
+  watch?: PublicKey,
+): Promise<Sim & { watched?: Buffer | null }> {
   const message = new TransactionMessage({
     payerKey: payer,
     recentBlockhash: PublicKey.default.toBase58(),
@@ -167,8 +178,15 @@ async function simulate(
     sigVerify: false,
     replaceRecentBlockhash: true,
     commitment: 'confirmed',
+    ...(watch && { accounts: { addresses: [watch.toBase58()], encoding: 'base64' as const } }),
   })
-  return value
+  const acc = value.accounts?.[0]
+  return {
+    ...value,
+    ...(watch && {
+      watched: acc?.data[0] !== undefined ? Buffer.from(acc.data[0], 'base64') : null,
+    }),
+  }
 }
 
 /** `ok`, or the program error the logs name (else the raw error). */
@@ -192,20 +210,33 @@ export async function receiveOutcome(
   lane: { remoteToken: Uint8Array; remoteDecimals: number },
   payer: PublicKey,
 ): Promise<string> {
+  return (await receiveDetailed(connection, program, probe, lane, payer)).outcome
+}
+
+/** {@link receiveOutcome} with the receiver's balance after the simulated release (when it lands). */
+export async function receiveDetailed(
+  connection: Connection,
+  program: PublicKey,
+  probe: ReceiveProbe,
+  lane: { remoteToken: Uint8Array; remoteDecimals: number },
+  payer: PublicKey,
+): Promise<ReceiveResult> {
+  const offRamp = probe.offRamp ?? STAND_IN_OFFRAMP
   const pool = await poolStateOf(connection, program, probe.mint)
   const mintInfo = await connection.getAccountInfo(probe.mint)
   if (!mintInfo) throw new Error('no mint')
   const tokenProgram = mintInfo.owner
   const [authority] = PublicKey.findProgramAddressSync(
     [Buffer.from('external_token_pools_signer'), program.toBuffer()],
-    STAND_IN_OFFRAMP,
+    offRamp,
   )
   const [allowedOfframp] = PublicKey.findProgramAddressSync(
-    [Buffer.from('allowed_offramp'), toLeArray(probe.selector, 8), STAND_IN_OFFRAMP.toBuffer()],
+    [Buffer.from('allowed_offramp'), toLeArray(probe.selector, 8), offRamp.toBuffer()],
     pool.router,
   )
-  const poolData =
-    probe.format === 'legacy'
+  const poolData = probe.poolData
+    ? probe.poolData
+    : probe.format === 'legacy'
       ? getBytes(zeroPadValue(toBeHex(lane.remoteDecimals), 32))
       : getBytes(
           AbiCoder.defaultAbiCoder().encode(
@@ -218,7 +249,9 @@ export async function receiveOutcome(
     remoteChainSelector: new BN(probe.selector.toString()),
     receiver: RECEIVER,
     amount: {
-      beBytes: [...getBytes(zeroPadValue(toBeHex(10n ** BigInt(lane.remoteDecimals)), 32))],
+      beBytes: [
+        ...getBytes(zeroPadValue(toBeHex(probe.amount ?? 10n ** BigInt(lane.remoteDecimals)), 32)),
+      ],
     },
     localToken: probe.mint,
     sourcePoolAddress: {
@@ -230,9 +263,9 @@ export async function receiveOutcome(
   }
   let resolved
   try {
-    resolved = await resolve(connection, program, pool.address, authority, input, payer)
+    resolved = await resolve(connection, program, pool.address, authority, input, payer, offRamp)
   } catch (err) {
-    return `resolve: ${err instanceof Error ? err.message : String(err)}`
+    return { outcome: `resolve: ${err instanceof Error ? err.message : String(err)}` }
   }
   const receiverAta = getAssociatedTokenAddressSync(probe.mint, RECEIVER, true, tokenProgram)
   const poolSigner = pool.config.poolSigner
@@ -247,7 +280,7 @@ export async function receiveOutcome(
     programId: program,
     keys: [
       meta(authority, false, true),
-      meta(STAND_IN_OFFRAMP),
+      meta(offRamp),
       meta(allowedOfframp),
       meta(pool.address),
       meta(tokenProgram),
@@ -277,14 +310,20 @@ export async function receiveOutcome(
   const registry = await getTokenAdminRegistryConfig(connection, pool.router, probe.mint)
   const tokenTable =
     registry.lookupTable && (await connection.getAddressLookupTable(registry.lookupTable)).value
-  return outcomeOf(
-    await simulate(
-      connection,
-      [ata, mintIx],
-      [...(tokenTable ? [tokenTable] : []), ...resolved.tables],
-      payer,
-    ),
+  const sim = await simulate(
+    connection,
+    [ata, mintIx],
+    [...(tokenTable ? [tokenTable] : []), ...resolved.tables],
+    payer,
+    receiverAta,
   )
+  const outcome = outcomeOf(sim)
+  // an SPL token account's amount: u64 at offset 64
+  const received =
+    outcome === 'ok' && sim.watched && sim.watched.length >= 72
+      ? sim.watched.readBigUInt64LE(64)
+      : undefined
+  return { outcome, ...(received !== undefined && { received }) }
 }
 
 /**
