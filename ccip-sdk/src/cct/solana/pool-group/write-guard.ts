@@ -69,6 +69,7 @@ import {
   laneFormat,
   laneHasProvider,
   laneMergedFee,
+  laneMintCcvCopy,
   laneMintCcvLists,
   lanePauses,
   laneSectionsFor,
@@ -146,7 +147,6 @@ const RECORD_MISSING_CODES: ReadonlySet<string> = new Set([
   'RemotePoolRecordNotFound',
   'LaneFeeNotFound',
   'DestOverheadNotFound',
-  'PolicyRecordMissing',
   'RateLimitDecimalsUnbound',
 ])
 
@@ -226,8 +226,8 @@ function securitySource(state: PoolGroupLaneState): string {
 /**
  * The CCV configuration a lane applies: its body's base lists, its threshold amount and threshold
  * lists (a source change clears them, S3b N1), and a pending copy. A lane on the mint copy (2i b3a,
- * `CCV_FROM_MINT`) applies the copy's lists in force, not its own `ccv_config`, which is stale by
- * design (review A M-1); an unreadable copy is an unknown value (any comparison reports a change).
+ * `CCV_FROM_MINT`) applies the copy's lists in force and its set still to come, not its own
+ * `ccv_config`, which is stale by design (review A M-1, recheck R-m1); an unreadable copy is an unknown value (any comparison reports a change).
  */
 function effectiveCcvs(state: PoolGroupLaneState) {
   const thresholds = state.v2?.lane.thresholds ?? null
@@ -238,9 +238,21 @@ function effectiveCcvs(state: PoolGroupLaneState) {
       thresholds,
       pending: state.ext?.ccvPending ?? null,
     }
-  if (isUnread(fromMint) || isMintCcvFailure(fromMint))
+  const schedule = laneMintCcvCopy(state)
+  if (
+    isUnread(fromMint) ||
+    isMintCcvFailure(fromMint) ||
+    isUnread(schedule) ||
+    isMintCcvFailure(schedule)
+  )
     return { current: 'unreadable mint copy', thresholds, pending: null }
-  return { current: fromMint, thresholds, pending: null }
+  // recheck R-m1: the copy's set still to come is part of what the lane applies, as a lane copy's
+  // `ccv_pending` is (a move that drops it changes the lane's CCVs)
+  const upcoming =
+    schedule.pending && state.now !== undefined && state.now < schedule.pending.activatesAt
+      ? schedule.pending
+      : null
+  return { current: fromMint, thresholds, pending: upcoming }
 }
 
 /**

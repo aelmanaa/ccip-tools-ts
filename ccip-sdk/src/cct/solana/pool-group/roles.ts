@@ -218,6 +218,21 @@ export function feeConfigWriteRoles(
   return needed
 }
 
+/**
+ * Whether `next` refuses a requested finality `prev` allows (`ensure_requested_finality_allowed`,
+ * `ccip-common/src/messages.rs:50` at `fe831ec`): full finality is always allowed; a flag request
+ * needs its flag in `flags`; a depth request needs a non-zero `block_depth` at most the requested
+ * depth. So `next` is narrower when it drops a flag `prev` has, or `prev` allows depths and `next`
+ * allows none or only deeper ones.
+ * @internal
+ */
+export const finalityNarrower = (
+  prev: Types['FinalityConfig'],
+  next: Types['FinalityConfig'],
+): boolean =>
+  (prev.flags & ~next.flags) !== 0 ||
+  (prev.blockDepth !== 0 && (next.blockDepth === 0 || next.blockDepth > prev.blockDepth))
+
 /** Whether two `FinalityConfig`s differ. @internal */
 export const finalityDiffers = (a: Types['FinalityConfig'], b: Types['FinalityConfig']): boolean =>
   a.flags !== b.flags || a.blockDepth !== b.blockDepth

@@ -44,15 +44,26 @@ import { isUnread, laneCcvSync, laneFailsClosed, readPoolGroupLaneState } from '
 import { MINT_CCV_SECTION_MARKER, STATE_SECTION_HEADER_LEN } from './mint-ccv.ts'
 import { decodeOwned } from './operations/common.ts'
 import { inheritedFinalityFindings } from './operations/membership.ts'
+import { finalityNarrower } from './roles.ts'
 import { judgePoolGroupWrite } from './write-guard.ts'
 
-/** A one-set CCV section (default `[CCV]`, the group's records as source). */
-function ccvSection(): Buffer {
+const PENDING_CCV = Keypair.generate().publicKey
+const LATER = 4_000_000_000n
+
+/** A one-set CCV section (default `[CCV]`, the group's records as source), with a set to come. */
+function ccvSection(o: { pending?: boolean } = {}): Buffer {
   const body = Buffer.from(
     poolGroupsCoder.types.encode('MintCcvSection', {
       version: 1,
       source: PublicKey.default,
-      sets: [{ current: { outbound: [CCV], inbound: [], epoch: bn(1n) }, pending: null }],
+      sets: [
+        {
+          current: { outbound: [CCV], inbound: [], epoch: bn(1n) },
+          pending: o.pending
+            ? { outbound: [CCV, PENDING_CCV], inbound: [], epoch: bn(2n), activatesAt: bn(LATER) }
+            : null,
+        },
+      ],
       defaultSet: 0,
       chains: [],
     }),
@@ -79,14 +90,14 @@ function laneV2(o: { security: 0 | 1; flagged: boolean; outbound?: PublicKey[] }
   return v2
 }
 
-function before(): Accounts {
+function before(o: { pending?: boolean; v2?: Buffer } = {}): Accounts {
   const accounts = lane({
     cc: chainConfigData(LANE_LINKED_MARKER),
-    v2: laneV2({ security: 1, flagged: true }),
+    v2: o.v2 ?? laneV2({ security: 1, flagged: true }),
     extra: [[GCP, groupChainData({ ccvs: [CCV], longFee: true })]],
   })
   accounts.set(STATE.toBase58(), {
-    data: Buffer.concat([boundState(1), ccvSection()]),
+    data: Buffer.concat([boundState(1), ccvSection(o)]),
     owner: PROGRAM,
   })
   return accounts
@@ -144,8 +155,7 @@ describe('review 35 p3 A M-1: a flagged lane moved inline', () => {
     assert.deepEqual(s.v2?.lane.ccvs.outbound ?? [], [])
   })
 
-  const moveInline = (after: Map<PublicKey, Buffer>) => {
-    const pre = before()
+  const moveInline = (after: Map<PublicKey, Buffer>, pre = before()) => {
     const write = new TransactionInstruction({
       programId: PROGRAM,
       keys: [
@@ -171,6 +181,29 @@ describe('review 35 p3 A M-1: a flagged lane moved inline', () => {
       (e: unknown) =>
         e instanceof CCTParamsInvalidError && /confirmCCVChanges/.test(String(e.message)),
       'the enforced CCVs go from [CCV] (mint copy) to [] (inline), and the guard did not ask for confirmCCVChanges',
+    )
+  })
+
+  it('recheck R-m1: the move cancels the mint copy set still to come: asked, as on an unflagged lane', async () => {
+    const released = new Map([[V2, laneV2({ security: 0, flagged: false, outbound: [CCV] })]])
+    await assert.rejects(
+      moveInline(released, before({ pending: true })),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && /confirmCCVChanges/.test(String(e.message)),
+    )
+    // the control: an unflagged lane whose own copy holds the same set to come
+    const unflagged = chainConfigV2Data({
+      group: GROUP,
+      sources: [1, 1, 1, 1],
+      counted: true,
+      rev1: { remotePool: 1, destOverhead: 1 },
+      outboundCcvs: [CCV],
+      ccvPending: { outbound: [CCV, PENDING_CCV], inbound: [], epoch: 2n, activatesAt: LATER },
+    })
+    await assert.rejects(
+      moveInline(released, before({ v2: unflagged })),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && /confirmCCVChanges/.test(String(e.message)),
     )
   })
 
@@ -266,6 +299,19 @@ describe('2i-c UD-2: a joining token inherits its CONNECTION source finality', (
       found.map((f) => [f.check, f.severity, f.remoteChainSelector]),
       [['FINALITY_INHERITED', 'warning', SEPOLIA]],
     )
+    // recheck R-n3: a record that allows more than the lane did warns nothing
+    const wider = (depth: number): PoolGroupChainConfigV2 => ({
+      ...lane(0),
+      allowedFinality: { flags: 0, blockDepth: depth },
+    })
+    if (recordDepth > 0) assert.deepEqual(inheritedFinalityFindings(entry, [wider(0)], records), [])
+    const f = (flags: number, blockDepth: number) => ({ flags, blockDepth })
+    assert.equal(finalityNarrower(f(0, 0), f(0, 5)), false, 'finality only → any: wider')
+    assert.equal(finalityNarrower(f(0, 5), f(0, 10)), true, 'deeper minimum: narrower')
+    assert.equal(finalityNarrower(f(0, 10), f(0, 5)), false, 'shallower minimum: wider')
+    assert.equal(finalityNarrower(f(0, 5), f(0, 0)), true, 'depths dropped')
+    assert.equal(finalityNarrower(f(1, 0), f(0, 5)), true, 'the safe flag dropped')
+    assert.equal(finalityNarrower(f(1, 5), f(1, 5)), false)
     // a chain the member does not list, or without a record: nothing
     assert.deepEqual(
       inheritedFinalityFindings({ ...entry, chains: new Map() }, [lane(recordDepth + 5)], records),

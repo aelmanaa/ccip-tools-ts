@@ -48,7 +48,7 @@ import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
 import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
-import { finalityDiffers, passesGate, requireGate, roleBit } from '../roles.ts'
+import { finalityNarrower, passesGate, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import {
   type PoolGroupWritePlan,
@@ -243,7 +243,7 @@ export const joinNeedsDecimals = (entry: { chains: MemberChains }): boolean => e
 /**
  * 2i-c UD-2 (G4): a joining token's lanes take their allowed finality from their CONNECTION source
  * once linked (the group's chain record, per chain), not from the pool's own lane any more. A
- * warning per chain where the record allows another finality than the token's existing lane did:
+ * warning per chain where the record refuses a finality the token's existing lane allowed:
  * EVM keeps finality per token, a pool group per CONNECTION source (a named CONNECTION policy per
  * finality class keeps a token's own).
  * @internal
@@ -257,7 +257,8 @@ export function inheritedFinalityFindings(
     const record = records.get(lane.remoteChainSelector)
     if (!entry.chains.has(lane.remoteChainSelector) || !record) return []
     const inherited = record.record.policy.connection.allowedFinalityConfig
-    if (!finalityDiffers(lane.allowedFinality, inherited)) return []
+    // recheck R-n3: only a record that refuses something the lane allowed
+    if (!finalityNarrower(lane.allowedFinality, inherited)) return []
     const text = (f: { flags: number; blockDepth: number }) =>
       `flags ${f.flags}, block depth ${f.blockDepth}`
     return [
@@ -267,7 +268,7 @@ export function inheritedFinalityFindings(
         tokenAddress: entry.mint.toBase58(),
         remoteChainSelector: lane.remoteChainSelector,
         recordType: 'connection',
-        reason: `once linked, the lane takes its allowed finality from the pool group's chain record of ${lane.remoteChainSelector} (${text(inherited)}), not its own (${text(lane.allowedFinality)}): transfers at a finality the record does not allow are refused (InvalidRequestedFinality). Assign the member a named CONNECTION policy with its finality to keep it`,
+        reason: `once linked, the lane takes its allowed finality from the pool group's chain record of ${lane.remoteChainSelector} (${text(inherited)}), narrower than its own (${text(lane.allowedFinality)}): transfers at a finality the record does not allow are refused (InvalidRequestedFinality). Assign the member a named CONNECTION policy with its finality to keep it`,
       },
     ]
   })

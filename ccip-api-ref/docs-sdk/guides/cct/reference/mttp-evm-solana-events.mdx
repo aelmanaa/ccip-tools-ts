@@ -27,7 +27,7 @@ The models differ, so the map is not one to one:
 
 ## Rebuilding configuration history
 
-The pool-group events (`Group…`, `Policy…`, `Lane…`, `Member…`, the session and copy events) are self-CPI events: they travel as inner instructions, so a long transaction log does not drop them. The per-mint pool events the program shares with standard Solana pools (`RemoteChainConfigured`, `RemotePoolsAppended`, `RateLimitConfigured`, `RouterUpdated`, `OwnershipTransferred` and the others) and the two accounting warnings (`LaneReleaseSaturated`, `MemberLaneCountSaturated`) are log events (`Program data:` lines), which the runtime drops once a transaction's log is truncated. Replay events in slot order to rebuild the history, and reconcile it against account state (`getPoolGroup`, `getPoolGroupChain`, `getPoolGroupLane`) rather than trusting the log alone.
+The pool-group events (`Group…`, `Policy…`, `Lane…`, `Member…`, the session and copy events) are self-CPI events: they travel as inner instructions, so a long transaction log does not drop them. The per-mint pool events the program shares with standard Solana pools (`RemoteChainConfigured`, `RemotePoolsAppended`, `RateLimitConfigured`, `RouterUpdated`, `OwnershipTransferred`, the rate limiter's `TokensConsumed` and `ConfigChanged`, and the others) and the two accounting warnings (`LaneReleaseSaturated`, `MemberLaneCountSaturated`) are log events (`Program data:` lines), which the runtime drops once a transaction's log is truncated. Replay events in slot order to rebuild the history, and reconcile it against account state (`getPoolGroup`, `getPoolGroupChain`, `getPoolGroupLane`) rather than trusting the log alone.
 
 ## Policy records and sections
 
@@ -50,7 +50,7 @@ The pool-group events (`Group…`, `Policy…`, `Lane…`, `Member…`, the sess
 | `InlineConnectionConfigSet`, `InlineConnectionConfigRemoved` (Connection) | `ConfigV2Updated`, `RemoteChainConfigured`, `LaneRemoteTokenResolved` | The lane's own `ChainConfigV2` holds its inline values. |
 | `InlineRemotePoolConfigSet`, `InlineRemotePoolConfigRemoved` (Connection) | `LaneRemotePoolsSet`, `RemotePoolsAppended` | |
 | `InlineFeeConfigSet`, `InlineFeeConfigRemoved`, `InlineDestOverheadConfigSet`, `InlineDestOverheadConfigRemoved` (Fee) | `TokenTransferFeeConfigUpdated`, `TokenTransferFeeConfigRemoved` | |
-| `InlineRateLimitConfigSet`, `InlineRateLimitConfigRemoved`, `InlineRateLimitBucketSet` (Security) | `LaneRateLimitBucketSet`, `LaneOwnLimitsSet`, `RateLimitConfigured` | |
+| `InlineRateLimitConfigSet`, `InlineRateLimitConfigRemoved`, `InlineRateLimitBucketSet` (Security) | `LaneRateLimitBucketSet`, `LaneOwnLimitsSet`, `RateLimitConfigured` | Consumption: EVM `OutboundRateLimitConsumed` and the three others have the same names on Solana; every bucket consumption also logs the rate limiter's `TokensConsumed` (a log event, `rate_limiter.rs:101`). |
 | `InlineSecurityConfigSet`, `InlineSecurityConfigRemoved` (Security) | `ConfigV2Updated` (`ccv`), `LaneHookConfigSet`, `LanePolicyEngineSet` | See the caveat below on lanes that read their CCVs from the mint copy. |
 | `TokenConnectionPolicySet`, `TokenRemotePoolPolicySet`, `TokenFeePolicySet`, `TokenDestOverheadPolicySet`, `TokenRateLimitPolicySet`, `TokenSecurityPolicySet` | `LanePoliciesAssigned`, `MemberPoliciesAssigned` | Each Solana event names every type's source at once, with the previous ones. |
 | `TokenProfileSet` (each store) | `LanePoliciesAssigned`, `LaneLinked` | |
