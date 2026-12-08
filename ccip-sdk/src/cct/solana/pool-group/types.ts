@@ -1337,7 +1337,12 @@ export type PoolGroupSyncSession = {
   chains: number
   /** Records not stamped yet (`syncPoolGroupRecords` pages them, permissionless). */
   unstamped: number
-  /** Past `effectiveAt` with records unstamped: lanes reading them fail closed now (`GroupSyncPending`). */
+  /**
+   * Records past `effectiveAt` that a lane reading them fails closed on now (`GroupSyncPending`):
+   * unstamped and following a dirty type, or any unstamped record under a reset or factory change.
+   */
+  closing: number
+  /** `closing > 0`. */
   closingNow: boolean
 }
 /** Result of `getPoolGroupSync`. */

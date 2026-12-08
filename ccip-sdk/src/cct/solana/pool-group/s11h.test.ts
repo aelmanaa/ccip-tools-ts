@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { type AccountMeta, PublicKey, TransactionInstruction } from '@solana/web3.js'
+import { type AccountMeta, type PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import '../../../all-chains.ts'
 import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts'
@@ -24,13 +24,13 @@ import {
   RECORD3,
   base,
   chainOf,
-  groupAccounts,
   key,
   nameOf,
   policyData,
   programIxs,
   put,
 } from './__tests__/b1-fixtures.ts'
+import { SYNC, fencedGroup, namedRecord, syncData } from './__tests__/b2-fixtures.ts'
 import {
   LANE_LINKED_MARKER,
   poolGroupAccountLenForChains,
@@ -47,7 +47,6 @@ import {
   GROUP_SYNC_LEN,
   counterHookMetas,
   decodePoolGroupSync,
-  encodePoolGroupSync,
   fencedRecordMetas,
   flagWriterMetas,
   foldGroupSync,
@@ -69,12 +68,9 @@ import {
   NOW,
   PROGRAM,
   SEPOLIA,
-  account,
-  bn,
   chainConfigData,
   chainConfigV2Data,
   chainWith,
-  encodeType,
   groupChainData,
   lane,
 } from './fixtures.test.helpers.ts'
@@ -98,84 +94,9 @@ import { POOL_GROUP_PROGRAM_ERROR_RECOVERY } from './program-errors.ts'
 import { poolGroupProgramStage, stageAtLeast } from './program.ts'
 import { GRANT_GATED_INSTRUCTIONS } from './role-grants.ts'
 
-const SYNC = poolGroupPdas.groupSync(PROGRAM, GROUP)
 const SECURITY = typeBit('security')
 const RATE_LIMIT = typeBit('rateLimit')
 const FEE = typeBit('fee')
-
-type SlotInit = Partial<{
-  active: boolean
-  kind: number
-  epoch: number
-  dirtyTypes: number
-  effectiveAt: bigint
-  done: number
-}>
-const idlSlot = (s: SlotInit = {}) => ({
-  active: s.active ?? false,
-  kind: s.kind ?? 1,
-  epoch: s.epoch ?? 0,
-  dirtyTypes: s.dirtyTypes ?? 0,
-  effectiveAt: bn(s.effectiveAt ?? 0n),
-  done: s.done ?? 0,
-})
-
-/** A `GroupSync` of `GROUP` (b2 332 B), the group slot and up to four policy slots. */
-function syncData(
-  o: {
-    paused?: boolean
-    maxBpsFee?: number
-    epochCounter?: number
-    grace?: number
-    group?: SlotInit
-    policies?: { policy: PublicKey; slot: SlotInit; resetEpoch?: number; resetAt?: bigint }[]
-  } = {},
-) {
-  const policies = [0, 1, 2, 3].map((i) => o.policies?.[i])
-  return encodePoolGroupSync({
-    version: 1,
-    bump: 255,
-    group: GROUP,
-    paused: !!o.paused,
-    parityCutover: false,
-    maxBpsFee: o.maxBpsFee ?? 1000,
-    epochCounter: o.epochCounter ?? 0,
-    groupSlot: idlSlot(o.group),
-    policySlots: policies.map((p) => ({
-      slot: idlSlot(p?.slot),
-      policy: p?.policy ?? PublicKey.default,
-    })),
-    graceSecs: o.grace ?? 120,
-    resetAt: policies.map((p) => bn(p?.resetAt ?? 0n)),
-    resetEpoch: policies.map((p) => p?.resetEpoch ?? 0),
-    reserved: Array.from({ length: 12 }, () => 0),
-  })
-}
-
-/** A fenced (or not) version-3 group with its Sepolia record and, when `sync`, its `GroupSync`. */
-function fencedGroup(
-  o: {
-    fenced?: boolean
-    sync?: Parameters<typeof syncData>[0] | null
-    chains?: bigint[]
-    record?: Parameters<typeof groupChainData>[0]
-    patch?: (v: Record<string, unknown>) => void
-    inline?: [string, PublicKey[]][]
-  } = {},
-) {
-  const fenced = o.fenced ?? true
-  const accounts = groupAccounts({
-    inline: o.inline ?? [['CONFIG_ROLE', [HOLDER]]],
-    record: { fenced, ...o.record },
-    patch: (v) => {
-      Object.assign(v.ext as object, { extRevision: 1, fenceFlags: fenced ? 1 : 0 })
-      if (o.chains) v.chainSelectors = o.chains.map(bn)
-      o.patch?.(v)
-    },
-  })
-  if (o.sync !== null) put(accounts, SYNC, syncData(o.sync ?? {}))
-  return accounts
-}
 
 const slot = (s: Partial<PoolGroupSyncSlot> = {}): PoolGroupSyncSlot => ({
   slot: 'group',
@@ -712,19 +633,29 @@ describe('S11h: group-wide writers on a fenced group', () => {
     )
   })
 
-  it('getPoolGroupSync: the open sessions and whether they close lanes now', async () => {
-    const accounts = fencedGroup({
-      record: { syncedEpoch: 3 },
-      sync: { group: { active: true, epoch: 4, dirtyTypes: FEE, effectiveAt: 0n } },
-    })
-    const r = await new GetPoolGroupSync().query(chainOf(accounts, '2i-b2'), {
-      poolProgramAddress: PROGRAM.toBase58(),
-      poolGroupAddress: GROUP.toBase58(),
-    })
-    assert.equal(r.fenced, true)
+  it('getPoolGroupSync: closingNow counts only records record_stale holds stale (review B m-12)', async () => {
+    const read = (inherits: number) =>
+      new GetPoolGroupSync().query(
+        chainOf(
+          fencedGroup({
+            record: { syncedEpoch: 3, inherits },
+            sync: { group: { active: true, epoch: 4, dirtyTypes: FEE, effectiveAt: 0n } },
+          }),
+          '2i-b2',
+        ),
+        { poolProgramAddress: PROGRAM.toBase58(), poolGroupAddress: GROUP.toBase58() },
+      )
+    const follower = await read(FEE)
+    assert.equal(follower.fenced, true)
     assert.deepEqual(
-      r.sessions.map((s) => [s.unstamped, s.closingNow]),
-      [[1, true]],
+      follower.sessions.map((s) => [s.unstamped, s.closing, s.closingNow]),
+      [[1, 1, true]],
+    )
+    // detached for FEE: unstamped, yet no lane reads the stale value
+    const detached = await read(0)
+    assert.deepEqual(
+      detached.sessions.map((s) => [s.unstamped, s.closing, s.closingNow]),
+      [[1, 0, false]],
     )
   })
 })
@@ -825,25 +756,6 @@ describe('S11h: tables derived from the handlers at 224494d', () => {
     assert.equal(isBatchTooHeavy(await refusedWith('MintCcvMapFull')), false)
   })
 })
-
-/** Policy 3's Sepolia record (every type), fenced, stamped with `syncedEpoch`. */
-function namedRecord(o: { inherits: number; syncedEpoch: number }) {
-  return account(
-    'PolicyChainRecord',
-    encodeType('PolicyChainRecord', (v) => {
-      Object.assign(v, {
-        version: 2,
-        policy: POLICY3,
-        remoteChainSelector: bn(SEPOLIA),
-        group: GROUP,
-        classes: 0b11_1111,
-        inheritsDefault: o.inherits,
-        fenced: true,
-        syncedEpoch: o.syncedEpoch,
-      })
-    }),
-  )
-}
 
 describe('S11h: reads and re-checks on a fenced group', () => {
   /** A lane of `MINT` linked to `GROUP`, SECURITY and RATE_LIMIT from the group record. */

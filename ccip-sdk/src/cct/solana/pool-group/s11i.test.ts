@@ -12,7 +12,11 @@ import { PublicKey } from '@solana/web3.js'
 import '../../../all-chains.ts'
 import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
-import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../errors.ts'
+import {
+  CCTLaneFailsClosedError,
+  CCTOperationUnsupportedError,
+  CCTParamsInvalidError,
+} from '../../errors.ts'
 import {
   HOLDER,
   POLICY3,
@@ -342,7 +346,7 @@ describe('S11i: a flagged lane', () => {
         direction: 'outbound',
       }),
       (e) =>
-        e instanceof CCTOperationUnsupportedError &&
+        e instanceof CCTLaneFailsClosedError &&
         e.context.programError === 'MintCcvCopyMissing' &&
         /not an empty CCV list/.test(String(e.context.reason)),
     )
@@ -372,8 +376,7 @@ describe('S11i: a flagged lane', () => {
         direction: 'inbound',
       }),
       (e) =>
-        e instanceof CCTOperationUnsupportedError &&
-        e.context.programError === 'MintCcvCopyWrongSource',
+        e instanceof CCTLaneFailsClosedError && e.context.programError === 'MintCcvCopyWrongSource',
     )
   })
 })

@@ -356,6 +356,20 @@ export function groupSyncRecordSecurityStale(
   )
 }
 
+/**
+ * The CCV crank's record rule (`sync_group_ccvs` / `sync_policy_ccvs` on a fenced group,
+ * `require_security_synced`): whether the program refuses the record (`GroupSyncPending`), so its
+ * page must go first. At `224494d` this is `record_security_stale` (every record not stamped in the
+ * open epoch while SECURITY or a reset is dirty); the b3a follow-up (`fe831ec`, not merged) changes
+ * it to `security_write_pending`. The one function to swap at the reconcile.
+ * @internal
+ */
+export const ccvCrankRecordRefused = (
+  slot: PoolGroupSyncSlot,
+  syncedEpoch: number,
+  inherits: number,
+): boolean => groupSyncRecordSecurityStale(slot, syncedEpoch, inherits)
+
 /** `reset_pending`: the open reset has not reached the record (`synced_epoch < reset_epoch`). @internal */
 export const groupSyncResetPending = (slot: PoolGroupSyncSlot, syncedEpoch: number): boolean =>
   slot.active && (slot.dirtyTypes & GROUP_SYNC_DIRTY_RESET) !== 0 && syncedEpoch < slot.resetEpoch
@@ -423,7 +437,12 @@ export function groupSyncSlotFor(
 }
 
 /** One record a page may stamp: its address and the epoch it was last stamped with. @internal */
-export type GroupSyncRecordStamp = { address: PublicKey; syncedEpoch: number }
+export type GroupSyncRecordStamp = {
+  address: PublicKey
+  syncedEpoch: number
+  /** The record's six-type `inherits_default` (`inherits_v2`); 0 when unknown. */
+  inherits?: number
+}
 
 /**
  * The records of an open session not stamped yet, in pages of `perPage` (permissionless

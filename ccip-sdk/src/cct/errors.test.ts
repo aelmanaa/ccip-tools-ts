@@ -3,7 +3,7 @@ import { describe, it } from 'node:test'
 
 import { CCIPError, CCIPErrorCode, getDefaultRecovery, shouldRetry } from '../errors/index.ts'
 import * as root from '../index.ts'
-import { CCTStateChangedError } from './errors.ts'
+import { CCTLaneFailsClosedError, CCTStateChangedError } from './errors.ts'
 
 describe('CCTStateChangedError', () => {
   const changed = [{ path: 'profile.flavor', expected: 'burn', actual: 'lock' }]
@@ -37,5 +37,20 @@ describe('CCTStateChangedError', () => {
 
   it('is exported from the package root with the other CCT errors', () => {
     assert.equal(root.CCTStateChangedError, CCTStateChangedError)
+  })
+})
+
+describe('CCTLaneFailsClosedError', () => {
+  it('is a permanent, recoverable CCIPError with its own code and recovery hint', () => {
+    const error = new CCTLaneFailsClosedError('getPoolGroupRequiredCCVs', 'no copy', {
+      context: { programError: 'MintCcvCopyMissing', recovery: 'run syncPoolGroupMemberCCVs' },
+    })
+    assert.ok(error instanceof CCIPError)
+    assert.equal(error.code, CCIPErrorCode.CCT_LANE_FAILS_CLOSED)
+    assert.equal(error.isTransient, false)
+    assert.equal(shouldRetry(error), false)
+    assert.match(error.recovery ?? '', /crank/)
+    assert.equal(error.context.programError, 'MintCcvCopyMissing')
+    assert.match(error.message, /fails closed/)
   })
 })

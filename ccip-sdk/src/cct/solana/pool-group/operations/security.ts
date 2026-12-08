@@ -33,6 +33,7 @@ import { poolGroupPdas } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
 import {
   GROUP_SYNC_DIRTY_RESET,
+  ccvCrankRecordRefused,
   fencedRecordMetas,
   groupSyncMeta,
   groupSyncOpenSlot,
@@ -976,10 +977,9 @@ abstract class SyncCCVs<P extends SyncPoolGroupCCVsParams> extends PoolGroupWrit
         ] satisfies AccountMeta[],
       }
     })
-    // 2i b2 (review m7, b3a Nit-R2 at 224494d): on a fenced group the GroupSync (read only) leads
-    // the lanes, and a record the open session still owes SECURITY is refused
-    // (`require_security_synced` = `security_write_pending`, GroupSyncPending): its page goes
-    // first in each transaction (permissionless, idempotent)
+    // 2i b2 (review m7): on a fenced group the GroupSync (read only) leads the lanes, and a record
+    // the program refuses (`ccvCrankRecordRefused`: `record_security_stale` at 224494d,
+    // GroupSyncPending) is paged first in each transaction (permissionless, idempotent)
     const sync = await readFenceOf(this.name, chain, ref, group)
     const decodedRecord = policy
       ? decodeOwned('policyChainRecord', recordInfo, record, ref.program)
@@ -987,11 +987,7 @@ abstract class SyncCCVs<P extends SyncPoolGroupCCVsParams> extends PoolGroupWrit
     const slot = sync ? groupSyncOpenSlot(sync, policy ?? null) : undefined
     const pageFirst =
       !!slot &&
-      groupSyncSecurityWritePending(
-        slot,
-        decodedRecord.syncedEpoch,
-        (decodedRecord.inheritsDefault & SECURITY) !== 0,
-      )
+      ccvCrankRecordRefused(slot, decodedRecord.syncedEpoch, decodedRecord.inheritsDefault)
     const page = pageFirst
       ? await pageRecordInstruction(
           buildOf(chain, parsed, this.name),

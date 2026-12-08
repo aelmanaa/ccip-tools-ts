@@ -14,7 +14,13 @@
 import type { Buffer } from 'buffer'
 
 import { BN } from '@coral-xyz/anchor'
-import { type AccountInfo, type Connection, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
+import {
+  type AccountInfo,
+  type AccountMeta,
+  type Connection,
+  PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
+} from '@solana/web3.js'
 
 const SYSVAR_PROGRAM_ID = new PublicKey('Sysvar1111111111111111111111111111111111111')
 
@@ -68,6 +74,7 @@ import {
 } from './decode.ts'
 import {
   type PoolGroupSync,
+  GROUP_SYNC_DIRTY_FACTORY,
   decodePoolGroupSync,
   foldGroupSync,
   groupSyncOpenSlot,
@@ -402,6 +409,25 @@ export function attachPoolGroupLaneRecords(
     state.named.set(slot, { address, policy, record: named })
   }
   return state
+}
+
+/**
+ * The remaining accounts a lane's view and quote simulations pass (`observe_lane_group`,
+ * `get_pool_fee`): its group chain record, its named records, and once its group has one the
+ * group's `GroupSync` (2i b2: `find_lane_group_chain` / `load_lane_group_chain` fold a fenced record
+ * through `SyncView::find_in`, `GroupSyncMissing` without it; found by owner and group, so passing
+ * it to an unfenced group's view is harmless).
+ * @internal
+ */
+export function laneViewAccounts(state: PoolGroupLaneState): AccountMeta[] {
+  const group = state.ext?.poolGroupAddress
+  return [
+    ...(state.groupChain ? [state.groupChain.address] : []),
+    ...[...state.named.values()].map((n) => n.address),
+    ...(state.groupSyncExists && group
+      ? [poolGroupPdas.groupSync(state.program, new PublicKey(group))]
+      : []),
+  ].map((pubkey) => ({ pubkey, isSigner: false, isWritable: false }))
 }
 
 /**
@@ -1154,6 +1180,35 @@ export function laneCcvSync(
   return { ...copySync(laneCopy, sections.security, now), source: 'lane-copy' }
 }
 
+/**
+ * 2i b2: when the lane's SECURITY record is owed an open session's SECURITY change (a copy it
+ * follows, or a reset), the time from which transfers fail `GroupSyncPending` for it; `undefined`
+ * when not (or the record is not fenced). The CCV view does not check it (review A m-6).
+ * @internal
+ */
+export function laneSecuritySessionAt(state: PoolGroupLaneState): bigint | undefined {
+  const { groupSync: sync, ext } = state
+  const gcp = state.groupChain?.record
+  if (!sync || !gcp?.fenced || !ext) return undefined
+  const source = ext.typeSource.security
+  const bit = typeBit('security')
+  const target =
+    source.kind === 'default'
+      ? { slot: sync.groupSlot, record: gcp }
+      : source.kind === 'policy'
+        ? (() => {
+            const named = state.named.get(source.slot)
+            return named && { slot: groupSyncOpenSlot(sync, named.policy), record: named.record }
+          })()
+        : undefined
+  if (!target?.slot) return undefined
+  const { slot, record } = target
+  const at = slot.effectiveAt
+  return groupSyncRecordStale(slot, at, record.syncedEpoch, inheritsBits(record), bit, false)
+    ? at
+    : undefined
+}
+
 /** The lists a flagged lane's mint copy serves at `now` (b3a), for views. @internal */
 export function laneMintCcvLists(
   state: PoolGroupLaneState,
@@ -1446,22 +1501,34 @@ function groupSyncFailure(direction: LaneDirection): (state: PoolGroupLaneState)
       else if (source.kind === 'policy')
         namedSupplies.set(source.slot, (namedSupplies.get(source.slot) ?? 0) | typeBit(type))
     }
+    // the UID factory is read through the group record only (`require_lane_synced`: named
+    // records pass `factory_read = false`)
     const stale = (
       slot: PoolGroupSync['groupSlot'] | undefined,
       record: { version: number; inheritsDefault: number; syncedEpoch: number },
       supplies: number,
+      factoryRead: boolean,
     ) =>
       !!slot &&
-      groupSyncRecordStale(slot, now, record.syncedEpoch, inheritsBits(record), supplies, true)
-    const pending = (what: string) => ({
+      groupSyncRecordStale(
+        slot,
+        now,
+        record.syncedEpoch,
+        inheritsBits(record),
+        supplies,
+        factoryRead,
+      )
+    const pending = (what: string, factory: boolean) => ({
       code: 'GroupSyncPending' as const,
-      reason: `GroupSyncPending: ${what} is owed a paged write of its group's open session and the session's effective time has passed: page it (syncPoolGroupRecords, permissionless)`,
+      reason: `GroupSyncPending: ${what} is owed a paged write of its group's open session and the session's effective time has passed: page it (syncPoolGroupRecords, permissionless)${factory ? '. The session changes the UID factory, which a fee quote does not read: a quote can pass while the send fails' : ''}`,
     })
-    if (stale(sync.groupSlot, gcp, groupSupplies)) return pending('the group chain record')
+    const factory = (sync.groupSlot.dirtyTypes & GROUP_SYNC_DIRTY_FACTORY) !== 0
+    if (stale(sync.groupSlot, gcp, groupSupplies, true))
+      return pending('the group chain record', factory)
     for (const [slot, supplies] of namedSupplies) {
       const named = state.named.get(slot)
-      if (named && stale(groupSyncOpenSlot(sync, named.policy), named.record, supplies))
-        return pending(`the policy slot ${slot} record`)
+      if (named && stale(groupSyncOpenSlot(sync, named.policy), named.record, supplies, false))
+        return pending(`the policy slot ${slot} record`, false)
     }
     return undefined
   }

@@ -6,7 +6,7 @@ import { encodeFinality } from '../../../../extra-args.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
 import { customInstructionErrorCode } from '../../../../solana/utils.ts'
-import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../../errors.ts'
+import { CCTLaneFailsClosedError, CCTParamsInvalidError } from '../../../errors.ts'
 import {
   deriveTokenPoolChainConfigPda,
   deriveTokenPoolConfigPda,
@@ -19,12 +19,9 @@ import {
   validateBigInt,
 } from '../../validate.ts'
 import { decodeCCVs } from '../decode.ts'
-import { laneCcvSync, readPoolGroupLaneState } from '../lane.ts'
-import {
-  type PoolGroupProgramErrorName,
-  POOL_GROUP_PROGRAM_ERROR_RECOVERY,
-  poolGroupProgramError,
-} from '../program-errors.ts'
+import { laneCcvSync, laneSecuritySessionAt, readPoolGroupLaneState } from '../lane.ts'
+import { type MintCcvFailureCode, isMintCcvFailureCode, laneOnMintCopy } from '../mint-ccv.ts'
+import { POOL_GROUP_PROGRAM_ERROR_RECOVERY, poolGroupProgramError } from '../program-errors.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import type { GetPoolGroupRequiredCCVsParams, GetPoolGroupRequiredCCVsResult } from '../types.ts'
 import { orThrow, simulationRefused, validateSelector } from './common.ts'
@@ -40,14 +37,6 @@ type Parsed = {
 
 const U256_MAX = (1n << 256n) - 1n
 
-/** The program errors a flagged lane's CCV view reverts with when the mint copy cannot serve (b3a). */
-const MINT_COPY_REFUSALS = [
-  'MintCcvCopyMissing',
-  'MintCcvCopyWrongSource',
-  'StateSectionWrongGroup',
-  'InvalidStateLayout',
-] as const
-
 /**
  * The typed refusal of a flagged lane's CCV view (2i b3a): the program error by name and its
  * recovery, so a caller never reads the revert as "no CCVs".
@@ -55,19 +44,21 @@ const MINT_COPY_REFUSALS = [
 function mintCopyRefusal(
   operation: string,
   p: Parsed,
-  code: string,
+  code: MintCcvFailureCode,
   reason: string,
-): CCTOperationUnsupportedError {
-  const recovery = POOL_GROUP_PROGRAM_ERROR_RECOVERY[code as PoolGroupProgramErrorName]
-  return new CCTOperationUnsupportedError(operation, 'unknown', {
-    context: {
-      tokenAddress: p.mint.toBase58(),
-      remoteChainSelector: p.selector,
-      programError: code,
-      reason: `get_required_ccvs reverts on this lane (${code}): ${reason}. The lane reads its CCVs from the mint's State; transfers fail closed until syncPoolGroupMemberCCVs runs. This is not an empty CCV list`,
-      ...(recovery && { recovery }),
+): CCTLaneFailsClosedError {
+  return new CCTLaneFailsClosedError(
+    operation,
+    `get_required_ccvs reverts on this lane (${code}): ${reason}. The lane reads its CCVs from the mint's State; transfers fail closed until syncPoolGroupMemberCCVs runs. This is not an empty CCV list`,
+    {
+      context: {
+        tokenAddress: p.mint.toBase58(),
+        remoteChainSelector: p.selector,
+        programError: code,
+        recovery: POOL_GROUP_PROGRAM_ERROR_RECOVERY[code],
+      },
     },
-  })
+  )
 }
 
 /** Simulates `get_required_ccvs` for a lane, and says where the answer came from. */
@@ -117,8 +108,8 @@ export class GetPoolGroupRequiredCCVs extends SolanaQuery<
    * Simulates the view with the lane's `State`, `ChainConfig` and `ChainConfigV2`. With SECURITY
    * from the pool group the answer is the lane's synced copy, or on a lane flagged `CCV_FROM_MINT`
    * (2i b3a) the mint's `State` section, and the CCV sync state is reported against the record.
-   * @throws {@link CCTOperationUnsupportedError} (`context.programError`) when a flagged lane's
-   *   mint copy cannot serve: the view reverts (`MintCcvCopyMissing`, `MintCcvCopyWrongSource`,
+   * @throws {@link CCTLaneFailsClosedError} (`context.programError`, `context.recovery`) when a
+   *   flagged lane's mint copy cannot serve: the view reverts (`MintCcvCopyMissing`, `MintCcvCopyWrongSource`,
    *   `StateSectionWrongGroup`, `InvalidStateLayout`), which is never "no CCVs"
    */
   protected async read(chain: SolanaChain, p: Parsed): Promise<GetPoolGroupRequiredCCVsResult> {
@@ -158,22 +149,29 @@ export class GetPoolGroupRequiredCCVs extends SolanaQuery<
         // reads did not see is still reported by name
         const code = customInstructionErrorCode(err)
         const named = code === undefined ? undefined : poolGroupProgramError(code).name
-        if (named && (MINT_COPY_REFUSALS as readonly string[]).includes(named))
+        if (named && isMintCcvFailureCode(named))
           throw mintCopyRefusal(this.name, p, named, 'the simulation reverted')
         return simulationRefused(this.name, err, 'get_required_ccvs')
       })
     const feeInline = !ext || ext.classSource.fee.kind === 'inline'
+    // 2i b2 (review A m-6): the view does not check the session, transfers do: a SECURITY record
+    // an open session still owes fails them from the session's effective time
+    const sessionAt = fromGroup ? laneSecuritySessionAt(state) : undefined
+    const now = state.now ?? 0n
+    const closesAt =
+      sessionAt === undefined
+        ? sync?.failsClosedAt
+        : sync?.failsClosedAt === undefined || sessionAt < sync.failsClosedAt
+          ? sessionAt
+          : sync.failsClosedAt
     return {
       ccvs: decodeCCVs(requiredCcvs),
-      source: !fromGroup
-        ? 'inline'
-        : sync?.source === 'mint-copy'
-          ? 'mint-copy'
-          : 'pool-group-copy',
+      // labelled from the lane's flag, even when its record could not be compared
+      source: !ext || !fromGroup ? 'inline' : laneOnMintCopy(ext) ? 'mint-copy' : 'pool-group-copy',
       ...(sync && {
         epoch: sync.epoch,
-        synced: sync.synced,
-        ...(sync.failsClosedAt !== undefined && { failsClosedAt: sync.failsClosedAt }),
+        synced: sync.synced && (sessionAt === undefined || now < sessionAt),
+        ...(closesAt !== undefined && { failsClosedAt: closesAt }),
       }),
       finalityApplied:
         !fromGroup && p.direction === 'outbound' && feeInline && p.finality !== undefined,

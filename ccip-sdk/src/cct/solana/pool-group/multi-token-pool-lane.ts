@@ -51,6 +51,7 @@ import {
   laneFormat,
   lanePauseStatus,
   laneSectionsFor,
+  laneViewAccounts,
   readPoolGroupLaneState,
 } from './lane.ts'
 import { orThrow, simulationRefused } from './operations/common.ts'
@@ -476,10 +477,8 @@ export async function quoteSolanaMultiTokenPoolTransfer(
     return fallbackQuote()
   }
   const finality = encodeFinality(params.finality ?? 'finalized')
-  const remaining = [
-    ...(state.groupChain ? [state.groupChain.address] : []),
-    ...[...state.named.values()].map((n) => n.address),
-  ].map((pubkey) => ({ pubkey, isSigner: false, isWritable: false }))
+  // 2i b2: `get_fee` folds a fenced record and runs the stale check (C-1)
+  const remaining = laneViewAccounts(state)
   let fee
   try {
     fee = await createPoolGroupProgram(chain, program)

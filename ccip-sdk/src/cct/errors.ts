@@ -328,3 +328,31 @@ export class CCTStateChangedError extends CCIPError {
     )
   }
 }
+
+/**
+ * Thrown when a read finds a lane in a fail-closed state that a permissionless crank repairs: a
+ * Solana pool-group lane whose mint-level CCV copy cannot serve it (`MintCcvCopyMissing`,
+ * `MintCcvCopyWrongSource`, `StateSectionWrongGroup`, `InvalidStateLayout`), so its CCV view
+ * reverts. It is never "no CCVs". Not transient (a retry fails the same way until the crank runs);
+ * recoverable: `context.programError` names the program error and `context.recovery` the crank.
+ *
+ * @example
+ * ```typescript
+ * try {
+ *   await cct.getPoolGroupRequiredCCVs({ tokenAddress, remoteChainSelector, amount, direction })
+ * } catch (error) {
+ *   if (error instanceof CCTLaneFailsClosedError) console.log(error.context.recovery)
+ * }
+ * ```
+ */
+export class CCTLaneFailsClosedError extends CCIPError {
+  override readonly name = 'CCTLaneFailsClosedError'
+  /** Creates a lane-fails-closed error. */
+  constructor(operation: string, reason: string, options?: CCIPErrorOptions) {
+    super(CCIPErrorCode.CCT_LANE_FAILS_CLOSED, `${operation}: the lane fails closed: ${reason}`, {
+      ...options,
+      isTransient: false,
+      context: { ...options?.context, operation, reason },
+    })
+  }
+}

@@ -29,7 +29,7 @@ import type { SolanaGenerateParams } from '../../operation.ts'
 import { SolanaQuery } from '../../query.ts'
 import { validateInteger } from '../../validate.ts'
 import { type GroupAccount, poolGroupPdas } from '../accounts.ts'
-import { toBigInt, typeBit } from '../decode.ts'
+import { deriveV1Inherits, toBigInt, typeBit } from '../decode.ts'
 import {
   type GroupSyncRecordStamp,
   type PoolGroupSync,
@@ -45,6 +45,7 @@ import {
   decodePoolGroupSync,
   groupSyncOpenSlot,
   groupSyncPages,
+  groupSyncRecordStale,
   groupSyncSlotFor,
   isFencedGroup,
 } from '../fence.ts'
@@ -93,6 +94,9 @@ import {
   requireOwner,
   singleItem,
 } from './write-common.ts'
+
+/** Every policy type's bit: a lane may read any type from a record. */
+const ALL_TYPE_BITS = 0b11_1111
 
 const meta = (pubkey: PublicKey, isWritable: boolean): AccountMeta => ({
   pubkey,
@@ -261,20 +265,26 @@ async function sessionTargets(
   }
   const all = targets.flatMap((t) => t.records)
   const infos = await getMultipleAccountsInfoPaged(chain.connection, all)
-  const epochOf = new Map<string, number>()
+  const read = new Map<string, GroupSyncRecordStamp>()
   all.forEach((address, i) => {
     const info = infos[i]
     if (!info) return
     const kind = targets.find((t) => t.records.includes(address))?.policy
       ? 'policyChainRecord'
       : 'groupChainPolicy'
-    epochOf.set(address.toBase58(), decodeOwned(kind, info, address, ref.program).syncedEpoch)
+    const r = decodeOwned(kind, info, address, ref.program)
+    read.set(address.toBase58(), {
+      address,
+      syncedEpoch: r.syncedEpoch,
+      inherits: r.version < 2 ? deriveV1Inherits(r.inheritsDefault) : r.inheritsDefault & 0b11_1111,
+    })
   })
   return targets.map((target) => ({
     target,
-    stamps: target.records
-      .filter((r) => epochOf.has(r.toBase58()))
-      .map((address) => ({ address, syncedEpoch: epochOf.get(address.toBase58())! })),
+    stamps: target.records.flatMap((r) => {
+      const stamp = read.get(r.toBase58())
+      return stamp ? [stamp] : []
+    }),
   }))
 }
 
@@ -285,6 +295,18 @@ function sessionOf(
   now: bigint,
 ): PoolGroupSyncSession {
   const unstamped = stamps.filter((s) => s.syncedEpoch !== target.slot.epoch).length
+  // review B m-12: only a record `record_stale` holds stale closes a lane (one that follows a dirty
+  // type, or any record under a reset or a factory change), past `effective_at`
+  const closing = stamps.filter((s) =>
+    groupSyncRecordStale(
+      target.slot,
+      now,
+      s.syncedEpoch,
+      s.inherits ?? 0,
+      ALL_TYPE_BITS,
+      target.policyId === null,
+    ),
+  ).length
   return {
     policyId: target.policyId,
     policy: target.policy?.toBase58() ?? null,
@@ -295,7 +317,8 @@ function sessionOf(
     effectiveAt: target.slot.effectiveAt,
     chains: stamps.length,
     unstamped,
-    closingNow: unstamped > 0 && now >= target.slot.effectiveAt,
+    closingNow: closing > 0,
+    closing,
   }
 }
 

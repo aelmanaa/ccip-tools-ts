@@ -28,6 +28,7 @@ import { PublicKey } from '@solana/web3.js'
 import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
 import { type PoolGroupLaneExt, LANE_FLAG_CCV_FROM_MINT, poolGroupsCoder } from './accounts.ts'
 import { decodeCCVs, toBigInt } from './decode.ts'
+import type { PoolGroupProgramErrorName } from './program-errors.ts'
 
 type Types = IdlTypes<BurnmintTokenPoolGroups>
 
@@ -57,11 +58,22 @@ export type StateSection = {
 }
 
 /** Why a `State` cannot serve a flagged lane's CCVs (the program's error names). @internal */
-export type MintCcvFailureCode =
-  | 'MintCcvCopyMissing'
-  | 'MintCcvCopyWrongSource'
-  | 'StateSectionWrongGroup'
-  | 'InvalidStateLayout'
+export type MintCcvFailureCode = Extract<
+  PoolGroupProgramErrorName,
+  'MintCcvCopyMissing' | 'MintCcvCopyWrongSource' | 'StateSectionWrongGroup' | 'InvalidStateLayout'
+>
+
+/** The copy refusals, by program error name. @internal */
+export const MINT_CCV_FAILURE_CODES: readonly MintCcvFailureCode[] = [
+  'MintCcvCopyMissing',
+  'MintCcvCopyWrongSource',
+  'StateSectionWrongGroup',
+  'InvalidStateLayout',
+]
+
+/** Whether a program error name is a copy refusal. @internal */
+export const isMintCcvFailureCode = (name: string): name is MintCcvFailureCode =>
+  MINT_CCV_FAILURE_CODES.some((c) => c === name)
 
 /** A refusal of the copy: the program error and why. @internal */
 export type MintCcvFailure = { code: MintCcvFailureCode; reason: string }

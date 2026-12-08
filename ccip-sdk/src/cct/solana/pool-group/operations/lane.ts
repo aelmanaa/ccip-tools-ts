@@ -56,6 +56,7 @@ import {
   lanePauses,
   laneRateLimitBinding,
   laneRemoteLegacy,
+  laneViewAccounts,
   poolGroupLaneRecordKeys,
   poolGroupLaneTokenKeys,
 } from '../lane.ts'
@@ -336,10 +337,8 @@ export async function observeLane(
   post?: PoolGroupPostState,
 ): Promise<LaneGroupObservation | undefined> {
   const program = createPoolGroupProgram(chain, state.program)
-  const remaining = [
-    ...(state.groupChain ? [state.groupChain.address] : []),
-    ...[...state.named.values()].map((n) => n.address),
-  ].map((pubkey) => ({ pubkey, isSigner: false, isWritable: false }))
+  // 2i b2: a fenced record's view needs the group's GroupSync (C-1)
+  const remaining = laneViewAccounts(state)
   const view = program.methods
     .observeLaneGroup({
       remoteChainSelector: new BN(state.selector.toString()),

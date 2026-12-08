@@ -18,6 +18,7 @@ import bs58 from 'bs58'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
+  customInstructionErrorCode,
   getInstructionError,
   getMultipleAccountsInfoPaged,
   isSimulationFailure,
@@ -44,6 +45,7 @@ import {
   poolGroupPdas,
 } from '../accounts.ts'
 import { type Unread, clockUnixTimestamp, isUnread } from '../lane.ts'
+import { poolGroupProgramError } from '../program-errors.ts'
 import {
   type PoolGroupRoleGrant,
   type RoleGrantsByHolder,
@@ -267,10 +269,13 @@ export function isViewRefusal(err: unknown): boolean {
  */
 export function simulationRefused(operation: string, err: unknown, view: string): never {
   if (!isViewRefusal(err)) throw err
+  const code = customInstructionErrorCode(err)
   throw new CCTOperationUnsupportedError(operation, 'unknown', {
     cause: err instanceof Error ? err : undefined,
     context: {
       reason: `the pool program refused the ${view} simulation`,
+      // by name, never by number (2i b2: `GroupSyncPending`, `GroupSyncMissing` on a fenced lane)
+      ...(code !== undefined && { programError: poolGroupProgramError(code).name }),
       instructionError:
         getInstructionError(err)?.error ?? (err instanceof Error ? err.message : undefined),
       logs:

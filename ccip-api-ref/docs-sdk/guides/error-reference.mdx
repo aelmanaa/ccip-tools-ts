@@ -164,6 +164,7 @@ Thrown by the token managers in `@chainlink/ccip-sdk/cct/*` and exported from th
 | `CCTContractVersionUnsupportedError` | `CCT_CONTRACT_VERSION_UNSUPPORTED` | No | The contract version is not on the supported list | Check the address and its `typeAndVersion` |
 | `CCTOperationUnsupportedError` | `CCT_OPERATION_UNSUPPORTED` | No | The contract version does not support the operation | Use a contract version that has it |
 | `CCTDataDecodeError` | `CCT_DATA_DECODE_FAILED` | No | Account data cannot be decoded | Check the account belongs to a compatible program |
+| `CCTLaneFailsClosedError` | `CCT_LANE_FAILS_CLOSED` | No (recoverable) | A Solana pool-group lane reads its CCVs from a mint-level copy that cannot serve it, so its CCV view reverts; never an empty CCV list | Run the crank `error.context.recovery` names (`syncPoolGroupMemberCCVs`), then read again |
 | `CCTStateChangedError` | `CCT_STATE_CHANGED` | No | The on-chain state a write was built against moved since it was built (raised by writes that verify a snapshot of the state they read) | Re-read and rebuild; reject any pending proposal built from the old state |
 
 ### Solana pool-group program errors

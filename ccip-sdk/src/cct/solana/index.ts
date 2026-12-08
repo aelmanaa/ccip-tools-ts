@@ -4103,6 +4103,8 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
    * @throws {@link CCTDataDecodeError} if an account cannot be decoded
    * @throws {@link CCTOperationUnsupportedError} if the program refuses the simulation
+   * @throws {@link CCTLaneFailsClosedError} if the lane reads its CCVs from a mint-level copy that
+   * cannot serve it (2i b3a): `context.programError` and `context.recovery` name the crank
    * @example
    * ```ts
    * const result = await cct.getPoolGroupRequiredCCVs({ tokenAddress: mint, remoteChainSelector, amount: 1_000n, direction: 'outbound', finality: 'finalized' })

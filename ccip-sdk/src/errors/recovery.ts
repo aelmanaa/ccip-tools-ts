@@ -262,6 +262,8 @@ export const DEFAULT_RECOVERY_HINTS: Partial<Record<CCIPErrorCode, string>> = {
     'Ensure the account belongs to a compatible CCT program and uses the expected data layout.',
   CCT_STATE_CHANGED:
     'On-chain state moved since this write was built. Re-read and rebuild; reject any pending proposal built from the old state.',
+  CCT_LANE_FAILS_CLOSED:
+    'The lane fails closed until a permissionless crank runs (error.context.recovery names it). Run it, then read again; retrying without it fails the same way.',
 }
 
 /** Returns default recovery hint for error code, or undefined if none. */

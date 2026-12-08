@@ -120,10 +120,28 @@ const LANE_USED = 1_790
 const MEMBER_HEAP = 1_024
 /** `HEAP_RESERVE`: kept free after each check. */
 const HEAP_RESERVE = 3_072
-/** `MERGE_ENTRY_HEAP`, `MERGE_SET_HEAP`, `MERGE_LANE_HEAP` (follow-up N-R1). */
-const MERGE_ENTRY_HEAP = 7 + 16
-const MERGE_SET_HEAP = 128
-const MERGE_LANE_HEAP = 16
+/**
+ * The heap the program checks before decoding a member's old section (`require_heap` at
+ * `224494d`: `old_len + old_len / 2 + MEMBER_HEAP`), and what the decode takes (~1.13 × the body,
+ * FR2). The b3a follow-up (`fe831ec`, not merged) adds per-entry, per-set and per-lane terms (N-R1):
+ * the one function to swap at the reconcile.
+ * @internal
+ */
+export function oldSectionHeap(m: {
+  lanes: number
+  bodyLength: number
+  entries: number
+  sets: number
+}): {
+  need: number
+  used: number
+} {
+  return {
+    need: m.bodyLength + Math.floor(m.bodyLength / 2) + MEMBER_HEAP,
+    used: Math.ceil(m.bodyLength * 1.13) + MEMBER_HEAP,
+  }
+}
+
 /** Chains of one member slice (a 256-entry page measured 6 records and 6 lanes: R.4). */
 export const MEMBER_CCV_SLICE = 6
 /** Fixed account locks: group, payer, system, event authority, program, compute budget. */
@@ -159,14 +177,9 @@ export function memberCcvHeapFits(
   for (const m of members) {
     if (!need(LANE_HEAP * m.lanes)) return false
     free -= LANE_USED * m.lanes
-    const merge =
-      m.bodyLength +
-      MERGE_ENTRY_HEAP * m.entries +
-      MERGE_SET_HEAP * m.sets +
-      MERGE_LANE_HEAP * m.lanes +
-      MEMBER_HEAP
-    if (!need(merge)) return false
-    free -= merge
+    const section = oldSectionHeap(m)
+    if (!need(section.need)) return false
+    free -= section.used
   }
   return true
 }
