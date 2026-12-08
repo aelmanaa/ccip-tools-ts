@@ -1,0 +1,85 @@
+---
+id: mttp-evm-solana-events
+title: 'EVM and Solana configuration events'
+description: 'Each configuration and admin event of the EVM multi-token pool stores and its Solana pool-group counterpart, for indexers.'
+sidebar_label: EVM ↔ Solana events
+---
+
+# EVM and Solana configuration events
+
+An indexer that follows a multi-token pool on EVM and a pool group on Solana reads two sets of events. This page maps each configuration and admin event of the EVM stores (`ConnectionPolicyStore`, `FeePolicyStore`, `SecurityPolicyStore`, the hooks, `PoolConfigManager` and the pool) to the Solana pool-group event that records the same change.
+
+On Solana, `getPoolGroupTransactionEvents` decodes the pool-group events of any landed transaction with the bundled IDL, and every signed pool-group operation returns them in `events`:
+
+```typescript
+const { events } = await sol.getPoolGroupTransactionEvents({
+  poolProgramAddress,
+  signature,
+})
+for (const e of events) console.log(e.name, e.data)
+```
+
+The models differ, so the map is not one to one:
+
+- EVM keeps one store per record family, each with its own policies, inline configs and token profiles. A Solana pool group keeps one chain record per chain (and per named policy) with a section per type, so several EVM events become one `GroupPolicySectionSet` with its `section` field naming the type.
+- EVM writes a token's sources in a token profile. Solana assigns sources per lane (`LanePoliciesAssigned`) or per member (`MemberPoliciesAssigned`).
+- Solana has events EVM has no counterpart for: the fenced group's paged sessions (`GroupSyncBegun`, `GroupSyncCompleted`, `GroupSyncAbandoned`, `GroupSyncRecordRejected`), the CCV copies (`LaneCcvsSynced`, `MintCcvsSynced`), lane materialization and migration.
+
+## Rebuilding configuration history
+
+The pool-group events (`Group…`, `Policy…`, `Lane…`, `Member…`, the session and copy events) are self-CPI events: they travel as inner instructions, so a long transaction log does not drop them. The per-mint pool events the program shares with standard Solana pools (`RemoteChainConfigured`, `RemotePoolsAppended`, `RateLimitConfigured`, `RouterUpdated`, `OwnershipTransferred` and the others) and the two accounting warnings (`LaneReleaseSaturated`, `MemberLaneCountSaturated`) are log events (`Program data:` lines), which the runtime drops once a transaction's log is truncated. Replay events in slot order to rebuild the history, and reconcile it against account state (`getPoolGroup`, `getPoolGroupChain`, `getPoolGroupLane`) rather than trusting the log alone.
+
+## Policy records and sections
+
+| EVM event (store) | Solana pool-group event | Notes |
+| --- | --- | --- |
+| `ConnectionPolicyConfigSet`, `ConnectionPolicyConfigRemoved` (Connection) | `GroupPolicySectionSet` (`section` CONNECTION), `GroupChainAdded`, `GroupChainRemoved`, `PolicyChainRecordAdded`, `PolicyChainRecordRemoved` | A Solana chain record exists per chain; removing it is its own event. |
+| `RemotePoolPolicyConfigSet`, `RemotePoolPolicyConfigRemoved` (Connection) | `GroupPolicySectionSet` (`section` REMOTE_POOL), `PolicyRemotePoolEntryUpdated` | |
+| `FeePolicyConfigSet`, `FeePolicyConfigRemoved` (Fee) | `GroupPolicySectionSet` (`section` FEE) | |
+| `DestOverheadPolicyConfigSet`, `DestOverheadPolicyConfigRemoved` (Fee) | `GroupPolicySectionSet` (`section` DEST_OVERHEAD) | |
+| `RateLimitPolicyConfigSet`, `RateLimitPolicyConfigRemoved` (Security) | `GroupPolicySectionSet` (`section` RATE_LIMIT) | |
+| `RateLimitPolicyBucketSet` (Security) | `RateLimitPolicyBucketSet` | Same name. |
+| `SecurityPolicyConfigSet`, `SecurityPolicyConfigRemoved` (Security) | `GroupCcvsScheduled`, `GroupSecuritySettingsSet`, `GroupSecurityReset`, `HookConfigSet`, `PolicyEngineSet` | Solana schedules CCV changes with a notice; the schedule, the allow-dropping flag, a reset, the hooks and the engine are separate events. |
+| `ConnectionPolicyRemoved`, `RemotePoolPolicyRemoved`, `FeePolicyRemoved`, `DestOverheadPolicyRemoved`, `RateLimitPolicyRemoved`, `SecurityPolicyRemoved` | `PolicyClosed` | A named policy carries several types; it closes as a whole. |
+| — | `PolicyCreated` | EVM policies exist from their first config. |
+
+## Inline configs and lane sources
+
+| EVM event (store) | Solana pool-group event | Notes |
+| --- | --- | --- |
+| `InlineConnectionConfigSet`, `InlineConnectionConfigRemoved` (Connection) | `ConfigV2Updated`, `RemoteChainConfigured`, `LaneRemoteTokenResolved` | The lane's own `ChainConfigV2` holds its inline values. |
+| `InlineRemotePoolConfigSet`, `InlineRemotePoolConfigRemoved` (Connection) | `LaneRemotePoolsSet`, `RemotePoolsAppended` | |
+| `InlineFeeConfigSet`, `InlineFeeConfigRemoved`, `InlineDestOverheadConfigSet`, `InlineDestOverheadConfigRemoved` (Fee) | `TokenTransferFeeConfigUpdated`, `TokenTransferFeeConfigRemoved` | |
+| `InlineRateLimitConfigSet`, `InlineRateLimitConfigRemoved`, `InlineRateLimitBucketSet` (Security) | `LaneRateLimitBucketSet`, `LaneOwnLimitsSet`, `RateLimitConfigured` | |
+| `InlineSecurityConfigSet`, `InlineSecurityConfigRemoved` (Security) | `ConfigV2Updated` (`ccv`), `LaneHookConfigSet`, `LanePolicyEngineSet` | See the caveat below on lanes that read their CCVs from the mint copy. |
+| `TokenConnectionPolicySet`, `TokenRemotePoolPolicySet`, `TokenFeePolicySet`, `TokenDestOverheadPolicySet`, `TokenRateLimitPolicySet`, `TokenSecurityPolicySet` | `LanePoliciesAssigned`, `MemberPoliciesAssigned` | Each Solana event names every type's source at once, with the previous ones. |
+| `TokenProfileSet` (each store) | `LanePoliciesAssigned`, `LaneLinked` | |
+| `TokenRemoved` (each store) | `LaneUnlinked`, `LaneDetached`, `GroupLaneClosed` | |
+| `RemoteTokenAddressProviderSet` (Connection) | `RemoteTokenSourceSet`, `UidFactorySet` | |
+| `SubsetTokenAdded`, `SubsetTokenRemoved` (Connection) | `GroupChainLanesSet`, `PolicyChainLanesSet` | Solana stores which members a chain serves as a lane mode and bitmap. |
+
+## Pauses, membership and admin
+
+| EVM event (store) | Solana pool-group event | Notes |
+| --- | --- | --- |
+| `GlobalPauseSet` (Connection) | `GroupPauseSet` | |
+| `ChainPauseSet` (Connection) | `GroupChainPauseSet` | |
+| `TokenPauseSet` (Connection) | `TokenPauseSet`, `LanePauseSet` | Same name for the token; a lane pause is per chain. |
+| `AllowListAdd`, `AllowListRemove` (hooks) | `ListUpdated`, `ListCreated` | Solana lists are their own accounts. |
+| `BlocklistSet` (hooks, external blocklist) | `ExternalBlocklistSet` | |
+| `PolicyEngineAttached` (hooks) | `PolicyEngineSet`, `LanePolicyEngineSet` | |
+| `PolicyEngineDetachFailed` (hooks) | `PolicyEngineLeftAttached` | |
+| `RoleGranted`, `RoleRevoked` (`PoolConfigManager`) | `GroupRoleGranted`, `GroupRoleRevoked`, `GroupRoleGrantUpdated` | |
+| `RoleAdminChanged` (`PoolConfigManager`) | — | Solana roles have fixed admins (the group owner). |
+| `DefaultAdminTransferScheduled`, `DefaultAdminTransferCanceled` (`PoolConfigManager`) | `GroupOwnershipTransferRequested`, `GroupOwnershipTransferCanceled`, `GroupOwnershipTransferred` | |
+| `DefaultAdminDelayChangeScheduled`, `DefaultAdminDelayChangeCanceled` (`PoolConfigManager`) | `GroupAdminDelayChangeScheduled` | |
+| `StaticConfigSet` (`PoolConfigManager`), `PoolConfigManagerSet` (pool) | `GroupCreated`, `GroupSettingsUpdated` | |
+| `AuthorizedCallerAdded`, `AuthorizedCallerRemoved` (each store) | — | A Solana group's records belong to its program; there are no store callers to authorize. |
+| `OwnershipTransferRequested`, `OwnershipTransferred` (each contract) | `OwnershipTransferRequested`, `OwnershipTransferred` (per mint pool), group ownership events above | |
+| `FeeTokenWithdrawn` (pool) | `MemberFeesWithdrawn`, `MemberFeesUnswept` | |
+| `RouterSet` (pool) | `RouterUpdated`, `GlobalConfigUpdated` | |
+| — | `GroupMemberJoined`, `GroupMemberLeft`, `GroupMemberBound`, `GroupMemberRemoteTokensSet`, `GroupFeeTokensSet`, `GroupFeeRecipientSet` | Membership is explicit on Solana. |
+
+## The Solana CCV copy caveat
+
+A Solana lane that reads its CCVs from its mint's copy (2i b3a, the `CCV_FROM_MINT` flag, moved there by `syncPoolGroupMemberCCVs`) enforces the copy in the mint's `State`. Its own `ChainConfigV2` CCV configuration is not kept current on such a lane, so `observe_chain_config_v2` and the `ConfigV2Updated` event report a copy that can lag behind what the lane enforces. Read the CCVs a lane enforces with `getPoolGroupRequiredCCVs`, and follow `MintCcvsSynced` for the copy itself. When such a lane's SECURITY moves inline, the program writes the old record's CCVs in force into the lane's own configuration (`release_ccvs`), and the write guard compares against what the lane enforced before the move.

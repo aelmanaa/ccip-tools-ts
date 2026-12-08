@@ -87,6 +87,7 @@ const sidebars: SidebarsConfig = {
                   items: [
                     'guides/cct/reference/mttp-findings',
                     'guides/cct/reference/mttp-evm-solana-operations',
+                    'guides/cct/reference/mttp-evm-solana-events',
                   ],
                 },
               ],

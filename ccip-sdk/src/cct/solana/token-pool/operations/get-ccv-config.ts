@@ -70,7 +70,9 @@ export class GetCCVConfig extends SolanaQuery<
    * Decodes the lane's `ChainConfigV2`; a lane without one requires no pool CCVs.
    * @throws {@link CCTOperationUnsupportedError} on a pool-group lane flagged `CCV_FROM_MINT` (2i
    *   b3a): its `ccv_config` is stale by design, the lane's CCVs come from the mint's `State`
-   *   (`getPoolGroupRequiredCCVs`)
+   *   (`getPoolGroupRequiredCCVs`). The program's `observe_chain_config_v2` view and its
+   *   `ConfigV2Updated` event report that own copy too, so on such a lane they can lag behind what
+   *   it enforces
    */
   protected async read(
     chain: SolanaChain,

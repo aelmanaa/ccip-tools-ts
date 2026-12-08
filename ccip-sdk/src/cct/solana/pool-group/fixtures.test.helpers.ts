@@ -159,6 +159,8 @@ export function chainConfigData(
 
 export type Tail = {
   group?: PublicKey
+  /** The lane's own `ccv_config` outbound list. */
+  outboundCcvs?: PublicKey[]
   sources?: [number, number, number, number]
   slots?: PublicKey[]
   pausedOutbound?: boolean
@@ -186,6 +188,8 @@ const keyVec = (keys: PublicKey[]) => {
 export function chainConfigV2Data(tail?: Tail, mint = MINT): Buffer {
   const body = encodeType('ChainConfigV2', (v) => {
     Object.assign(v, { version: tail ? 2 : 1, mint, remoteChainSelector: bn(SEPOLIA) })
+    if (tail?.outboundCcvs)
+      Object.assign(v.ccvConfig as Record<string, unknown>, { outboundCcvs: tail.outboundCcvs })
     if (tail?.thresholds)
       Object.assign(v.ccvConfig as Record<string, unknown>, {
         thresholdAmount: bn(tail.thresholds.amount),

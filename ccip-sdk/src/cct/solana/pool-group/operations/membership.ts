@@ -33,6 +33,7 @@ import { deriveTokenPoolConfigPda, deriveTokenPoolFeeVaultPda } from '../../prog
 import { parsePublicKey } from '../../validate.ts'
 import {
   type GroupChainPolicyAccount,
+  type PoolGroupChainConfigV2,
   type PoolGroupMemberAccount,
   type PoolGroupStateTail,
   GROUP_CHAIN_POLICY_FIXED_LEN,
@@ -47,7 +48,7 @@ import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
 import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
-import { passesGate, requireGate, roleBit } from '../roles.ts'
+import { finalityDiffers, passesGate, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import {
   type PoolGroupWritePlan,
@@ -239,6 +240,39 @@ type ParsedJoin = ParsedGroupWrite & {
 export const joinNeedsDecimals = (entry: { chains: MemberChains }): boolean => entry.chains.size > 0
 
 /** Tokens join a pool group (batched): the pool owner signs, with a group approver unless open. */
+/**
+ * 2i-c UD-2 (G4): a joining token's lanes take their allowed finality from their CONNECTION source
+ * once linked (the group's chain record, per chain), not from the pool's own lane any more. A
+ * warning per chain where the record allows another finality than the token's existing lane did:
+ * EVM keeps finality per token, a pool group per CONNECTION source (a named CONNECTION policy per
+ * finality class keeps a token's own).
+ * @internal
+ */
+export function inheritedFinalityFindings(
+  entry: { mint: PublicKey; chains: MemberChains },
+  lanes: readonly PoolGroupChainConfigV2[],
+  records: ReadonlyMap<bigint, { record: GroupChainPolicyAccount }>,
+): MultiTokenPoolLaneFinding[] {
+  return lanes.flatMap((lane) => {
+    const record = records.get(lane.remoteChainSelector)
+    if (!entry.chains.has(lane.remoteChainSelector) || !record) return []
+    const inherited = record.record.policy.connection.allowedFinalityConfig
+    if (!finalityDiffers(lane.allowedFinality, inherited)) return []
+    const text = (f: { flags: number; blockDepth: number }) =>
+      `flags ${f.flags}, block depth ${f.blockDepth}`
+    return [
+      {
+        check: 'FINALITY_INHERITED',
+        severity: 'warning',
+        tokenAddress: entry.mint.toBase58(),
+        remoteChainSelector: lane.remoteChainSelector,
+        recordType: 'connection',
+        reason: `once linked, the lane takes its allowed finality from the pool group's chain record of ${lane.remoteChainSelector} (${text(inherited)}), not its own (${text(lane.allowedFinality)}): transfers at a finality the record does not allow are refused (InvalidRequestedFinality). Assign the member a named CONNECTION policy with its finality to keep it`,
+      },
+    ]
+  })
+}
+
 export class JoinPoolGroup extends PoolGroupWriteOperation<
   JoinPoolGroupParams,
   ParsedJoin,
@@ -578,6 +612,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
             standaloneLaneCount(perMint[i]!.lanes, perMint[i]!.v1Only),
           ),
         ),
+        ...entries.flatMap((e, i) => inheritedFinalityFindings(e, perMint[i]!.lanes, records)),
       ],
       expectedEvents: ['GroupMemberJoined'],
       ...(rule4.length && {

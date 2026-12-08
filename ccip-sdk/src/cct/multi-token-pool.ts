@@ -414,6 +414,9 @@ export type MultiTokenPoolLane = {
  * - `FENCE_RECOMMENDED`: enabling chain 25 to 48 on an unfenced pool group (2i b2): every group-wide
  *   write takes all records at once and the group stops at 48; fencing makes those writes paged and
  *   lifts the cap to 256. A warning; at chain 49 the plan is blocked (`fenceRequired`) until fenced.
+ * - `FINALITY_INHERITED`: a joining token's existing lane allowed another finality than the pool
+ *   group's chain record it inherits CONNECTION from once linked (2i-c UD-2). A warning; a named
+ *   CONNECTION policy keeps the token's own.
  * - `RATE_LIMIT_EVENT_MISSING`: a landed transfer on a lane linked to a 2i pool group carries no
  *   rate-limit event (`OutboundRateLimitConsumed` and the three others), which a 2i program always
  *   emits before it: an indexer cannot attribute it to its group.
@@ -491,6 +494,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'LANE_ASSIGNMENT_STALE',
   'GROUP_SYNC_PENDING',
   'FENCE_RECOMMENDED',
+  'FINALITY_INHERITED',
 ] as const
 
 /** One lane check code. */

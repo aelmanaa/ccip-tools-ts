@@ -14,12 +14,7 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
-import {
-  type AccountMeta,
-  type TransactionInstruction,
-  PublicKey,
-  SystemProgram,
-} from '@solana/web3.js'
+import { type AccountMeta, type TransactionInstruction, PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
@@ -76,11 +71,11 @@ import {
   requireSyncSlot,
   withTargetPage,
 } from './group-sync.ts'
+import { syncLaneCcvsInstruction } from './lane-copy-sync.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { readPolicy, requireCarried } from './policies.ts'
 import {
   type ParsedGroupWrite,
-  type PoolGroupBuild,
   bigField,
   buildOf,
   ccvSyncFollowUps,
@@ -770,54 +765,6 @@ export class ResetPoolGroupPolicySecurity extends PoolGroupWriteOperation<
 }
 
 // ─── syncs ───────────────────────────────────────────────────────────────────────────────────
-
-/**
- * `sync_group_ccvs` / `sync_policy_ccvs` (permissionless): copies a chain record's CCV schedule into
- * lanes' own copies. Accounts `group`, the payer, the record, the system program, the event CPI;
- * remaining on a fenced group (2i b2) the `GroupSync` (read only) first, then per lane its `State`
- * (read only), `ChainConfigV2` (w) and the pool owner (w, a shrinking copy's rent).
- * @param laneMetas - The lanes' accounts, three per lane.
- * @internal
- */
-export async function syncLaneCcvsInstruction(
-  b: PoolGroupBuild,
-  group: PublicKey,
-  policyId: number | null,
-  selector: bigint,
-  laneMetas: readonly AccountMeta[],
-  fenced: boolean,
-): Promise<TransactionInstruction> {
-  const client = createPoolGroupProgram(b.chain, b.program, b.payer)
-  const metas = [...(fenced ? [groupSyncMeta(b.program, group, false)] : []), ...laneMetas]
-  const common = {
-    group,
-    payer: b.payer,
-    systemProgram: SystemProgram.programId,
-    ...eventAccounts(b.program),
-  }
-  const remoteChainSelector = new BN(selector.toString())
-  return policyId === null
-    ? client.methods
-        .syncGroupCcvs({ remoteChainSelector })
-        .accountsStrict({
-          ...common,
-          groupChainPolicy: poolGroupPdas.groupChain(b.program, group, selector),
-        })
-        .remainingAccounts(metas)
-        .instruction()
-    : client.methods
-        .syncPolicyCcvs({ policyId, remoteChainSelector })
-        .accountsStrict({
-          ...common,
-          policyChainRecord: poolGroupPdas.policyChain(
-            b.program,
-            poolGroupPdas.policy(b.program, group, policyId),
-            selector,
-          ),
-        })
-        .remainingAccounts(metas)
-        .instruction()
-}
 
 type ParsedSync = ParsedGroupWrite & {
   selector: bigint

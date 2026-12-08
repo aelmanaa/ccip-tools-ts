@@ -83,9 +83,10 @@ import {
   readPoolGroup,
 } from './common.ts'
 import { pageRecordInstruction, readFenceOf } from './group-sync.ts'
+import { laneCopySyncMetas, policyIdsOf, syncLaneCcvsInstruction } from './lane-copy-sync.ts'
 import { ccvScheduleAt, ccvSchedulesEqual } from './member-policies.ts'
 import { readPolicy, requireCarried } from './policies.ts'
-import { syncLaneCcvsInstruction } from './security.ts'
+import type {} from './security.ts'
 import {
   type ParsedGroupWrite,
   type PoolGroupBuild,
@@ -292,23 +293,6 @@ function mintScheduleAt(s: MintCcvSchedule, now: bigint): ReturnType<typeof ccvS
           }
         : null,
   }
-}
-
-/** The ids of named `Policy` accounts, by base58 address (unreadable ones left out). */
-async function policyIdsOf(
-  chain: SolanaChain,
-  program: PublicKey,
-  policies: readonly string[],
-): Promise<Map<string, number>> {
-  const keys = [...new Set(policies)].map((k) => new PublicKey(k))
-  const infos = await getMultipleAccountsInfoPaged(chain.connection, keys)
-  const out = new Map<string, number>()
-  keys.forEach((k, i) => {
-    const info = infos[i]
-    if (info?.owner.equals(program))
-      out.set(k.toBase58(), decodeOwned('policy', info, k, program).policyId)
-  })
-  return out
 }
 
 // ─── the crank ───────────────────────────────────────────────────────────────────────────────
@@ -690,11 +674,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
               ref.group,
               policyId,
               l.chain,
-              [
-                meta(deriveTokenPoolConfigPda(ref.program, l.mint), false),
-                meta(deriveTokenPoolChainConfigV2Pda(ref.program, l.chain, l.mint), true),
-                meta(l.owner, true),
-              ],
+              laneCopySyncMetas(ref.program, l.mint, l.chain, l.owner),
               fenced,
             ),
           ),

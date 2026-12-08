@@ -69,11 +69,12 @@ import {
   laneFormat,
   laneHasProvider,
   laneMergedFee,
+  laneMintCcvLists,
   lanePauses,
   laneSectionsFor,
   laneTrustSections,
 } from './lane.ts'
-import { laneOnMintCopy } from './mint-ccv.ts'
+import { isMintCcvFailure, laneOnMintCopy } from './mint-ccv.ts'
 import { checkSolanaMultiTokenPoolLane } from './multi-token-pool-check.ts'
 import { listPoolGroupLaneRequests } from './operations/get-pool-group-lane.ts'
 import {
@@ -136,6 +137,18 @@ function viewOf(state: PoolGroupLaneState | null | Unread): LaneView | null | Un
     ...(sync?.failsClosedAt !== undefined && { failsClosedAt: sync.failsClosedAt }),
   }
 }
+
+/**
+ * The fail-closed codes of a record type a lane needs and does not have (2i-c UD-3): checked before
+ * a lane opens, as the program only refuses at quote and send.
+ */
+const RECORD_MISSING_CODES: ReadonlySet<string> = new Set([
+  'RemotePoolRecordNotFound',
+  'LaneFeeNotFound',
+  'DestOverheadNotFound',
+  'PolicyRecordMissing',
+  'RateLimitDecimalsUnbound',
+])
 
 /** The directions a lane view is open in. */
 const openOf = (v: LaneView): ('outbound' | 'inbound')[] => [
@@ -212,13 +225,23 @@ function securitySource(state: PoolGroupLaneState): string {
 
 /**
  * The CCV configuration a lane applies: its body's base lists, its threshold amount and threshold
- * lists (a source change clears them, S3b N1), and a pending copy.
+ * lists (a source change clears them, S3b N1), and a pending copy. A lane on the mint copy (2i b3a,
+ * `CCV_FROM_MINT`) applies the copy's lists in force, not its own `ccv_config`, which is stale by
+ * design (review A M-1); an unreadable copy is an unknown value (any comparison reports a change).
  */
-const effectiveCcvs = (state: PoolGroupLaneState) => ({
-  current: state.v2?.lane.ccvs ?? null,
-  thresholds: state.v2?.lane.thresholds ?? null,
-  pending: state.ext?.ccvPending ?? null,
-})
+function effectiveCcvs(state: PoolGroupLaneState) {
+  const thresholds = state.v2?.lane.thresholds ?? null
+  const fromMint = laneMintCcvLists(state)
+  if (fromMint === null)
+    return {
+      current: state.v2?.lane.ccvs ?? null,
+      thresholds,
+      pending: state.ext?.ccvPending ?? null,
+    }
+  if (isUnread(fromMint) || isMintCcvFailure(fromMint))
+    return { current: 'unreadable mint copy', thresholds, pending: null }
+  return { current: fromMint, thresholds, pending: null }
+}
 
 /**
  * The remote chain of a changed group or named record: `undefined` when the account is not one,
@@ -1018,6 +1041,35 @@ export async function judgePoolGroupWrite(
         recordType,
         reason: `after the write ${what} on the lane reverts: ${fails.reason}; ${fix}${note}`,
       })
+    }
+    // 2i-c UD-3 (G2/G14, the `getLaneRecordLevelBatch` analog): a direction this write opens (its
+    // pause lifted, or a lane created open) on a lane still missing a record type it needs. The
+    // program fails such a lane closed only at quote and send, so the pre-open check is the SDK's;
+    // a code the write itself introduced was reported above
+    if (!isUnread(s1) && s1) {
+      // shut in a direction: paused, or out of the group's membership rules (a lane mode or
+      // subset that does not serve it), or absent
+      const shut = (state: typeof s0, view: typeof before0, d: 'outbound' | 'inbound') =>
+        !state ||
+        isUnread(state) ||
+        (d === 'outbound' ? lanePauses(state).pausedOutbound : lanePauses(state).pausedInbound) ||
+        !!view.failsClosed?.some((f) => isMembershipCode(f.code) && f.directions.includes(d))
+      const opened = (['outbound', 'inbound'] as const).filter(
+        (d) => shut(s0, before0, d) && !shut(s1, after1, d),
+      )
+      for (const fails of after1.failsClosed ?? []) {
+        if (!RECORD_MISSING_CODES.has(fails.code) || failsNow.includes(fails)) continue
+        const directions = fails.directions.filter((d) => opened.includes(d))
+        if (!directions.length) continue
+        const { check, recordType, fix } = laneFailsClosedFinding(fails.code)
+        findings.push({
+          check,
+          severity,
+          ...key,
+          recordType,
+          reason: `the write opens the lane (${directions.join(' and ')}) while it misses a record it needs: ${fails.reason}; ${fix}. Configure every type before opening it (the program only fails it closed at quote and send)`,
+        })
+      }
     }
     // M4: a provider turned on for a lane live outbound before (its sends depend on the engine)
     if (s0 && !isUnread(s0) && s1 && !isUnread(s1) && before0.outbound) {
