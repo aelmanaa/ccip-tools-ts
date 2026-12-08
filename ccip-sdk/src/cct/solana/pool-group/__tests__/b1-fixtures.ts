@@ -111,7 +111,15 @@ export const policyData = (
   )
 
 /** Policy 3's Sepolia record (every type), `mode`, an empty bitmap. */
-export function recordData(o: { mode?: 'off' | 'allMembers' | 'subset'; ccvs?: PublicKey[] } = {}) {
+export function recordData(
+  o: {
+    mode?: 'off' | 'allMembers' | 'subset'
+    ccvs?: PublicKey[]
+    allowedFinality?: { flags: number; blockDepth: number }
+    /** The record's type bits (default: every type). */
+    classes?: number
+  } = {},
+) {
   const body = account(
     'PolicyChainRecord',
     encodeType('PolicyChainRecord', (v) => {
@@ -120,11 +128,15 @@ export function recordData(o: { mode?: 'off' | 'allMembers' | 'subset'; ccvs?: P
         policy: POLICY3,
         remoteChainSelector: bn(SEPOLIA),
         group: GROUP,
-        classes: 0b11_1111,
+        classes: o.classes ?? 0b11_1111,
         laneMode: { [o.mode ?? 'off']: {} },
       })
-      const security = (v.sections as { security: { current: { outbound: PublicKey[] } } }).security
-      security.current.outbound = o.ccvs ?? []
+      const sections = v.sections as {
+        security: { current: { outbound: PublicKey[] } }
+        connection: Record<string, unknown>
+      }
+      sections.security.current.outbound = o.ccvs ?? []
+      if (o.allowedFinality) sections.connection.allowedFinalityConfig = o.allowedFinality
     }),
   )
   const fixed = Buffer.alloc(POLICY_CHAIN_RECORD_FIXED_LEN)

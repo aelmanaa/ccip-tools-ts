@@ -10,7 +10,7 @@
  * `get_required_ccvs` **reverts** (`MintCcvCopyMissing`, `StateSectionWrongGroup`,
  * `MintCcvCopyWrongSource`, `InvalidStateLayout`): never "no CCVs".
  *
- * Program of record: chainlink-ccip-solana `8468bcc`, `btp/groups.rs` (`StateSections`,
+ * Program of record: chainlink-ccip-solana `7915cf6`, `btp/groups.rs` (`StateSections`,
  * `MINT_CCV_SECTION_MARKER`) and `btp/mint_ccv.rs` (`CcvCopy`, `MintCcvSection`, `mint_ccv_copy`).
  *
  * Rent: a sync that grows a mint's `State` is paid by the sync's payer (anyone: about 1 KB per
@@ -148,7 +148,7 @@ const scheduleOf = (c: Types['CcvCopy']): MintCcvSchedule => ({
 })
 
 /**
- * `MintCcvSection::decode` (`btp/mint_ccv.rs:169` at `8468bcc`): the body as the program's writers
+ * `MintCcvSection::decode` (`btp/mint_ccv.rs:169` at `7915cf6`): the body as the program's writers
  * accept it (version 1, 1-8 sets, a default index inside them, chains sorted, unique and pointing at
  * a set, no trailing byte). The transfer path's `MintCcvSectionView::parse` (`:639`) checks less (no
  * sort or per-entry set check), so on bytes no writer produces the SDK may report

@@ -176,7 +176,7 @@ export type PoolGroupPolicyEngine = {
    * 2i (an edit of the same unscoped instance otherwise stays unscoped). Flip every section of one
    * engine instance in one transaction: a latching engine refuses the 2h signer after the first flip.
    *
-   * The call's arguments (`CheckTransferParams`, `btp/hooks.rs` at `8468bcc`): a scoped call appends
+   * The call's arguments (`CheckTransferParams`, `btp/hooks.rs` at `7915cf6`): a scoped call appends
    * `policy` (`Some(scope)`, 33 bytes) and, from 2i-c (UD-1), `amount_post_fee` (`Some(u64)`, 9
    * bytes: on send the amount burned after the pool's BPS fee, EVM `amountPostFee`; on receive equal
    * to `amount`). `amount` stays the pre-fee amount. An unscoped call keeps the 2h bytes (neither
@@ -1404,8 +1404,11 @@ export type GetPoolGroupLaneRecordLevelsParams = PoolGroupRef & {
 }
 /**
  * Result of `getPoolGroupLaneRecordLevels`: one entry per lane, in input order. A linked lane
- * resolves through its own sources; any other through its member's assignment, as `link_lanes` and
- * `materialize` will give it.
+ * resolves through its own sources; any other through its member's assignment, as `materialize`
+ * and a member-following `link_lanes` give it (`link_lanes` may instead choose inline sources per
+ * type). The CONNECTION level does not include the chain record's admission (lane mode or
+ * subset), unlike EVM's. With no group chain record every level is `'none'` and the types a named
+ * record or the lane would serve are `unusable` (`GroupChainPolicyMissing`).
  */
 export type GetPoolGroupLaneRecordLevelsResult = (PoolGroupLaneKey &
   PoolGroupLaneRecordLevels & {

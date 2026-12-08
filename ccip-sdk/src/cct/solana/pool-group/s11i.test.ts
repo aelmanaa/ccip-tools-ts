@@ -1,5 +1,5 @@
 /**
- * SDK S11 phase 3, b3a (the mint-level CCV copy, program `8468bcc`): the `State` sections and the
+ * SDK S11 phase 3, b3a (the mint-level CCV copy, program `7915cf6`): the `State` sections and the
  * CCV section decoder, what a flagged lane is served, the CCV view's typed refusal (never "no
  * CCVs"), the transfer error order, the `sync_member_ccvs` builder, its batch rules, and the crank.
  */

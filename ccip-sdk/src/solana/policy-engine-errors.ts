@@ -43,7 +43,7 @@ export type SolanaPolicyEngineErrorResolver = (
 
 /**
  * The engines the SDK names without a resolver, by program id. The one entry is the Devnet test
- * engine of the pool-groups program (`test_policy_engine`), from its IDL at `8468bcc` (2i-c adds
+ * engine of the pool-groups program (`test_policy_engine`), from its IDL at `7915cf6` (2i-c adds
  * `ScopedSignerRequired` 6014 and the verdict `PostFeeCapExceeded` 6015), with its transfer
  * verdicts marked; any other engine is named through a {@link SolanaPolicyEngineErrorResolver}.
  * Not exported from the package root: it may change with the test engine.

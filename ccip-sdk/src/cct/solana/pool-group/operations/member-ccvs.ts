@@ -109,7 +109,7 @@ const meta = (pubkey: PublicKey, isWritable: boolean): AccountMeta => ({
   isWritable,
 })
 
-// ─── heap and locks (`bmg/mint_ccvs.rs` at 8468bcc) ─────────────────────────────────────────
+// ─── heap and locks (`bmg/mint_ccvs.rs` at 7915cf6) ─────────────────────────────────────────
 
 /** Heap free at the handler's start (FR2 measure: 27,008 B, minus ~330 B before the decodes). */
 const HEAP_FREE = 26_678

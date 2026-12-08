@@ -280,6 +280,8 @@ export type GroupChainOpts = {
     blocklist?: PublicKey
     engine?: { program: PublicKey; statics: PublicKey[]; onSend: boolean; onReceive: boolean }
   }
+  /** CONNECTION's allowed finality (default: full finality only). */
+  allowedFinality?: { flags: number; blockDepth: number }
 }
 
 export function groupChainData(opts: GroupChainOpts = {}): Buffer {
@@ -337,6 +339,8 @@ export function groupChainData(opts: GroupChainOpts = {}): Buffer {
       capacity: bn(opts.outboundCapacity ?? 100),
       rate: bn(opts.outboundRate ?? 1),
     })
+    if (opts.allowedFinality)
+      Object.assign(policy.connection, { allowedFinalityConfig: opts.allowedFinality })
     if (opts.ftfOutbound)
       Object.assign(policy.rateLimit.ftfOutbound, {
         enabled: true,
@@ -450,7 +454,7 @@ function probeAnswer(accounts: Accounts, tx: VersionedTransaction, features: Pro
   if (at < 0 || !first || accounts.has(first.toBase58())) return undefined
   // a program answers InstructionFallbackNotFound to every probe of a later stage than its own: a
   // 2g program (61671e4) to parity2h, a 2h one (the default, `'all'`) to parity2i, 6b40498 to
-  // parity2iB1, 15f978b to parity2iB2, b2 without b3a to parity2iB3a; 224494d, fe831ec and 8468bcc answer every probe
+  // parity2iB1, 15f978b to parity2iB2, b2 without b3a to parity2iB3a; 224494d, fe831ec and 7915cf6 answer every probe
   const code = at > STAGE_PROBE[features] ? 101 : 3012
   return {
     context: { slot: 100 },
@@ -483,7 +487,7 @@ export function chainWith(
     /**
      * What the feature probes of `PROGRAM` answer: a 2h program (default, every feature up to
      * `parity2h`), a 2i program of a stage (`'2i'` 6b40498, `'2i-b1'` 15f978b, `'2i-b2'` b2,
-     * `'2i-b3a'` 8468bcc: every feature up to that stage's), a 2g program (no `parity2h`), or `'none'`: no
+     * `'2i-b3a'` 7915cf6: every feature up to that stage's), a 2g program (no `parity2h`), or `'none'`: no
      * program data and no probe answers (the test mocks them itself). A test that puts
      * `PROGRAM`'s program data in `accounts` probes on its own too.
      */

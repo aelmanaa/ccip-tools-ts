@@ -1,5 +1,5 @@
 /**
- * SDK S11 phase 3, program 2i-c (`8468bcc`): the receive decimals rule (UD-4 revised: empty pool
+ * SDK S11 phase 3, program 2i-c (`7915cf6`): the receive decimals rule (UD-4 revised: empty pool
  * data converts with the local decimals on a linked lane, the stored ones on a standard lane; a
  * linked inbound-threshold lane refuses it when they differ), its lane-check finding, and the test
  * engine's 2i-c IDL (UD-1: `amountPostFee`, `postFeeCap`, `PostFeeCapExceeded`).
@@ -47,7 +47,12 @@ import {
 import { GetPoolGroupLaneRecordLevels } from './operations/record-levels.ts'
 
 /** A lane of `MINT` (9 decimals; stored remote decimals 18), SECURITY from `security`, with or without an inbound threshold. */
-async function stateOf(o: { linked: boolean; security?: 0 | 1; threshold?: boolean }) {
+async function stateOf(o: {
+  linked: boolean
+  security?: 0 | 1
+  threshold?: boolean
+  inbound?: PublicKey[]
+}) {
   const accounts = lane({
     cc: chainConfigData(o.linked ? LANE_LINKED_MARKER : undefined),
     v2: o.linked
@@ -55,7 +60,9 @@ async function stateOf(o: { linked: boolean; security?: 0 | 1; threshold?: boole
           group: GROUP,
           sources: [1, 1, 1, o.security ?? 0],
           rev1: { remotePool: 1, destOverhead: 1 },
-          ...(o.threshold && { thresholds: { amount: 1_000n, outbound: [], inbound: [CCV] } }),
+          ...(o.threshold && {
+            thresholds: { amount: 1_000n, outbound: [CCV], inbound: o.inbound ?? [CCV] },
+          }),
         })
       : chainConfigV2Data(),
     extra: [[GCP, groupChainData({})]],
@@ -89,6 +96,13 @@ describe('S11n: 2i-c UD-4 revised, the receive decimals', () => {
     assert.ok(!isUnread(threshold))
     assert.equal(threshold.rule, 'equal')
     assert.equal(threshold.emptyDataRefused, true)
+    // recheck F-n1: a threshold amount with no inbound threshold CCVs applies no inbound threshold
+    const outboundOnly = laneReceiveDecimals(
+      await stateOf({ linked: true, threshold: true, inbound: [] }),
+    )
+    assert.ok(!isUnread(outboundOnly))
+    assert.equal(outboundOnly.rule, 'fromPoolData')
+    assert.equal(outboundOnly.emptyDataRefused, false)
     // SECURITY from the group record: get_required_ccvs answers from the copy, no threshold
     const record = laneReceiveDecimals(
       await stateOf({ linked: true, security: 1, threshold: true }),
@@ -99,7 +113,7 @@ describe('S11n: 2i-c UD-4 revised, the receive decimals', () => {
   })
 })
 
-describe('S11n: 2i-c UD-1, the test engine IDL at 8468bcc', () => {
+describe('S11n: 2i-c UD-1, the test engine IDL at 7915cf6', () => {
   it('a scoped CheckTransferParams ends with policy (33 bytes) then amountPostFee (Some: 9 bytes)', () => {
     const coder = new BorshCoder(ENGINE_IDL)
     const bytes = Buffer.from(
@@ -206,6 +220,25 @@ describe('S11n: getPoolGroupLaneRecordLevels (2i-c G14, the getLaneRecordLevelBa
     const missing = await read(noRecord)
     assert.equal(missing.levels.fee, 'none')
     assert.equal(missing.sources.fee, null)
+  })
+
+  it('recheck F-m1: no group chain record: a named type is none and unusable (GroupChainPolicyMissing)', async () => {
+    const r = await read(accountsWith({ record: null, refs: [0, 4, 0, 0, 0, 0], named: true }))
+    assert.equal(r.levels.fee, 'none')
+    assert.deepEqual(r.sources.fee, { kind: 'policy', policyId: 3 })
+    const fee = r.unusable.find((u) => u.recordType === 'fee')
+    assert.match(fee?.reason ?? '', /GroupChainPolicyMissing/)
+    // the group-sourced types have nothing to report beyond none
+    assert.ok(!r.unusable.some((u) => u.recordType === 'connection'))
+  })
+
+  it('recheck F-n2: a named record that does not carry the type resolves to none', async () => {
+    const accounts = accountsWith({ refs: [0, 0, 4, 0, 0, 0] })
+    put(accounts, POLICY3, policyData(['fee', 'rateLimit']))
+    put(accounts, RECORD3, recordData({ classes: typeBit('fee') }))
+    const r = await read(accounts)
+    assert.equal(r.levels.rateLimit, 'none')
+    assert.equal(r.sources.rateLimit, null)
   })
 
   it('no group chain record: every type none', async () => {

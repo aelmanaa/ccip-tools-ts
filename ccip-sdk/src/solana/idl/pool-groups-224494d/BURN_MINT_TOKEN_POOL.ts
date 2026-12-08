@@ -4,7 +4,7 @@
  * transfer path and rate-limit events, governance and exits, lane modes on named policies and
  * member assignment, fenced groups with paged group-wide writes, the mint-level CCV copy).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@8468bcc (branch
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@7915cf6 (= 8468bcc but one Go test; branch
  * solana-groups-2i-c: 224494d + the b3a follow-up + 2i-c; the encodings are 224494d's, only docs
  * changed), contracts/target/idl/burnmint_token_pool.json. Codes and
  * encodings are a superset of `pool-groups-7b2843b` (2h): errors and events are appended, new

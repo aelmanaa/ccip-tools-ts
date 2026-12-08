@@ -1223,7 +1223,7 @@ export function laneMintCcvLists(
 /**
  * How a receive converts the amount on this lane (2i-c UD-4 revised; `mint_v2/processor.rs:258-280`,
  * `btp/groups.rs` `inbound_decimals_rule`, `btp/pool_data.rs` `validate_source_pool_data` at
- * `8468bcc`):
+ * `7915cf6`):
  * - `rule`: `'fromPoolData'` on a linked lane that applies no inbound threshold (it converts with
  *   the decimals the source pool data reports); `'equal'` on an unlinked lane, or a linked lane whose
  *   SECURITY is inline with an inbound threshold (`get_required_ccvs` sized it with the stored

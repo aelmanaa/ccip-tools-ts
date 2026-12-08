@@ -27,6 +27,7 @@ import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import { SolanaQuery } from '../../query.ts'
 import { parsePublicKey, validateInteger } from '../../validate.ts'
 import {
+  type GroupAccount,
   type PoolGroupMemberAccount,
   GROUP_CHAIN_POLICY_FIXED_LEN,
   POLICY_CHAIN_RECORD_FIXED_LEN,
@@ -47,6 +48,7 @@ import {
 import {
   FINALITY_WRITE,
   canSetPause,
+  finalityNarrower,
   holdsPauseRole,
   isGroupOwner,
   passesGate,
@@ -57,6 +59,7 @@ import {
 import type {
   GetPoolGroupUnresyncableExitPlanParams,
   GetPoolGroupUnresyncableExitPlanResult,
+  PoolGroupLaneKey,
   PoolGroupLaneMode,
 } from '../types.ts'
 import {
@@ -212,6 +215,61 @@ const parseType = (operation: string, value: unknown): LaneRecordType => {
       `must be one of ${POOL_GROUP_POLICY_TYPES.join(', ')}`,
     )
   return type
+}
+
+/**
+ * The `FINALITY_INHERITED` warnings of a CONNECTION move (2i-c UD-2, recheck F-m2): per lane that
+ * follows its member, the allowed finality of the old source's record for the chain against the new
+ * one's (a record following its default reads the default's), warned where the new one refuses a
+ * finality the old one allowed (`finalityNarrower`).
+ * @internal
+ */
+async function inheritedFinalityChanges(
+  chain: SolanaChain,
+  ref: Pick<ParsedPoolGroupRef, 'program' | 'group'>,
+  group: GroupAccount,
+  policies: ReadonlyMap<number, ReturnType<typeof decodeOwned<'policy'>>>,
+  previous: number | null,
+  next: number | null,
+  lanes: readonly { key: PoolGroupLaneKey; selector: bigint }[],
+): Promise<MultiTokenPoolLaneFinding[]> {
+  if (!lanes.length) return []
+  const selectors = [...new Set(lanes.map((l) => l.selector))]
+  const recordOf = (id: number | null, c: bigint) =>
+    id === null
+      ? poolGroupPdas.groupChain(ref.program, ref.group, c)
+      : poolGroupPdas.policyChain(ref.program, poolGroupPdas.policy(ref.program, ref.group, id), c)
+  const keys = [previous, next].flatMap((id) => selectors.map((c) => recordOf(id, c)))
+  const infos = await getMultipleAccountsInfoPaged(chain.connection, keys)
+  const finalityOf = (id: number | null, c: bigint) => {
+    const at = keys.findIndex((k) => k.equals(recordOf(id, c)))
+    const info = infos[at]
+    if (!info) return undefined
+    if (id === null) {
+      const r = decodeOwned('groupChainPolicy', info, keys[at]!, ref.program)
+      return (poolGroupRecordView(r).inherits.connection ? group.defaultPolicy : r.policy)
+        .connection.allowedFinalityConfig
+    }
+    const r = decodeOwned('policyChainRecord', info, keys[at]!, ref.program)
+    const p = policies.get(id)
+    return (poolGroupRecordView(r).inherits.connection && p ? p.defaultPolicy : r.sections)
+      .connection.allowedFinalityConfig
+  }
+  const text = (f: { flags: number; blockDepth: number }) =>
+    `flags ${f.flags}, block depth ${f.blockDepth}`
+  return lanes.flatMap((l) => {
+    const [from, to] = [finalityOf(previous, l.selector), finalityOf(next, l.selector)]
+    if (!from || !to || !finalityNarrower(from, to)) return []
+    return [
+      {
+        check: 'FINALITY_INHERITED' as const,
+        severity: 'warning' as const,
+        ...l.key,
+        recordType: 'connection' as const,
+        reason: `the CONNECTION move takes the lane's allowed finality from ${next === null ? "the group's chain record" : `policy ${next}'s record`} for ${l.selector} (${text(to)}), narrower than ${previous === null ? "the group's" : `policy ${previous}'s`} (${text(from)}): transfers at a finality the new record does not allow are refused (InvalidRequestedFinality)`,
+      },
+    ]
+  })
 }
 
 /**
@@ -501,7 +559,21 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
         unbundled.push(...lanes)
       }
     }
+    // 2i-c UD-2 (recheck F-m2): a CONNECTION move changes the allowed finality the members' lanes
+    // inherit; warn where the new source is narrower than the old one, per chain
+    const finality = connection
+      ? await inheritedFinalityChanges(
+          chain,
+          ref,
+          group,
+          policies,
+          previous,
+          policyId,
+          resync.lanes,
+        )
+      : []
     const findings: MultiTokenPoolLaneFinding[] = [
+      ...finality,
       ...resync.unresyncable.map((u) => staleFinding(u.lane, u.reason)),
       ...unbundled.map((l) =>
         staleFinding(

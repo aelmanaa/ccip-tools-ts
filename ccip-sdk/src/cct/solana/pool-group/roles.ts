@@ -220,7 +220,7 @@ export function feeConfigWriteRoles(
 
 /**
  * Whether `next` refuses a requested finality `prev` allows (`ensure_requested_finality_allowed`,
- * `ccip-common/src/messages.rs:50` at `8468bcc`): full finality is always allowed; a flag request
+ * `ccip-common/src/messages.rs:50` at `7915cf6`): full finality is always allowed; a flag request
  * needs its flag in `flags`; a depth request needs a non-zero `block_depth` at most the requested
  * depth. So `next` is narrower when it drops a flag `prev` has, or `prev` allows depths and `next`
  * allows none or only deeper ones.

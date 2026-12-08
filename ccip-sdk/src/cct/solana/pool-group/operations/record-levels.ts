@@ -97,6 +97,29 @@ export function laneRecordLevels(
   return { levels, sources, unusable }
 }
 
+/**
+ * A lane whose group has no chain record for its chain (recheck F-m1): the program refuses every
+ * transfer of a linked lane there (`GroupChainPolicyMissing`, `btp/groups.rs:2566`), and
+ * `link_lanes` needs the record. So no type reads as resolved: each level is `none`, and every
+ * type that a named record or the lane itself would serve is reported unusable with that reason.
+ * @internal
+ */
+export function withoutGroupRecord(
+  levels: PoolGroupLaneRecordLevels,
+  selector: bigint,
+): PoolGroupLaneRecordLevels {
+  const reason = `GroupChainPolicyMissing: the pool group has no chain record for ${selector}, so every transfer of a linked lane there reverts and link_lanes refuses it: add the chain (addPoolGroupChain)`
+  const served = TYPES.filter((type) => levels.levels[type] !== 'none')
+  return {
+    levels: Object.fromEntries(TYPES.map((type) => [type, 'none'])) as Record<
+      LaneRecordType,
+      PoolGroupRecordLevel
+    >,
+    sources: levels.sources,
+    unusable: served.map((recordType) => ({ recordType, reason })),
+  }
+}
+
 type ParsedLevels = { ref: ParsedPoolGroupRef; lanes: { mint: PublicKey; selector: bigint }[] }
 
 /**
@@ -247,7 +270,9 @@ export class GetPoolGroupLaneRecordLevels extends SolanaQuery<
         linked: !!linked,
         member: !!member,
         groupRecord: !!record,
-        ...laneRecordLevels(resolved, lane.selector),
+        ...(record
+          ? laneRecordLevels(resolved, lane.selector)
+          : withoutGroupRecord(laneRecordLevels(resolved, lane.selector), lane.selector)),
       }
     })
   }

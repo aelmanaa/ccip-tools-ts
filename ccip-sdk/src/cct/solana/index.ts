@@ -3799,8 +3799,15 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
    * own value, or none. A lane not linked yet resolves through its member's assignment, as
    * `link_lanes` and `materialize` will give it; `observe_lane_group` answers only for an existing
    * lane. `unusable` lists the types whose record holds a value a transfer refuses (fee disabled,
-   * no destination gas, no remote pools).
-   * @remarks Read-only: account reads, no simulation.
+   * no destination gas, no remote pools), and, with no group chain record for the chain, every type
+   * a named record or the lane would serve (`GroupChainPolicyMissing`: such a lane cannot be linked
+   * and no transfer of it lands).
+   * @remarks Read-only: account reads, no simulation. Two differences from EVM: the prediction for a
+   * lane not yet linked is the member-following link, but `link_lanes` may choose inline sources per
+   * type (`LinkLanesParams.type_source`), and the lane then reads `inline`; and the CONNECTION level
+   * does not fold in the chain record's admission (its lane mode or subset), which EVM's
+   * `_hasPolicyLane` does: check admission with `getPoolGroupChain` (a lane not admitted fails
+   * `SubsetTokenNotFound` or stays closed).
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
    * @example
    * ```ts

@@ -4,7 +4,7 @@
  * the `0x01` marker, erase, omit-marker and foreign-return-data modes), for the provider fork tests
  * (design S9 §5.2 step 8) and the 2i-c post-fee checks (UD-1).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@8468bcc (branch
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@7915cf6 (= 8468bcc but one Go test; branch
  * solana-groups-2i-c), contracts/target/idl/test_policy_engine.json, with the S0 converter (every
  * instruction and account discriminator checked); regenerate rather than edit. 2i-c adds
  * `CheckTransferParams.amountPostFee` (`option<u64>`, last), `RulesExt.postFeeCap` (`u64`, last;

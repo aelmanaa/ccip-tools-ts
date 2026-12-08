@@ -12,7 +12,7 @@
  * (`GroupSyncPending`). Unfenced groups keep every 2h/2i shape.
  *
  * The rules here are ports of `base_token_pool::group_sync` (`btp/group_sync.rs` at
- * chainlink-ccip-solana `8468bcc`) so the planners can predict the program's refusals.
+ * chainlink-ccip-solana `7915cf6`) so the planners can predict the program's refusals.
  *
  * @packageDocumentation
  */

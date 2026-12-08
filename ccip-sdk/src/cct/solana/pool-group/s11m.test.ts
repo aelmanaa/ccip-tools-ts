@@ -16,11 +16,28 @@ import bs58 from 'bs58'
 
 import '../../../all-chains.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
-import { boundState } from './__tests__/b1-fixtures.ts'
+import {
+  HOLDER,
+  OWNER,
+  POLICY3,
+  POOL_OWNER,
+  RECORD3,
+  base,
+  boundState,
+  chainOf,
+  groupAccounts,
+  memberData,
+  ownedState,
+  policyData,
+  put,
+  recordData,
+} from './__tests__/b1-fixtures.ts'
 import {
   type PoolGroupChainConfigV2,
+  LANE_DRIVEN_MARKER,
   LANE_LINKED_MARKER,
   decodePoolGroupChainConfigV2,
+  poolGroupPdas,
   poolGroupsCoder,
 } from './accounts.ts'
 import {
@@ -33,17 +50,23 @@ import {
   SEPOLIA,
   STATE,
   V2_ADDR as V2,
+  account,
   bn,
   chainConfigData,
   chainConfigV2Data,
   chainWith,
+  encodeType,
   groupChainData,
   lane,
 } from './fixtures.test.helpers.ts'
 import { isUnread, laneCcvSync, laneFailsClosed, readPoolGroupLaneState } from './lane.ts'
 import { MINT_CCV_SECTION_MARKER, STATE_SECTION_HEADER_LEN } from './mint-ccv.ts'
 import { decodeOwned } from './operations/common.ts'
-import { inheritedFinalityFindings } from './operations/membership.ts'
+import { POOL_GROUP_MEMBER_POLICY_OPERATIONS } from './operations/member-policies.ts'
+import {
+  POOL_GROUP_MEMBERSHIP_OPERATIONS,
+  inheritedFinalityFindings,
+} from './operations/membership.ts'
 import { finalityNarrower } from './roles.ts'
 import { judgePoolGroupWrite } from './write-guard.ts'
 
@@ -268,6 +291,49 @@ describe('2i-c UD-3: the pre-open check', () => {
   })
 })
 
+describe('2i-c UD-3: the pre-open check through a lane mode (recheck nit)', () => {
+  it('a record write that admits a driven lane missing its fee is refused; with a fee it opens', async () => {
+    const run = async (fee: boolean) => {
+      const v2 = chainConfigV2Data({
+        group: GROUP,
+        driven: true,
+        sources: [1, 1, 1, 1],
+        counted: true,
+        rev1: { remotePool: 1, destOverhead: 1 },
+      })
+      const record = (mode: 'off' | 'allMembers') =>
+        groupChainData({ laneMode: mode, ccvs: [], ...(fee && { longFee: true }) })
+      const pre = lane({
+        cc: chainConfigData(LANE_DRIVEN_MARKER),
+        v2,
+        extra: [[GCP, record('off')]],
+      })
+      return judgePoolGroupWrite({
+        operation: 'setPoolGroupChainLanes',
+        chain: chainFor(pre, new Map([[GCP, record('allMembers')]])),
+        program: PROGRAM,
+        group: GROUP,
+        payer: Keypair.generate().publicKey,
+        instructions: [
+          new TransactionInstruction({
+            programId: PROGRAM,
+            keys: [{ pubkey: GCP, isSigner: false, isWritable: true }],
+            data: Buffer.alloc(8),
+          }),
+        ],
+        checkLane: async () => ({ findings: [] }),
+      })
+    }
+    await assert.rejects(
+      run(false),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError && /opens the lane/.test(String(e.message)),
+    )
+    const ok = await run(true)
+    assert.ok(!ok.findings.some((f) => /opens the lane/.test(f.reason)))
+  })
+})
+
 describe('2i-c UD-2: a joining token inherits its CONNECTION source finality', () => {
   it('warns per chain only where the group record is narrower than the lane (FINALITY_INHERITED)', () => {
     const lane = (blockDepth: number): PoolGroupChainConfigV2 => ({
@@ -317,5 +383,128 @@ describe('2i-c UD-2: a joining token inherits its CONNECTION source finality', (
       inheritedFinalityFindings({ ...entry, chains: new Map() }, [lane(recordDepth + 5)], records),
       [],
     )
+  })
+})
+
+describe('2i-c UD-2: FINALITY_INHERITED from the operations (recheck F-m2)', () => {
+  /** Program accounts filtered by memcmp, as an RPC's getProgramAccounts answers. */
+  const listing = (accounts: Accounts) => async (program: PublicKey, config: unknown) => {
+    const filters =
+      (config as { filters?: { memcmp?: { offset: number; bytes: string } }[] }).filters ?? []
+    return [...accounts.entries()]
+      .filter(([, a]) => a.owner.equals(program))
+      .filter(([, a]) =>
+        filters.every(
+          ({ memcmp }) =>
+            !memcmp ||
+            a.data
+              .subarray(memcmp.offset, memcmp.offset + bs58.decode(memcmp.bytes).length)
+              .equals(Buffer.from(bs58.decode(memcmp.bytes))),
+        ),
+      )
+      .map(([k, a]) => ({
+        pubkey: new PublicKey(k),
+        account: { ...a, lamports: 1, executable: false },
+      }))
+  }
+  const chainFrom = (accounts: Accounts) =>
+    chainWith(accounts, {
+      features: '2i-b3a',
+      getProgramAccounts: listing(accounts),
+      simulate: async () => ({
+        context: { slot: 0 },
+        value: { err: null, logs: [], unitsConsumed: 20_000, returnData: null },
+      }),
+    })
+
+  it('assignPoolGroupMemberPolicies: a CONNECTION move onto a narrower record warns per lane', async () => {
+    const run = async (named: { flags: number; blockDepth: number }) => {
+      // the lane follows its member; the group record allows depth 5, policy 3's record not
+      const accounts = lane({
+        cc: chainConfigData(LANE_LINKED_MARKER),
+        v2: chainConfigV2Data({
+          group: GROUP,
+          sources: [1, 1, 1, 1],
+          rev1: { remotePool: 1, destOverhead: 1 },
+        }),
+      })
+      for (const [k, v] of groupAccounts({
+        inline: [['CONFIG_ROLE', [HOLDER]]],
+        record: { allowedFinality: { flags: 0, blockDepth: 5 } },
+      }))
+        accounts.set(k, v)
+      put(
+        accounts,
+        poolGroupPdas.groupMember(PROGRAM, MINT),
+        memberData({ refs: [0, 0, 0, 0, 0, 0] }),
+      )
+      put(accounts, POLICY3, policyData(['connection', 'remotePool']))
+      put(accounts, RECORD3, recordData({ mode: 'allMembers', allowedFinality: named }))
+      const r = await POOL_GROUP_MEMBER_POLICY_OPERATIONS.assignPoolGroupMemberPolicies.generate(
+        chainOf(accounts, '2i-b3a'),
+        {
+          ...base(HOLDER),
+          policyType: 'connection',
+          policyId: 3,
+          tokenAddresses: [MINT.toBase58()],
+          resync: false,
+        },
+      )
+      return r.findings.filter((f) => f.check === 'FINALITY_INHERITED')
+    }
+    const narrower = await run({ flags: 0, blockDepth: 0 })
+    assert.deepEqual(
+      narrower.map((f) => [f.tokenAddress, f.remoteChainSelector, f.severity]),
+      [[MINT.toBase58(), SEPOLIA, 'warning']],
+    )
+    assert.match(narrower[0]!.reason, /policy 3's record/)
+    // the same or a wider finality: nothing
+    assert.deepEqual(await run({ flags: 0, blockDepth: 2 }), [])
+  })
+
+  it('joinPoolGroup: a joining token whose lane allowed depth 5 onto a finality-only record warns', async () => {
+    const run = async (recordFinality: { flags: number; blockDepth: number }) => {
+      // MINT's standalone 2.0 lane toward Sepolia allows depth 5
+      const v2 = account(
+        'ChainConfigV2',
+        encodeType('ChainConfigV2', (v) =>
+          Object.assign(v, {
+            version: 1,
+            mint: MINT,
+            remoteChainSelector: bn(SEPOLIA),
+            allowedFinalityConfig: { flags: 0, blockDepth: 5 },
+          }),
+        ),
+      )
+      const accounts = lane({ cc: chainConfigData(), v2 })
+      for (const [k, v] of groupAccounts({
+        record: { allowedFinality: recordFinality },
+        patch: (g) => {
+          Object.assign(g, { openMembership: true })
+          Object.assign(g.parity as object, { rateLimitDecimals: 9, rateLimitDecimalsSet: true })
+          Object.assign(g.admin as object, { feeRecipient: OWNER })
+        },
+      }))
+        accounts.set(k, v)
+      put(accounts, STATE, ownedState())
+      const r = await POOL_GROUP_MEMBERSHIP_OPERATIONS.joinPoolGroup.generate(chainFrom(accounts), {
+        ...base(POOL_OWNER),
+        expectedOwner: OWNER.toBase58(),
+        poolGroupMembers: [
+          {
+            tokenAddress: MINT.toBase58(),
+            remoteTokens: [
+              { remoteChainSelectors: [SEPOLIA], token: '0x' + '11'.repeat(20), decimals: 18 },
+            ],
+          },
+        ],
+        acknowledgeStoppedLanes: [{ tokenAddress: MINT.toBase58(), remoteChainSelector: SEPOLIA }],
+      })
+      return r.findings.filter((f) => f.check === 'FINALITY_INHERITED')
+    }
+    const narrower = await run({ flags: 0, blockDepth: 0 })
+    assert.equal(narrower.length, 1)
+    assert.equal(narrower[0]!.remoteChainSelector, SEPOLIA)
+    assert.deepEqual(await run({ flags: 0, blockDepth: 5 }), [])
   })
 })
