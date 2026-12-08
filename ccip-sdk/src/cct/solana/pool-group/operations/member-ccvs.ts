@@ -425,8 +425,28 @@ type Slice = {
   records: { chain: bigint; address: PublicKey; owed: boolean }[]
   /** The old section's shape as the heap checks size it, and whether its default moves. */
   section: { bodyLength: number; entries: number; sets: number; defaultMoves: boolean }
+  /** The chains the member's stored section has entries for. */
+  entryChains: ReadonlySet<bigint>
   /** Lanes going off whose own copy is synced first (the `lanes_off` bundle). */
   laneCopySyncs: { chain: bigint; mint: PublicKey; owner: PublicKey }[]
+}
+
+/**
+ * The members' requests of one instruction, the owner wallet writable per chunk (recheck R2-m1):
+ * `sync_member_ccvs` applies every record passed to every member of the call (`merge_section`
+ * updates each old entry whose chain has a record), so a member whose own slice only grows still
+ * shrinks when another member's record refreshes one of its entries.
+ * @internal
+ */
+export function chunkRequests(
+  chunk: readonly Pick<Slice, 'request' | 'records' | 'entryChains'>[],
+): MemberCcvSyncRequest[] {
+  const passed = new Set(chunk.flatMap((s) => s.records.map((r) => r.chain)))
+  return chunk.map((s) => ({
+    ...s.request,
+    ownerWritable:
+      (s.request.ownerWritable ?? true) || [...passed].some((c) => s.entryChains.has(c)),
+  }))
 }
 
 /**
@@ -702,7 +722,10 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
           // N3-1: an eligible lane off the copy (never on, taken off, left over capacity) is
           // re-flagged with its record
           reflagged.push(key)
-          work.push({ chain: c, lane: { off: false }, record: true })
+          // recheck R2-m2: a lane re-flagged while its chain still has an entry (taken off by a
+          // SECURITY move and moved back before a crank): its record updates the entry, which may
+          // collapse
+          work.push({ chain: c, lane: { off: false }, record: true, shrinks: entries.has(c) })
           continue
         }
         if (!serves && flagged) {
@@ -758,6 +781,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             return r ? [{ chain: w.chain, address: r.address, owed: r.owed }] : []
           }),
           section: heapShape,
+          entryChains: entries,
           laneCopySyncs: part
             .filter((w) => w.lane?.off && w.record)
             .map((w) => ({ chain: w.chain, mint, owner: pool.state.owner })),
@@ -819,7 +843,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
               policyId,
               fenced,
               chunkRecords(chunk).map((r) => r.address),
-              chunk.map((s) => s.request),
+              chunkRequests(chunk),
             ),
           {
             signerRoles: { [payer.toBase58()]: 'payer' },

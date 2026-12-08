@@ -52,6 +52,7 @@ import { GetPoolGroupChains, POOL_GROUP_FENCE_OPERATIONS } from './operations/gr
 import { POOL_GROUP_HOOK_OPERATIONS } from './operations/hook-writes.ts'
 import {
   POOL_GROUP_MEMBER_CCV_OPERATIONS,
+  chunkRequests,
   memberSlices,
   sectionMayShrink,
 } from './operations/member-ccvs.ts'
@@ -251,6 +252,113 @@ describe('S11k: the member crank, behaviour', () => {
       poolGroupProgramError(code, ['Program log: Instruction: SetGroupDefault']).recovery ?? '',
       /owner's wallet/,
     )
+  })
+
+  it("recheck R2-m1: member A's record refreshes member B's entry in the same call: B's wallet is writable", async () => {
+    const A = MINT
+    const B = MINT2
+    const chains = [1n, 2n, 3n, 4n, 5n, 6n, 7n]
+    // chain 1's record equals the default (no CCVs): B's stored entry on chain 1 collapses into it
+    const accounts = crank({
+      mints: [A, B],
+      chains,
+      ccvs: (c) => (c === 1n ? [] : [key(700 + Number(c))]),
+      lanes: (c) => ({ flagged: c === 1n }),
+    })
+    // A: no section, only its chain-1 lane, unflagged (re-flagged with chain 1's record); B: a
+    // section with an entry on chain 1 (set [OTHER]), its chain-1 lane flagged
+    for (const c of chains.slice(1)) accounts.delete(v2Of(c, A).toBase58())
+    put(accounts, v2Of(1n, A), flaggedLane({ flagged: false, mint: A }))
+    put(
+      accounts,
+      deriveTokenPoolConfigPda(PROGRAM, B),
+      Buffer.concat([
+        withMint(boundState(1), B),
+        section(sectionBody({ sets: [ccvSet([]), ccvSet([OTHER])], chains: [[1n, 1]] })),
+      ]),
+    )
+    const r = await op.generate(chainOf(accounts, '2i-b3a'), params([B, A]))
+    const ixs = programIxs(r).filter((i) => nameOf(i) === 'syncMemberCcvs')
+    // B's first slice (its chain-1 refresh, writable) alone, then B's re-flag slice with A
+    const mixed = ixs.find((ix) =>
+      ix.keys.some((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, A))),
+    )!
+    const members = field(paramsOf(mixed), 'members')
+    assert.ok(Array.isArray(members) && members.length === 2, 'B and A share an instruction')
+    // per member: GroupMember, State, owner wallet. B's own slice only re-flags (growth), but A's
+    // chain-1 record reaches B's entry: B's wallet writable; A has no entry: read only
+    const ownerOf = (mint: PublicKey) =>
+      mixed.keys[
+        mixed.keys.findIndex((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, mint))) + 1
+      ]!
+    assert.equal(ownerOf(B).isWritable, true)
+    assert.equal(ownerOf(A).isWritable, false)
+  })
+
+  it('recheck R2-m1: chunkRequests marks a member writable when the chunk passes a record of its entries', () => {
+    const request = (mint: PublicKey) => ({
+      mint,
+      owner: POOL_OWNER,
+      ownerWritable: false,
+      lanes: [],
+      evict: [],
+    })
+    const record = (chain: bigint) => ({ chain, address: key(Number(chain)), owed: false })
+    const out = chunkRequests([
+      { request: request(MINT), records: [record(1n)], entryChains: new Set<bigint>() },
+      { request: request(MINT2), records: [record(2n)], entryChains: new Set([1n]) },
+      { request: request(MINT3), records: [], entryChains: new Set([9n]) },
+    ])
+    assert.deepEqual(
+      out.map((m) => m.ownerWritable),
+      [false, true, false],
+    )
+  })
+
+  it('recheck R2-m2: a lane re-flagged while its chain still has an entry counts as a shrink', async () => {
+    // the lane is unflagged (a SECURITY move cleared the flag) and serves again; the entry is kept
+    const r = await op.generate(
+      chainOf(
+        crank({
+          ccvs: () => [],
+          lanes: () => ({ flagged: false }),
+          sections: [
+            section(sectionBody({ sets: [ccvSet([]), ccvSet([OTHER])], chains: [[1n, 1]] })),
+          ],
+        }),
+        '2i-b3a',
+      ),
+      params(),
+    )
+    assert.equal(r.reflagged.length, 1)
+    const [ix] = programIxs(r).filter((i) => nameOf(i) === 'syncMemberCcvs')
+    assert.equal(ix!.keys.find((k) => k.pubkey.equals(POOL_OWNER))?.isWritable, true)
+  })
+
+  it("recheck R2-n1: another source's section is overwritten: a shrink, the wallet writable", async () => {
+    // the lane only grows the rebuilt section (a new chain-specific entry), but the foreign section
+    // it replaces is larger
+    const r = await op.generate(
+      chainOf(
+        crank({
+          ccvs: () => [key(801)],
+          lanes: () => ({ flagged: true }),
+          sections: [
+            section(
+              sectionBody({
+                source: OTHER,
+                sets: [ccvSet([OTHER, key(802), key(803)]), ccvSet([key(804)])],
+                chains: [[5n, 1]],
+              }),
+            ),
+          ],
+        }),
+        '2i-b3a',
+      ),
+      params(),
+    )
+    const [ix] = programIxs(r).filter((i) => nameOf(i) === 'syncMemberCcvs')
+    assert.equal(ix!.keys.find((k) => k.pubkey.equals(POOL_OWNER))?.isWritable, true)
   })
 
   it('a flagged lane whose source moved is passed (taken off) and its lane-copy sync names its own source (B M-2)', async () => {

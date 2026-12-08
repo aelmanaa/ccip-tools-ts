@@ -222,7 +222,7 @@ const INSTRUCTION_ERROR_RECOVERY: Readonly<
   // review 35-recheck R-M1: the only InvalidInputs of sync_member_ccvs after its account checks
   SyncMemberCcvs: {
     InvalidInputs:
-      "a member's section shrinks (a set refreshed, a pending set activated, an entry evicted or a lane taken off) and its pool owner's wallet was passed read only: build the sync again with the SDK (it passes the wallet writable on any shrink it can foresee), or pass that wallet writable",
+      "a member's section shrinks (a set refreshed, a pending set activated, an entry evicted or collapsed, a lane taken off) while its pool owner's wallet was passed read only. Either the instruction was built outside the SDK with the wallet read only (pass it writable), or the SDK did not foresee this shrink, which is an SDK bug: report it with the transaction. (The program's other InvalidInputs checks of this instruction cannot fail on an SDK-built call.)",
   },
 }
 
