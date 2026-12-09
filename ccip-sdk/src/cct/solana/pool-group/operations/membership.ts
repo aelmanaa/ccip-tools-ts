@@ -14,6 +14,8 @@
  * @packageDocumentation
  */
 
+import { Buffer } from 'buffer'
+
 import { BN } from '@coral-xyz/anchor'
 import { ASSOCIATED_TOKEN_PROGRAM_ID } from '@solana/spl-token'
 import {
@@ -1170,6 +1172,8 @@ type MemberWrite = {
 
 type ParsedSetRemoteTokens = ParsedGroupWrite & {
   rentReceiver?: PublicKey
+  /** `excludeChains` named a chain (a 2i exclusion entry). */
+  excludes?: boolean
   /** Per mint. */
   updates: Map<string, MemberWrite>
   confirmDroppedLanes: PoolGroupLaneKey[]
@@ -1241,6 +1245,18 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         )
       slot(l.tokenAddress).remove.add(l.remoteChainSelector)
     }
+    // 2i a11: the exclusion entry (an empty token, decimals 0) holds the member's opt-outs
+    const excluded = parseLaneKeys(this.name, 'excludeChains', params.excludeChains)
+    for (const l of excluded) {
+      const u = slot(l.tokenAddress)
+      if (u.upsert.has(l.remoteChainSelector) || u.remove.has(l.remoteChainSelector))
+        throw new CCTParamsInvalidError(
+          this.name,
+          'excludeChains',
+          `${laneId(l)} is also upserted or removed`,
+        )
+      u.upsert.set(l.remoteChainSelector, { token: Buffer.alloc(0), decimals: 0 })
+    }
     if (!updates.size && params.rentReceiver === undefined)
       throw new CCTParamsInvalidError(
         this.name,
@@ -1262,6 +1278,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
     return {
       ...parseGroupWrite(this.name, params),
       updates,
+      excludes: excluded.length > 0,
       ...(params.rentReceiver !== undefined && {
         rentReceiver: parsePublicKey(this.name, 'rentReceiver', params.rentReceiver),
       }),
@@ -1360,6 +1377,14 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       for (const [s, t] of u.upsert) next.set(s, t)
       return { ...base, chains: next, uniform: u.uniform === undefined ? uniformBefore : u.uniform }
     })
+    if (parsed.excludes)
+      requireStage(
+        parsed.programStage,
+        '2i',
+        ref.program,
+        this.name,
+        'a member exclusion entry (excludeChains)',
+      )
     if ([...parsed.updates.values()].some((u) => u.uniform !== undefined))
       requireStage(
         parsed.programStage,
@@ -1401,11 +1426,13 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
     // 2g (members.rs set_member_remote_tokens): any change is CONNECTION's (token_gate); the pool
     // owner may only drop chains (its opt-out), and alone replaces the rent receiver
     const byTokenOwner = pools.every((p) => p.state.owner.equals(authority))
-    // 2i: the uniform entry kept or dropped, never set anew (`owner_uniform_ok`)
+    // 2i: the uniform entry kept or dropped, never set anew (`owner_uniform_ok`); a chain moved
+    // into the exclusion entry is the owner's opt-out (`owner_transition_ok`, `owner_may_write`)
     const onlyDrops = after.every(
       ({ before, chains, uniform, uniformBefore }) =>
         [...chains].every(([s, t]) => {
           const old = before.get(s)
+          if (!t.token.length) return true
           return !!old && old.token.equals(t.token) && old.decimals === t.decimals
         }) &&
         (!uniform || sameUniform(uniform, uniformBefore)),

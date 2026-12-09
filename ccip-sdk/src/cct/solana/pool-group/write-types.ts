@@ -1934,6 +1934,12 @@ export type SetPoolGroupMemberRemoteTokensParams = PoolGroupWriteParams & {
   /** Per token: chains to drop. */
   removeChains?: PoolGroupLaneKey[]
   /**
+   * Per token (2i program): chains to move into the member's exclusion entry, its opt-out under
+   * any remote-token source (no lane is wanted there, not even from a uniform entry or a provider).
+   * The pool owner may write it; a lane on such a chain counts as dropped.
+   */
+  excludeChains?: PoolGroupLaneKey[]
+  /**
    * Per token (2i program): its uniform entry, the remote token of every chain the member does not
    * list, which lanes use under the group's `memberUniform` source: `{ token, decimals }` sets or
    * replaces it, `null` drops it; a token not named keeps its entry. `token` is the hex of the bytes

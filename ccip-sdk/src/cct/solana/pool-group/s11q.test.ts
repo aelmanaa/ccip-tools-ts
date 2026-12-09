@@ -47,6 +47,7 @@ import {
 import {
   type MemberRemoteTokensMeaning,
   type MemberSectionEntry,
+  invalidMemberSection,
   planMemberRemoteTokensUpdates,
   simulateMemberRemoteTokensUpdate,
 } from './member-remote-tokens.ts'
@@ -561,5 +562,71 @@ describe('review m-9: the shared-token check sees uniform entries (MemberUniform
       ...write,
       confirmDroppedLanes: [servedLane],
     })
+  })
+})
+
+describe('excludeChains: the member exclusion entry (2i a11)', () => {
+  type SetData = {
+    params: {
+      members: {
+        remoteTokens: {
+          remoteChainSelectors: { toString(): string }[]
+          token: { address: Buffer }
+          decimals: number
+        }[]
+      }[]
+    }
+  }
+
+  it("the pool owner moves a listed chain into the exclusion entry (owner_transition_ok: the owner's opt-out)", async () => {
+    const accounts = accountsWith(distinct(0, 3))
+    const r = await op.generate(chainFrom(accounts), {
+      ...base(POOL_OWNER),
+      excludeChains: [laneOf(EVM[1]!)],
+    })
+    const [ix] = programIxs(r)
+    assert.equal(nameOf(ix!), 'setMemberRemoteTokens')
+    const list = (poolGroupsCoder.instruction.decode(ix!.data)!.data as SetData).params.members[0]!
+      .remoteTokens
+    const exclusion = list.filter((e) => !Buffer.from(e.token.address).length)
+    assert.deepEqual(
+      exclusion.map((e) => [e.remoteChainSelectors.map(String), e.decimals]),
+      [[[String(EVM[1]!)], 0]],
+    )
+    // the list the program validates (validate_member_remote_tokens): valid
+    assert.equal(
+      invalidMemberSection(
+        list.map((e) => ({
+          chains: e.remoteChainSelectors.map((c) => BigInt(c.toString())),
+          token: Buffer.from(e.token.address),
+          decimals: e.decimals,
+        })),
+      ),
+      undefined,
+    )
+  })
+
+  it('a uniform-served lane moved into the exclusion is dropped (member_wants is false under any source)', async () => {
+    const accounts = withSource([...distinct(0, 2), UNIFORM], { memberUniform: {} })
+    await assert.rejects(
+      op.generate(chainFrom(accounts), { ...base(HOLDER), excludeChains: [servedLane] }),
+      isParam('confirmDroppedLanes', new RegExp(String(SERVED))),
+    )
+  })
+
+  it('in update chunks: the exclusion is one set entry with an empty token', async () => {
+    const accounts = accountsWith(distinct(0, 10))
+    const r = await op.generate(chainFrom(accounts), {
+      ...base(HOLDER),
+      upsert: upsertOf(10, 110),
+      excludeChains: [laneOf(EVM[2]!)],
+    })
+    const sets = programIxs(r).flatMap(
+      (ix) => decodedMemberUpdate(poolGroupsCoder.instruction.decode(ix.data)!.data).update.set,
+    )
+    assert.deepEqual(
+      sets.filter((e) => !e.token.length).map((e) => [e.chains, e.decimals]),
+      [[[EVM[2]!], 0]],
+    )
   })
 })
