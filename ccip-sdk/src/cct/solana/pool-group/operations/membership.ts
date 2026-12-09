@@ -481,11 +481,31 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       stops,
       parsed.stoppedAcknowledged,
     )
+    // review 43 m-9: an existing member's uniform entry serves the chains it does not list
+    const existing = await groupMembers(this.name, chain, ref)
+    const sourceOf = await memberSourceReader(
+      chain,
+      parsed.programStage,
+      ref.program,
+      ref.group,
+      group,
+      existing.flatMap(({ member }) => {
+        const scope = connectionScopeOf(ref, member)
+        return scope ? [scope] : []
+      }),
+    )
     requireOwnRemoteTokens(
       this.name,
       'poolGroupMembers',
       entries.map((e) => ({ mint: e.mint.toBase58(), chains: e.chains })),
-      await groupMembers(this.name, chain, ref),
+      existing.map(({ mint, member, chains }) => ({
+        mint,
+        chains,
+        uniform:
+          sourceOf(connectionScopeOf(ref, member)).kind === 'memberUniform'
+            ? memberUniformOf(member)
+            : null,
+      })),
     )
     const records = await chainRecords(chain, ref, [
       ...new Set(entries.flatMap((e) => [...e.chains.keys()])),
@@ -1108,6 +1128,17 @@ const entriesWithUniform = (chains: MemberChains, uniform: MemberUniform) => [
     : []),
 ]
 
+/** A member's named connection policy (b1: the scope its following lanes are judged by), if any. */
+function connectionScopeOf(
+  ref: ParsedPoolGroupRef,
+  member: PoolGroupMemberAccount,
+): PublicKey | undefined {
+  const id = member.policyIds[POLICY_TYPE_INDEX.connection]
+  return id === null || id === undefined
+    ? undefined
+    : poolGroupPdas.policy(ref.program, ref.group, id)
+}
+
 /**
  * Who may add chains to a member's list (`update_member_remote_tokens`, `token_gate` with
  * CONNECTION: `state.rs:2008-2012`); the pool owner only drops (`owner_transition_ok`).
@@ -1338,11 +1369,34 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         'a member uniform entry (uniformRemoteTokens)',
       )
     requireMemberChainCap(this.name, 'upsert', after, parsed.programStage)
+    // each member's scope source (b1: its connection policy's): which lanes it wants (review M-2)
+    // and whether its uniform entry serves unlisted chains (review 43 m-9)
+    const sourceOf = await memberSourceReader(
+      chain,
+      parsed.programStage,
+      ref.program,
+      ref.group,
+      group,
+      all.flatMap(({ member }) => {
+        const scope = connectionScopeOf(ref, member)
+        return scope ? [scope] : []
+      }),
+    )
+    const served = (member: PoolGroupMemberAccount, uniform: MemberUniform) =>
+      sourceOf(connectionScopeOf(ref, member)).kind === 'memberUniform' ? uniform : null
     requireOwnRemoteTokens(
       this.name,
       'upsert',
-      after.map(({ mint, chains }) => ({ mint, chains })),
-      all,
+      after.map(({ mint, member, chains, uniform }) => ({
+        mint,
+        chains,
+        uniform: served(member, uniform),
+      })),
+      all.map(({ mint, member, chains }) => ({
+        mint,
+        chains,
+        uniform: served(member, memberUniformOf(member)),
+      })),
     )
     // 2g (members.rs set_member_remote_tokens): any change is CONNECTION's (token_gate); the pool
     // owner may only drop chains (its opt-out), and alone replaces the rent receiver
@@ -1396,25 +1450,8 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
     const createPaused: PoolGroupLaneKey[] = []
     // review M-2: a lane is dropped iff the program's `member_wants` is false after the write (an
     // exclusion, or no token under the lane's scope source), re-pointed iff its resolved token
-    // changes; a lane a
-    // uniform entry or a provider serves on a chain the list never names is neither
-    const connectionScope = (member: PoolGroupMemberAccount) => {
-      const id = member.policyIds[POLICY_TYPE_INDEX.connection]
-      return id === null || id === undefined
-        ? undefined
-        : poolGroupPdas.policy(ref.program, ref.group, id)
-    }
-    const sourceOf = await memberSourceReader(
-      chain,
-      parsed.programStage,
-      ref.program,
-      ref.group,
-      group,
-      after.flatMap(({ member }) => {
-        const scope = connectionScope(member)
-        return scope ? [scope] : []
-      }),
-    )
+    // changes; a lane a uniform entry or a provider serves on a chain the list never names is
+    // neither
     for (const { mint, member, before, chains, uniform, uniformBefore } of after) {
       const lanes = new Set(member.lanePayers.map((p) => p.remoteChainSelector))
       for (const s of lanes) {
@@ -1426,7 +1463,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         // judged by every scope it may follow (dropped when any drops it: confirmed, never closed)
         const scopes = entry
           ? [stageAtLeast(parsed.programStage, '2i-b1') ? entry.connectionPolicy : undefined]
-          : [undefined, connectionScope(member)]
+          : [undefined, connectionScopeOf(ref, member)]
         const resolved = scopes.map((scope) => ({
           was: resolveMemberRemoteToken(before, uniformBefore, s, sourceOf(scope)),
           now: resolveMemberRemoteToken(chains, uniform, s, sourceOf(scope)),

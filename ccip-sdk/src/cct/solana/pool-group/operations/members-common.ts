@@ -204,37 +204,66 @@ export function publicRemoteTokens(chains: MemberChains): PoolGroupMemberRemoteT
 /** Two stored tokens of one chain are the same token. */
 const sameToken = (a: Buffer, b: Buffer) => a.equals(b)
 
+/** A member for the shared-token check: its chains and, under `memberUniform`, its uniform entry. @internal */
+export type MemberTokens = {
+  mint: string
+  chains: MemberChains
+  /** The uniform entry, set only when the member's source serves it (`memberUniform`). */
+  uniform?: { token: Buffer; decimals: number } | null
+}
+
 /**
  * `REMOTE_TOKEN_SHARED` for member writes (as the lane check on EVM, `guards.ts`): a chain's remote
  * token listed by two members of the group, whose driven lanes the destination could not tell
- * apart.
+ * apart. Review 43 m-9: a member's uniform entry (given under `memberUniform`) is its token on every
+ * chain it does not list (`resolve_member_remote_token`), so it collides with another member's
+ * explicit token on such a chain, and with another member's equal uniform entry.
  * @throws {@link CCTParamsInvalidError} (param `poolGroupMembers`) on a shared token
  * @internal
  */
 export function requireOwnRemoteTokens(
   operation: string,
   param: string,
-  writes: readonly { mint: string; chains: MemberChains }[],
-  others: readonly { mint: string; chains: MemberChains }[],
+  writes: readonly MemberTokens[],
+  others: readonly MemberTokens[],
 ): void {
   const all = [...others.filter((o) => !writes.some((w) => w.mint === o.mint)), ...writes]
-  for (const w of writes)
+  const shared = (reason: string) => new CCTParamsInvalidError(operation, param, reason)
+  /** The member's token on `selector`: listed (none when excluded), else its uniform entry. */
+  const tokenOn = (m: MemberTokens, selector: bigint): Buffer | undefined => {
+    const t = m.chains.get(selector)
+    if (t) return t.token.length ? t.token : undefined
+    return m.uniform?.token
+  }
+  for (const w of writes) {
     for (const [selector, t] of w.chains) {
       // two members excluding one chain (2i a11 opt-outs, empty tokens) share nothing
       if (!t.token.length) continue
-      const shared = all.filter(
-        (o) =>
-          o.mint !== w.mint &&
-          o.chains.has(selector) &&
-          sameToken(o.chains.get(selector)!.token, t.token),
-      )
-      if (shared.length)
-        throw new CCTParamsInvalidError(
-          operation,
-          param,
-          `REMOTE_TOKEN_SHARED: ${w.mint} would list remote token ${decodeRemoteAddress(t.token, selector)} on chain ${selector}, which ${shared.map((s) => s.mint).join(', ')} already lists in the pool group: the destination could not tell their lanes apart; give each token its own remote token`,
+      const by = all.filter((o) => {
+        if (o.mint === w.mint) return false
+        const token = tokenOn(o, selector)
+        return !!token && sameToken(token, t.token)
+      })
+      if (by.length)
+        throw shared(
+          `REMOTE_TOKEN_SHARED: ${w.mint} would list remote token ${decodeRemoteAddress(t.token, selector)} on chain ${selector}, which ${by.map((s) => s.mint).join(', ')} already ${by.every((o) => o.chains.has(selector)) ? 'lists' : 'serves'} in the pool group: the destination could not tell their lanes apart; give each token its own remote token`,
         )
     }
+    const u = w.uniform
+    if (!u) continue
+    for (const o of all) {
+      if (o.mint === w.mint) continue
+      if (o.uniform && sameToken(o.uniform.token, u.token))
+        throw shared(
+          `REMOTE_TOKEN_SHARED: ${w.mint} and ${o.mint} would both serve uniform remote token 0x${u.token.toString('hex')} on every chain neither lists: give each token its own remote token`,
+        )
+      for (const [selector, t] of o.chains)
+        if (!w.chains.has(selector) && t.token.length && sameToken(t.token, u.token))
+          throw shared(
+            `REMOTE_TOKEN_SHARED: ${w.mint}'s uniform remote token would serve chain ${selector}, where ${o.mint} lists the same token: list the chain for ${w.mint} or give each token its own remote token`,
+          )
+    }
+  }
 }
 
 /**

@@ -11,6 +11,7 @@ import { describe, it } from 'node:test'
 import { type VersionedTransaction, Keypair, PublicKey } from '@solana/web3.js'
 
 import '../../../index.ts'
+import { encodeAddressToAny } from '../../../shared/codec.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { deriveTokenPoolChainConfigPda } from '../programs/token-pool.ts'
 import { HOLDER, OWNER, POOL_OWNER, base, groupAccounts, put } from './__tests__/b1-fixtures.ts'
@@ -50,6 +51,7 @@ import {
   simulateMemberRemoteTokensUpdate,
 } from './member-remote-tokens.ts'
 import { decodedMemberUpdate, updateComputeExtra } from './operations/member-updates.ts'
+import { requireOwnRemoteTokens } from './operations/members-common.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './operations/membership.ts'
 import { field } from './operations/write-common.ts'
 
@@ -479,5 +481,85 @@ describe('review m-8: a batch re-checked after its first transactions landed', (
       check.changed.map((c) => c.path),
       ['members.remoteTokens'],
     )
+  })
+})
+
+describe('review m-9: the shared-token check sees uniform entries (MemberUniform)', () => {
+  const U = Buffer.from(encodeAddressToAny(evmToken(500)))
+  const c = EVM[3]!
+  const a = {
+    mint: 'A',
+    chains: new Map([
+      [EVM[1]!, { token: Buffer.from(encodeAddressToAny(evmToken(1))), decimals: 18 }],
+    ]),
+  }
+
+  it("a member's uniform serves its unlisted chains: another member listing that token there is shared", () => {
+    const b = { mint: 'B', chains: new Map([[c, { token: U, decimals: 18 }]]) }
+    // A serves c with its uniform U (providers.rs resolve_member_remote_token, MemberUniform)
+    assert.throws(
+      () => requireOwnRemoteTokens('op', 'p', [b], [{ ...a, uniform: { token: U, decimals: 18 } }]),
+      isParam('p', /REMOTE_TOKEN_SHARED.*serves/),
+    )
+    // the other way: B's new uniform would serve c, where A lists U
+    assert.throws(
+      () =>
+        requireOwnRemoteTokens(
+          'op',
+          'p',
+          [{ mint: 'B', chains: new Map(), uniform: { token: U, decimals: 6 } }],
+          [{ mint: 'A', chains: new Map([[c, { token: U, decimals: 18 }]]) }],
+        ),
+      isParam('p', /uniform remote token would serve chain/),
+    )
+    // two equal uniforms serve every chain neither lists
+    assert.throws(
+      () =>
+        requireOwnRemoteTokens(
+          'op',
+          'p',
+          [{ mint: 'B', chains: new Map(), uniform: { token: U, decimals: 6 } }],
+          [{ ...a, uniform: { token: U, decimals: 18 } }],
+        ),
+      isParam('p', /both serve uniform/),
+    )
+    // a member listing the chain itself (or excluding it) is not served by its uniform there
+    const listsC = { mint: 'A', chains: new Map([[c, { token: Buffer.alloc(0), decimals: 0 }]]) }
+    requireOwnRemoteTokens('op', 'p', [b], [{ ...listsC, uniform: { token: U, decimals: 18 } }])
+    // without a uniform-serving source the uniform entry is no lane's token
+    requireOwnRemoteTokens('op', 'p', [b], [{ ...a, uniform: null }])
+  })
+
+  it("setPoolGroupMemberRemoteTokens: under memberUniform another member's uniform counts; under memberList it does not", async () => {
+    const OTHER = Keypair.generate().publicKey
+    const other = (accounts: Map<string, { data: Buffer; owner: PublicKey }>) => {
+      const data = memberData([...distinct(1, 1), { chains: [], token: U, decimals: 18 }])
+      for (
+        let at = data.indexOf(MINT.toBuffer());
+        at >= 0;
+        at = data.indexOf(MINT.toBuffer(), at + 32)
+      )
+        OTHER.toBuffer().copy(data, at)
+      put(accounts, poolGroupPdas.groupMember(PROGRAM, OTHER), data)
+      return accounts
+    }
+    const write = {
+      ...base(HOLDER),
+      upsert: [
+        {
+          tokenAddress: MINT.toBase58(),
+          remoteTokens: [{ remoteChainSelectors: [c], token: evmToken(500), decimals: 18 }],
+        },
+      ],
+    }
+    await assert.rejects(
+      op.generate(chainFrom(other(withSource(distinct(0, 1), { memberUniform: {} }))), write),
+      isParam('upsert', /REMOTE_TOKEN_SHARED/),
+    )
+    // (the fixture's lane on an unlisted chain is dropped under memberList: confirmed)
+    await op.generate(chainFrom(other(withSource(distinct(0, 1), { memberList: {} }))), {
+      ...write,
+      confirmDroppedLanes: [servedLane],
+    })
   })
 })
