@@ -17,10 +17,15 @@ import { Buffer } from 'buffer'
 
 import { BorshAccountsCoder } from '@coral-xyz/anchor'
 import {
+  ExtensionType,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
   createAssociatedTokenAccountIdempotentInstruction,
+  getAccountLen,
+  getAccountTypeOfMintType,
   getAssociatedTokenAddressSync,
+  getExtensionTypes,
+  unpackMint,
 } from '@solana/spl-token'
 import {
   type AccountInfo,
@@ -548,6 +553,29 @@ export async function missingListedFeeVaults(
 }
 
 /**
+ * The rent of new associated token accounts for `mints` (one per entry): a Token account is
+ * 165 bytes; a Token-2022 one carries the account extensions its mint's extensions require plus
+ * `ImmutableOwner`, which the associated token account program initializes (its size query).
+ * @internal
+ */
+export async function vaultsRent(
+  chain: SolanaChain,
+  mints: readonly { mint: PublicKey; info: AccountInfo<Buffer> }[],
+): Promise<number> {
+  const lens = mints.map(({ mint, info }) => {
+    if (!info.owner.equals(TOKEN_2022_PROGRAM_ID)) return getAccountLen([])
+    const types = getExtensionTypes(unpackMint(mint, info, TOKEN_2022_PROGRAM_ID).tlvData)
+      .map(getAccountTypeOfMintType)
+      .filter((t) => t !== ExtensionType.Uninitialized)
+    return getAccountLen([...new Set([...types, ExtensionType.ImmutableOwner])])
+  })
+  const rentOf = new Map<number, number>()
+  for (const len of new Set(lens))
+    rentOf.set(len, await chain.connection.getMinimumBalanceForRentExemption(len))
+  return lens.reduce((a, len) => a + rentOf.get(len)!, 0)
+}
+
+/**
  * The group's listed fee tokens and their mint accounts (one registry read, one paged mint read).
  * A missing registry lists none.
  * @internal
@@ -842,11 +870,12 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
             }))
         : []),
     ]
-    // the members a changed token concerns: listed once (getProgramAccounts)
+    // the members a changed token concerns, and every member a listed token's vault may be
+    // missing for: listed once (getProgramAccounts)
     const added = next.filter((t) => !previous.includes(t))
     const changed = [...added, ...previous.filter((t) => !next.includes(t))]
     let members: PublicKey[] | undefined
-    if (changed.length)
+    if (changed.length || list.length)
       try {
         members = (await listPoolGroupMembers(this.name, chain, ref.program, ref.group)).map(
           ({ member }) => new PublicKey(member.mint),
@@ -858,22 +887,22 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
           severity: 'warning',
           tokenAddress: '',
           remoteChainSelector: 0n,
-          reason: `the members could not be listed (${err instanceof Error ? err.message : String(err)}): the fee vault balances the change moves were not checked, and no member's vault was created for a newly listed token; check the balances, and create the vaults (or let the next join do it) before sends pay in the new tokens`,
+          reason: `the members could not be listed (${err instanceof Error ? err.message : String(err)}): the fee vault balances the change moves were not checked, and no member's missing vault for a listed token was created (a join creates only the joining member's); check the balances, and rerun setPoolGroupFeeTokens with the same list on an RPC that serves getProgramAccounts before sends pay in the listed tokens`,
         })
       }
-    if (members?.length)
+    if (members?.length && changed.length)
       findings.push(...(await this.vaultFindings(chain, ref, members, added, changed)))
-    // decision 40-2: a newly listed token's vault for every member lacking it (a send paying in it
-    // fails while it is missing); idempotent, after the list
+    // decision 40-2, review R3-3: every listed token's vault for every member lacking it (a send
+    // paying in it fails while it is missing), not only the newly listed ones: a creation that
+    // did not land, or a member that joined before the back-fill, is created by a rerun with the
+    // same list; idempotent (existing vaults skipped), after the list
     const created = members?.length
       ? await missingListedFeeVaults(
           chain,
           ref.program,
           parsed.payer,
           members,
-          list.flatMap((mint, i) =>
-            added.includes(mint.toBase58()) ? [{ mint, info: mintInfos[i] }] : [],
-          ),
+          list.map((mint, i) => ({ mint, info: mintInfos[i] })),
         )
       : new Map<string, TransactionInstruction[]>()
     const vaultItems: PoolGroupPackItem[] = [...created].flatMap(([mint, ixs]) =>
@@ -890,6 +919,14 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
         feeTokenMint: ix.keys[3]!.pubkey.toBase58(),
         vault: ix.keys[1]!.pubkey.toBase58(),
       })),
+    )
+    // review R3-3: the rent `payer` puts into the vaults it creates
+    const vaultRent = await vaultsRent(
+      chain,
+      vaultsCreated.map((v) => {
+        const i = next.indexOf(v.feeTokenMint)
+        return { mint: list[i]!, info: mintInfos[i]! }
+      }),
     )
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setGroupFeeTokens(list)
@@ -923,7 +960,8 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       expectedEvents: ['GroupFeeTokensSet'],
       extra: {
         registry: change,
-        rentLamports: rent,
+        rentLamports: rent + vaultRent,
+        vaultRentLamports: vaultRent,
         previousFeeTokens: previous,
         feeTokens: next,
         vaultsCreated,

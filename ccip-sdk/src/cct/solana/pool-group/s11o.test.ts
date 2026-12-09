@@ -3,11 +3,19 @@
  * nits). Expected values come from the program at `chainlink-ccip-solana-2h@8047eab`.
  */
 
+import { Buffer } from 'buffer'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
+import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from '@solana/spl-token'
+import { type PublicKey, Keypair, PublicKey as PK } from '@solana/web3.js'
+
 import '../../../all-chains.ts'
+import { HOLDER, base, chainOf, groupAccounts, memberData } from './__tests__/b1-fixtures.ts'
 import { type ModelSection, type ModelSet, modelCost, modelMerge } from './__tests__/merge-cost.ts'
+import { POOL_GROUP_REGISTRY_DISCRIMINATOR, poolGroupPdas } from './accounts.ts'
+import { GROUP, MINT, PROGRAM } from './fixtures.test.helpers.ts'
+import { POOL_GROUP_FEE_TOKEN_OPERATIONS } from './operations/fee-tokens.ts'
 import { memberSlices } from './operations/member-ccvs.ts'
 
 // the program's sizes (`base-token-pool/src/mint_ccv.rs`): `copy_len` of a CcvCopy (`:382-391`)
@@ -111,4 +119,114 @@ describe('S11 round 4 (review R3)', () => {
       }
     })
   }
+})
+
+/** `data` with every occurrence of `from`'s bytes replaced by `to`'s. */
+function withMint(data: Buffer, from: PublicKey, to: PublicKey): Buffer {
+  const out = Buffer.from(data)
+  for (let at = out.indexOf(from.toBuffer()); at >= 0; at = out.indexOf(from.toBuffer(), at + 32))
+    to.toBuffer().copy(out, at)
+  return out
+}
+
+describe('review R3-3: setPoolGroupFeeTokens back-fills every listed token, so a rerun recovers', () => {
+  it('a rerun with the same list (nothing newly listed) creates the vaults still missing, and counts their rent', async () => {
+    const accounts = groupAccounts({ inline: [['FEE_COLLECTOR_ROLE', [HOLDER]]] })
+    const [a, b] = [Keypair.generate().publicKey, Keypair.generate().publicKey]
+    const mintData = Buffer.alloc(82)
+    mintData[45] = 1
+    for (const m of [a, b]) accounts.set(m.toBase58(), { data: mintData, owner: TOKEN_PROGRAM_ID })
+    // the registry already lists both (version 2: 4 slots), as after an earlier run
+    const reg = Buffer.alloc(82 + 1 + 4 * 32)
+    POOL_GROUP_REGISTRY_DISCRIMINATOR.copy(reg, 0)
+    reg.writeUInt8(2, 8)
+    GROUP.toBuffer().copy(reg, 10)
+    reg.writeUInt32LE(2, 42)
+    reg.writeUInt32LE(2, 46)
+    reg.writeUInt8(2, 82)
+    a.toBuffer().copy(reg, 83)
+    b.toBuffer().copy(reg, 115)
+    accounts.set(poolGroupPdas.groupRegistry(PROGRAM, GROUP).toBase58(), {
+      data: reg,
+      owner: PROGRAM,
+    })
+    // the Router's `vault_ata` (ccip-common seed.rs:80-95): PDA[b"fee_vault", mint] of the pool
+    const vaultOf = (mint: PublicKey, fee: PublicKey) =>
+      getAssociatedTokenAddressSync(
+        fee,
+        PK.findProgramAddressSync([Buffer.from('fee_vault'), mint.toBuffer()], PROGRAM)[0],
+        true,
+        TOKEN_PROGRAM_ID,
+      )
+    const MINT2 = Keypair.generate().publicKey
+    const members = [MINT, MINT2]
+    // the earlier run created three of the four vaults; MINT2's vault in `b` did not land
+    for (const [m, t] of [
+      [members[0]!, a],
+      [members[0]!, b],
+      [MINT2, a],
+    ] as const)
+      accounts.set(vaultOf(m, t).toBase58(), { data: Buffer.alloc(165), owner: TOKEN_PROGRAM_ID })
+    const RENT_PER_BYTE = 7_000
+    const run = async () => {
+      const chain = chainOf(accounts, '2i-b3a')
+      Object.assign(chain.connection, {
+        getMinimumBalanceForRentExemption: async (n: number) => n * RENT_PER_BYTE,
+        getProgramAccounts: async () =>
+          members.map((m) => ({
+            pubkey: poolGroupPdas.groupMember(PROGRAM, m),
+            account: {
+              data: withMint(memberData({ refs: [0, 0, 0, 0, 0, 0], laneCount: 0 }), MINT, m),
+              owner: PROGRAM,
+              lamports: 1,
+              executable: false,
+            },
+          })),
+      })
+      return POOL_GROUP_FEE_TOKEN_OPERATIONS.setPoolGroupFeeTokens.generate(chain, {
+        ...base(HOLDER),
+        feeTokens: [a.toBase58(), b.toBase58()],
+      })
+    }
+    const r = await run()
+    assert.deepEqual(r.previousFeeTokens, [a.toBase58(), b.toBase58()])
+    assert.deepEqual(
+      r.vaultsCreated.map((v) => v.vault),
+      [vaultOf(MINT2, b).toBase58()],
+    )
+    const creations = r.transactions
+      .flatMap((t) => t.instructions)
+      .filter((ix) => ix.programId.toBase58() === 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL')
+    assert.equal(creations.length, 1)
+    // a Token account is 165 bytes (spl-token `Account::LEN`); its rent is in the result
+    assert.equal(r.vaultRentLamports, 165 * RENT_PER_BYTE)
+    // once it exists a rerun creates nothing and adds no rent
+    accounts.set(vaultOf(MINT2, b).toBase58(), { data: Buffer.alloc(165), owner: TOKEN_PROGRAM_ID })
+    const again = await run()
+    assert.deepEqual(again.vaultsCreated, [])
+    assert.equal(again.vaultRentLamports, 0)
+    assert.equal(r.rentLamports, again.rentLamports + 165 * RENT_PER_BYTE)
+  })
+
+  it('without getProgramAccounts the warning names the recovery (a rerun), not the next join', async () => {
+    const accounts = groupAccounts({ inline: [['FEE_COLLECTOR_ROLE', [HOLDER]]] })
+    const a = Keypair.generate().publicKey
+    const mintData = Buffer.alloc(82)
+    mintData[45] = 1
+    accounts.set(a.toBase58(), { data: mintData, owner: TOKEN_PROGRAM_ID })
+    const chain = chainOf(accounts, '2i-b3a')
+    Object.assign(chain.connection, {
+      getMinimumBalanceForRentExemption: async (n: number) => n,
+      getProgramAccounts: async () => {
+        throw new Error('method not supported')
+      },
+    })
+    const r = await POOL_GROUP_FEE_TOKEN_OPERATIONS.setPoolGroupFeeTokens.generate(chain, {
+      ...base(HOLDER),
+      feeTokens: [a.toBase58()],
+    })
+    const w = r.findings.find((f) => f.check === 'FEE_LIST_MOVES_BALANCE')!
+    assert.match(w.reason, /rerun setPoolGroupFeeTokens with the same list/)
+    assert.doesNotMatch(w.reason, /let the next join do it/)
+  })
 })

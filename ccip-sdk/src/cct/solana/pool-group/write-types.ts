@@ -2034,13 +2034,21 @@ export type SetPoolGroupFeeTokensParams = PoolGroupWriteParams & {
 export type SetPoolGroupFeeTokensResult = {
   /** The registry account: created at version 2, resized from version 1, or its list replaced. */
   registry: 'created' | 'resized' | 'replaced'
-  /** Rent `authority` pays for the registry (0 when it is version 2 already). */
+  /**
+   * Rent the write puts in: `authority` for the registry (0 when it is version 2 already) plus
+   * `payer` for the fee vaults it creates (`vaultRentLamports`).
+   */
   rentLamports: number
+  /** Rent `payer` puts into the fee vaults in `vaultsCreated` (review R3-3). */
+  vaultRentLamports: number
   /** The list before the write. */
   previousFeeTokens: string[]
   /** The list written (from `GroupFeeTokensSet` when signed). */
   feeTokens: string[]
-  /** The members' fee vaults created for newly listed tokens (decision 40-2). */
+  /**
+   * The members' missing fee vaults created for listed tokens (decision 40-2; review R3-3: every
+   * listed token, so a rerun with the same list creates what an earlier run missed).
+   */
   vaultsCreated: { tokenAddress: string; feeTokenMint: string; vault: string }[]
 }
 
