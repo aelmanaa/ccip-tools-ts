@@ -13,28 +13,30 @@ import { describe, it } from 'node:test'
 
 import { BN } from '@coral-xyz/anchor'
 import { type PublicKey, Keypair, PublicKey as Key } from '@solana/web3.js'
-import bs58 from 'bs58'
 
 import '../../../index.ts'
-import SELECTORS from '../../../selectors.ts'
-import { encodeAddressToAny } from '../../../shared/codec.ts'
 import { parseSolanaLogs } from '../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
-import { laneFamilyOf } from '../../remote-address.ts'
 import { HOLDER, OWNER, POOL_OWNER, base, groupAccounts, put } from './__tests__/b1-fixtures.ts'
-import { decodePoolGroupMember, poolGroupPdas, poolGroupsCoder } from './accounts.ts'
-import { decodePoolGroupEvents } from './events.ts'
 import {
-  type Accounts,
-  GROUP,
-  MINT,
-  PROGRAM,
-  STATE,
-  account,
-  chainWith,
-  disc,
-  encodeType,
-} from './fixtures.test.helpers.ts'
+  EVM,
+  MEMBER,
+  accountsWith,
+  chainFrom,
+  distinct,
+  evmToken,
+  isParam,
+  memberData,
+  nameOf,
+  ownedState,
+  programIxs,
+  stored,
+  u32,
+  upsertOf,
+} from './__tests__/member-list-fixtures.ts'
+import { decodePoolGroupMember, poolGroupsCoder } from './accounts.ts'
+import { decodePoolGroupEvents } from './events.ts'
+import { GROUP, MINT, PROGRAM, STATE } from './fixtures.test.helpers.ts'
 import {
   type MemberRemoteTokensUpdate,
   type MemberSectionEntry,
@@ -53,106 +55,6 @@ import { POOL_GROUPS_PROGRAM_IDL, poolGroupProgramStage } from './program.ts'
 import { GRANT_GATED_INSTRUCTIONS } from './role-grants.ts'
 
 const op = POOL_GROUP_MEMBERSHIP_OPERATIONS.setPoolGroupMemberRemoteTokens
-const MEMBER = poolGroupPdas.groupMember(PROGRAM, MINT)
-/** Known EVM selectors (a member's chains must name known chains to parse their tokens). */
-const EVM = Object.values(SELECTORS)
-  .map((v) => BigInt(v.selector))
-  .filter((s) => laneFamilyOf(s) === 'EVM')
-  .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-const evmToken = (i: number) => `0x${(i + 1).toString(16).padStart(40, '0')}`
-/** An EVM token as the member stores it (32-byte ABI word). */
-const stored = (i: number) => Buffer.from(encodeAddressToAny(evmToken(i)))
-
-const u32 = (n: number) => Buffer.from(Uint32Array.of(n).buffer)
-/** A `GroupMember` of GROUP for MINT with `section` (version 2 with a zero ext when `v2`). */
-function memberData(section: MemberSectionEntry[], o: { v2?: boolean; payers?: bigint[] } = {}) {
-  const payers = o.payers ?? []
-  return Buffer.concat([
-    disc('GroupMember'),
-    Buffer.from([o.v2 ? 2 : 1, 255]),
-    GROUP.toBuffer(),
-    MINT.toBuffer(),
-    u32(0),
-    u32(payers.length),
-    POOL_OWNER.toBuffer(),
-    encodeMemberSection(section),
-    u32(payers.length),
-    ...payers.flatMap((s) => {
-      const b = Buffer.alloc(8)
-      b.writeBigUInt64LE(s)
-      return [b, OWNER.toBuffer()]
-    }),
-    ...(o.v2 ? [Buffer.alloc(32)] : []),
-  ])
-}
-const ownedState = () =>
-  account(
-    'State',
-    encodeType('State', (v) => {
-      v.version = 1
-      Object.assign(v.config as object, { mint: MINT, decimals: 9, owner: POOL_OWNER })
-    }),
-  )
-/** Program accounts filtered by memcmp, as an RPC's getProgramAccounts answers. */
-const listing = (accounts: Accounts) => async (program: PublicKey, config: unknown) => {
-  const filters =
-    (config as { filters?: { memcmp?: { offset: number; bytes: string } }[] }).filters ?? []
-  return [...accounts.entries()]
-    .filter(([, a]) => a.owner.equals(program))
-    .filter(([, a]) =>
-      filters.every(
-        ({ memcmp }) =>
-          !memcmp ||
-          a.data
-            .subarray(memcmp.offset, memcmp.offset + bs58.decode(memcmp.bytes).length)
-            .equals(Buffer.from(bs58.decode(memcmp.bytes))),
-      ),
-    )
-    .map(([k, a]) => ({ pubkey: new Key(k), account: { ...a, lamports: 1, executable: false } }))
-}
-/** The group (CONNECTION held by HOLDER), the member with `section`, its pool `State`. */
-function accountsWith(section: MemberSectionEntry[]): Accounts {
-  const a = groupAccounts({ inline: [['CONNECTION_ROLE', [HOLDER]]] })
-  put(a, MEMBER, memberData(section))
-  put(a, STATE, ownedState())
-  return a
-}
-const chainFrom = (accounts: Accounts, features: '2i-b3a' | '2i-d' = '2i-d') => {
-  const chain = chainWith(accounts, {
-    features,
-    getProgramAccounts: listing(accounts),
-    simulate: async () => ({
-      context: { slot: 0 },
-      value: { err: null, logs: [], unitsConsumed: 50_000, returnData: null },
-    }),
-  })
-  Object.assign(chain.connection, { getSlot: async () => 100 })
-  return chain
-}
-type Ix = { programId: PublicKey; data: Buffer; keys: { pubkey: PublicKey; isWritable: boolean }[] }
-const programIxs = (r: { transactions: { instructions: Ix[] }[] }) =>
-  r.transactions.flatMap((t) => t.instructions).filter((i) => i.programId.equals(PROGRAM))
-const nameOf = (ix: { data: Buffer }) => poolGroupsCoder.instruction.decode(ix.data)?.name
-const upsertOf = (from: number, n: number) => [
-  {
-    tokenAddress: MINT.toBase58(),
-    remoteTokens: Array.from({ length: n }, (_, k) => ({
-      remoteChainSelectors: [EVM[from + k]!],
-      token: evmToken(from + k),
-      decimals: 18,
-    })),
-  },
-]
-const distinct = (from: number, n: number): MemberSectionEntry[] =>
-  Array.from({ length: n }, (_, k) => ({
-    chains: [EVM[from + k]!],
-    token: stored(from + k),
-    decimals: 18,
-  }))
-const isParam = (param: string, text?: RegExp) => (e: unknown) =>
-  e instanceof CCTParamsInvalidError &&
-  e.context.param === param &&
-  (!text || text.test(String(e.message)))
 
 describe('S11 2i-d: the stage and the builder', () => {
   it('a 2i-d program (f00a2e9) probes 2i-d; 7915cf6 stays 2i-b3a', async () => {
