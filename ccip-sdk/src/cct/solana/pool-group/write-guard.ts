@@ -15,9 +15,10 @@ import { Buffer } from 'buffer'
 import { BorshAccountsCoder } from '@coral-xyz/anchor'
 import {
   type AccountInfo,
-  type AddressLookupTableAccount,
   type TransactionInstruction,
+  AddressLookupTableAccount,
   ComputeBudgetProgram,
+  PACKET_DATA_SIZE,
   PublicKey,
   TransactionMessage,
   VersionedTransaction,
@@ -445,6 +446,79 @@ export const longPoolDataBytes = (n: number): number => 192 + Math.ceil(n / 32) 
 const laneKey = (l: PoolGroupLaneKey) => `${l.tokenAddress}:${l.remoteChainSelector}`
 
 /**
+ * The typed refusal of a judged unit that does not fit one transaction (`bytes`, when it
+ * serialized). When putting its accounts that no passed lookup table holds into one would make it
+ * fit, it is the caller's to fix: param `budget.lookupTableAddresses`, `context.missingAddresses`
+ * the accounts to add, and for a whole-set writer the record table named (gate 40 finding 1).
+ * Otherwise the data itself is too large: param `budget` (an SDK bug when an op builds the unit).
+ */
+function tooLargeToJudge(
+  input: JudgePoolGroupWriteInput,
+  bytes: number | undefined,
+  cause?: unknown,
+): CCTParamsInvalidError {
+  const { operation, payer } = input
+  const held = new Set(
+    (input.lookupTables ?? []).flatMap((t) => t.state.addresses.map((a) => a.toBase58())),
+  )
+  const signers = new Set(
+    input.instructions.flatMap((ix) =>
+      ix.keys.filter((k) => k.isSigner).map((k) => k.pubkey.toBase58()),
+    ),
+  )
+  signers.add(payer.toBase58())
+  const missing = [
+    ...new Set(
+      input.instructions.flatMap((ix) => [
+        ...ix.keys.map((k) => k.pubkey.toBase58()),
+        ix.programId.toBase58(),
+      ]),
+    ),
+  ].filter((a) => !held.has(a) && !signers.has(a))
+  const hint = recordTableHint(input.instructions)
+  // whether the unit fits once the missing accounts are in a table: compiled with one holding them
+  let tableFixes = false
+  if (missing.length)
+    try {
+      const all = new AddressLookupTableAccount({
+        key: PublicKey.default,
+        state: {
+          deactivationSlot: BigInt('18446744073709551615'),
+          lastExtendedSlot: 0,
+          lastExtendedSlotStartIndex: 0,
+          addresses: missing.map((a) => new PublicKey(a)),
+        },
+      })
+      const withTable = new TransactionMessage({
+        payerKey: payer,
+        recentBlockhash: PLACEHOLDER_BLOCKHASH,
+        instructions: [
+          ComputeBudgetProgram.setComputeUnitLimit({ units: MAX_COMPUTE_UNIT_LIMIT }),
+          ...input.instructions,
+        ],
+      }).compileToV0Message([...(input.lookupTables ?? []), all])
+      tableFixes = new VersionedTransaction(withTable).serialize().length <= PACKET_DATA_SIZE
+    } catch {
+      // still too large with every account in a table: the data itself does not fit
+      tableFixes = false
+    }
+  const options = { cause: cause instanceof Error ? cause : undefined }
+  if (tableFixes)
+    return new CCTParamsInvalidError(
+      operation,
+      'budget.lookupTableAddresses',
+      `the write does not fit one transaction${bytes ? ` (${bytes} bytes, above ${PACKET_DATA_SIZE})` : ''}${hint ? " without the pool group's record lookup table" : ''}: ${missing.length} of its accounts are in no lookup table passed${hint || '; put them in a lookup table (createLookupTable, appendToLookupTable) and pass budget.lookupTableAddresses'} (context.missingAddresses lists the accounts to add)`,
+      { ...options, context: { missingAddresses: missing } },
+    )
+  return new CCTParamsInvalidError(
+    operation,
+    'budget',
+    `the instructions judged together do not fit one transaction to simulate${bytes ? ` (${bytes} bytes, above ${PACKET_DATA_SIZE})` : ''}: judge them per transaction (an SDK bug when an op builds them), or split the write`,
+    options,
+  )
+}
+
+/**
  * Simulates a write and returns the post-state of `addresses`.
  * @throws {@link CCTParamsInvalidError} if the program refuses the write (param `authority` on
  *   `Unauthorized`, else `simulation`), with the error name and logs
@@ -464,49 +538,17 @@ async function simulateWrite(
     ],
   }).compileToV0Message(input.lookupTables ?? [])
   let tx: VersionedTransaction
+  let bytes: number
   try {
     tx = new VersionedTransaction(message)
-    tx.serialize()
+    bytes = tx.serialize().length
   } catch (cause) {
-    // web3.js throws an untyped RangeError past a packet (live P7-S1): a judged unit must fit
-    const hint = recordTableHint(input.instructions)
-    if (hint) {
-      // gate 40 finding 1: a whole-set writer passes every chain record; without the group's record
-      // lookup table (or with one missing some) the write cannot fit, which the caller fixes
-      const held = new Set(
-        (input.lookupTables ?? []).flatMap((t) => t.state.addresses.map((a) => a.toBase58())),
-      )
-      const signers = new Set(
-        input.instructions.flatMap((ix) =>
-          ix.keys.filter((k) => k.isSigner).map((k) => k.pubkey.toBase58()),
-        ),
-      )
-      signers.add(payer.toBase58())
-      const missing = [
-        ...new Set(
-          input.instructions.flatMap((ix) => [
-            ...ix.keys.map((k) => k.pubkey.toBase58()),
-            ix.programId.toBase58(),
-          ]),
-        ),
-      ].filter((a) => !held.has(a) && !signers.has(a))
-      throw new CCTParamsInvalidError(
-        operation,
-        'budget.lookupTableAddresses',
-        `the write does not fit one transaction without the pool group's record lookup table: ${missing.length} of its accounts are in no lookup table passed${hint} (context.missingAddresses lists the accounts to add)`,
-        {
-          cause: cause instanceof Error ? cause : undefined,
-          context: { missingAddresses: missing },
-        },
-      )
-    }
-    throw new CCTParamsInvalidError(
-      operation,
-      'budget',
-      'the instructions judged together do not fit one transaction to simulate: judge them per transaction (an SDK bug when an op builds them), or split the write',
-      { cause: cause instanceof Error ? cause : undefined },
-    )
+    // web3.js throws an untyped RangeError far past a packet (live P7-S1): a judged unit must fit
+    throw tooLargeToJudge(input, undefined, cause)
   }
+  // gate 40 round 2 (F-4): web3.js serializes up to its own buffer, above the 1,232-byte packet the
+  // RPC refuses with an untyped error; a judged unit must fit the packet
+  if (bytes > PACKET_DATA_SIZE) throw tooLargeToJudge(input, bytes)
   const { context, value } = await chain.connection.simulateTransaction(tx, {
     sigVerify: false,
     replaceRecentBlockhash: true,

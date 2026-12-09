@@ -487,6 +487,51 @@ describe('judgePoolGroupWrite', () => {
     )
   })
 
+  it('gate 40 round 2 (F-4): a write just over the packet (serializable, refused by the RPC) is refused by name, pointing at a lookup table', async () => {
+    const before = linked({ sources: [0, 0, 0, 0] }, groupChainData())
+    // 30 accounts and 200 bytes of data: about 1,300 bytes, which web3.js serializes
+    const keys = Array.from({ length: 30 }, () => ({
+      pubkey: Keypair.generate().publicKey,
+      isSigner: false,
+      isWritable: false,
+    }))
+    const ix = new TransactionInstruction({
+      programId: PROGRAM,
+      keys: [...writeOf().keys, ...keys],
+      data: Buffer.alloc(200),
+    })
+    await assert.rejects(judge(chainFor(before, new Map()), { instructions: [ix] }), (e) => {
+      assert.ok(e instanceof CCTParamsInvalidError)
+      assert.equal(e.context.param, 'budget.lookupTableAddresses')
+      assert.match(e.message, /does not fit one transaction.*lookup table/)
+      assert.equal((e.context.missingAddresses as string[]).length, 30 + 3)
+      return true
+    })
+  })
+
+  it('gate 40 round 2 (F-4): a write web3.js serializes but over 1,232 bytes is refused before the RPC', async () => {
+    const before = linked({ sources: [0, 0, 0, 0] }, groupChainData())
+    // sized to serialize between 1,232 bytes and web3.js's own buffer (the RPC alone refused it)
+    const ix = new TransactionInstruction({
+      programId: PROGRAM,
+      keys: [
+        ...writeOf().keys,
+        ...Array.from({ length: 24 }, () => ({
+          pubkey: Keypair.generate().publicKey,
+          isSigner: false,
+          isWritable: false,
+        })),
+      ],
+      data: Buffer.alloc(190),
+    })
+    await assert.rejects(judge(chainFor(before, new Map()), { instructions: [ix] }), (e) => {
+      assert.ok(e instanceof CCTParamsInvalidError)
+      assert.equal(e.context.param, 'budget.lookupTableAddresses')
+      assert.match(e.message, /bytes, above 1232/)
+      return true
+    })
+  })
+
   it('gate 40 finding 1: a whole-set writer past a packet is refused by name, pointing at the record lookup table', async () => {
     const before = linked({ sources: [0, 0, 0, 0] }, groupChainData())
     // set_group_default over 60 chain records, no lookup table
