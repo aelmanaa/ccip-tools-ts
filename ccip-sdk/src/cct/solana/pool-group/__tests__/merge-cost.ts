@@ -6,6 +6,12 @@
  * section, so a test can price what a later slice's landing adds over its simulation.
  */
 
+import {
+  MEMBER_CCV_CU_PER_BYTE,
+  MEMBER_CCV_CU_PER_ENTRY,
+  MEMBER_CCV_CU_PER_SET_COMPARE,
+} from '../operations/member-ccvs.ts'
+
 /** A schedule: its identity and its `copy_len`. */
 export type ModelSet = { key: string; bytes: number }
 /** A section: its sets (set 0 the default) and its entries (chain → set index). */
@@ -19,6 +25,13 @@ export const modelEncodedLen = (s: ModelSection): number =>
 export type MergeWork = {
   /** `same_schedule` calls (`place`: set 0 then `position`; `walk_changed`: each pair once). */
   compares: number
+  /** Of those, `Builder::place`'s (set 0, then `position` over every set held). */
+  placeCompares: number
+  /** Of those, `walk_changed`'s (one per distinct (new set, old set) pair, twice). */
+  walkCompares: number
+  /** Placements, and the most `same_schedule` calls one of them made. */
+  placements: number
+  maxPerPlacement: number
   /** Bytes read (old body: view parse + decode) and written (new body: serialize). */
   bytes: number
   /** Old entries iterated (each scans `evict`, `lanes_on` and the passed records). */
@@ -38,16 +51,20 @@ export function modelMerge(
   lanes: readonly bigint[],
 ): MergeWork {
   let compares = 0
+  let placements = 0
+  let maxPerPlacement = 0
   const sets: ModelSet[] = [def]
   const chains = new Map<bigint, number>()
-  // `Builder::place`: set 0 compared first, then `position` over every set held
+  // `Builder::place`: set 0 compared first, then `position` over every set held (set 0 again)
   const place = (set: ModelSet): number | null | undefined => {
-    compares += 1
-    if (set.key === sets[0]!.key) return null
-    for (let i = 0; i < sets.length; i++) {
-      compares += 1
-      if (sets[i]!.key === set.key) return i
-    }
+    const onDefault = set.key === sets[0]!.key
+    const at = sets.findIndex((x) => x.key === set.key)
+    const calls = onDefault ? 1 : 1 + (at >= 0 ? at + 1 : sets.length)
+    compares += calls
+    placements += 1
+    maxPerPlacement = Math.max(maxPerPlacement, calls)
+    if (onDefault) return null
+    if (at >= 0) return at
     if (sets.length < 8) {
       sets.push(set)
       return sets.length - 1
@@ -75,6 +92,7 @@ export function modelMerge(
     if (placed !== undefined && placed !== null) chains.set(chain, placed)
   }
   const section = { sets, chains }
+  const placeCompares = compares
   // `walk_changed`, twice: one `same_schedule` per distinct (new set, old set) pair of a chain in both
   if (old) {
     const pairs = new Set<string>()
@@ -87,6 +105,10 @@ export function modelMerge(
   const oldLen = old ? modelEncodedLen(old) : 0
   return {
     compares,
+    placeCompares,
+    walkCompares: compares - placeCompares,
+    placements,
+    maxPerPlacement,
     bytes: 2 * oldLen + modelEncodedLen(section),
     oldEntries: old?.chains.size ?? 0,
     section,
@@ -94,9 +116,12 @@ export function modelMerge(
 }
 
 /**
- * The CU a merge's work costs at most, by the program's own figure (`walk_changed`: ~1.5k CU for
- * a maximal schedule comparison, i.e. ~1.41 CU per compared byte of its 1,065-byte `copy_len`)
- * for every byte loop, and a scan of up to 64 passed accounts (~5 CU each) per old entry.
+ * The CU of a merge's work at the SDK's own prices (review 43 m-6: a test that prices below the SDK
+ * cannot show its bound too low): {@link MEMBER_CCV_CU_PER_SET_COMPARE} per `same_schedule`,
+ * {@link MEMBER_CCV_CU_PER_BYTE} over the three byte loops (a third per byte per loop), and
+ * {@link MEMBER_CCV_CU_PER_ENTRY} per old entry.
  */
 export const modelCost = (w: Pick<MergeWork, 'compares' | 'bytes' | 'oldEntries'>): number =>
-  1_500 * w.compares + Math.ceil((1_500 / 1_065) * w.bytes) + 5 * 64 * w.oldEntries
+  MEMBER_CCV_CU_PER_SET_COMPARE * w.compares +
+  Math.ceil((MEMBER_CCV_CU_PER_BYTE / 3) * w.bytes) +
+  MEMBER_CCV_CU_PER_ENTRY * w.oldEntries

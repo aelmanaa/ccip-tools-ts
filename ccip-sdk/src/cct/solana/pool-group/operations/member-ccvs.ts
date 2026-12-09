@@ -229,8 +229,16 @@ export const MEMBER_CCV_CU_PER_ENTRY = 500
  * @internal
  */
 export function memberMergeCompares(oldSets: number, newSets: number, placements: number): number {
-  return (oldSets + placements) * (newSets + 1) + 2 * newSets * oldSets
+  return memberPlaceCompares(oldSets, newSets, placements) + 2 * newSets * oldSets
 }
+
+/**
+ * Of {@link memberMergeCompares}, `Builder::place`'s calls: up to `newSets + 1` per placement (set
+ * 0, then `position` over every set held), each old set kept once and each placement of the slice.
+ * @internal
+ */
+export const memberPlaceCompares = (oldSets: number, newSets: number, placements: number): number =>
+  (oldSets + placements) * (newSets + 1)
 
 /**
  * The CU another member's records add to a later slice's merge (review R3-4): each record of the

@@ -20,6 +20,7 @@ import {
   MEMBER_CCV_CU_PER_SET_COMPARE,
   foreignPlacementExtra,
   memberMergeCompares,
+  memberPlaceCompares,
   memberSlices,
 } from './operations/member-ccvs.ts'
 import { recordTableFollowUps } from './operations/write-common.ts'
@@ -117,6 +118,11 @@ describe('S11 round 4 (review R3)', () => {
         const chains = slice.part.map((w) => w.chain)
         const passed = new Map(chains.map((c) => [c, recordOf.get(c)!]))
         const landed = modelMerge(stored, def, passed, chains)
+        // review 43 m-6: the comparisons on their own, a placement's at most the SDK's factor
+        assert.ok(
+          landed.maxPerPlacement <= memberPlaceCompares(0, landed.section.sets.length, 1),
+          `slice ${k}: a placement made ${landed.maxPerPlacement} calls`,
+        )
         if (k > 0) {
           const simulated = modelMerge(undefined, def, passed, chains)
           const added = modelCost(landed) - modelCost(simulated)
@@ -405,6 +411,58 @@ describe('review 43 m-5: a lone later slice too heavy for a transaction is retri
       assert.ok(s.shorter!.every((o) => o.computeExtra !== undefined))
       for (let i = 1; i < s.shorter!.length; i++)
         assert.equal(s.shorter![i]!.shape.entries, s.shape.entries + i)
+    }
+  })
+})
+
+describe('review 43 m-6: a later slice on a stored 8-set section, with refreshes and a foreign record', () => {
+  it('each later slice: its extra (plus the foreign placement) covers the landing at the SDK prices, and the comparisons are bounded', () => {
+    const def = { key: 'default', bytes: copyLen(1, 1) }
+    const old = Array.from({ length: 7 }, (_, i) => ({ key: `o${i + 1}`, bytes: copyLen(2, 2) }))
+    // stored: the default and o1-o7, chains 1-14 two per set (the 8-set cap)
+    const stored: ModelSection = {
+      sets: [def, ...old],
+      chains: new Map(Array.from({ length: 14 }, (_, i) => [BigInt(i + 1), (i % 7) + 1])),
+    }
+    const shape = {
+      bodyLength: encodedLen(
+        [def, ...old].map((x) => x.bytes),
+        14,
+      ),
+      entries: 14,
+      sets: 8,
+    }
+    // the slice work: chains 1-2 refreshed onto o7, then 12 new lanes on o7 (the last set held)
+    const own = [1n, 2n, ...Array.from({ length: 12 }, (_, i) => BigInt(101 + i))]
+    const o7 = old[6]!
+    const work = own.map((chain) => ({ record: true, lane: { off: false }, chain }))
+    const slices = memberSlices(work, shape, 48, {
+      of: (w) => ({ entry: w.chain > 100n, set: o7 }),
+      storedSets: [def, ...old],
+      // another member's record moves chain 8 (on o1) onto o6
+      refreshed: [old[5]!],
+    })
+    assert.ok(slices.length >= 3, String(slices.length))
+    const foreign = new Map([[8n, old[5]!]])
+    let now = stored
+    for (const [k, slice] of slices.entries()) {
+      const chains = slice.part.map((w) => w.chain)
+      const passed = new Map<bigint, ModelSet>([...chains.map((c) => [c, o7] as const), ...foreign])
+      const landed = modelMerge(now, def, passed, chains)
+      assert.ok(landed.maxPerPlacement <= memberPlaceCompares(0, 8, 1))
+      if (k > 0) {
+        const simulated = modelMerge(stored, def, passed, chains)
+        const hits = 1
+        const extra = slice.computeExtra! + foreignPlacementExtra(hits)
+        const added = modelCost(landed) - modelCost(simulated)
+        assert.ok(extra >= added, `slice ${k}: ${extra} < ${added}`)
+        assert.ok(
+          landed.compares <=
+            memberMergeCompares(slice.shape.sets, landed.section.sets.length, chains.length) +
+              foreignPlacementExtra(hits) / MEMBER_CCV_CU_PER_SET_COMPARE,
+        )
+      }
+      now = landed.section
     }
   })
 })
