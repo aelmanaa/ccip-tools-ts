@@ -47,7 +47,11 @@ import type {
 import { type ParsedPoolGroupRef, decodeOwned, readPoolGroup, validateSelector } from './common.ts'
 import { readFenceOf } from './group-sync.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
-import { reopenedAdmissions, requireAdmissionAcknowledged } from './members-common.ts'
+import {
+  reopenedAdmissions,
+  reopenedAdmissionsByLane,
+  requireAdmissionAcknowledged,
+} from './members-common.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -251,15 +255,18 @@ export class SetPoolGroupPause extends PoolGroupWriteOperation<
     }
     if (group.paused === paused && recordFlags.every((f) => f === paused))
       return { group: ref.group, items: [], judge: null, expected, extra: {} }
-    const reopened = paused
-      ? []
-      : await reopenedAdmissions(
+    const { all: reopened, laneless } = paused
+      ? { all: [], laneless: [] }
+      : await reopenedAdmissionsByLane(
           this.name,
           chain,
           ref,
           records.map((r) => ({ ...r, after: { ...r.record, groupPaused: false } })),
         )
-    requireAdmissionAcknowledged(this.name, reopened, parsed.acknowledged)
+    // decision 40-4 (as 77d5d2d5 for setPoolGroupChainLanes): a lift changes no admission; the
+    // lanes that exist go live under the guard's live check, so only a member without a lane (which
+    // anyone could materialize live after the lift) needs the acknowledgement
+    requireAdmissionAcknowledged(this.name, laneless, parsed.acknowledged)
     // b2 W1: a fenced group's pause is one write to its GroupSync, at any chain count
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setGroupPause({ paused })

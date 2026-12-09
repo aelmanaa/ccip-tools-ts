@@ -714,6 +714,39 @@ describe('review S7 M5: op-level gate wiring', () => {
     assert.equal(await lift([]), 'acknowledgeLiveAdmission')
   })
 
+  it('decision 40-4: a setPoolGroupPause lift acknowledges only members without a lane (the lanes that exist are judged live)', async () => {
+    const op = POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupPause
+    const member = (paid: bigint[]) => ({
+      pubkey: poolGroupPdas.groupMember(PROGRAM, MINT),
+      account: {
+        data: memberData({ chains: [SEPOLIA], paid }),
+        owner: PROGRAM,
+        lamports: 1,
+        executable: false,
+      },
+    })
+    const lift = (paid: bigint[]) =>
+      op
+        .generate(
+          groupChain(
+            (v) => Object.assign(v, { paused: true }),
+            { laneMode: 'allMembers', groupPaused: true },
+            'all',
+            { getProgramAccounts: async () => [member(paid)] },
+          ),
+          { ...asAuthority(OWNER), paused: false },
+        )
+        .then(
+          () => 'built',
+          (e: unknown) =>
+            e instanceof CCTParamsInvalidError ? String(e.context.param) : String(e),
+        )
+    // the member's lane exists (its lane payer is recorded): judged, not refused for the ack
+    assert.notEqual(await lift([SEPOLIA]), 'acknowledgeLiveAdmission')
+    // no lane yet: anyone could materialize it live after the lift
+    assert.equal(await lift([]), 'acknowledgeLiveAdmission')
+  })
+
   it('m2: setPoolGroupPause needs a pause role even when the flag is unchanged', async () => {
     const pause = POOL_GROUP_PAUSE_OPERATIONS.setPoolGroupPause
     const chain = groupChain()

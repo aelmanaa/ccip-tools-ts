@@ -1175,9 +1175,11 @@ export type SetPoolGroupPauseParams = PoolGroupWriteParams & {
   /** `true` to pause every lane of the group, `false` to lift the group pause. */
   paused: boolean
   /**
-   * The (member, chain) pairs a lift re-opens: on every chain record whose driven lanes run again,
-   * each member it admits that lists the chain (their lanes go live, or become materializable live
-   * by anyone). A lift is refused unless each is listed here; sealed into the snapshot.
+   * The (member, chain) pairs a lift re-opens that have no lane yet: on every chain record whose
+   * driven lanes run again, each member it admits that lists the chain and has no lane there
+   * (materializable live by anyone after the lift). A lift is refused unless each is listed here;
+   * sealed into the snapshot. Members whose lane exists are not asked: their lanes go live under
+   * the write guard's live check.
    */
   acknowledgeLiveAdmission?: PoolGroupLaneKey[]
 }

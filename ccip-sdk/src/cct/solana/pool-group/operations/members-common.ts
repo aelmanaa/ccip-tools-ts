@@ -252,6 +252,18 @@ export const admitsLive = (
  * @internal
  */
 export async function reopenedAdmissions(
+  ...args: Parameters<typeof reopenedAdmissionsByLane>
+): Promise<PoolGroupLaneKey[]> {
+  return (await reopenedAdmissionsByLane(...args)).all
+}
+
+/**
+ * {@link reopenedAdmissions}, with the members among them that have no lane on the chain yet
+ * (`laneless`: none in their `lane_payers`), which anyone could materialize live after the lift;
+ * the others' lanes exist and go live under the write guard's live check (decision 40-4).
+ * @internal
+ */
+export async function reopenedAdmissionsByLane(
   operation: string,
   chain: SolanaChain,
   ref: Pick<ParsedPoolGroupRef, 'program' | 'group'>,
@@ -264,7 +276,7 @@ export async function reopenedAdmissions(
       'groupPaused' | 'drivenLanesPaused' | 'pausedOutbound' | 'pausedInbound'
     >
   }[],
-): Promise<PoolGroupLaneKey[]> {
+): Promise<{ all: PoolGroupLaneKey[]; laneless: PoolGroupLaneKey[] }> {
   // a record in 'off', or a subset with no bit set, admits nobody: no member listing for it (n1)
   const admitsSome = (r: (typeof records)[number]) =>
     'allMembers' in r.record.laneMode ||
@@ -273,20 +285,25 @@ export async function reopenedAdmissions(
   const reopened = records.filter(
     (r) => admitsSome(r) && !chainRunsDriven(r.record) && chainRunsDriven(r.after),
   )
-  if (!reopened.length) return []
+  if (!reopened.length) return { all: [], laneless: [] }
   const members = await listPoolGroupMembers(operation, chain, ref.program, ref.group, {
     param: 'acknowledgeLiveAdmission',
     fix: 'finding the members a lift re-opens needs it; use an RPC that serves getProgramAccounts',
   })
-  return reopened.flatMap(({ selector, record, data }) =>
-    members
-      .filter(
-        ({ member }) =>
-          memberChainsOf(member).has(selector) &&
-          poolGroupChainAdmits(record, data, member.memberIndex),
+  const all: PoolGroupLaneKey[] = []
+  const laneless: PoolGroupLaneKey[] = []
+  for (const { selector, record, data } of reopened)
+    for (const { member } of members) {
+      if (
+        !memberChainsOf(member).has(selector) ||
+        !poolGroupChainAdmits(record, data, member.memberIndex)
       )
-      .map(({ member }) => ({ tokenAddress: member.mint, remoteChainSelector: selector })),
-  )
+        continue
+      const key = { tokenAddress: member.mint, remoteChainSelector: selector }
+      all.push(key)
+      if (!member.lanePayers.some((p) => p.remoteChainSelector === selector)) laneless.push(key)
+    }
+  return { all, laneless }
 }
 
 /**
