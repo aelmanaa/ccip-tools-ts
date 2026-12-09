@@ -777,6 +777,63 @@ describe('S4 review: hook rules (M1) and Squads pauses (M3)', () => {
     assert.equal(found.filter(missingList).length, 1)
   })
 
+  it('review R1: a lane whose external list is closed, reassigned or whose program is not executable is reported (ExternalBlocklistInvalid)', async () => {
+    const { readPoolGroupLaneStates } = await import('./operations/lane.ts')
+    const { checkLaneHooks } = await import('./lane-hooks.ts')
+    const { BorshAccountsCoder } = await import('@coral-xyz/anchor')
+    const listProgram = Keypair.generate().publicKey
+    const list = Keypair.generate().publicKey
+    const [commitment] = PublicKey.findProgramAddressSync(
+      [Buffer.from('external_blocklist'), listProgram.toBuffer(), list.toBuffer()],
+      PROGRAM,
+    )
+    const record = groupChainData({ hook: { blocklist: commitment, flags: 1 } })
+    const run = async (o: { listOwner?: PublicKey | null; executable?: boolean }) => {
+      const accounts = linked({ sources: [0, 0, 0, 1] }, record)
+      accounts.set(commitment.toBase58(), {
+        owner: PROGRAM,
+        data: Buffer.concat([
+          Buffer.from(BorshAccountsCoder.accountDiscriminator('ExternalBlocklist')),
+          Buffer.from([1, 255]),
+          listProgram.toBuffer(),
+          list.toBuffer(),
+        ]),
+      })
+      accounts.set(listProgram.toBase58(), { owner: PROGRAM, data: Buffer.alloc(0) })
+      if (o.listOwner !== null)
+        accounts.set(list.toBase58(), { owner: o.listOwner ?? listProgram, data: Buffer.alloc(8) })
+      const chain = chainWith(accounts)
+      // the mock reads every account as non-executable: the list program is (or is not) one
+      const inner = chain.connection.getMultipleAccountsInfo.bind(chain.connection)
+      Object.assign(chain.connection, {
+        getMultipleAccountsInfo: async (keys: PublicKey[]) =>
+          (await inner(keys)).map((a, i) =>
+            a && keys[i]!.equals(listProgram) ? { ...a, executable: o.executable ?? true } : a,
+          ),
+      })
+      const [state] = await readPoolGroupLaneStates(chain, PROGRAM, [
+        { mint: MINT, selector: SEPOLIA },
+      ])
+      assert.ok(state && 'chainConfig' in state)
+      const found: string[] = []
+      await checkLaneHooks(
+        chain,
+        state,
+        new Set(['outbound', 'inbound'] as const),
+        () => 'error',
+        (c, sev, r) => found.push(`${c} ${sev}: ${r}`),
+        false,
+      )
+      return found.filter((f) => /ExternalBlocklistInvalid/.test(f))
+    }
+    assert.deepEqual(await run({}), [])
+    const closed = await run({ listOwner: null })
+    assert.equal(closed.length, 1)
+    assert.match(closed[0]!, /^HOOK_CALLER_MISSING error: .*does not exist/)
+    assert.match((await run({ listOwner: Keypair.generate().publicKey }))[0] ?? '', /is owned by/)
+    assert.match((await run({ executable: false }))[0] ?? '', /not an executable program/)
+  })
+
   it('M3: a one-direction pause under Squads is refused before any RPC', async () => {
     const { POOL_GROUP_PAUSE_OPERATIONS } = await import('./operations/pauses.ts')
     const chain = chainWith(new Map())

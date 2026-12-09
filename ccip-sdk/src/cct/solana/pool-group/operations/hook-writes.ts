@@ -38,6 +38,7 @@ import {
   toBigInt,
 } from '../decode.ts'
 import { pagedBeginMetas } from '../fence.ts'
+import { isEngineForbidden } from '../lane-hooks.ts'
 import { SQUADS_EXECUTE_LOCKS, oneTransactionChecks, transactionLockBudget } from '../packer.ts'
 import {
   type PoolGroupProgramStage,
@@ -107,25 +108,6 @@ import {
 
 /** `MAX_POLICY_ENGINE_STATIC_ACCOUNTS` (base-token-pool `groups.rs:46`). */
 const MAX_ENGINE_STATIC_ACCOUNTS = 4
-
-/** `NOT_ENGINES` (hooks.rs): programs never accepted as a policy engine (the pool program too). */
-const NOT_ENGINES = [
-  SystemProgram.programId.toBase58(),
-  'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
-  'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb',
-  'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',
-  'BPFLoader2111111111111111111111111111111111',
-  'BPFLoader1111111111111111111111111111111111',
-  'BPFLoaderUpgradeab1e11111111111111111111111',
-  'LoaderV411111111111111111111111111111111111',
-  'AddressLookupTab1e1111111111111111111111111',
-  'ComputeBudget111111111111111111111111111111',
-  'Ed25519SigVerify111111111111111111111111111',
-  'KeccakSecp256k11111111111111111111111111111',
-  'Vote111111111111111111111111111111111111111',
-  'Stake11111111111111111111111111111111111111',
-  'Config1111111111111111111111111111111111111',
-]
 
 /** The single-signer item of a write. */
 const single = (
@@ -1181,7 +1163,7 @@ export function parseEngine(
     throw new CCTParamsInvalidError(operation, 'engine', 'must be an engine, or null to remove it')
   const e = (k: keyof PoolGroupPolicyEngine): unknown => Reflect.get(value, k)
   const engineProgram = parsePublicKey(operation, 'engine.program', e('program'))
-  if (engineProgram.equals(program) || NOT_ENGINES.includes(engineProgram.toBase58()))
+  if (isEngineForbidden(program, engineProgram))
     throw new CCTParamsInvalidError(
       operation,
       'engine.program',

@@ -11,7 +11,10 @@
  * @packageDocumentation
  */
 
-import { PublicKey } from '@solana/web3.js'
+import { Buffer } from 'buffer'
+
+import { BorshAccountsCoder } from '@coral-xyz/anchor'
+import { type AccountInfo, PublicKey, SystemProgram } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../solana/utils.ts'
@@ -20,6 +23,83 @@ import { decodePoolGroupIdlAccount, poolGroupPdas } from './accounts.ts'
 import { HOOK_FLAG_EXTERNAL_BLOCKLIST, decodeSections } from './decode.ts'
 import { type PoolGroupLaneState, isUnread, laneSectionsFor } from './lane.ts'
 import type { PoolGroupHookConfig } from './types.ts'
+
+/** `NOT_ENGINES` (hooks.rs `is_engine_forbidden`): programs never accepted as a policy engine besides the pool program itself (nor a provider, factory or external list program). @internal */
+export const NOT_ENGINES: readonly string[] = [
+  SystemProgram.programId.toBase58(),
+  'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+  'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb',
+  'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',
+  'BPFLoader2111111111111111111111111111111111',
+  'BPFLoader1111111111111111111111111111111111',
+  'BPFLoaderUpgradeab1e11111111111111111111111',
+  'LoaderV411111111111111111111111111111111111',
+  'AddressLookupTab1e1111111111111111111111111',
+  'ComputeBudget111111111111111111111111111111',
+  'Ed25519SigVerify111111111111111111111111111',
+  'KeccakSecp256k11111111111111111111111111111',
+  'Vote111111111111111111111111111111111111111',
+  'Stake11111111111111111111111111111111111111',
+  'Config1111111111111111111111111111111111111',
+]
+
+/** Whether the program refuses `candidate` as an engine, provider or external list program. @internal */
+export const isEngineForbidden = (program: PublicKey, candidate: PublicKey): boolean =>
+  candidate.equals(program) || NOT_ENGINES.includes(candidate.toBase58())
+
+const EXTERNAL_BLOCKLIST_DISCRIMINATOR =
+  BorshAccountsCoder.accountDiscriminator('ExternalBlocklist')
+
+/**
+ * An `ExternalBlocklist` commitment (`state_2i.rs`: discriminator, version, bump, program, list),
+ * or why it cannot be read: absent, not the pool program's, another account, or too short.
+ * @internal
+ */
+export function decodeExternalBlocklist(
+  info: AccountInfo<Buffer> | null | undefined,
+  program: PublicKey,
+): { program: string; list: string } | { error: string } {
+  if (!info) return { error: 'the commitment account does not exist' }
+  if (!info.owner.equals(program))
+    return { error: `the commitment is owned by ${info.owner.toBase58()}, not the pool program` }
+  if (!Buffer.from(info.data.subarray(0, 8)).equals(Buffer.from(EXTERNAL_BLOCKLIST_DISCRIMINATOR)))
+    return { error: 'the commitment is not an ExternalBlocklist account' }
+  if (info.data.length < 8 + 2 + 64) return { error: 'the commitment is too short' }
+  return {
+    program: new PublicKey(info.data.subarray(10, 42)).toBase58(),
+    list: new PublicKey(info.data.subarray(42, 74)).toBase58(),
+  }
+}
+
+/**
+ * Why every transfer of a lane whose hook names the external blocklist `c` reverts
+ * (`external_list_in`, `hook_checks.rs`: the list is owned by the program, the program is executable
+ * and not one the pool refuses), or `null` when it serves. The program, list and commitment are
+ * read here (one `getMultipleAccounts`).
+ * @internal
+ */
+export async function externalBlocklistRefusal(
+  chain: SolanaChain,
+  poolProgram: PublicKey,
+  commitment: PublicKey,
+  info?: AccountInfo<Buffer> | null,
+): Promise<string | null> {
+  const c = decodeExternalBlocklist(
+    info === undefined ? await chain.connection.getAccountInfo(commitment) : info,
+    poolProgram,
+  )
+  if ('error' in c) return c.error
+  const program = new PublicKey(c.program)
+  const list = new PublicKey(c.list)
+  if (isEngineForbidden(poolProgram, program))
+    return `its list program ${c.program} is one the pool refuses`
+  const [p, l] = await getMultipleAccountsInfoPaged(chain.connection, [program, list])
+  if (!p?.executable) return `its list program ${c.program} is not an executable program`
+  if (!l) return `its list ${c.list} does not exist (closed)`
+  if (!l.owner.equals(program))
+    return `its list ${c.list} is owned by ${l.owner.toBase58()}, not the list program ${c.program}`
+  return null
+}
 
 /** The hook config a lane's transfers apply: its SECURITY record's, or none (inline SECURITY). */
 export function laneHook(state: PoolGroupLaneState): PoolGroupHookConfig | null {
@@ -123,6 +203,7 @@ export async function checkLaneHooks(
   const sev = (directions: ('outbound' | 'inbound')[]) =>
     directions.some((d) => open.has(d) && severity(d) === 'error') ? 'error' : 'warning'
   const external = laneHookHasExternalBlocklist(state)
+  const checks: Promise<void>[] = []
   lists.forEach((list, i) => {
     const info = infos[i]
     const kind = list === hook.allowlist ? 'allowlist' : 'blocklist'
@@ -130,6 +211,21 @@ export async function checkLaneHooks(
     // with `external`), so the post-state judged after a write may not hold it yet; the program
     // checks it and its list on every transfer (`ExternalBlocklistInvalid`)
     if (kind === 'blocklist' && external && !info && afterWrite) return
+    if (kind === 'blocklist' && external && info) {
+      // review R1: the list behind the commitment, as every transfer checks it
+      checks.push(
+        externalBlocklistRefusal(chain, state.program, new PublicKey(list), info).then((why) => {
+          if (why)
+            add(
+              'HOOK_CALLER_MISSING',
+              sev(['outbound', 'inbound']),
+              `the SECURITY hook's external blocklist ${list}: ${why}: every transfer reverts (ExternalBlocklistInvalid)`,
+              'security',
+            )
+        }),
+      )
+      return
+    }
     if (!info?.owner.equals(state.program)) {
       add(
         'HOOK_CALLER_MISSING',
@@ -158,6 +254,7 @@ export async function checkLaneHooks(
       )
     }
   })
+  await Promise.all(checks)
   if (engine) {
     const info = infos[lists.length]
     if (!info?.executable)
