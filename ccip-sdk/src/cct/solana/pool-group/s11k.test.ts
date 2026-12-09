@@ -424,20 +424,30 @@ describe('S11k: the member crank, behaviour', () => {
     assert.equal(ixs[1]!.keys[5]!.isWritable, false)
   })
 
-  it('review R3: a later slice is sized on the section its earlier slices grew (entries, sets, body)', () => {
+  // the program's sizes (`base-token-pool/src/mint_ccv.rs` at 8047eab): `copy_len` of a CcvCopy
+  // and `SectionRef::encoded_len` of a section body (what `merge_heap` reads as `old_len`)
+  const copyLen = (o: number, i: number, pending?: [number, number]) =>
+    4 + 32 * o + 4 + 32 * i + 8 + 1 + (pending ? 4 + 32 * pending[0] + 4 + 32 * pending[1] + 16 : 0)
+  const encodedLen = (sets: readonly number[], entries: number) =>
+    1 + 32 + 4 + sets.reduce((a, b) => a + b, 0) + 1 + 4 + 9 * entries
+
+  it('review R3, G2-8: a later slice is sized on the section its earlier slices grew (the program encoded_len and set_count)', () => {
     const work = Array.from({ length: 12 }, (_, i) => ({
       record: true,
       lane: { off: false },
       chain: BigInt(i + 1),
     }))
-    const stored = { bodyLength: 2_000, entries: 40, sets: 2 }
-    // every chain a new entry; chains 1-3 bring a new set each (300 B), the rest share stored set 'a'
+    const setA = copyLen(3, 3)
+    const setB = copyLen(1, 1)
+    const fresh = copyLen(2, 2)
+    const stored = { bodyLength: encodedLen([setB, setA], 40), entries: 40, sets: 2 }
+    // every chain a new entry; chains 1-3 bring a new set each, the rest share stored set 'a'
     const grows = {
       of: (w: (typeof work)[number]) => ({
         entry: true,
-        set: { key: w.chain <= 3n ? `new${w.chain}` : 'a', bytes: 300 },
+        set: w.chain <= 3n ? { key: `new${w.chain}`, bytes: fresh } : { key: 'a', bytes: setA },
       }),
-      storedSets: ['a', 'b'],
+      storedSets: ['b', 'a'],
     }
     const slices = memberSlices(work, stored, 48, grows)
     assert.ok(slices.length >= 2)
@@ -445,11 +455,14 @@ describe('S11k: the member crank, behaviour', () => {
     const first = slices[0]!.part
     const newSets = new Set(first.filter((w) => w.chain <= 3n).map((w) => w.chain)).size
     assert.deepEqual(slices[1]!.shape, {
-      bodyLength: 2_000 + 9 * first.length + 300 * newSets,
+      bodyLength: encodedLen(
+        [setB, setA, ...Array.from({ length: newSets }, () => fresh)],
+        40 + first.length,
+      ),
       entries: 40 + first.length,
       sets: 2 + newSets,
     })
-    // capped at 8 sets
+    // capped at 8 sets (MAX_MINT_CCV_SETS)
     const many = memberSlices(work, { bodyLength: 2_000, entries: 40, sets: 7 }, 48, {
       of: (w) => ({ entry: false, set: { key: `s${w.chain}`, bytes: 300 } }),
       storedSets: [],
@@ -459,6 +472,71 @@ describe('S11k: the member crank, behaviour', () => {
     assert.ok(
       memberSlices(work, stored, 48).every((x) => x.shape === stored || x.shape.entries === 40),
     )
+  })
+
+  it('review G2-2: a first section is sized after slice 0 with the 42 fixed bytes and the default set (set 0)', () => {
+    // a maximal default: 8 + 8 in force, 8 + 8 pending
+    const def = copyLen(8, 8, [8, 8])
+    const work = Array.from({ length: 14 }, (_, i) => ({
+      record: true,
+      lane: { off: false },
+      chain: BigInt(i + 1),
+    }))
+    const setOf = (c: bigint) => ({ key: `s${c % 3n}`, bytes: copyLen(4 + Number(c % 3n), 4) })
+    const slices = memberSlices(work, { bodyLength: 0, entries: 0, sets: 0 }, 14, {
+      of: (w) => ({ entry: true, set: setOf(w.chain) }),
+      storedSets: [],
+      default: { set: { key: 'default', bytes: def }, fresh: true },
+    })
+    assert.ok(slices.length >= 2)
+    // the program after slice 0: the default, then each distinct record set, one entry a chain
+    const first = slices[0]!.part
+    const distinct = [...new Map(first.map((w) => [setOf(w.chain).key, setOf(w.chain).bytes]))]
+    assert.deepEqual(slices[1]!.shape, {
+      bodyLength: encodedLen([def, ...distinct.map(([, b]) => b)], first.length),
+      entries: first.length,
+      sets: 1 + distinct.length,
+    })
+    // another source's section (overwritten): slice 0 is sized on it, slice 1 on ours
+    const foreign = { bodyLength: 3_000, entries: 30, sets: 4 }
+    const over = memberSlices(work, foreign, 14, {
+      of: (w) => ({ entry: true, set: setOf(w.chain) }),
+      storedSets: [],
+      default: { set: { key: 'default', bytes: def }, fresh: true },
+    })
+    assert.deepEqual(over[0]!.shape, foreign)
+    const f0 = over[0]!.part
+    const fd = new Set(f0.map((w) => setOf(w.chain).key))
+    assert.equal(over[1]!.shape.sets, 1 + fd.size)
+    assert.equal(over[1]!.shape.entries, f0.length)
+  })
+
+  it('review G2-2: a moved default is sized at its new length; a set another member refreshes counts from slice 1', () => {
+    const oldDef = copyLen(1, 1)
+    const newDef = copyLen(8, 8, [8, 8])
+    const setA = copyLen(2, 2)
+    const setR = copyLen(6, 6)
+    const stored = { bodyLength: encodedLen([oldDef, setA], 20), entries: 20, sets: 2 }
+    // none of these chains brings an entry or a set (refreshes onto stored 'a')
+    const work = Array.from({ length: 10 }, (_, i) => ({
+      record: true,
+      lane: { off: false },
+      chain: BigInt(i + 1),
+    }))
+    const slices = memberSlices(work, stored, 48, {
+      of: () => ({ entry: false, set: { key: 'a', bytes: setA } }),
+      storedSets: ['old', 'a'],
+      default: { set: { key: 'new', bytes: newDef }, replaces: { key: 'old', bytes: oldDef } },
+      // a stored entry whose record (passed by another member) moves it to a new schedule 'r'
+      refreshed: [{ key: 'r', bytes: setR }],
+    })
+    assert.ok(slices.length >= 2)
+    assert.deepEqual(slices[0]!.shape, stored)
+    assert.deepEqual(slices[1]!.shape, {
+      bodyLength: encodedLen([newDef, setA, setR], 20),
+      entries: 20,
+      sets: 3,
+    })
   })
 
   it("review R4: entries another member's record refreshes count in the changed list (16 B each)", () => {
@@ -567,7 +645,11 @@ describe('S11k: the member crank, behaviour', () => {
       ),
       params(),
     )
-    assert.ok(Math.max(...sizesOf(foreign)) < 6, `slices of ${sizesOf(foreign).join(', ')}`)
+    // slice 0 is sized on it; review G2-2: slice 0 overwrites it, so slice 1 is sized on the
+    // small section of this source (the default and slice 0's sets), at the fixed bound of 6
+    const fs = sizesOf(foreign)
+    assert.ok(fs[0]! < 6, `slices of ${fs.join(', ')}`)
+    assert.equal(fs[1], 6, `slices of ${fs.join(', ')}`)
   })
 
   it('gate 40 item 32, review R3/R4: a member appears once per instruction, its later slice after its first', async () => {

@@ -376,12 +376,25 @@ export const ccvSetBytes = (schedule: {
     ? 4 + 32 * schedule.upcoming.outbound.length + 4 + 32 * schedule.upcoming.inbound.length + 16
     : 0)
 
+/** The encoded size of a stored `CcvCopy` (`copy_len`: its pending set counted until refolded). */
+const storedSetBytes = (set: MintCcvSchedule): number =>
+  ccvSetBytes({
+    outbound: set.current.outbound,
+    inbound: set.current.inbound,
+    upcoming: set.pending,
+  })
+
 /** A CCV schedule's identity, for comparing a record's set with a stored one. */
 const scheduleKey = (schedule: ReturnType<typeof ccvScheduleAt>): string =>
   JSON.stringify(schedule, (_, v: unknown) => (typeof v === 'bigint' ? v.toString() : v))
 
 /** A section entry (`MintCcvChainEntry`: selector u64, set u8). */
 const ENTRY_BYTES = 9
+/**
+ * A section body's fixed bytes (`SectionRef::encoded_len`): version u8, source, the sets' u32
+ * length, `default_set` u8, the entries' u32 length.
+ */
+const SECTION_FIXED_BYTES = 1 + 32 + 4 + 1 + 4
 
 /**
  * A member's work in slices (recheck R-M2): each the longest run, at most
@@ -393,6 +406,16 @@ const ENTRY_BYTES = 9
  * stored one plus the entries and sets the earlier slices add (`grows`: a new chain entry, and the
  * set its record adds when no stored or earlier set has that schedule), sets capped at
  * {@link MAX_MINT_CCV_SETS}. Without `grows` the shape stays the stored one.
+ *
+ * Review G2-2: once slice 0 lands the stored body is the program's `encoded_len` of the merged
+ * section (`mint_ccv.rs` `SectionRef::encoded_len`: 42 fixed bytes, every set's `copy_len`, 9 B
+ * per entry) and `set_count` counts the default (always set 0, `Builder::new`):
+ * - `grows.default.fresh` (no section of this source, or another source's that is overwritten):
+ *   the shape after slice 0 starts from the 42 bytes and the default set alone;
+ * - `grows.default.replaces` (the default moved): the stored default's bytes become the new one's;
+ * - `grows.refreshed`: the sets records refreshing stored entries add (`merge_section` applies
+ *   every record of the call to every member, so another member's record may add them in any
+ *   instruction holding this member's slice): counted from slice 1 on.
  * @internal
  */
 export function memberSlices<
@@ -401,7 +424,12 @@ export function memberSlices<
   work: readonly W[],
   shape: Omit<Parameters<typeof memberSectionHeap>[0], 'lanes' | 'evict'>,
   groupChains: number,
-  grows?: { of: (w: W) => { entry: boolean; set?: MemberSliceSet }; storedSets: readonly string[] },
+  grows?: {
+    of: (w: W) => { entry: boolean; set?: MemberSliceSet }
+    storedSets: readonly string[]
+    default?: { set: MemberSliceSet; fresh?: boolean; replaces?: MemberSliceSet }
+    refreshed?: readonly MemberSliceSet[]
+  },
 ): { part: W[]; shape: Omit<Parameters<typeof memberSectionHeap>[0], 'lanes' | 'evict'> }[] {
   let projected = { ...shape }
   const setKeys = new Set(grows?.storedSets ?? [])
@@ -421,18 +449,34 @@ export function memberSlices<
   const close = (part: W[]) => {
     out.push({ part, shape: projected })
     if (!grows) return
-    const next = { ...projected }
+    let next = { ...projected }
+    const addSet = (set: MemberSliceSet) => {
+      if (setKeys.has(set.key) || next.sets >= MAX_MINT_CCV_SETS) return
+      setKeys.add(set.key)
+      next.sets += 1
+      next.bodyLength += set.bytes
+    }
+    if (out.length === 1) {
+      // review G2-2: what slice 0 writes besides its own chains
+      const d = grows.default
+      if (d?.fresh) {
+        next = { bodyLength: SECTION_FIXED_BYTES + d.set.bytes, entries: 0, sets: 1 }
+        setKeys.clear()
+        setKeys.add(d.set.key)
+      } else if (d?.replaces) {
+        next.bodyLength += d.set.bytes - d.replaces.bytes
+        setKeys.delete(d.replaces.key)
+        setKeys.add(d.set.key)
+      }
+      for (const set of grows.refreshed ?? []) addSet(set)
+    }
     for (const w of part) {
       const g = grows.of(w)
       if (g.entry) {
         next.entries += 1
         next.bodyLength += ENTRY_BYTES
       }
-      if (g.set && !setKeys.has(g.set.key) && next.sets < MAX_MINT_CCV_SETS) {
-        setKeys.add(g.set.key)
-        next.sets += 1
-        next.bodyLength += g.set.bytes
-      }
+      if (g.set) addSet(g.set)
     }
     projected = next
   }
@@ -715,6 +759,9 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
     const laneCopyFollowUps: (PoolGroupLaneKey & { source: string })[] = []
     const firstSections: string[] = []
     const defaultNow = ccvScheduleAt(sourceDefault, now)
+    const defaultSet = { key: scheduleKey(defaultNow), bytes: ccvSetBytes(defaultNow) }
+    const storedSetKey = (set: MintCcvSchedule) =>
+      scheduleKey(mintScheduleAt(scheduleInKeySpelling(set), now))
     let at = 0
     assigned.forEach((member, mi) => {
       const mint = mints[mi]!
@@ -856,9 +903,23 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             set: { key: r.schedule, bytes: r.setBytes },
           }
         },
-        storedSets: (section?.sets ?? []).map((set) =>
-          scheduleKey(mintScheduleAt(scheduleInKeySpelling(set), now)),
-        ),
+        storedSets: (section?.sets ?? []).map(storedSetKey),
+        // review G2-2: the default slice 0 writes, and the sets other members' records add
+        ...(!section
+          ? { default: { set: defaultSet, fresh: true } }
+          : heapShape.defaultMoves && {
+              default: {
+                set: defaultSet,
+                replaces: {
+                  key: storedSetKey(section.sets[section.defaultSet]!),
+                  bytes: storedSetBytes(section.sets[section.defaultSet]!),
+                },
+              },
+            }),
+        refreshed: [...entries].flatMap((c) => {
+          const r = records.get(c)
+          return r?.chainSpecific ? [{ key: r.schedule, bytes: r.setBytes }] : []
+        }),
       }
       const grown = new Set(entries)
       for (const [index, { part, shape: projected }] of memberSlices(
