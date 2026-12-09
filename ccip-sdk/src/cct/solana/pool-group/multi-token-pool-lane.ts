@@ -385,7 +385,13 @@ async function readFeeQuoterFallback(
       instructions: [new TransactionInstruction({ programId: feeQuoter, keys, data })],
     })
   } catch (err) {
-    return simulationRefused(operation, err, 'get_fallback_token_transfer_fee_v2')
+    // the FeeQuoter's own view: never named from the pool's errors (review G2-7)
+    return simulationRefused(
+      operation,
+      err,
+      'get_fallback_token_transfer_fee_v2',
+      PublicKey.default,
+    )
   }
   // the runtime records return data without its trailing zero bytes (and none at all when every
   // byte is zero), so the struct is padded back to its length
@@ -504,7 +510,7 @@ export async function quoteSolanaMultiTokenPoolTransfer(
         'finality',
         `${mint.toBase58()} does not allow this finality on the lane`,
       )
-    return simulationRefused(operation, err, 'get_pool_fee')
+    return simulationRefused(operation, err, 'get_pool_fee', program)
   }
   const format = orThrow(laneFormat(state), where)
   if (format === 'long') {

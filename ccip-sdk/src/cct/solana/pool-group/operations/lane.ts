@@ -393,7 +393,7 @@ export async function observeLane(
   } catch (err) {
     if (err instanceof CCTDataDecodeError) throw err
     if (state.kind === 'standard' && isViewRefusal(err)) return undefined
-    return simulationRefused(operation, err, 'observe_lane_group')
+    return simulationRefused(operation, err, 'observe_lane_group', state.program)
   }
 }
 

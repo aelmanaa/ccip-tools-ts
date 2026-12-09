@@ -885,7 +885,9 @@ export class GetPoolGroupChains extends SolanaQuery<
         .observeGroupChains({ offset })
         .accountsStrict({ group: ref.group })
         .view()
-        .catch((err: unknown) => simulationRefused(this.name, err, 'observe_group_chains'))
+        .catch((err: unknown) =>
+          simulationRefused(this.name, err, 'observe_group_chains', ref.program),
+        )
       chains.push(...page.map(toBigInt))
       if (page.length < OBSERVE_GROUP_CHAINS_PAGE) break
     }

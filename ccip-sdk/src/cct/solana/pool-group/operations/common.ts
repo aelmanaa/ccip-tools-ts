@@ -287,7 +287,17 @@ function viewLogs(err: unknown): string[] | undefined {
  * @throws `err` otherwise
  * @internal
  */
-export function simulationRefused(operation: string, err: unknown, view: string): never {
+export function simulationRefused(
+  operation: string,
+  err: unknown,
+  view: string,
+  /**
+   * The pool program (review G2-7): a custom code is named from the pool's errors only when the
+   * pool raised it, not a program the view calls (an engine, a provider). The default key: the
+   * view is another program's (the FeeQuoter's), never named from the pool's errors.
+   */
+  pool?: PublicKey,
+): never {
   if (!isViewRefusal(err)) throw err
   const code = customInstructionErrorCode(err)
   // Anchor's `.view()` throws its own error, whose code is in its logs (or `simulationResponse`)
@@ -297,6 +307,32 @@ export function simulationRefused(operation: string, err: unknown, view: string)
     (err instanceof AnchorError ? err.error.errorCode.number : undefined) ??
     (err instanceof ProgramError ? err.code : undefined) ??
     anchorLogError(logs)?.code
+  // the program that raised it: the first `Program <id> failed` line (a failed CPI aborts every
+  // caller after it), else what Anchor's error names
+  const raiser =
+    logs?.map((l) => /^Program (\w+) failed/.exec(l)?.[1]).find((id) => id !== undefined) ??
+    (err instanceof AnchorError || err instanceof ProgramError
+      ? err.program?.toBase58()
+      : undefined)
+  const notPool = !!pool && (raiser ? raiser !== pool.toBase58() : pool.equals(PublicKey.default))
+  if (notPool && named !== undefined && named >= 6000) {
+    const logged = anchorLogError(logs)
+    throw new CCTLaneFailsClosedError(
+      operation,
+      `the ${view} simulation failed in ${raiser ?? 'a program other than the pool'}: ${logged ? `${logged.name} (${logged.code}): ${logged.message}` : `custom error ${named}`}`,
+      {
+        cause: err instanceof Error ? err : undefined,
+        context: {
+          ...(raiser && { failingProgram: raiser }),
+          errorCode: named,
+          ...(logged && { failingProgramError: logged.name }),
+          instructionError:
+            getInstructionError(err)?.error ?? (err instanceof Error ? err.message : undefined),
+          logs,
+        },
+      },
+    )
+  }
   // the program's own errors (6000 on); a framework code (a program without the view) is not one
   const known =
     named !== undefined && named >= 6000 ? poolGroupProgramError(named, logs) : undefined

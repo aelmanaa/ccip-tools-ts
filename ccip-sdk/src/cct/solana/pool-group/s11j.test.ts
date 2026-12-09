@@ -265,4 +265,50 @@ describe('gate 40 round 2 (F-1): an Anchor view refusal names the program error'
           /GroupSyncPending/.test(e.message),
       )
   })
+
+  it('review G2-7: a code raised by a program the view calls (an engine) is not named from the pool IDL', async () => {
+    const { Keypair: K } = await import('@solana/web3.js')
+    const { ProgramError } = await import('@coral-xyz/anchor')
+    const { simulationRefused } = await import('./operations/common.ts')
+    const pool = K.generate().publicKey
+    const engine = K.generate().publicKey
+    // 6000 is a pool error too (the first custom code of every Anchor program)
+    const poolName = BASE_2I.errors.find((e) => e.code === 6000)!.name
+    // what Anchor's `.view()` throws: the code and the simulation's logs
+    const failed = (raiser: string) =>
+      new ProgramError(6000, 'x', [
+        `Program ${pool.toBase58()} invoke [1]`,
+        `Program ${engine.toBase58()} invoke [2]`,
+        'Program log: AnchorError occurred. Error Code: AmountCapExceeded. Error Number: 6000. Error Message: over the cap.',
+        `Program ${raiser} failed: custom program error: 0x1770`,
+        `Program ${pool.toBase58()} failed: custom program error: 0x1770`,
+      ])
+    // the engine raised it: named from its own Anchor log line, not as the pool's error
+    assert.throws(
+      () =>
+        simulationRefused(
+          'getMultiTokenPoolTransferQuote',
+          failed(engine.toBase58()),
+          'get_pool_fee',
+          pool,
+        ),
+      (e) =>
+        e instanceof CCTLaneFailsClosedError &&
+        e.context.failingProgram === engine.toBase58() &&
+        e.context.programError === undefined &&
+        /AmountCapExceeded/.test(e.message) &&
+        !e.message.includes(poolName),
+    )
+    // the pool raised it: named from the pool IDL, as before
+    assert.throws(
+      () =>
+        simulationRefused(
+          'getMultiTokenPoolTransferQuote',
+          failed(pool.toBase58()),
+          'get_pool_fee',
+          pool,
+        ),
+      (e) => e instanceof CCTLaneFailsClosedError && e.context.programError === poolName,
+    )
+  })
 })

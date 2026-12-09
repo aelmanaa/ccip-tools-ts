@@ -151,7 +151,7 @@ export class GetPoolGroupRequiredCCVs extends SolanaQuery<
         const named = code === undefined ? undefined : poolGroupProgramError(code).name
         if (named && isMintCcvFailureCode(named))
           throw mintCopyRefusal(this.name, p, named, 'the simulation reverted')
-        return simulationRefused(this.name, err, 'get_required_ccvs')
+        return simulationRefused(this.name, err, 'get_required_ccvs', program)
       })
     const feeInline = !ext || ext.classSource.fee.kind === 'inline'
     // 2i b2 (review A m-6): the view does not check the session, transfers do: a SECURITY record

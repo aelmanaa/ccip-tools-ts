@@ -191,7 +191,7 @@ export async function getGovernanceDelays(
     .methods.getGovernanceDelays()
     .accountsStrict({})
     .view()
-    .catch((err: unknown) => simulationRefused(operation, err, 'get_governance_delays'))
+    .catch((err: unknown) => simulationRefused(operation, err, 'get_governance_delays', program))
   return {
     ownerExitDelay: toBigInt(delays.ownerExitDelay),
     ownerExitWindow: toBigInt(delays.ownerExitWindow),
