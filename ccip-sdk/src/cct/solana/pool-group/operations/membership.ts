@@ -1706,6 +1706,12 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
           ])
     const withPrelude = !recipientWallet.equals(PublicKey.default)
     const memberKeys = new Set(addresses.map((a) => a.toBase58()))
+    // the recipients the leave's sweeps pay (only those creations matter to its simulation)
+    const movingRecipients = new Set(
+      swept.flatMap((sw) =>
+        sw.predictions.flatMap((p) => (p.kind === 'moved' ? [p.recipient.toBase58()] : [])),
+      ),
+    )
     const items = await fittedItems(
       this.name,
       chain,
@@ -1740,7 +1746,14 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
           `the member ${e.mint.toBase58()}${listed.length ? ` (8 + 4 accounts per each of the ${listed.length} listed fee token(s); pass budget.lookupTableAddresses with a table holding the group, its registry, the fee mints, their token programs, the member's vaults and the fee recipient's token accounts)` : ''}`,
         // the recipient's accounts (idempotent) go first on their own when a member does not fit
         // one transaction with them (Squads)
-        ...(withPrelude && { simulate: false, preludeOf: creations, splitPrelude: () => true }),
+        ...(withPrelude && {
+          simulate: false,
+          preludeOf: creations,
+          splitPrelude: () => true,
+          simulatedPrelude: (ix: TransactionInstruction) =>
+            !ix.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID) ||
+            movingRecipients.has(ix.keys[1]?.pubkey.toBase58() ?? ''),
+        }),
         // gate 40 round 2 (item 15): an idempotent token-account creation runs about 5 CPIs (the
         // token program's size query, the system account, the immutable owner, the init), the
         // leave per member and swept token about 2 (the transfer, the event)

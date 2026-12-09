@@ -762,6 +762,24 @@ describe('S9b review fixes in S9c', () => {
       [10, 3, 1],
     )
     assert.ok(items.every((i) => traceOf([i]) <= 64))
+    // the leave is simulated after the creations it needs only (all 13 would overflow the trace)
+    const only = await fittedItems(
+      'op',
+      {} as never,
+      { payer: PAYER } as never,
+      [1],
+      async () => leave,
+      {
+        describe: () => 'the member',
+        checks,
+        simulate: false,
+        preludeOf: () => creations,
+        splitPrelude: () => true,
+        cpisOf: (ixs) => ixs.reduce((n, ix) => n + (ix === leave ? 26 : 5), 0),
+        simulatedPrelude: (ix) => ix === creations[4],
+      },
+    )
+    assert.deepEqual(only.at(-1)!.simulateAfter, [creations[4]])
   })
   it('gate 40 round 2 (item 15): an entry that fits no transaction is refused with the limit it breaks', async () => {
     const ix = new TransactionInstruction({ programId: PROGRAM, keys: [], data: Buffer.alloc(1) })

@@ -298,6 +298,7 @@ export async function fittedItems<E>(
     admits,
     cpisOf,
     computeFactorOf,
+    simulatedPrelude,
   }: {
     /** The signers' roles of every item. */
     signerRoles?: PoolGroupPackItem['signerRoles']
@@ -347,6 +348,12 @@ export async function fittedItems<E>(
      * simulation ran on the smaller state); `undefined` for none.
      */
     computeFactorOf?: (chunk: E[]) => number | undefined
+    /**
+     * Which instructions of a moved prelude an item's simulation runs first (default: all): a
+     * leave needs only the recipient accounts its moving sweeps pay, and all of them would overflow
+     * the simulated transaction's trace (gate 40 round 2, item 15).
+     */
+    simulatedPrelude?: (ix: TransactionInstruction) => boolean
   },
 ): Promise<PoolGroupPackItem[]> {
   if (!entries.length) return []
@@ -375,7 +382,8 @@ export async function fittedItems<E>(
       ...(computeFactorOf?.(chunk) !== undefined && { computeFactor: computeFactorOf(chunk) }),
       ...(signerRoles && { signerRoles }),
       // a split prelude landed in an earlier transaction: simulated before this item
-      ...(earlier.length && preludeOf && { simulateAfter: movedOf(earlier) }),
+      ...(earlier.length &&
+        preludeOf && { simulateAfter: movedOf(earlier).filter(simulatedPrelude ?? (() => true)) }),
     }
   }
   // gate 40 round 2 (item 15): the refusal says which limit (a lookup table helps bytes, not locks)
