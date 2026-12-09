@@ -58,9 +58,9 @@ import { isUnread } from '../lane.ts'
 import {
   type MintCcvSchedule,
   type MintCcvSection,
+  MAX_MINT_CCV_SETS,
   isMintCcvFailure,
   laneOnMintCopy,
-  MAX_MINT_CCV_SETS,
   laneSecuritySource,
   readMintCcvSection,
   scheduleInKeySpelling,
@@ -843,12 +843,13 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
       }
       // review R3: later slices sized on the section the earlier ones grew
       const grows = {
-        of: (w: Work) => {
+        of: (w: Work): { entry: boolean; set?: MemberSliceSet } => {
           const r = w.record ? records.get(w.chain) : undefined
-          const onCopy = !!w.lane && !w.lane.off && !!r?.chainSpecific
+          // a chain-specific record on a lane going onto the copy: an entry, and maybe a new set
+          if (!w.lane || w.lane.off || !r?.chainSpecific) return { entry: false }
           return {
-            entry: onCopy && !entries.has(w.chain),
-            ...(onCopy && r && { set: { key: r.schedule, bytes: r.setBytes } }),
+            entry: !entries.has(w.chain),
+            set: { key: r.schedule, bytes: r.setBytes },
           }
         },
         storedSets: (section?.sets ?? []).map((set) =>
