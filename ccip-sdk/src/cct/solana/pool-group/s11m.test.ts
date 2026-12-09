@@ -62,6 +62,7 @@ import {
 import { isUnread, laneCcvSync, laneFailsClosed, readPoolGroupLaneState } from './lane.ts'
 import { MINT_CCV_SECTION_MARKER, STATE_SECTION_HEADER_LEN } from './mint-ccv.ts'
 import { decodeOwned } from './operations/common.ts'
+import { GetPoolGroupRequiredCCVs } from './operations/get-pool-group-required-ccvs.ts'
 import { POOL_GROUP_MEMBER_POLICY_OPERATIONS } from './operations/member-policies.ts'
 import {
   POOL_GROUP_MEMBERSHIP_OPERATIONS,
@@ -506,5 +507,48 @@ describe('2i-c UD-2: FINALITY_INHERITED from the operations (recheck F-m2)', () 
     assert.equal(narrower.length, 1)
     assert.equal(narrower[0]!.remoteChainSelector, SEPOLIA)
     assert.deepEqual(await run({ flags: 0, blockDepth: 5 }), [])
+  })
+})
+
+describe('decision 40-5: getPoolGroupRequiredCCVs on a stale mint copy', () => {
+  const query = (accounts: Accounts) => {
+    const data = encodeType('GetRequiredCCVsOut', (v) => Object.assign(v, { requiredCcvs: [CCV] }))
+    return new GetPoolGroupRequiredCCVs().query(
+      chainWith(accounts, {
+        simulate: async () => ({
+          context: { slot: 0 },
+          value: {
+            err: null,
+            logs: [`Program return: ${PROGRAM.toBase58()} ${data.toString('base64')}`],
+            unitsConsumed: 0,
+            returnData: null,
+          },
+        }),
+      }),
+      {
+        poolProgramAddress: PROGRAM.toBase58(),
+        tokenAddress: MINT.toBase58(),
+        remoteChainSelector: SEPOLIA,
+        amount: 1n,
+        direction: 'outbound',
+      },
+    )
+  }
+
+  it('serves the copy with a warning when it differs from the record (sends refuse GroupCcvsNotSynced); none when synced', async () => {
+    const synced = await query(before())
+    assert.equal(synced.source, 'mint-copy')
+    assert.equal(synced.synced, true)
+    assert.equal(synced.warnings, undefined)
+    // the record moved to [OTHER]; the copy still holds [CCV]
+    const stale = before()
+    stale.set(GCP.toBase58(), {
+      data: groupChainData({ ccvs: [Keypair.generate().publicKey], longFee: true }),
+      owner: PROGRAM,
+    })
+    const r = await query(stale)
+    assert.equal(r.source, 'mint-copy')
+    assert.equal(r.synced, false)
+    assert.ok(r.warnings?.some((w) => /GroupCcvsNotSynced/.test(w)))
   })
 })

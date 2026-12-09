@@ -1060,6 +1060,11 @@ export type GetPoolGroupRequiredCCVsResult = {
    * answer may still be the same, for example when both tiers are equal or no threshold is set.
    */
   finalityApplied: boolean
+  /**
+   * Set when the answer is a mint copy (2i b3a) that differs from the lane's chain record: the
+   * view serves it, but transfers and `getFee` refuse `GroupCcvsNotSynced` until a member sync.
+   */
+  warnings?: string[]
 }
 /**
  * One proposal transaction for `checkMultiTokenPoolSnapshot`: its instructions, and the lookup tables it

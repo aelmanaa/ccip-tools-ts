@@ -164,15 +164,26 @@ export class GetPoolGroupRequiredCCVs extends SolanaQuery<
         : sync?.failsClosedAt === undefined || sessionAt < sync.failsClosedAt
           ? sessionAt
           : sync.failsClosedAt
+    // labelled from the lane's flag, even when its record could not be compared
+    const source =
+      !ext || !fromGroup ? 'inline' : laneOnMintCopy(ext) ? 'mint-copy' : 'pool-group-copy'
     return {
       ccvs: decodeCCVs(requiredCcvs),
-      // labelled from the lane's flag, even when its record could not be compared
-      source: !ext || !fromGroup ? 'inline' : laneOnMintCopy(ext) ? 'mint-copy' : 'pool-group-copy',
+      source,
       ...(sync && {
         epoch: sync.epoch,
         synced: sync.synced && (sessionAt === undefined || now < sessionAt),
         ...(closesAt !== undefined && { failsClosedAt: closesAt }),
       }),
+      // decision 40-5: the view serves a stale mint copy's lists (the program's get_required_ccvs
+      // checks only copy failures); the send and getFee compare it with the record and refuse
+      ...(source === 'mint-copy' &&
+        sync &&
+        !sync.synced && {
+          warnings: [
+            `the mint copy differs from the lane's chain record: these are the copy's lists, but transfers and getFee on this lane refuse GroupCcvsNotSynced until syncPoolGroupMemberCCVs refreshes the copy`,
+          ],
+        }),
       finalityApplied:
         !fromGroup && p.direction === 'outbound' && feeInline && p.finality !== undefined,
     }
