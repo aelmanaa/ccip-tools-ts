@@ -3165,7 +3165,8 @@ export type AssignPoolGroupMemberPoliciesParams = PoolGroupWriteParams & {
   /**
    * Resync the members' lanes after the assignment (`assign_lane_policies` with `follow_member`),
    * in the same transaction where it fits; defaults to `true`. Without it the lanes stay stale
-   * (fail closed) until `resyncPoolGroupMemberLanes` runs.
+   * (fail closed) until `resyncPoolGroupMemberLanes` runs: the result lists it first among its
+   * `followUps` (before a SECURITY move's member CCV sync, which serves only resynced lanes).
    */
   resync?: boolean
 }

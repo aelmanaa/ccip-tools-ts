@@ -398,6 +398,24 @@ describe('S11e: assignPoolGroupMemberPolicies', () => {
     assert.ok(result.findings.some((f) => f.check === 'LANE_ASSIGNMENT_STALE'))
   })
 
+  it('gate 40 finding 3: resync: false lists the lane resync as a follow-up (else the lanes stay LaneAssignmentStale)', async () => {
+    const a = accountsWith({ inline: [['CONFIG_ROLE', [HOLDER]]] })
+    const result = await op.generate(chainOf(a), params(HOLDER, { resync: false }))
+    assert.ok(!programIxs(result).some((i) => nameOf(i) === 'assignLanePolicies'))
+    assert.deepEqual(result.stale, [
+      { tokenAddress: MINT.toBase58(), remoteChainSelector: SEPOLIA },
+    ])
+    const resync = result.followUps?.find((f) => f.operation === 'resyncPoolGroupMemberLanes')
+    assert.ok(resync, JSON.stringify(result.followUps?.map((f) => f.operation)))
+    assert.deepEqual(resync.inputs, {
+      tokenAddresses: [MINT.toBase58()],
+      remoteChainSelectors: [SEPOLIA],
+    })
+    // bundled (the default): no follow-up
+    const bundled = await op.generate(chainOf(a), params(HOLDER))
+    assert.ok(!bundled.followUps?.some((f) => f.operation === 'resyncPoolGroupMemberLanes'))
+  })
+
   it('refuses a policy that does not carry the type, an unchanged source, and unknown policies', async () => {
     const a = accountsWith({ inline: [['CONFIG_ROLE', [HOLDER]]] })
     await assert.rejects(

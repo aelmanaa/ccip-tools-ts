@@ -596,6 +596,9 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
     // record); CCV changes need `confirmCCVChanges`
     const leftStale = !parsed.resync || unbundled.length > 0 || resync.unresyncable.length > 0
     const mintCopyMoved = type === 'security' && stageAtLeast(parsed.programStage, '2i-b3a')
+    // gate 40 finding 3: lanes left stale on purpose need their resync before anything else (the
+    // member sync below serves only lanes already following the new source)
+    const deferred = parsed.resync ? [] : resync.lanes
     return {
       group: ref.group,
       items,
@@ -607,8 +610,21 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
         'assign.mints': members.map((m) => m.mint),
         'assign.records': records.map((r) => r.toBase58()),
       },
-      ...((groupBits.length || mintCopyMoved) && {
+      ...((groupBits.length || mintCopyMoved || deferred.length) && {
         followUps: () => [
+          ...(deferred.length
+            ? [
+                {
+                  operation: 'resyncPoolGroupMemberLanes',
+                  reason:
+                    "resync: false left the members' lanes on their old assignment (stale: every transfer fails LaneAssignmentStale): resync them (permissionless) before the other follow-ups",
+                  inputs: {
+                    tokenAddresses: [...new Set(deferred.map((l) => l.mint.toBase58()))],
+                    remoteChainSelectors: [...new Set(deferred.map((l) => l.selector))],
+                  },
+                },
+              ]
+            : []),
           ...groupBits.map(({ selector, mints }) => ({
             operation: 'setPoolGroupChainLanes',
             reason: `the members back on the group's records are still listed in the group's subset for chain ${selector} from before: their lanes there are admitted as listed; remove them if that is not wanted (FR2.3)`,
@@ -621,8 +637,7 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
             ? [
                 {
                   operation: 'syncPoolGroupMemberCCVs',
-                  reason:
-                    "a SECURITY move takes the members' lanes off the mint-level CCV copy: sync the members for their new source (permissionless) so the lanes read it again; lanes it leaves on their own copy need syncPoolGroupCCVs",
+                  reason: `a SECURITY move takes the members' lanes off the mint-level CCV copy: sync the members for their new source (permissionless${deferred.length ? ', after the lane resync above: it serves only lanes that follow the new source' : ''}) so the lanes read it again; lanes it leaves on their own copy need syncPoolGroupCCVs`,
                   inputs: {
                     ...(policyId !== null && { policyId }),
                     tokenAddresses: members.map((m) => m.mint),
