@@ -1,10 +1,12 @@
 /**
- * The program's own random cases for `update_member_remote_tokens` (chainlink-ccip-solana f00a2e9,
+ * The program's own random cases for `update_member_remote_tokens` (chainlink-ccip-solana 9aa10b7,
  * `base-token-pool/src/member_section/tests.rs`: `Rng`, `token`, `random_list`, `random_update`),
  * ported to TS so a case's inputs are rebuilt here from the seed; the expected outcomes come from
- * the program's `member_section.rs` itself (`member-update-vectors-f00a2e9.json`).
+ * the program's `member_section.rs` itself (`member-update-vectors-9aa10b7.json`; regenerated from
+ * f00a2e9 with the same cases and outcomes, byte for byte: fix round 1 changed only the capacity of
+ * the re-check's and the owner index's buffers).
  *
- * The fixture is produced by `docs-cct-foundry-notes/solana-groups/tools/vecgen-2id/gen.sh f00a2e9
+ * The fixture is produced by `docs-cct-foundry-notes/solana-groups/tools/vecgen-2id/gen.sh 9aa10b7
  * 1000`: it copies `member_section.rs` from the program at that ref (Anchor derives and the test
  * module dropped, `anchor_lang` shimmed), draws the same cases with the program's generators, and
  * runs `check_update_shape`, `plan_update`, `owner_may_update` (`member_list` false, true) and

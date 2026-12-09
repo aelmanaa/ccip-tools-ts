@@ -1,7 +1,7 @@
 /**
  * 2i-d: the offline simulator of `update_member_remote_tokens` against the program's own outcomes
  * (1,000 cases drawn by the program's generators and run through its `member_section.rs` at
- * f00a2e9), the program's named unit cases (U2 golden vector, U3 refusals and precedence, M1, M13,
+ * 9aa10b7), the program's named unit cases (U2 golden vector, U3 refusals and precedence, M1, M13,
  * M14), and the planner's rules (design §12, review m7).
  */
 
@@ -59,10 +59,10 @@ const errorOf = (old: MemberSectionEntry[], u: MemberRemoteTokensUpdate) => {
 
 type Vector = [string, string | [string, number, number, number, number, number, string, number]]
 const VECTORS = JSON.parse(
-  readFileSync(new URL('./__tests__/member-update-vectors-f00a2e9.json', import.meta.url), 'utf8'),
+  readFileSync(new URL('./__tests__/member-update-vectors-9aa10b7.json', import.meta.url), 'utf8'),
 ) as Vector[]
 
-describe('2i-d simulator: the program outcomes (f00a2e9 member_section.rs, its own generators)', () => {
+describe('2i-d simulator: the program outcomes (9aa10b7 member_section.rs, its own generators)', () => {
   it('every case: same refusal, or the same section bytes, counts and owner gate', () => {
     let i = 0
     const seen = { ok: 0, refused: 0, ownerOk: 0, big: 0 }
