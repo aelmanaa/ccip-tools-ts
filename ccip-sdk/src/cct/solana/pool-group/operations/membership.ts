@@ -79,6 +79,7 @@ import {
 import {
   type ListedFeeToken,
   type SweepPrediction,
+  ATA_CREATION_CPIS,
   feeMintOwner,
   isTokenProgram,
   joinListedMetas,
@@ -1566,13 +1567,6 @@ async function closeLanesB1Extras(
 type ParsedCloseMembers = ParsedGroupWrite & {
   lanes: { mints: PublicKey[] } | { members: PublicKey[] }
 }
-
-/**
- * CPIs one idempotent associated-token-account creation runs when it creates (the token program's
- * size query, the system account, the immutable owner, the init, and one spare): its instruction
- * trace weight beside its own top-level entry (gate 40 round 2, item 15). @internal
- */
-const ATA_CREATION_CPIS = 5
 
 /** Closes memberships: the token owner (leaving), or a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder (removing). */
 export class ClosePoolGroupMembers extends PoolGroupWriteOperation<

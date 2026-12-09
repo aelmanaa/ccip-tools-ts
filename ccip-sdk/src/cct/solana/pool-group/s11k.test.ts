@@ -1143,3 +1143,60 @@ describe('S11k: phase 3 fix round, b2 others', () => {
     assert.ok(!one.expectedEvents?.length)
   })
 })
+
+describe('decision 40-2: setPoolGroupFeeTokens back-fills the members fee vaults of newly listed tokens', () => {
+  it('creates each missing vault at the Router vault_ata, idempotently, after the list; none for an existing one', async () => {
+    const { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } = await import('@solana/spl-token')
+    const { POOL_GROUP_FEE_TOKEN_OPERATIONS } = await import('./operations/fee-tokens.ts')
+    const { PublicKey: PK } = await import('@solana/web3.js')
+    const accounts = groupAccounts({ inline: [['FEE_COLLECTOR_ROLE', [HOLDER]]] })
+    const [kept, added] = [Keypair.generate().publicKey, Keypair.generate().publicKey]
+    const mintData = Buffer.alloc(82)
+    mintData[45] = 1
+    for (const m of [kept, added])
+      accounts.set(m.toBase58(), { data: mintData, owner: TOKEN_PROGRAM_ID })
+    // the Router's `vault_ata` (ccip-common seed.rs:80-95): PDA[b"fee_vault", mint] of the pool
+    const vaultOf = (mint: PublicKey, fee: PublicKey) =>
+      getAssociatedTokenAddressSync(
+        fee,
+        PK.findProgramAddressSync([Buffer.from('fee_vault'), mint.toBuffer()], PROGRAM)[0],
+        true,
+        TOKEN_PROGRAM_ID,
+      )
+    // MINT2's vault in `added` exists already
+    accounts.set(vaultOf(MINT2, added).toBase58(), {
+      data: Buffer.alloc(165),
+      owner: TOKEN_PROGRAM_ID,
+    })
+    const chain = chainOf(accounts, '2i-b3a')
+    Object.assign(chain.connection, {
+      getMinimumBalanceForRentExemption: async (n: number) => n * 7_000,
+      getProgramAccounts: async () =>
+        [MINT, MINT2].map((m) => ({
+          pubkey: poolGroupPdas.groupMember(PROGRAM, m),
+          account: {
+            data: withMint(memberData({ refs: [0, 0, 0, 0, 0, 0], laneCount: 0 }), m),
+            owner: PROGRAM,
+            lamports: 1,
+            executable: false,
+          },
+        })),
+    })
+    const r = await POOL_GROUP_FEE_TOKEN_OPERATIONS.setPoolGroupFeeTokens.generate(chain, {
+      ...base(HOLDER),
+      feeTokens: [kept.toBase58(), added.toBase58()],
+    })
+    const ixs = r.transactions.flatMap((t) => t.instructions)
+    const set = ixs.findIndex((ix) => ix.programId.equals(PROGRAM))
+    const creations = ixs.filter(
+      (ix) => ix.programId.toBase58() === 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL',
+    )
+    // no registry yet: both tokens are new; MINT lacks both vaults, MINT2 lacks `kept` only
+    const want = [vaultOf(MINT, kept), vaultOf(MINT, added), vaultOf(MINT2, kept)].map(String)
+    assert.deepEqual(creations.map((ix) => ix.keys[1]!.pubkey.toBase58()).sort(), want.sort())
+    // idempotent (CreateIdempotent = 1), after the list
+    assert.ok(creations.every((ix) => ix.data.length === 1 && ix.data[0] === 1))
+    assert.ok(creations.every((ix) => ixs.indexOf(ix) > set))
+    assert.deepEqual(r.vaultsCreated.map((v) => v.vault).sort(), want.sort())
+  })
+})

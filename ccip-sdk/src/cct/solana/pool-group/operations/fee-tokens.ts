@@ -49,6 +49,7 @@ import {
   poolGroupPdas,
 } from '../accounts.ts'
 import type { PoolGroupEvent } from '../events.ts'
+import type { PoolGroupPackItem } from '../packer.ts'
 import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { decodeRoleTable, isParityGroup, requireGate } from '../roles.ts'
 import {
@@ -491,6 +492,13 @@ export function recipientAtaCreations(
 }
 
 /**
+ * CPIs one idempotent associated-token-account creation runs when it creates (the token program's
+ * size query, the system account, the immutable owner, the init, and one spare): its instruction
+ * trace weight beside its own top-level entry (gate 40 round 2, item 15). @internal
+ */
+export const ATA_CREATION_CPIS = 5
+
+/**
  * The idempotent creations of a member's missing vaults for the group's listed fee tokens (gate 40
  * finding 4): the Router pays a send's fee receipt to the pool in the message's fee token, into the
  * `[FEE_VAULT, mint]` PDA's token account for that fee mint (`ccip_common::seed::vault_ata`, Router
@@ -821,7 +829,7 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       registryRead,
       list.length > MAX_POOL_GROUP_FEE_TOKENS ? GROUP_REGISTRY_V3_LEN : GROUP_REGISTRY_V2_LEN,
     )
-    const findings = [
+    const findings: MultiTokenPoolLaneFinding[] = [
       ...(billing
         ? billing
             .filter((t) => !next.includes(t))
@@ -833,8 +841,56 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
               reason: `the router's billing token ${t} is not listed: a leaving member's fees in it are not swept to the group (the FEE_COLLECTOR withdraws them first with withdrawPoolGroupMemberFeeTokens)`,
             }))
         : []),
-      ...(await this.vaultFindings(chain, ref, previous, next)),
     ]
+    // the members a changed token concerns: listed once (getProgramAccounts)
+    const added = next.filter((t) => !previous.includes(t))
+    const changed = [...added, ...previous.filter((t) => !next.includes(t))]
+    let members: PublicKey[] | undefined
+    if (changed.length)
+      try {
+        members = (await listPoolGroupMembers(this.name, chain, ref.program, ref.group)).map(
+          ({ member }) => new PublicKey(member.mint),
+        )
+      } catch (err) {
+        // a finding, not a gate: an RPC without getProgramAccounts skips it, said once (review m2)
+        findings.push({
+          check: 'FEE_LIST_MOVES_BALANCE',
+          severity: 'warning',
+          tokenAddress: '',
+          remoteChainSelector: 0n,
+          reason: `the members could not be listed (${err instanceof Error ? err.message : String(err)}): the fee vault balances the change moves were not checked, and no member's vault was created for a newly listed token; check the balances, and create the vaults (or let the next join do it) before sends pay in the new tokens`,
+        })
+      }
+    if (members?.length)
+      findings.push(...(await this.vaultFindings(chain, ref, members, added, changed)))
+    // decision 40-2: a newly listed token's vault for every member lacking it (a send paying in it
+    // fails while it is missing); idempotent, after the list
+    const created = members?.length
+      ? await missingListedFeeVaults(
+          chain,
+          ref.program,
+          parsed.payer,
+          members,
+          list.flatMap((mint, i) =>
+            added.includes(mint.toBase58()) ? [{ mint, info: mintInfos[i] }] : [],
+          ),
+        )
+      : new Map<string, TransactionInstruction[]>()
+    const vaultItems: PoolGroupPackItem[] = [...created].flatMap(([mint, ixs]) =>
+      ixs.map((ix) => ({
+        tokenAddresses: [mint],
+        instructions: [ix],
+        cpis: ATA_CREATION_CPIS,
+        signerRoles: { [parsed.payer.toBase58()]: 'payer' as const },
+      })),
+    )
+    const vaultsCreated = [...created].flatMap(([mint, ixs]) =>
+      ixs.map((ix) => ({
+        tokenAddress: mint,
+        feeTokenMint: ix.keys[3]!.pubkey.toBase58(),
+        vault: ix.keys[1]!.pubkey.toBase58(),
+      })),
+    )
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setGroupFeeTokens(list)
       .accountsStrict({
@@ -855,6 +911,7 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
           signerRoles: { [authority.toBase58()]: 'pool-group-role' },
           ...(!registryInfo && { createdPdas: [registryAddress] }),
         },
+        ...vaultItems,
       ],
       judge: null,
       findings,
@@ -864,7 +921,13 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
         'registry.feeTokens': previous,
       },
       expectedEvents: ['GroupFeeTokensSet'],
-      extra: { registry: change, rentLamports: rent, previousFeeTokens: previous, feeTokens: next },
+      extra: {
+        registry: change,
+        rentLamports: rent,
+        previousFeeTokens: previous,
+        feeTokens: next,
+        vaultsCreated,
+      },
       outcomes: (events) => feeTokensOutcome(events, ref.group),
     }
   }
@@ -877,28 +940,10 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
   private async vaultFindings(
     chain: SolanaChain,
     ref: ParsedPoolGroupRef,
-    previous: readonly string[],
-    next: readonly string[],
+    members: readonly PublicKey[],
+    added: readonly string[],
+    changed: readonly string[],
   ): Promise<MultiTokenPoolLaneFinding[]> {
-    const added = next.filter((t) => !previous.includes(t))
-    const removed = previous.filter((t) => !next.includes(t))
-    const changed = [...added, ...removed]
-    if (!changed.length) return []
-    let members
-    try {
-      members = await listPoolGroupMembers(this.name, chain, ref.program, ref.group)
-    } catch (err) {
-      // a finding, not a gate: an RPC without getProgramAccounts skips it, said once (review m2)
-      return [
-        {
-          check: 'FEE_LIST_MOVES_BALANCE',
-          severity: 'warning',
-          tokenAddress: '',
-          remoteChainSelector: 0n,
-          reason: `the members' fee vault balances the change moves were not checked (the members could not be listed: ${err instanceof Error ? err.message : String(err)}); check them before the change`,
-        },
-      ]
-    }
     if (!members.length) return []
     const mintInfos = await getMultipleAccountsInfoPaged(
       chain.connection,
@@ -907,7 +952,7 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
     const owners = new Map(changed.map((t, i) => [t, mintInfos[i]?.owner]))
     const pairs = vaultFindingPairs(
       ref.program,
-      members.map(({ member }) => member.mint),
+      members.map((m) => m.toBase58()),
       changed,
       owners,
     )

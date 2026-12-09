@@ -1860,8 +1860,8 @@ export type PoolGroupMemberEntry = {
  * Before its join, each member's missing fee vaults are created (idempotent, the payer pays the
  * rent): its own mint's, and one per fee token the group lists (`setPoolGroupFeeTokens`), where the
  * Router pays a send's fee receipt to the pool when the sender pays in that token (a send paying
- * in a fee token whose vault is missing fails, `InvalidAccountData`). List the fee tokens before
- * members join: a later listing does not create the vaults of members already in the group.
+ * in a fee token whose vault is missing fails, `InvalidAccountData`). A token listed later gets the
+ * vaults of the members already in the group from `setPoolGroupFeeTokens`.
  */
 export type JoinPoolGroupParams = PoolGroupWriteParams & {
   /** System-owned, non-executable; defaults to `authority`. Pre-flighted. */
@@ -2008,6 +2008,12 @@ export type ClosePoolGroupMembersResult = {
 /**
  * `set_group_fee_tokens` (2h group 3, G6): the fee tokens a leaving member's vault is swept in,
  * besides its own mint. `FEE_COLLECTOR_ROLE` only; the group must be at version 3.
+ *
+ * Each newly listed token's fee vault is created for every current member that lacks it (the
+ * Router pays a send's fee receipt in that token there, and fails the send while it is missing):
+ * idempotent creations after the list, the payer paying the rent (about 0.002 SOL each), packed
+ * within the instruction trace. Without `getProgramAccounts` the members cannot be listed: none is
+ * created, and a warning says so.
  */
 export type SetPoolGroupFeeTokensParams = PoolGroupWriteParams & {
   /**
@@ -2032,6 +2038,8 @@ export type SetPoolGroupFeeTokensResult = {
   previousFeeTokens: string[]
   /** The list written (from `GroupFeeTokensSet` when signed). */
   feeTokens: string[]
+  /** The members' fee vaults created for newly listed tokens (decision 40-2). */
+  vaultsCreated: { tokenAddress: string; feeTokenMint: string; vault: string }[]
 }
 
 /**
