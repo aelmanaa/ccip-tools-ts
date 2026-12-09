@@ -955,19 +955,28 @@ export async function recordTableFollowUps(
   records: ReadonlySet<string>,
   addresses: readonly PublicKey[],
   why: string,
+  /**
+   * The group PDA among `records` (review G2-5): a table holding it but no chain record (a join,
+   * member or group-only table) is a record table only when no passed table holds a chain record.
+   */
+  group?: string,
 ): Promise<PoolGroupFollowUp[]> {
   // gate 40 round 2 (F-7): the record tables are one set: an address any of them holds is held; the
   // rest goes once, into the first record table with room, and only what none has room for into a
   // new table (each table used to be extended, and each full one to ask for a new table, per write)
-  const recordTables: { lookupTable: string; size: number }[] = []
+  const chainTables: { lookupTable: string; size: number }[] = []
+  const groupTables: { lookupTable: string; size: number }[] = []
   const held = new Set<string>()
   for (const lookupTable of tables ?? []) {
     const { value } = await chain.connection.getAddressLookupTable(new PublicKey(lookupTable))
     if (!value) continue
     const keys = value.state.addresses.map((a) => a.toBase58())
     keys.forEach((k) => held.add(k))
-    if (keys.some((k) => records.has(k))) recordTables.push({ lookupTable, size: keys.length })
+    if (keys.some((k) => records.has(k) && k !== group))
+      chainTables.push({ lookupTable, size: keys.length })
+    else if (keys.some((k) => records.has(k))) groupTables.push({ lookupTable, size: keys.length })
   }
+  const recordTables = chainTables.length ? chainTables : groupTables
   if (!recordTables.length) return []
   let missing = [...new Set(addresses.map((a) => a.toBase58()))].filter((a) => !held.has(a))
   const out: PoolGroupFollowUp[] = []

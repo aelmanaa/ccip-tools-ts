@@ -485,6 +485,7 @@ export class SetPoolGroupFence extends PoolGroupWriteOperation<
             ]),
             [poolGroupPdas.groupSync(ref.program, ref.group)],
             'add its GroupSync (transfers and Begins carry it from now on)',
+            ref.group.toBase58(),
           )),
         )
         break

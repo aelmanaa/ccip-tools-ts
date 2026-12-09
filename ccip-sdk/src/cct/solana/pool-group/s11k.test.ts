@@ -1021,6 +1021,54 @@ describe('S11k: phase 3 fix round, b2 others', () => {
     )
   })
 
+  it('review G2-5: a table holding the group but no chain record is a record table only when none holds a chain record', async () => {
+    const records = Array.from({ length: 3 }, (_, i) =>
+      poolGroupPdas.groupChain(PROGRAM, GROUP, BigInt(i + 1)),
+    )
+    const [joinTable, recordTable] = [key(94), key(95)]
+    const chainOf2 = (holds: Map<string, PublicKey[]>) =>
+      ({
+        connection: {
+          getAddressLookupTable: async (t: PublicKey) => ({
+            value: { state: { addresses: holds.get(t.toBase58()) ?? [] } },
+          }),
+        },
+      }) as never
+    const fresh = poolGroupPdas.groupChain(PROGRAM, GROUP, 9n)
+    // the join table (the group, its registry, a fee mint) passed first: the new record still
+    // goes to the table holding the chain records (setPoolGroupDefault is passed that one)
+    const out = await recordTableFollowUps(
+      chainOf2(
+        new Map([
+          [joinTable.toBase58(), [GROUP, key(96), key(97)]],
+          [recordTable.toBase58(), [GROUP, ...records]],
+        ]),
+      ),
+      [joinTable.toBase58(), recordTable.toBase58()],
+      new Set([GROUP.toBase58(), ...records.map(String)]),
+      [fresh],
+      'why',
+      GROUP.toBase58(),
+    )
+    assert.deepEqual(
+      out.map((f) => [f.operation, f.inputs?.lookupTable]),
+      [['extendLookupTable', recordTable.toBase58()]],
+    )
+    // a group with no chain yet: its group-only table is its record table (gate 40 item 28)
+    const first = await recordTableFollowUps(
+      chainOf2(new Map([[joinTable.toBase58(), [GROUP, key(96)]]])),
+      [joinTable.toBase58()],
+      new Set([GROUP.toBase58()]),
+      [fresh],
+      'why',
+      GROUP.toBase58(),
+    )
+    assert.deepEqual(
+      first.map((f) => [f.operation, f.inputs?.lookupTable]),
+      [['extendLookupTable', joinTable.toBase58()]],
+    )
+  })
+
   it('gate 40 round 2 (F-7): an address one record table holds is never asked again; a new table only when every one is full', async () => {
     const records = Array.from({ length: 300 }, (_, i) =>
       poolGroupPdas.groupChain(PROGRAM, GROUP, BigInt(i + 1)),

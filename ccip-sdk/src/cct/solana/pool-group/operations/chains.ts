@@ -184,6 +184,7 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
       others,
       [record],
       'add the new chain record, or setPoolGroupDefault will not find it there',
+      ref.group.toBase58(),
     )
     const followUps: PoolGroupFollowUp[] = [
       // 2h (G14): Connection and RemotePool have no default: the record starts with no pools,
