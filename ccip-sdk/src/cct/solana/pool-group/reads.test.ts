@@ -569,7 +569,7 @@ describe('hook lists', () => {
     accounts.set(commitment.toBase58(), {
       owner: PROGRAM,
       data: Buffer.concat([
-        Buffer.alloc(8),
+        Buffer.from(BorshAccountsCoder.accountDiscriminator('ExternalBlocklist')),
         Buffer.from([1, 255]),
         listProgram.toBuffer(),
         list.toBuffer(),
@@ -579,6 +579,7 @@ describe('hook lists', () => {
       ...p,
       record: record.toBase58(),
     })
+    assert.equal(hooks.external?.commitment, commitment.toBase58())
     // before the fix the commitment was read as a pool list and the read threw "not a hook list"
     assert.deepEqual(
       hooks.lists.map((l) => l.kind),
@@ -587,6 +588,18 @@ describe('hook lists', () => {
     assert.ok(hooks.external, 'the external list is read')
     assert.equal(hooks.external.list, list.toBase58())
     assert.equal(hooks.external.program, listProgram.toBase58())
+    // review R2: a commitment that cannot be read is reported with why, never as no list
+    const read = () =>
+      new GetPoolGroupHooks().query(chainWith(accounts), { ...p, record: record.toBase58() })
+    const good = accounts.get(commitment.toBase58())!
+    accounts.set(commitment.toBase58(), { ...good, data: Buffer.from(good.data).fill(0, 0, 8) })
+    const wrongKind = await read()
+    assert.equal(wrongKind.external?.program, null)
+    assert.match(wrongKind.external?.error ?? '', /not an ExternalBlocklist/)
+    accounts.delete(commitment.toBase58())
+    const missing = await read()
+    assert.equal(missing.external?.commitment, commitment.toBase58())
+    assert.match(missing.external?.error ?? '', /does not exist/)
   })
 })
 

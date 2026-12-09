@@ -963,12 +963,21 @@ export type GetPoolGroupHooksResult = {
   hookAuthority: string
   /** 2i P-H: the hook's flags (`HOOK_FLAG_EXTERNAL_*`); 0 on 2h. */
   hookFlags: number
-  /** 2i P-H a12: the external blocklist the hook's blocklist commits to; `null` for none. */
+  /**
+   * 2i P-H a12: the external blocklist the hook names (`hookFlags` bit 0); `null` for none. With it
+   * set, `hook.blocklist` is the commitment address, not a list. When the commitment cannot be read
+   * (missing, not the pool program's, not an `ExternalBlocklist`), `program` and `list` are `null`
+   * and `error` says why: every transfer then reverts (`ExternalBlocklistInvalid`).
+   */
   external: {
-    /** The list program. */
-    program: string
-    /** The list account. */
-    list: string
+    /** The `ExternalBlocklist` commitment (the hook's `blocklist`). */
+    commitment: string
+    /** The list program; `null` when the commitment cannot be read. */
+    program: string | null
+    /** The list account; `null` when the commitment cannot be read. */
+    list: string | null
+    /** Why the commitment cannot be read. */
+    error?: string
     /** Entries mode. */
     entries: boolean
     /** The raw remote address's entry too. */

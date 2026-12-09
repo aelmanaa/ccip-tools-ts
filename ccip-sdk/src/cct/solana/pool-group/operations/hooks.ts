@@ -24,6 +24,7 @@ import {
   keyOrNull,
   toBigInt,
 } from '../decode.ts'
+import { decodeExternalBlocklist } from '../lane-hooks.ts'
 import { POOL_GROUPS_PROGRAM_IDL } from '../program.ts'
 import type {
   GetPoolGroupHooksParams,
@@ -148,9 +149,13 @@ export class GetPoolGroupHooks extends SolanaQuery<
     // 2i P-H: the flags, the external list behind the commitment, the scoped signer
     const hookFlags = security.hookFlags
     const engine = security.hook?.policyEngine
+    // review R2: a set flag whose commitment cannot be read is reported, not dropped
     const commitment =
       hookFlags & HOOK_FLAG_EXTERNAL_BLOCKLIST && hook?.blocklist
-        ? await readExternalBlocklist(chain, program, new PublicKey(hook.blocklist))
+        ? {
+            commitment: hook.blocklist,
+            ...(await readExternalBlocklist(chain, program, new PublicKey(hook.blocklist))),
+          }
         : null
     return {
       hook,
@@ -367,16 +372,16 @@ export class HasPoolGroupListEntry extends SolanaQuery<
   }
 }
 
-/** A decoded `ExternalBlocklist` commitment (`[version, bump, program, list]`). @internal */
+/**
+ * A decoded `ExternalBlocklist` commitment (`[discriminator, version, bump, program, list]`), or
+ * `program` and `list` `null` with why it cannot be read.
+ * @internal
+ */
 export async function readExternalBlocklist(
   chain: SolanaChain,
   program: PublicKey,
   commitment: PublicKey,
-): Promise<{ program: string; list: string } | null> {
-  const info = await chain.connection.getAccountInfo(commitment)
-  if (!info || !info.owner.equals(program) || info.data.length < 8 + 2 + 64) return null
-  return {
-    program: new PublicKey(info.data.subarray(10, 42)).toBase58(),
-    list: new PublicKey(info.data.subarray(42, 74)).toBase58(),
-  }
+): Promise<{ program: string; list: string } | { program: null; list: null; error: string }> {
+  const c = decodeExternalBlocklist(await chain.connection.getAccountInfo(commitment), program)
+  return 'error' in c ? { program: null, list: null, error: c.error } : c
 }
