@@ -25,6 +25,7 @@ import {
 } from '../../../../solana/utils.ts'
 import {
   CCTDataDecodeError,
+  CCTLaneFailsClosedError,
   CCTOperationUnsupportedError,
   CCTParamsInvalidError,
 } from '../../../errors.ts'
@@ -261,15 +262,42 @@ export function isViewRefusal(err: unknown): boolean {
 }
 
 /**
- * Rethrows a refused simulation of a view as `CCTOperationUnsupportedError` (with the instruction
- * error and logs); any other error (transport) propagates unchanged.
- * @throws {@link CCTOperationUnsupportedError} if `err` is a failed simulation
+ * Rethrows a refused simulation of a view: when the pool program names its error (a lane failing
+ * closed: `GroupSyncPending`, `GroupSyncMissing`, `GroupCcvsNotSynced`, ...), as
+ * `CCTLaneFailsClosedError` whose message names it, with its recovery (gate 40 round 2, F-1: the
+ * quote's refusal read "not supported at contract version unknown"); otherwise (no program error:
+ * a program without the view) as `CCTOperationUnsupportedError`. Both carry the instruction error
+ * and logs; any other error (transport) propagates unchanged.
+ * @throws {@link CCTLaneFailsClosedError} if the program refused with a named error
+ * @throws {@link CCTOperationUnsupportedError} if `err` is another failed simulation
  * @throws `err` otherwise
  * @internal
  */
 export function simulationRefused(operation: string, err: unknown, view: string): never {
   if (!isViewRefusal(err)) throw err
   const code = customInstructionErrorCode(err)
+  // the program's own errors (6000 on); a framework code (a program without the view) is not one
+  const known = code !== undefined && code >= 6000 ? poolGroupProgramError(code) : undefined
+  if (known && !known.name.startsWith('Custom('))
+    throw new CCTLaneFailsClosedError(
+      operation,
+      `the pool program refused the ${view} simulation: ${known.text}`,
+      {
+        cause: err instanceof Error ? err : undefined,
+        context: {
+          programError: known.name,
+          ...(known.recovery && { recovery: known.recovery }),
+          instructionError:
+            getInstructionError(err)?.error ?? (err instanceof Error ? err.message : undefined),
+          logs:
+            err instanceof SendTransactionError ||
+            err instanceof ProgramError ||
+            err instanceof AnchorError
+              ? err.logs
+              : undefined,
+        },
+      },
+    )
   throw new CCTOperationUnsupportedError(operation, 'unknown', {
     cause: err instanceof Error ? err : undefined,
     context: {

@@ -12,7 +12,7 @@ import type { PublicKey, VersionedTransaction } from '@solana/web3.js'
 
 import '../../../all-chains.ts'
 import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts'
-import { CCTOperationUnsupportedError } from '../../errors.ts'
+import { CCTLaneFailsClosedError } from '../../errors.ts'
 import { chainOf } from './__tests__/b1-fixtures.ts'
 import { SYNC, syncData } from './__tests__/b2-fixtures.ts'
 import { LANE_LINKED_MARKER } from './accounts.ts'
@@ -121,8 +121,11 @@ describe('S11j: views and quotes on a fenced group pass the GroupSync (B C-1)', 
     assert.ok(s && !isUnread(s))
     await assert.rejects(
       observeLane('getPoolGroupLane', chain, s),
+      // gate 40 round 2 (F-1): named in the message too, not "not supported at contract version"
       (e) =>
-        e instanceof CCTOperationUnsupportedError && e.context.programError === 'GroupSyncPending',
+        e instanceof CCTLaneFailsClosedError &&
+        e.context.programError === 'GroupSyncPending' &&
+        /GroupSyncPending/.test(e.message),
     )
     assert.ok(keys.includes(SYNC.toBase58()))
   })
@@ -143,8 +146,11 @@ describe('S11j: views and quotes on a fenced group pass the GroupSync (B C-1)', 
         { tokenAddress: MINT.toBase58(), remoteChainSelector: SEPOLIA, amount: 1_000n },
         { program: PROGRAM, mint: MINT, selector: SEPOLIA },
       ),
+      // gate 40 round 2 (F-1): named in the message too, not "not supported at contract version"
       (e) =>
-        e instanceof CCTOperationUnsupportedError && e.context.programError === 'GroupSyncPending',
+        e instanceof CCTLaneFailsClosedError &&
+        e.context.programError === 'GroupSyncPending' &&
+        /GroupSyncPending/.test(e.message),
     )
     assert.ok(keys.includes(SYNC.toBase58()))
   })

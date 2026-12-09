@@ -9,6 +9,7 @@ import '../../../index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import {
   CCTDataDecodeError,
+  CCTLaneFailsClosedError,
   CCTOperationUnsupportedError,
   CCTParamsInvalidError,
 } from '../../errors.ts'
@@ -172,10 +173,13 @@ describe('getPoolGroupLane', () => {
     assert.ok(seen.includes(GCP.toBase58()) && seen.includes(RECORD.toBase58()))
   })
 
-  it('a refused bucket simulation throws CCTOperationUnsupportedError; transport errors propagate', async () => {
+  it('a refused bucket simulation: a named program error throws CCTLaneFailsClosedError, a framework refusal CCTOperationUnsupportedError; transport errors propagate', async () => {
     const refused = chainWith(linkedLane(), { simulate: async () => refusing(6000) })
+    await assert.rejects(new GetPoolGroupLane().query(refused, laneKey), CCTLaneFailsClosedError)
+    // 101 (InstructionFallbackNotFound): a program without the view
+    const noView = chainWith(linkedLane(), { simulate: async () => refusing(101) })
     await assert.rejects(
-      new GetPoolGroupLane().query(refused, laneKey),
+      new GetPoolGroupLane().query(noView, laneKey),
       CCTOperationUnsupportedError,
     )
     const down = chainWith(linkedLane(), {
