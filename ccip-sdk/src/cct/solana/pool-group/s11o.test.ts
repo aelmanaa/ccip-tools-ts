@@ -16,7 +16,12 @@ import { type ModelSection, type ModelSet, modelCost, modelMerge } from './__tes
 import { POOL_GROUP_REGISTRY_DISCRIMINATOR, poolGroupPdas } from './accounts.ts'
 import { GROUP, MINT, PROGRAM } from './fixtures.test.helpers.ts'
 import { POOL_GROUP_FEE_TOKEN_OPERATIONS } from './operations/fee-tokens.ts'
-import { memberSlices } from './operations/member-ccvs.ts'
+import {
+  MEMBER_CCV_CU_PER_SET_COMPARE,
+  foreignPlacementExtra,
+  memberMergeCompares,
+  memberSlices,
+} from './operations/member-ccvs.ts'
 import { recordTableFollowUps } from './operations/write-common.ts'
 
 // the program's sizes (`base-token-pool/src/mint_ccv.rs`): `copy_len` of a CcvCopy (`:382-391`)
@@ -321,5 +326,22 @@ describe('review R3-7: the record table is the one holding the most chain record
       out.map((f) => [f.operation, f.inputs?.lookupTable]),
       [['extendLookupTable', recordTable.toBase58()]],
     )
+  })
+})
+
+describe('review 43 m-4: Builder::place compares set 0 twice', () => {
+  it('a placement at the 8-set cap costs 9 same_schedule calls; the bound counts them', () => {
+    // a first section: 7 lanes add sets 1-7 (the cap with the default), then 50 lanes land on set 7
+    const def = { key: 'default', bytes: copyLen(1, 1) }
+    const sets = Array.from({ length: 7 }, (_, i) => ({ key: `s${i + 1}`, bytes: copyLen(2, 2) }))
+    const lanes = Array.from({ length: 57 }, (_, i) => BigInt(i + 1))
+    const passed = new Map(lanes.map((c, i) => [c, sets[Math.min(i, 6)]!]))
+    const work = modelMerge(undefined, def, passed, lanes)
+    assert.equal(work.section.sets.length, 8)
+    // place (mint_ccv.rs:523-536 @ 8047eab): 1 + (index + 1) calls; at the cap 9 per placement
+    assert.equal(work.compares, [2, 3, 4, 5, 6, 7, 8].reduce((a, b) => a + b, 0) + 50 * 9)
+    assert.ok(work.compares <= memberMergeCompares(0, 8, lanes.length))
+    // a foreign record placed again: up to 9 calls
+    assert.equal(foreignPlacementExtra(1), 9 * MEMBER_CCV_CU_PER_SET_COMPARE)
   })
 })

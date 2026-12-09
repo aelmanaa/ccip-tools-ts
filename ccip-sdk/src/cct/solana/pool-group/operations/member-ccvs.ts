@@ -221,24 +221,26 @@ export const MEMBER_CCV_CU_PER_ENTRY = 500
 
 /**
  * The `same_schedule` calls of one member's merge, at most (review R3-4): `Builder::place`
- * compares a placed set with set 0 and then with every set held, so up to `newSets` calls per
- * placement; placements are each old set kept (once, `kept[]`), each old entry whose record is
- * passed and each lane moving on. Then `changed_count` and `changed_entries_sized` each walk the
- * entries and compare every (new set, old set) pair once (`same_sets`).
+ * (`mint_ccv.rs:523-536` at 8047eab) compares a placed set with set 0 and then `position` runs over
+ * every set held, set 0 again included, so up to `newSets + 1` calls per placement (review 43 m-4);
+ * placements are each old set kept (once, `kept[]`), each old entry whose record is passed and each
+ * lane moving on. Then `changed_count` and `changed_entries_sized` each walk the entries and
+ * compare every (new set, old set) pair once (`same_sets`).
  * @internal
  */
 export function memberMergeCompares(oldSets: number, newSets: number, placements: number): number {
-  return (oldSets + placements) * newSets + 2 * newSets * oldSets
+  return (oldSets + placements) * (newSets + 1) + 2 * newSets * oldSets
 }
 
 /**
  * The CU another member's records add to a later slice's merge (review R3-4): each record of the
  * instruction whose chain has an entry in this member's grown section is placed again
- * (`merge_section` passes every record to every member), up to 8 `same_schedule` calls each.
+ * (`merge_section` passes every record to every member), up to 9 `same_schedule` calls each (set 0,
+ * then `position` over the 8 sets held: review 43 m-4).
  * @internal
  */
 export const foreignPlacementExtra = (hits: number): number =>
-  MEMBER_CCV_CU_PER_SET_COMPARE * MAX_MINT_CCV_SETS * hits
+  MEMBER_CCV_CU_PER_SET_COMPARE * (MAX_MINT_CCV_SETS + 1) * hits
 
 /** One member's part of a sync: its accounts and what it asks. @internal */
 export type MemberCcvSyncRequest = {
