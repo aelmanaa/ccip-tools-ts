@@ -1272,7 +1272,10 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
    * `update_member_remote_tokens` chunks instead ({@link memberUpdateItems}): each chain's change in
    * one chunk with the lanes it closes or creates paused, removals last unless the 256-chain cap
    * needs room, a uniform replacement in one chunk; every chunk is valid on the current list, so a
-   * partial run leaves a valid list and running the write again resumes it. With
+   * partial run leaves a valid list and running the write again resumes it. A proposal's re-check
+   * after part of its batch landed replays only the chunks that do not already hold and reports
+   * the member list as moved (the snapshot binds the list the chunks were planned on): generate the
+   * write again for the rest (review 43 m-8). With
    * `createLanesPaused`, each member's write goes in its own transaction with
    * `materialize_group_lanes` and `set_lane_pause(true, true)` for every lane a running chain admits
    * and the member lists without a lane yet: those lanes exist, paused, from the moment they become
@@ -1626,7 +1629,11 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       group: ref.group,
       items,
       judge: { failsClosedSeverity: 'error', drainConfirmed: lanesToClose },
-      ...(items.length > 1 && { judgeEach: true }),
+      // review 43 m-8: a proposal's update chunks are judged one transaction each, even when the
+      // re-plan from a partly executed batch needs fewer
+      ...((items.length > 1 || [...parsed.updates.values()].some((u) => u.deltas)) && {
+        judgeEach: true,
+      }),
       expected: {
         [`members.remoteTokens`]: after.map(({ mint, before }) => [
           mint,

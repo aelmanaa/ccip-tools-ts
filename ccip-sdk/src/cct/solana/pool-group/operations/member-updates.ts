@@ -26,6 +26,7 @@ import {
   type MemberSectionEntry,
   type MemberUpdateChunk,
   type MemberUpdateStep,
+  meaningOf,
   planMemberRemoteTokensUpdates,
   simulateMemberRemoteTokensUpdate,
 } from '../member-remote-tokens.ts'
@@ -159,7 +160,35 @@ export function uniformOfData(v: unknown): { token: Buffer; decimals: number } |
 }
 
 /**
- * The section after a proposal's updates, replayed on the member's current section (in order).
+ * Whether `update` already holds on `section` (it landed, or changes nothing): every chain it
+ * removes is unlisted, every chain it sets has that token and decimals (or is excluded), and the
+ * uniform entry is as it sets or clears it.
+ */
+function alreadyHolds(
+  section: readonly MemberSectionEntry[],
+  update: MemberRemoteTokensUpdate,
+): boolean {
+  const m = meaningOf(section)
+  const u = update.uniform
+  return (
+    update.remove.every((c) => !m.chains.has(c)) &&
+    update.set.every((e) =>
+      e.chains.every((c) => {
+        const t = m.chains.get(c)
+        return !!t && t.token.equals(e.token) && t.decimals === e.decimals
+      }),
+    ) &&
+    (u.kind === 'keep' ||
+      (u.kind === 'clear'
+        ? !m.uniform
+        : !!m.uniform && m.uniform.token.equals(u.token) && m.uniform.decimals === u.decimals))
+  )
+}
+
+/**
+ * The section after a proposal's updates, replayed on the member's current section (in order),
+ * from the first one that does not already hold on it (review 43 m-8: a batch re-checked after its
+ * first transactions landed replays only the rest; replaying a landed removal would be refused).
  * @throws {@link CCTParamsInvalidError} if the program would refuse one of them on the current
  *   state (the proposal is stale)
  * @internal
@@ -171,7 +200,10 @@ export function replayMemberUpdates(
   updates: readonly MemberRemoteTokensUpdate[],
 ): MemberSectionEntry[] {
   let now = [...section]
+  let first = 0
+  while (first < updates.length && alreadyHolds(now, updates[first]!)) first++
   for (const [i, u] of updates.entries()) {
+    if (i < first) continue
     const out = simulateMemberRemoteTokensUpdate(now, u)
     if (!out.ok)
       throw new CCTParamsInvalidError(

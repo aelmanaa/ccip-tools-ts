@@ -17,11 +17,13 @@ import { HOLDER, OWNER, POOL_OWNER, base, groupAccounts, put } from './__tests__
 import {
   type Ix,
   EVM,
+  MEMBER,
   accountsWith,
   chainFrom,
   distinct,
   evmToken,
   isParam,
+  memberData,
   nameOf,
   ownedState,
   programIxs,
@@ -419,5 +421,63 @@ describe('review m-7: lanes created paused ride with the chunk that lists their 
         `the lane toward ${c} is created apart from its chunk`,
       )
     }
+  })
+})
+
+describe('review m-8: a batch re-checked after its first transactions landed', () => {
+  /** Lands the proposal's first `n` updates on the member account; returns the re-check. */
+  const partly = async (section: MemberSectionEntry[], request: object, n: number) => {
+    const accounts = accountsWith(section)
+    const chain = chainFrom(accounts)
+    const r = await op.generate(chain, { ...base(HOLDER), ...request })
+    const updates = programIxs(r)
+      .filter((i) => nameOf(i) === 'updateMemberRemoteTokens')
+      .map((i) => decodedMemberUpdate(poolGroupsCoder.instruction.decode(i.data)!.data).update)
+    // `n` < 0: all but the last -n
+    const landed = n < 0 ? updates.length + n : n
+    assert.ok(updates.length > landed && landed > 0)
+    let now = section
+    for (const u of updates.slice(0, landed)) {
+      const out = simulateMemberRemoteTokensUpdate(now, u)
+      assert.ok(out.ok)
+      now = out.section
+    }
+    put(accounts, MEMBER, memberData(now))
+    return {
+      updates,
+      check: await op.recheck(
+        chain,
+        { program: PROGRAM, group: GROUP },
+        r.snapshot!,
+        r.transactions,
+      ),
+    }
+  }
+
+  it('landed set chunks (the rest one update): reported as the member list having moved, not as a refusal', async () => {
+    // the re-plan of the rest needs one update; the proposal's chunks are still judged one by one
+    const { check } = await partly(
+      distinct(0, 100),
+      { upsert: upsertOf(100, 60), removeChains: EVM.slice(0, 50).map(laneOf) },
+      -1,
+    )
+    assert.equal(check.ok, false)
+    assert.deepEqual(
+      check.changed.map((c) => c.path),
+      ['members.remoteTokens'],
+    )
+  })
+
+  it('a landed chunk carrying removals (the cap) is not replayed: the same report', async () => {
+    const { updates, check } = await partly(
+      distinct(0, 256),
+      { upsert: upsertOf(256, 25), removeChains: EVM.slice(0, 25).map(laneOf) },
+      1,
+    )
+    assert.ok(updates[0]!.remove.length > 0)
+    assert.deepEqual(
+      check.changed.map((c) => c.path),
+      ['members.remoteTokens'],
+    )
   })
 })
