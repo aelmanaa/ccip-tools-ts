@@ -1680,14 +1680,17 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
       ],
     }))
     // m2: the recipient's token account of every mint and listed token, whatever the prediction
+    // (none for no member: a split prelude moved out of the leave leaves nothing behind)
     const creations = (chunk: typeof entries) =>
-      recipientAtaCreations(parsed.payer, recipientWallet, [
-        ...chunk.map((e) => ({
-          mint: e.mint,
-          owner: pools.find((p) => p.state.mint.equals(e.mint))!.state.tokenProgram,
-        })),
-        ...listed.map((t) => ({ mint: t.mint, owner: t.info?.owner })),
-      ])
+      !chunk.length
+        ? []
+        : recipientAtaCreations(parsed.payer, recipientWallet, [
+            ...chunk.map((e) => ({
+              mint: e.mint,
+              owner: pools.find((p) => p.state.mint.equals(e.mint))!.state.tokenProgram,
+            })),
+            ...listed.map((t) => ({ mint: t.mint, owner: t.info?.owner })),
+          ])
     const withPrelude = !recipientWallet.equals(PublicKey.default)
     const memberKeys = new Set(addresses.map((a) => a.toBase58()))
     const items = await fittedItems(

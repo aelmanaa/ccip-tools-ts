@@ -354,8 +354,10 @@ export async function fittedItems<E>(
   const itemOf = async (chunk: E[]): Promise<PoolGroupPackItem> => {
     const earlier = chunk.filter((e) => split.has(e))
     // 2i a15: the signers' grants are counted while fitting (review A m2)
+    // a prelude only for the entries whose prelude was not moved out (none when all were)
+    const unsplit = chunk.filter((e) => !split.has(e))
     const instructions = attachRoleGrants(parsed.program, parsed.signerGrants ?? new Map(), [
-      ...(preludeOf?.(chunk.filter((e) => !split.has(e))) ?? []),
+      ...((unsplit.length && preludeOf?.(unsplit)) || []),
       ...kept(earlier),
       await build(chunk),
       ...((await postludeOf?.(chunk)) ?? []),

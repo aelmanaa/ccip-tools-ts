@@ -749,7 +749,9 @@ describe('S9b review fixes in S9c', () => {
         describe: () => 'the member',
         checks,
         simulate: false,
-        preludeOf: (chunk: number[]) => (chunk.length ? creations : []),
+        // a prelude that does not depend on the chunk (a leave's listed-token creations): once
+        // moved out, the leave goes without it
+        preludeOf: () => creations,
         splitPrelude: () => true,
         cpisOf: (ixs) => ixs.reduce((n, ix) => n + (ix === leave ? 26 : 5), 0),
       },
