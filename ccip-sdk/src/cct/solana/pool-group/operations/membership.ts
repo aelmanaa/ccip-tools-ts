@@ -42,7 +42,7 @@ import {
   decodePoolGroupRegistry,
   poolGroupPdas,
 } from '../accounts.ts'
-import { decodeParity, decodeSections } from '../decode.ts'
+import { POLICY_TYPE_INDEX, decodeParity, decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
 import { MAX_EXIT_NOTICES, readExitNotices, requirePausedExit } from '../exits.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
@@ -118,6 +118,12 @@ import {
   standaloneLaneCount,
   v1LanesUncheckedFinding,
 } from './member-slots.ts'
+import {
+  memberSourceReader,
+  memberWants,
+  resolveMemberRemoteToken,
+  sameResolvedToken,
+} from './member-sources.ts'
 import {
   decodedMemberUpdate,
   memberSectionOf,
@@ -1374,29 +1380,52 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
     const admitted: PoolGroupLaneKey[] = []
     // lanes a running chain admits, listed after the write, with no lane yet: created paused here
     const createPaused: PoolGroupLaneKey[] = []
-    for (const { mint, member, before, chains } of after) {
+    // review M-2: a lane is dropped iff the program's `member_wants` is false after the write (an
+    // exclusion, or no token under the lane's scope source), re-pointed iff its resolved token
+    // changes; a lane a
+    // uniform entry or a provider serves on a chain the list never names is neither
+    const connectionScope = (member: PoolGroupMemberAccount) => {
+      const id = member.policyIds[POLICY_TYPE_INDEX.connection]
+      return id === null || id === undefined
+        ? undefined
+        : poolGroupPdas.policy(ref.program, ref.group, id)
+    }
+    const sourceOf = await memberSourceReader(
+      chain,
+      parsed.programStage,
+      ref.program,
+      ref.group,
+      group,
+      after.flatMap(({ member }) => {
+        const scope = connectionScope(member)
+        return scope ? [scope] : []
+      }),
+    )
+    for (const { mint, member, before, chains, uniform, uniformBefore } of after) {
       const lanes = new Set(member.lanePayers.map((p) => p.remoteChainSelector))
       for (const s of lanes) {
         const key = { tokenAddress: mint, remoteChainSelector: s }
         const st = stateOf.get(laneId(key))
-        if (!chains.has(s)) {
-          const readable = st && !isUnread(st) ? st : undefined
+        const readable = st && !isUnread(st) ? st : undefined
+        const entry = readable && closeLaneEntry(this.name, ref.program, member, readable)
+        // a lane read follows its scope (b1: its member's connection policy); an unread one is
+        // judged by every scope it may follow (dropped when any drops it: confirmed, never closed)
+        const scopes = entry
+          ? [stageAtLeast(parsed.programStage, '2i-b1') ? entry.connectionPolicy : undefined]
+          : [undefined, connectionScope(member)]
+        const resolved = scopes.map((scope) => ({
+          was: resolveMemberRemoteToken(before, uniformBefore, s, sourceOf(scope)),
+          now: resolveMemberRemoteToken(chains, uniform, s, sourceOf(scope)),
+        }))
+        if (resolved.some((r) => !memberWants(r.now))) {
           const live = !readable || !pausedBothWays(readable)
-          dropped.push({
-            key,
-            live,
-            ...(readable && {
-              state: readable,
-              entry: closeLaneEntry(this.name, ref.program, member, readable),
-            }),
-          })
-        } else if (
-          !before.get(s)!.token.equals(chains.get(s)!.token) ||
-          before.get(s)!.decimals !== chains.get(s)!.decimals
-        )
+          dropped.push({ key, live, ...(readable && entry && { state: readable, entry }) })
+        } else if (resolved.some((r) => memberWants(r.now) && !sameResolvedToken(r.was, r.now)))
           repointed.push(key)
       }
       for (const s of chains.keys()) {
+        // an excluded chain is the member's opt-out: no lane goes live there
+        if (!chains.get(s)!.token.length) continue
         const r = records.get(s)
         const live = !lanes.has(s) && !!r && admitsLive(r.record, r.data, member.memberIndex)
         if (live && parsed.createLanesPaused)
@@ -1643,6 +1672,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       after: {
         mint: string
         member: PoolGroupMemberAccount
+        before: MemberChains
         chains: MemberChains
         uniform: MemberUniform
       }[]
@@ -1710,6 +1740,11 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         rentReceiver: new PublicKey(a.member.rentReceiver),
       }
       const touched = new Set<bigint>()
+      // review M-2: a lane on a chain neither list names is served (or no longer) by the uniform
+      // entry: its close goes with the update that changes the uniform entry
+      const unlisted = (c: bigint) => !a.before.has(c) && !a.chains.has(c)
+      let uniformTouched = false
+      const inChunk = (c: bigint) => touched.has(c) || (uniformTouched && unlisted(c))
       items.push(
         ...(await memberUpdateItems(
           this.name,
@@ -1720,9 +1755,15 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
           (update) => updateMemberRemoteTokensInstruction(client, ref, authority, member, update),
           (steps: readonly MemberUpdateStep[]) => {
             const chains = new Set(steps.flatMap((s) => (s.kind === 'uniform' ? [] : [s.chain])))
+            const uniform = steps.some((s) => s.kind === 'uniform')
             for (const c of chains) touched.add(c)
+            if (uniform) uniformTouched = true
             return lanesOf(
-              closes.filter((d) => chains.has(d.key.remoteChainSelector)),
+              closes.filter(
+                (d) =>
+                  chains.has(d.key.remoteChainSelector) ||
+                  (uniform && unlisted(d.key.remoteChainSelector)),
+              ),
               paused.filter((l) => chains.has(l.remoteChainSelector)),
             )
           },
@@ -1730,7 +1771,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         )),
       )
       // lanes on chains no chunk touches: their own items, after the chunks
-      for (const d of closes.filter((x) => !touched.has(x.key.remoteChainSelector))) {
+      for (const d of closes.filter((x) => !inChunk(x.key.remoteChainSelector))) {
         const lane = await lanesOf([d], [])
         items.push({ tokenAddresses: [a.mint], instructions: lane.instructions })
       }

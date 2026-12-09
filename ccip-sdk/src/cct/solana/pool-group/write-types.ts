@@ -1982,7 +1982,11 @@ export type SetPoolGroupMemberRemoteTokensParams = PoolGroupWriteParams & {
 
 /** Result fields of `setPoolGroupMemberRemoteTokens`. */
 export type SetPoolGroupMemberRemoteTokensResult = {
-  /** Driven lanes whose member no longer lists their chain after the write (anyone may close them). */
+  /**
+   * Driven lanes their member no longer wants after the write (anyone may close them): the chain is
+   * excluded, or nothing serves it under the lane's remote-token source (not listed under
+   * `memberList`, no uniform entry under `memberUniform`).
+   */
   staleLanes: PoolGroupLaneKey[]
   /** The dropped lanes closed in the same transaction (`closeDroppedLanes`). */
   lanesToClose: PoolGroupLaneKey[]
