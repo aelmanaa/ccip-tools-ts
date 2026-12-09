@@ -14,10 +14,12 @@ import { Buffer } from 'buffer'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { Keypair, PublicKey } from '@solana/web3.js'
+import { TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from '@solana/spl-token'
+import { Keypair, PublicKey, SystemProgram } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
+import { deriveTokenPoolFeeVaultPda } from '../programs/token-pool.ts'
 import { POOL_OWNER, base, drivenLane, groupAccounts, put } from './__tests__/b1-fixtures.ts'
 import {
   MEMBER,
@@ -40,6 +42,8 @@ import {
 } from './fixtures.test.helpers.ts'
 import type { MemberSectionEntry } from './member-remote-tokens.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from './operations/driven-lanes.ts'
+import { missingListedFeeVaults } from './operations/fee-tokens.ts'
+import { isPrefundedOnly } from './operations/lanes.ts'
 
 const materializeOp = POOL_GROUP_DRIVEN_LANE_OPERATIONS.materializePoolGroupLanes
 const closeOp = POOL_GROUP_DRIVEN_LANE_OPERATIONS.closePoolGroupLanes
@@ -147,5 +151,57 @@ describe('note 45: materialize, admission and close follow the remote-token sour
       }),
       (e: unknown) => e instanceof CCTParamsInvalidError && /GroupLaneStillEnabled/.test(e.message),
     )
+  })
+})
+
+describe('note 45: a pre-funded (lamport-only) fee vault address still gets its vault', () => {
+  const owner = (k: PublicKey, prefunded: Set<string>) =>
+    prefunded.has(k.toBase58())
+      ? {
+          lamports: 1_000_000,
+          owner: SystemProgram.programId,
+          data: Buffer.alloc(0),
+          executable: false,
+        }
+      : null
+  const chainOf = (prefunded: Set<string>) =>
+    ({
+      connection: {
+        getMultipleAccountsInfo: async (keys: PublicKey[]) => keys.map((k) => owner(k, prefunded)),
+      },
+    }) as unknown as Parameters<typeof missingListedFeeVaults>[0]
+  const feeMint = Keypair.generate().publicKey
+  const mintInfo = {
+    lamports: 1,
+    owner: TOKEN_PROGRAM_ID,
+    data: Buffer.alloc(82),
+    executable: false,
+  }
+
+  it('missingListedFeeVaults creates the vault of a lamport-only address (join, fee-token back-fill)', async () => {
+    const vault = getAssociatedTokenAddressSync(
+      feeMint,
+      deriveTokenPoolFeeVaultPda(PROGRAM, MINT),
+      true,
+    )
+    const out = await missingListedFeeVaults(
+      chainOf(new Set([vault.toBase58()])),
+      PROGRAM,
+      POOL_OWNER,
+      [MINT],
+      [{ mint: feeMint, info: mintInfo }],
+    )
+    assert.equal(out.get(MINT.toBase58())?.length, 1)
+    assert.ok(out.get(MINT.toBase58())![0]!.keys[1]!.pubkey.equals(vault))
+  })
+
+  it('missingFeeVaults creates the in-mint vault of a lamport-only address', async () => {
+    const vault = getAssociatedTokenAddressSync(
+      MINT,
+      deriveTokenPoolFeeVaultPda(PROGRAM, MINT),
+      true,
+    )
+    assert.ok(isPrefundedOnly(owner(vault, new Set([vault.toBase58()]))))
+    assert.ok(!isPrefundedOnly({ ...mintInfo, owner: TOKEN_PROGRAM_ID }))
   })
 })

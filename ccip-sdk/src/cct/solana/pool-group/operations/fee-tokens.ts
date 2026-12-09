@@ -76,7 +76,7 @@ import {
   memcmp,
   readPoolGroup,
 } from './common.ts'
-import { meta } from './lanes.ts'
+import { isPrefundedOnly, meta } from './lanes.ts'
 import { tokenAccountAmount } from './members-common.ts'
 import { existingRegistry } from './token-membership.ts'
 import {
@@ -540,7 +540,9 @@ export async function missingListedFeeVaults(
     : []
   const out = new Map<string, TransactionInstruction[]>()
   pairs.forEach(({ mint, t, vault }, i) => {
-    if (infos[i]) return
+    // note 45: a lamport-only (system-owned) address is no vault yet: the idempotent creation
+    // allocates and assigns it (spl-associated-token-account `create_pda_account`)
+    if (!isPrefundedOnly(infos[i])) return
     const ixs = out.get(mint.toBase58()) ?? []
     ixs.push(
       createAssociatedTokenAccountIdempotentInstruction(
@@ -926,13 +928,19 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       })),
     )
     // review R3-3: the rent `payer` puts into the vaults it creates
-    const vaultRent = await vaultsRent(
-      chain,
-      vaultsCreated.map((v) => {
-        const i = next.indexOf(v.feeTokenMint)
-        return { mint: list[i]!, info: mintInfos[i]! }
-      }),
-    )
+    // a pre-funded vault address needs only the rest of its rent (note 45)
+    const vaultInfos = vaultsCreated.length
+      ? await getMultipleAccountsInfoPaged(
+          chain.connection,
+          vaultsCreated.map((v) => new PublicKey(v.vault)),
+        )
+      : []
+    let vaultRent = 0
+    for (const [k, v] of vaultsCreated.entries()) {
+      const i = next.indexOf(v.feeTokenMint)
+      const rent = await vaultsRent(chain, [{ mint: list[i]!, info: mintInfos[i]! }])
+      vaultRent += Math.max(0, rent - (vaultInfos[k]?.lamports ?? 0))
+    }
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setGroupFeeTokens(list)
       .accountsStrict({

@@ -17,6 +17,7 @@ import {
   getAssociatedTokenAddressSync,
 } from '@solana/spl-token'
 import {
+  type AccountInfo,
   type AccountMeta,
   type TransactionInstruction,
   PublicKey,
@@ -177,6 +178,14 @@ export function feeVaultTokenAccount(program: PublicKey, pool: PoolState): Publi
 }
 
 /**
+ * Whether an address still needs its token account created: absent, or holding only lamports
+ * (system-owned, no data), as a pre-funded address does (note 45).
+ * @internal
+ */
+export const isPrefundedOnly = (info: AccountInfo<Buffer> | null | undefined): boolean =>
+  !info || (info.owner.equals(SystemProgram.programId) && info.data.length === 0)
+
+/**
  * The idempotent creations of the fee vault token accounts that do not exist yet: a linked lane
  * must be able to collect its group's BPS fee, so the program refuses a lane without one
  * (`MissingFeeVaultTokenAccount`); any payer may create it.
@@ -192,7 +201,8 @@ export async function missingFeeVaults(
   const infos = await getMultipleAccountsInfoPaged(chain.connection, vaults)
   const out = new Map<string, TransactionInstruction>()
   pools.forEach((pool, i) => {
-    if (infos[i]) return
+    // note 45: a lamport-only (system-owned) address is no vault yet
+    if (!isPrefundedOnly(infos[i])) return
     out.set(
       pool.state.mint.toBase58(),
       createAssociatedTokenAccountIdempotentInstruction(
