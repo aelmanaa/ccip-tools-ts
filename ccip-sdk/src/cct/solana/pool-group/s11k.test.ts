@@ -883,12 +883,48 @@ describe('S11k: phase 3 fix round, b2 others', () => {
       [SYNC],
       'why',
     )
+    // gate 40 round 2 (F-7): the table with room only; no new table
     assert.deepEqual(
       out.map((f) => [f.operation, f.inputs?.lookupTable]),
-      [
-        ['createLookupTable', undefined],
-        ['extendLookupTable', room.toBase58()],
-      ],
+      [['extendLookupTable', room.toBase58()]],
+    )
+  })
+
+  it('gate 40 round 2 (F-7): an address one record table holds is never asked again; a new table only when every one is full', async () => {
+    const records = Array.from({ length: 300 }, (_, i) =>
+      poolGroupPdas.groupChain(PROGRAM, GROUP, BigInt(i + 1)),
+    )
+    const [a, b] = [key(92), key(93)]
+    const tablesOf = (bHolds: PublicKey[]) =>
+      ({
+        connection: {
+          getAddressLookupTable: async (t: PublicKey) => ({
+            value: { state: { addresses: t.equals(a) ? records.slice(0, 256) : bHolds } },
+          }),
+        },
+      }) as never
+    const ask = (bHolds: PublicKey[], add: PublicKey[]) =>
+      recordTableFollowUps(
+        tablesOf(bHolds),
+        [a.toBase58(), b.toBase58()],
+        new Set(records.map(String)),
+        add,
+        'why',
+      )
+    // the new record is in b already: nothing (round 1 extended b again and asked a new table)
+    assert.deepEqual(await ask([records[256]!, records[257]!], [records[257]!]), [])
+    // b has room: one extension of b
+    assert.deepEqual(
+      (await ask([records[256]!], [records[258]!])).map((f) => [
+        f.operation,
+        f.inputs?.lookupTable,
+      ]),
+      [['extendLookupTable', b.toBase58()]],
+    )
+    // both full: one new table
+    assert.deepEqual(
+      (await ask(records.slice(0, 256), [records[299]!])).map((f) => f.operation),
+      ['createLookupTable'],
     )
   })
 

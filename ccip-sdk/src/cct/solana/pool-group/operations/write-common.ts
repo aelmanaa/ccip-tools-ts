@@ -886,8 +886,9 @@ export const LOOKUP_TABLE_MAX_ADDRESSES = 256
 
 /**
  * The follow-ups that keep the caller's record lookup tables complete when `addresses` join the
- * group (review B m-9): each of `tables` that holds one of `records` is extended, or, when it is
- * full (256 keys: a fenced group past about 250 chains), a second table holds the rest. At 256
+ * group (review B m-9): the addresses no passed table holds go into the first table holding one of
+ * `records` that has room; what none has room for (256 keys: a fenced group past about 250 chains)
+ * goes into a new table. At 256
  * chains the group's records, `GroupSync`, registry, event authority and program take two tables.
  * @internal
  */
@@ -898,27 +899,36 @@ export async function recordTableFollowUps(
   addresses: readonly PublicKey[],
   why: string,
 ): Promise<PoolGroupFollowUp[]> {
-  const out: PoolGroupFollowUp[] = []
-  const add = addresses.map((a) => a.toBase58())
+  // gate 40 round 2 (F-7): the record tables are one set: an address any of them holds is held; the
+  // rest goes once, into the first record table with room, and only what none has room for into a
+  // new table (each table used to be extended, and each full one to ask for a new table, per write)
+  const recordTables: { lookupTable: string; size: number }[] = []
+  const held = new Set<string>()
   for (const lookupTable of tables ?? []) {
     const { value } = await chain.connection.getAddressLookupTable(new PublicKey(lookupTable))
-    if (!value?.state.addresses.some((a) => records.has(a.toBase58()))) continue
-    const held = new Set(value.state.addresses.map((a) => a.toBase58()))
-    const missing = add.filter((a) => !held.has(a))
-    if (!missing.length) continue
-    const room = LOOKUP_TABLE_MAX_ADDRESSES - value.state.addresses.length
-    if (room > 0)
-      out.push({
-        operation: 'extendLookupTable',
-        reason: `the lookup table ${lookupTable} holds the pool group's records: ${why}`,
-        inputs: { lookupTable, addresses: missing.slice(0, room) },
-      })
-    if (missing.length > room)
-      out.push({
-        operation: 'createLookupTable',
-        reason: `the lookup table ${lookupTable} is full (${LOOKUP_TABLE_MAX_ADDRESSES} addresses): create a second record table with these and pass both in budget.lookupTableAddresses (${why})`,
-        inputs: { addresses: missing.slice(Math.max(room, 0)) },
-      })
+    if (!value) continue
+    const keys = value.state.addresses.map((a) => a.toBase58())
+    keys.forEach((k) => held.add(k))
+    if (keys.some((k) => records.has(k))) recordTables.push({ lookupTable, size: keys.length })
   }
+  if (!recordTables.length) return []
+  let missing = [...new Set(addresses.map((a) => a.toBase58()))].filter((a) => !held.has(a))
+  const out: PoolGroupFollowUp[] = []
+  for (const { lookupTable, size } of recordTables) {
+    const room = LOOKUP_TABLE_MAX_ADDRESSES - size
+    if (!missing.length || room <= 0) continue
+    out.push({
+      operation: 'extendLookupTable',
+      reason: `the lookup table ${lookupTable} holds the pool group's records: ${why}`,
+      inputs: { lookupTable, addresses: missing.slice(0, room) },
+    })
+    missing = missing.slice(room)
+  }
+  if (missing.length)
+    out.push({
+      operation: 'createLookupTable',
+      reason: `the record lookup tables passed are full (${LOOKUP_TABLE_MAX_ADDRESSES} addresses each): create another record table with these and pass it in budget.lookupTableAddresses with the others (${why})`,
+      inputs: { addresses: missing },
+    })
   return out
 }
