@@ -60,6 +60,7 @@ import {
   type MintCcvSection,
   isMintCcvFailure,
   laneOnMintCopy,
+  MAX_MINT_CCV_SETS,
   laneSecuritySource,
   readMintCcvSection,
   scheduleInKeySpelling,
@@ -159,9 +160,14 @@ export function memberSectionHeap(m: {
   entries: number
   sets: number
   defaultMoves?: boolean
+  /**
+   * Old entries another member's record in the same call refreshes (review R4: `merge_section`
+   * applies every record passed to every member, and `walk_changed` counts the entry).
+   */
+  foreignHits?: number
 }): { need: number; used: number }[] {
   const laneEntries = m.lanes + (m.evict ?? 0)
-  const changed = laneEntries + (m.defaultMoves ? m.entries : 0)
+  const changed = laneEntries + (m.defaultMoves ? m.entries : (m.foreignHits ?? 0))
   const merge =
     m.bodyLength +
     MERGE_ENTRY_HEAP * m.entries +
@@ -351,10 +357,42 @@ const defaultMoved = (
     defaultNow,
   )
 
+/** The CCV set a chain's record adds to a member's section (its schedule key and encoded size). @internal */
+export type MemberSliceSet = { key: string; bytes: number }
+
+/** The encoded size of a `CcvCopy` with `schedule`'s lists (current, and pending when upcoming). @internal */
+export const ccvSetBytes = (schedule: {
+  outbound: readonly unknown[]
+  inbound: readonly unknown[]
+  upcoming: { outbound: readonly unknown[]; inbound: readonly unknown[] } | null
+}): number =>
+  4 +
+  32 * schedule.outbound.length +
+  4 +
+  32 * schedule.inbound.length +
+  8 +
+  1 +
+  (schedule.upcoming
+    ? 4 + 32 * schedule.upcoming.outbound.length + 4 + 32 * schedule.upcoming.inbound.length + 16
+    : 0)
+
+/** A CCV schedule's identity, for comparing a record's set with a stored one. */
+const scheduleKey = (schedule: ReturnType<typeof ccvScheduleAt>): string =>
+  JSON.stringify(schedule, (_, v: unknown) => (typeof v === 'bigint' ? v.toString() : v))
+
+/** A section entry (`MintCcvChainEntry`: selector u64, set u8). */
+const ENTRY_BYTES = 9
+
 /**
  * A member's work in slices (recheck R-M2): each the longest run, at most
  * {@link MEMBER_CCV_SLICE} chains, that {@link memberCcvHeapFits} admits for the member alone, and
  * at least one chain (a lone chain the model refuses is still tried: the simulation decides).
+ *
+ * Review R3: slice k lands after slices 0..k-1 grew the section, and the program sizes its merge on
+ * the section stored then; each slice is sized, and returned, with that projected shape: the
+ * stored one plus the entries and sets the earlier slices add (`grows`: a new chain entry, and the
+ * set its record adds when no stored or earlier set has that schedule), sets capped at
+ * {@link MAX_MINT_CCV_SETS}. Without `grows` the shape stays the stored one.
  * @internal
  */
 export function memberSlices<
@@ -363,30 +401,51 @@ export function memberSlices<
   work: readonly W[],
   shape: Omit<Parameters<typeof memberSectionHeap>[0], 'lanes' | 'evict'>,
   groupChains: number,
-): W[][] {
+  grows?: { of: (w: W) => { entry: boolean; set?: MemberSliceSet }; storedSets: readonly string[] },
+): { part: W[]; shape: Omit<Parameters<typeof memberSectionHeap>[0], 'lanes' | 'evict'> }[] {
+  let projected = { ...shape }
+  const setKeys = new Set(grows?.storedSets ?? [])
   const fits = (part: readonly W[]) =>
     memberCcvHeapFits(
       part.filter((w) => w.record).length,
       [
         {
-          ...shape,
+          ...projected,
           lanes: part.filter((w) => w.lane).length,
           evict: part.filter((w) => w.evict).length,
         },
       ],
       groupChains,
     )
-  const out: W[][] = []
+  const out: { part: W[]; shape: typeof projected }[] = []
+  const close = (part: W[]) => {
+    out.push({ part, shape: projected })
+    if (!grows) return
+    const next = { ...projected }
+    for (const w of part) {
+      const g = grows.of(w)
+      if (g.entry) {
+        next.entries += 1
+        next.bodyLength += ENTRY_BYTES
+      }
+      if (g.set && !setKeys.has(g.set.key) && next.sets < MAX_MINT_CCV_SETS) {
+        setKeys.add(g.set.key)
+        next.sets += 1
+        next.bodyLength += g.set.bytes
+      }
+    }
+    projected = next
+  }
   let part: W[] = []
   for (const w of work) {
     if (part.length && (part.length >= MEMBER_CCV_SLICE || !fits([...part, w]))) {
-      out.push(part)
+      close(part)
       part = []
     }
     part.push(w)
   }
   // a member with nothing to pass still gets its section refreshed (one empty slice)
-  out.push(part)
+  close(part)
   return out
 }
 
@@ -429,17 +488,15 @@ type ParsedMemberCcvs = ParsedGroupWrite & {
 type Slice = {
   request: MemberCcvSyncRequest
   records: { chain: bigint; address: PublicKey; owed: boolean }[]
-  /** The old section's shape as the heap checks size it, and whether its default moves. */
+  /**
+   * The section's shape as the heap checks size it when this slice lands (the stored one grown by
+   * the member's earlier slices, review R3), and whether its default moves.
+   */
   section: { bodyLength: number; entries: number; sets: number; defaultMoves: boolean }
-  /** The chains the member's stored section has entries for. */
+  /** The chains the member's section has entries for when this slice lands. */
   entryChains: ReadonlySet<bigint>
   /** Lanes going off whose own copy is synced first (the `lanes_off` bundle). */
   laneCopySyncs: { chain: bigint; mint: PublicKey; owner: PublicKey }[]
-  /**
-   * Not the member's first slice: it merges into the section its earlier slices grew, which the
-   * heap model (sized on the stored section) does not see, so it is sent alone (gate 40, item 32).
-   */
-  later: boolean
 }
 
 /**
@@ -540,7 +597,14 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
     const slot = sync ? groupSyncOpenSlot(sync, policyId === null ? null : sourceKey) : undefined
     const records = new Map<
       bigint,
-      { address: PublicKey; chainSpecific: boolean; owed: boolean; schedule: string }
+      {
+        address: PublicKey
+        chainSpecific: boolean
+        owed: boolean
+        schedule: string
+        /** The set it adds to a section (review R3 projection). */
+        setBytes: number
+      }
     >()
     candidates.forEach((c, i) => {
       const info = recordInfos[i]
@@ -555,9 +619,8 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
       records.set(c, {
         address,
         chainSpecific: !ccvSchedulesEqual(schedule, ccvScheduleAt(sourceDefault, now)),
-        schedule: JSON.stringify(schedule, (_, v: unknown) =>
-          typeof v === 'bigint' ? v.toString() : v,
-        ),
+        schedule: scheduleKey(schedule),
+        setBytes: ccvSetBytes(schedule),
         owed:
           !!slot &&
           groupSyncSecurityWritePending(
@@ -778,9 +841,25 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         ...shape,
         defaultMoves: foreign || !section || defaultMoved(section, defaultNow, now),
       }
-      for (const [index, part] of memberSlices(work, heapShape, groupChains).entries()) {
+      // review R3: later slices sized on the section the earlier ones grew
+      const grows = {
+        of: (w: Work) => {
+          const r = w.record ? records.get(w.chain) : undefined
+          const onCopy = !!w.lane && !w.lane.off && !!r?.chainSpecific
+          return {
+            entry: onCopy && !entries.has(w.chain),
+            ...(onCopy && r && { set: { key: r.schedule, bytes: r.setBytes } }),
+          }
+        },
+        storedSets: (section?.sets ?? []).map((set) =>
+          scheduleKey(mintScheduleAt(scheduleInKeySpelling(set), now)),
+        ),
+      }
+      const grown = new Set(entries)
+      for (const { part, shape: projected } of memberSlices(work, heapShape, groupChains, grows)) {
+        const entryChains = new Set(grown)
+        for (const w of part) if (grows.of(w).entry) grown.add(w.chain)
         slices.push({
-          later: index > 0,
           request: {
             mint,
             owner: pool.state.owner,
@@ -792,8 +871,8 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             const r = w.record ? records.get(w.chain) : undefined
             return r ? [{ chain: w.chain, address: r.address, owed: r.owed }] : []
           }),
-          section: heapShape,
-          entryChains: entries,
+          section: { ...projected, defaultMoves: heapShape.defaultMoves },
+          entryChains,
           laneCopySyncs: part
             .filter((w) => w.lane?.off && w.record)
             .map((w) => ({ chain: w.chain, mint, owner: pool.state.owner })),
@@ -863,10 +942,11 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             describe: (s) => `the member ${s.request.mint.toBase58()}`,
             // one slice per member per instruction; the program's heap budget and the lock limit
             // a lone slice is always tried (the simulation decides, and a refused batch splits)
+            // review R4: a later slice is sized on its projected shape (R3), so it batches like a
+            // first one; a member appears once per instruction, after its earlier slices
             admits: (chunk) =>
               chunk.length === 1 ||
-              (chunk.every((s) => !s.later) &&
-                new Set(chunk.map((s) => s.request.mint.toBase58())).size === chunk.length &&
+              (new Set(chunk.map((s) => s.request.mint.toBase58())).size === chunk.length &&
                 memberCcvLocks(
                   policyId !== null,
                   fenced,
@@ -875,11 +955,21 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
                 ) <= 64 &&
                 memberCcvHeapFits(
                   chunkRecords(chunk).length,
-                  chunk.map((s) => ({
-                    lanes: s.request.lanes.length,
-                    evict: s.request.evict.length,
-                    ...s.section,
-                  })),
+                  chunk.map((s) => {
+                    const own = new Set([
+                      ...s.request.lanes.map((l) => l.chain),
+                      ...s.request.evict,
+                    ])
+                    return {
+                      lanes: s.request.lanes.length,
+                      evict: s.request.evict.length,
+                      ...s.section,
+                      // review R4: another member's record refreshing one of its entries
+                      foreignHits: chunkRecords(chunk).filter(
+                        (r) => s.entryChains.has(r.chain) && !own.has(r.chain),
+                      ).length,
+                    }
+                  }),
                   groupChains,
                 )),
             preludeOf: (chunk) => [

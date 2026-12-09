@@ -53,6 +53,7 @@ import { POOL_GROUP_HOOK_OPERATIONS } from './operations/hook-writes.ts'
 import {
   POOL_GROUP_MEMBER_CCV_OPERATIONS,
   chunkRequests,
+  memberSectionHeap,
   memberSlices,
   sectionMayShrink,
 } from './operations/member-ccvs.ts'
@@ -279,29 +280,21 @@ describe('S11k: the member crank, behaviour', () => {
     )
     const r = await op.generate(chainOf(accounts, '2i-b3a'), params([B, A]))
     const ixs = programIxs(r).filter((i) => nameOf(i) === 'syncMemberCcvs')
-    // gate 40 item 32: B's re-flag slice is B's second, so it no longer shares an instruction
-    // with A (a later slice merges into the section its first slice grew, which the heap model
-    // does not size; the local validator refused such a batch with MintCcvBatchTooLarge). The
-    // R2-m1 rule itself (a chunk's records reach another member's entries) is pinned by the
-    // chunkRequests test below.
-    const membersOf = (ix: (typeof ixs)[number]) =>
-      [A, B].filter((m) =>
-        ix.keys.some((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, m))),
-      )
-    assert.ok(
-      ixs.every((ix) => membersOf(ix).length === 1),
-      'one member per instruction',
-    )
-    const ownerOf = (ix: (typeof ixs)[number], mint: PublicKey) =>
-      ix.keys[
-        ix.keys.findIndex((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, mint))) + 1
+    // B's first slice (its chain-1 refresh, writable) alone, then B's re-flag slice with A: a
+    // later slice batches again, sized on the section B's first slice grew (review R3, R4)
+    const mixed = ixs.find((ix) =>
+      ix.keys.some((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, A))),
+    )!
+    const members = field(paramsOf(mixed), 'members')
+    assert.ok(Array.isArray(members) && members.length === 2, 'B and A share an instruction')
+    // per member: GroupMember, State, owner wallet. B's own slice only re-flags (growth), but A's
+    // chain-1 record reaches B's entry: B's wallet writable; A has no entry: read only
+    const ownerOf = (mint: PublicKey) =>
+      mixed.keys[
+        mixed.keys.findIndex((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, mint))) + 1
       ]!
-    // B's first slice refreshes its chain-1 entry (a shrink): its wallet writable there
-    const bFirst = ixs.find((ix) => membersOf(ix)[0] === B)!
-    assert.equal(ownerOf(bFirst, B).isWritable, true)
-    // A has no entry: read only
-    const aIx = ixs.find((ix) => membersOf(ix)[0] === A)!
-    assert.equal(ownerOf(aIx, A).isWritable, false)
+    assert.equal(ownerOf(B).isWritable, true)
+    assert.equal(ownerOf(A).isWritable, false)
   })
 
   it('recheck R2-m1: chunkRequests marks a member writable when the chunk passes a record of its entries', () => {
@@ -431,24 +424,75 @@ describe('S11k: the member crank, behaviour', () => {
     assert.equal(ixs[1]!.keys[5]!.isWritable, false)
   })
 
+  it('review R3: a later slice is sized on the section its earlier slices grew (entries, sets, body)', () => {
+    const work = Array.from({ length: 12 }, (_, i) => ({
+      record: true,
+      lane: { off: false },
+      chain: BigInt(i + 1),
+    }))
+    const stored = { bodyLength: 2_000, entries: 40, sets: 2 }
+    // every chain a new entry; chains 1-3 bring a new set each (300 B), the rest share stored set 'a'
+    const grows = {
+      of: (w: (typeof work)[number]) => ({
+        entry: true,
+        set: { key: w.chain <= 3n ? `new${w.chain}` : 'a', bytes: 300 },
+      }),
+      storedSets: ['a', 'b'],
+    }
+    const slices = memberSlices(work, stored, 48, grows)
+    assert.ok(slices.length >= 2)
+    assert.deepEqual(slices[0]!.shape, stored)
+    const first = slices[0]!.part
+    const newSets = new Set(first.filter((w) => w.chain <= 3n).map((w) => w.chain)).size
+    assert.deepEqual(slices[1]!.shape, {
+      bodyLength: 2_000 + 9 * first.length + 300 * newSets,
+      entries: 40 + first.length,
+      sets: 2 + newSets,
+    })
+    // capped at 8 sets
+    const many = memberSlices(work, { bodyLength: 2_000, entries: 40, sets: 7 }, 48, {
+      of: (w) => ({ entry: false, set: { key: `s${w.chain}`, bytes: 300 } }),
+      storedSets: [],
+    })
+    assert.ok(many.every((x) => x.shape.sets <= 8))
+    // without growth the shape stays the stored one
+    assert.ok(
+      memberSlices(work, stored, 48).every((x) => x.shape === stored || x.shape.entries === 40),
+    )
+  })
+
+  it("review R4: entries another member's record refreshes count in the changed list (16 B each)", () => {
+    const m = { lanes: 1, bodyLength: 100, entries: 10, sets: 1 }
+    const base = memberSectionHeap(m)[1]!.need
+    assert.equal(memberSectionHeap({ ...m, foreignHits: 3 })[1]!.need, base + 48)
+    // a moving default already counts every entry
+    assert.equal(
+      memberSectionHeap({ ...m, defaultMoves: true, foreignHits: 3 })[1]!.need,
+      memberSectionHeap({ ...m, defaultMoves: true })[1]!.need,
+    )
+  })
+
   it('recheck R-M2: slices are sized by the heap model, 1 chain at the largest section, never 0', () => {
     const work = Array.from({ length: 10 }, () => ({ record: true, lane: { off: false } }))
     const max = { bodyLength: 10_870, entries: 256, sets: 8 }
     assert.deepEqual(
-      memberSlices(work, max, 256).map((p) => p.length),
+      memberSlices(work, max, 256).map((p) => p.part.length),
       Array.from({ length: 10 }, () => 1),
     )
     // a small section: the fixed bound of 6
     assert.deepEqual(
-      memberSlices(work, { bodyLength: 90, entries: 0, sets: 1 }, 1).map((p) => p.length),
+      memberSlices(work, { bodyLength: 90, entries: 0, sets: 1 }, 1).map((p) => p.part.length),
       [6, 4],
     )
     // nothing to pass: one empty slice (the section refresh)
-    assert.deepEqual(memberSlices([], max, 256), [[]])
+    assert.deepEqual(
+      memberSlices([], max, 256).map((p) => p.part),
+      [[]],
+    )
     // a chain the model refuses even alone is still sent alone (the simulation decides)
     assert.deepEqual(
       memberSlices(work.slice(0, 2), { bodyLength: 20_000, entries: 256, sets: 8 }, 256).map(
-        (p) => p.length,
+        (p) => p.part.length,
       ),
       [1, 1],
     )
@@ -508,7 +552,7 @@ describe('S11k: the member crank, behaviour', () => {
     assert.ok(Math.max(...sizesOf(foreign)) < 6, `slices of ${sizesOf(foreign).join(', ')}`)
   })
 
-  it('gate 40 item 32: a member slice after its first goes alone (its section grew; the heap model sizes the stored one)', async () => {
+  it('gate 40 item 32, review R3/R4: a member appears once per instruction, its later slice after its first', async () => {
     // a mid-size section: each member slices into two (7 chains: 6 + 1)
     const chains = Array.from({ length: 7 }, (_, i) => BigInt(i + 1))
     const sets = Array.from({ length: 3 }, (_, i) =>
@@ -532,27 +576,24 @@ describe('S11k: the member crank, behaviour', () => {
       ),
       params([MINT, MINT2, MINT3]),
     )
-    const seen = new Set<string>()
-    let shared = 0
-    for (const ix of programIxs(r).filter((i) => nameOf(i) === 'syncMemberCcvs')) {
-      // each member passes its pool State
-      const mints = [MINT, MINT2, MINT3]
+    const ixs = programIxs(r).filter((i) => nameOf(i) === 'syncMemberCcvs')
+    const mintsOf = (ix: (typeof ixs)[number]) =>
+      [MINT, MINT2, MINT3]
         .filter((m) => ix.keys.some((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, m))))
         .map((m) => m.toBase58())
-      console.log(
-        'ix members',
-        mints.map((m) => m.slice(0, 4)),
-      )
-      if (mints.length > 1) {
-        shared++
-        // on 6d2c71c7 a member's second slice shared an instruction with another member's slice
-        // (landed refused MintCcvBatchTooLarge on the local validator)
-        for (const m of mints) assert.ok(!seen.has(m), `a later slice of ${m} is batched`)
+    const firstAt = new Map<string, number>()
+    const count = new Map<string, number>()
+    ixs.forEach((ix, i) => {
+      const mints = mintsOf(ix)
+      // one slice per member per instruction (the program merges one request per member)
+      assert.equal(new Set(mints).size, mints.length)
+      for (const m of mints) {
+        if (!firstAt.has(m)) firstAt.set(m, i)
+        count.set(m, (count.get(m) ?? 0) + 1)
       }
-      for (const m of mints) seen.add(m)
-    }
-    assert.equal(seen.size, 3)
-    assert.equal(shared, 0)
+    })
+    // each member in two slices (6 + 1), the second in a later instruction than the first
+    assert.deepEqual([...count.values()], [2, 2, 2])
   })
 
   it('admits: two small members share one instruction; three heavy sections do not (fe831ec heap)', async () => {
