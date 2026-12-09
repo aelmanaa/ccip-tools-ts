@@ -227,6 +227,26 @@ describe('packPoolGroupTransactions', () => {
     assert.equal(await checks.tooHeavy([item(10, 2, { computeExtra: 1_100_001 })]), true)
   })
 
+  it('review R3 nit: under Squads the execute overhead counts with the extra', async () => {
+    const { chain } = connection({ units: 300_000 })
+    const squads = await oneTransactionChecks({
+      operation: 'test',
+      chain,
+      payer: PAYER,
+      items: [],
+      budget: { executor: 'squads-v4' },
+    })
+    const it1 = item(10, 2, { computeExtra: 1_100_000 })
+    // 300k + 1.1M fits a wallet transaction, not the vault's execute on top of it
+    assert.ok(300_000 + 1_100_000 + squadsExecuteOverhead(it1.instructions) > 1_400_000)
+    assert.equal(await squads.tooHeavy([it1]), true)
+    // the packer refuses it alone, naming the need with the overhead
+    await assert.rejects(
+      pack([it1], { budget: { executor: 'squads-v4' } }, { units: 300_000 }),
+      /needs up to \d+ CU on the state/,
+    )
+  })
+
   it('refuses an item that does not fit alone, and counts pre-funded PDAs as 3 trace entries', async () => {
     await assert.rejects(pack([item(1_200)]), /does not fit a transaction alone/)
     const pdas = Array.from({ length: 21 }, () => Keypair.generate().publicKey)

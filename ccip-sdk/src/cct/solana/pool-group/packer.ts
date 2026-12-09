@@ -589,12 +589,14 @@ async function sizeBySimulation(
   if (unitsConsumed !== undefined) {
     // review G2-1: a transaction landing on state an earlier one grows needs its extra compute,
     // which a capped limit would not give: it is split like a compute failure
-    if (!scaledComputeOver(items, unitsConsumed)) return [{ items, unitsConsumed }]
+    // review R3 nit: inside a Squads vault the execute instruction's own compute comes on top
+    const overhead = limits.squads ? squadsExecuteOverhead(items.flatMap((i) => i.instructions)) : 0
+    if (!scaledComputeOver(items, unitsConsumed, overhead)) return [{ items, unitsConsumed }]
     if (items.length === 1)
       throw new CCTParamsInvalidError(
         input.operation,
         'budget',
-        `the item for ${items[0]!.tokenAddresses.join(', ') || 'no mint'} needs up to ${unitsConsumed + computeExtraOf(items)} CU on the state the write's earlier transactions grow (simulated at ${unitsConsumed} CU before they land), above the ${MAX_COMPUTE_UNIT_LIMIT} a transaction may take`,
+        `the item for ${items[0]!.tokenAddresses.join(', ') || 'no mint'} needs up to ${unitsConsumed + computeExtraOf(items) + overhead} CU on the state the write's earlier transactions grow (simulated at ${unitsConsumed} CU before they land), above the ${MAX_COMPUTE_UNIT_LIMIT} a transaction may take`,
       )
   }
   // halving after a simulation failure (or a scaled compute above the cap) is safe: nothing landed
@@ -613,15 +615,16 @@ const computeExtraOf = (items: readonly PoolGroupPackItem[]): number =>
  * Whether `items`, simulated at `unitsConsumed` before the earlier transactions of the write land,
  * may need more than {@link MAX_COMPUTE_UNIT_LIMIT} once their extra compute is added (review
  * G2-1, R3-1). Only items with an extra count: the usual 1.1 margin over an exact simulation may
- * be capped.
+ * be capped. Under `'squads-v4'` the execute instruction's overhead counts too (review R3 nit).
  * @internal
  */
 export function scaledComputeOver(
   items: readonly PoolGroupPackItem[],
   unitsConsumed: number,
+  squadsOverhead = 0,
 ): boolean {
   const extra = computeExtraOf(items)
-  return extra > 0 && unitsConsumed + extra > MAX_COMPUTE_UNIT_LIMIT
+  return extra > 0 && unitsConsumed + extra + squadsOverhead > MAX_COMPUTE_UNIT_LIMIT
 }
 
 /** The items' PDAs that already hold lamports (their creation costs 3 trace entries, not 1). */
@@ -682,11 +685,11 @@ export async function oneTransactionChecks(input: PackPoolGroupInput): Promise<{
           allowV1: false,
         })
         const units = result.unitsConsumed ?? MAX_COMPUTE_UNIT_LIMIT
-        // review G2-1: with the extra for the state an earlier transaction grows, it must still fit
-        if (scaledComputeOver(items, units)) return true
         // inside a Squads vault the execute instruction's own compute comes on top (S3b N6)
-        if (!limits.squads) return false
-        const overhead = squadsExecuteOverhead(instructions)
+        const overhead = limits.squads ? squadsExecuteOverhead(instructions) : 0
+        // review G2-1: with the extra for the state an earlier transaction grows (and the Squads
+        // overhead, review R3 nit), it must still fit
+        if (scaledComputeOver(items, units, overhead)) return true
         return units + overhead > MAX_COMPUTE_UNIT_LIMIT
       } catch (err) {
         if (!isBatchTooHeavy(err)) throw err
