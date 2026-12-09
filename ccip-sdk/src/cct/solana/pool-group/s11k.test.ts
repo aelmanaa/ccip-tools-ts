@@ -472,6 +472,24 @@ describe('S11k: the member crank, behaviour', () => {
     )
   })
 
+  it('gate 40 round 2 (item 43): a transaction whose slice lands on a grown section scales its simulated CU by the growth', async () => {
+    const { computeLimitFor } = await import('./packer.ts')
+    const { TransactionInstruction } = await import('@solana/web3.js')
+    const { poolGroupInstructionDiscriminator } = await import('./accounts.ts')
+    const body = [
+      new TransactionInstruction({
+        programId: PROGRAM,
+        keys: [],
+        data: Buffer.from(poolGroupInstructionDiscriminator('sync_member_ccvs'), 'hex'),
+      }),
+    ]
+    // simulated on the stored section: 1.1 x (with the whole-set margin); a later slice on a
+    // section projected 3 x the stored one, 3 x; capped at 1.4M
+    assert.equal(computeLimitFor(body, 400_000), 450_000)
+    assert.equal(computeLimitFor(body, 400_000, 3), 1_200_000)
+    assert.equal(computeLimitFor(body, 1_000_000, 3), 1_400_000)
+  })
+
   it('recheck R-M2: slices are sized by the heap model, 1 chain at the largest section, never 0', () => {
     const work = Array.from({ length: 10 }, () => ({ record: true, lane: { off: false } }))
     const max = { bodyLength: 10_870, entries: 256, sets: 8 }

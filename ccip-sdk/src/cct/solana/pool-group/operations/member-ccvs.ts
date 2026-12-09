@@ -497,6 +497,10 @@ type Slice = {
   entryChains: ReadonlySet<bigint>
   /** Lanes going off whose own copy is synced first (the `lanes_off` bundle). */
   laneCopySyncs: { chain: bigint; mint: PublicKey; owner: PublicKey }[]
+  /** Not the member's first slice: it lands on the section its earlier slices grew. */
+  later: boolean
+  /** The stored section's body length (what this slice's simulation ran on). */
+  stored: number
 }
 
 /**
@@ -857,10 +861,17 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         ),
       }
       const grown = new Set(entries)
-      for (const { part, shape: projected } of memberSlices(work, heapShape, groupChains, grows)) {
+      for (const [index, { part, shape: projected }] of memberSlices(
+        work,
+        heapShape,
+        groupChains,
+        grows,
+      ).entries()) {
         const entryChains = new Set(grown)
         for (const w of part) if (grows.of(w).entry) grown.add(w.chain)
         slices.push({
+          later: index > 0,
+          stored: shape.bodyLength,
           request: {
             mint,
             owner: pool.state.owner,
@@ -973,6 +984,15 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
                   }),
                   groupChains,
                 )),
+            // gate 40 round 2 (item 43): a later slice was simulated on the stored section; the
+            // merge's cost follows the section's size, so its compute scales by the projected over
+            // the stored size (1.4M at most: a first section from nothing takes the maximum)
+            computeFactorOf: (chunk) => {
+              const factors = chunk
+                .filter((sl) => sl.later)
+                .map((sl) => (sl.section.bodyLength + 64) / (sl.stored + 64))
+              return factors.length ? Math.max(...factors) : undefined
+            },
             preludeOf: (chunk) => [
               ...chunkRecords(chunk).flatMap((r) => {
                 const page = pages.get(r.address.toBase58())

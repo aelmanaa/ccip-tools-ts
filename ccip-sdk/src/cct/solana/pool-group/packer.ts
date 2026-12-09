@@ -126,6 +126,13 @@ export type PoolGroupPackItem = {
    * creation the item needs): prepended when the item is simulated for its compute, never sent with it.
    */
   simulateAfter?: TransactionInstruction[]
+  /**
+   * The item works on state an earlier transaction of the same write grows (a member's later CCV
+   * slice merges into the section its earlier slices grew), so its simulation, run before those
+   * landed, under-measures it: its transaction's compute limit is the simulated CU times this
+   * factor (the state's projected over its stored size), at least the usual 1.1, at most 1.4M.
+   */
+  computeFactor?: number
 }
 
 /** Input of {@link packPoolGroupTransactions}. @internal */
@@ -700,9 +707,10 @@ export function recordTableHint(body: readonly TransactionInstruction[]): string
 export function computeLimitFor(
   body: readonly TransactionInstruction[],
   unitsConsumed: number,
+  factor = 1.1,
 ): number {
   const wholeSet = hasWholeSetWriter(body)
-  const base = Math.ceil(unitsConsumed * 1.1)
+  const base = Math.ceil(unitsConsumed * Math.max(1.1, factor))
   return Math.min(MAX_COMPUTE_UNIT_LIMIT, wholeSet ? Math.max(base, unitsConsumed + 50_000) : base)
 }
 
@@ -744,7 +752,11 @@ export async function packPoolGroupTransactions(
     ]
     const price = await priceFor(chain.connection, budget, writable)
     const nonce = nonces?.[i]
-    const limit = computeLimitFor(body, unitsConsumed)
+    const limit = computeLimitFor(
+      body,
+      unitsConsumed,
+      Math.max(1.1, ...group.map((g) => g.computeFactor ?? 1.1)),
+    )
     // S8 §2.6 item 2: a wallet that prepends its own budget may leave the default 200k per
     // instruction, which a whole-set writer over full records exceeds
     const nonBudget = body.filter(

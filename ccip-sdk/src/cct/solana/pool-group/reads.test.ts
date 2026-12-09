@@ -593,13 +593,15 @@ describe('hook lists', () => {
       new GetPoolGroupHooks().query(chainWith(accounts), { ...p, record: record.toBase58() })
     const good = accounts.get(commitment.toBase58())!
     accounts.set(commitment.toBase58(), { ...good, data: Buffer.from(good.data).fill(0, 0, 8) })
-    const wrongKind = await read()
-    assert.equal(wrongKind.external?.program, null)
-    assert.match(wrongKind.external?.error ?? '', /not an ExternalBlocklist/)
+    const wrongKind = (await read()).external
+    assert.ok(wrongKind)
+    assert.equal(wrongKind.program, null)
+    assert.match(wrongKind.error ?? '', /not an ExternalBlocklist/)
     accounts.delete(commitment.toBase58())
-    const missing = await read()
-    assert.equal(missing.external?.commitment, commitment.toBase58())
-    assert.match(missing.external?.error ?? '', /does not exist/)
+    const missing = (await read()).external
+    assert.ok(missing)
+    assert.equal(missing.commitment, commitment.toBase58())
+    assert.match(missing.error ?? '', /does not exist/)
   })
 })
 

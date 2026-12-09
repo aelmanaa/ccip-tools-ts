@@ -297,6 +297,7 @@ export async function fittedItems<E>(
     keptPreludeOf,
     admits,
     cpisOf,
+    computeFactorOf,
   }: {
     /** The signers' roles of every item. */
     signerRoles?: PoolGroupPackItem['signerRoles']
@@ -341,6 +342,11 @@ export async function fittedItems<E>(
      * top-level instructions count.
      */
     cpisOf?: (instructions: readonly TransactionInstruction[]) => number
+    /**
+     * The compute factor of a chunk working on state an earlier item of the write grows (its
+     * simulation ran on the smaller state); `undefined` for none.
+     */
+    computeFactorOf?: (chunk: E[]) => number | undefined
   },
 ): Promise<PoolGroupPackItem[]> {
   if (!entries.length) return []
@@ -366,6 +372,7 @@ export async function fittedItems<E>(
       tokenAddresses: tokenAddressesOf(chunk),
       instructions,
       ...(cpisOf && { cpis: cpisOf(instructions) }),
+      ...(computeFactorOf?.(chunk) !== undefined && { computeFactor: computeFactorOf(chunk) }),
       ...(signerRoles && { signerRoles }),
       // a split prelude landed in an earlier transaction: simulated before this item
       ...(earlier.length && preludeOf && { simulateAfter: movedOf(earlier) }),
