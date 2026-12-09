@@ -1352,7 +1352,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       if (u.deltas) {
         // a proposal's update chunks, replayed on the current list (2i-d)
         const m = meaningOf(replayMemberUpdates(this.name, mint, memberSectionOf(member), u.deltas))
-        return { ...base, chains: m.chains as MemberChains, uniform: m.uniform }
+        return { ...base, chains: m.chains, uniform: m.uniform }
       }
       if (u.replace) return { ...base, chains: u.replace, uniform: u.replaceUniform ?? null }
       const next: MemberChains = new Map(chains)
