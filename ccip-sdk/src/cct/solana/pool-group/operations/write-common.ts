@@ -964,7 +964,7 @@ export async function recordTableFollowUps(
   // gate 40 round 2 (F-7): the record tables are one set: an address any of them holds is held; the
   // rest goes once, into the first record table with room, and only what none has room for into a
   // new table (each table used to be extended, and each full one to ask for a new table, per write)
-  const chainTables: { lookupTable: string; size: number }[] = []
+  const chainTables: { lookupTable: string; size: number; records: number }[] = []
   const groupTables: { lookupTable: string; size: number }[] = []
   const held = new Set<string>()
   for (const lookupTable of tables ?? []) {
@@ -972,10 +972,13 @@ export async function recordTableFollowUps(
     if (!value) continue
     const keys = value.state.addresses.map((a) => a.toBase58())
     keys.forEach((k) => held.add(k))
-    if (keys.some((k) => records.has(k) && k !== group))
-      chainTables.push({ lookupTable, size: keys.length })
+    const chainRecords = keys.filter((k) => records.has(k) && k !== group).length
+    if (chainRecords) chainTables.push({ lookupTable, size: keys.length, records: chainRecords })
     else if (keys.some((k) => records.has(k))) groupTables.push({ lookupTable, size: keys.length })
   }
+  // review R3-7: the table holding the most chain records first (a stamp table holds a few lanes'
+  // source records; the record table holds them all), the caller's order among equals
+  chainTables.sort((a, b) => b.records - a.records)
   const recordTables = chainTables.length ? chainTables : groupTables
   if (!recordTables.length) return []
   let missing = [...new Set(addresses.map((a) => a.toBase58()))].filter((a) => !held.has(a))

@@ -17,6 +17,7 @@ import { POOL_GROUP_REGISTRY_DISCRIMINATOR, poolGroupPdas } from './accounts.ts'
 import { GROUP, MINT, PROGRAM } from './fixtures.test.helpers.ts'
 import { POOL_GROUP_FEE_TOKEN_OPERATIONS } from './operations/fee-tokens.ts'
 import { memberSlices } from './operations/member-ccvs.ts'
+import { recordTableFollowUps } from './operations/write-common.ts'
 
 // the program's sizes (`base-token-pool/src/mint_ccv.rs`): `copy_len` of a CcvCopy (`:382-391`)
 // and `SectionRef::encoded_len` (`:273-281`), what `merge_heap` reads as `old_len`
@@ -285,5 +286,40 @@ describe('review R3-5: a view refusal is named by the program that raised it', (
     assert.ok(e instanceof CCTLaneFailsClosedError, e.constructor.name)
     assert.equal(e.context.programError, 'GroupSyncPending')
     assert.equal(e.context.failingProgram, undefined)
+  })
+})
+
+describe('review R3-7: the record table is the one holding the most chain records', () => {
+  it('a stamp lane table (a chain record among lane accounts) passed first is not extended', async () => {
+    const records = Array.from({ length: 3 }, (_, i) =>
+      poolGroupPdas.groupChain(PROGRAM, GROUP, BigInt(i + 1)),
+    )
+    const [stampTable, recordTable] = [Keypair.generate().publicKey, Keypair.generate().publicKey]
+    const lanes = Array.from({ length: 6 }, () => Keypair.generate().publicKey)
+    const holds = new Map([
+      // `stampTableFollowUp`: the lanes' accounts and their source record (one chain's)
+      [stampTable.toBase58(), [records[0]!, ...lanes]],
+      [recordTable.toBase58(), [GROUP, ...records]],
+    ])
+    const chain = {
+      connection: {
+        getAddressLookupTable: async (t: PublicKey) => ({
+          value: { state: { addresses: holds.get(t.toBase58()) ?? [] } },
+        }),
+      },
+    } as never
+    const fresh = poolGroupPdas.groupChain(PROGRAM, GROUP, 9n)
+    const out = await recordTableFollowUps(
+      chain,
+      [stampTable.toBase58(), recordTable.toBase58()],
+      new Set([GROUP.toBase58(), ...records.map(String)]),
+      [fresh],
+      'why',
+      GROUP.toBase58(),
+    )
+    assert.deepEqual(
+      out.map((f) => [f.operation, f.inputs?.lookupTable]),
+      [['extendLookupTable', recordTable.toBase58()]],
+    )
   })
 })
