@@ -834,6 +834,28 @@ describe('S4 review: hook rules (M1) and Squads pauses (M3)', () => {
     assert.match((await run({ executable: false }))[0] ?? '', /not an executable program/)
   })
 
+  it('review R2b: the send footprint counts an external blocklist as the program does (2, 4 with entries, 5 with the raw entry)', async () => {
+    const { readPoolGroupLaneStates } = await import('./operations/lane.ts')
+    const { laneSendFootprint } = await import('./lane-hooks.ts')
+    const commitment = Keypair.generate().publicKey
+    const sizeWith = async (flags: number) => {
+      const record = groupChainData({ hook: { blocklist: commitment, flags } })
+      const [state] = await readPoolGroupLaneStates(
+        chainWith(linked({ sources: [0, 0, 0, 1] }, record)),
+        PROGRAM,
+        [{ mint: MINT, selector: SEPOLIA }],
+      )
+      assert.ok(state && 'chainConfig' in state)
+      // less the group chain record
+      return laneSendFootprint(state).size - 1
+    }
+    assert.equal(await sizeWith(0x01), 2)
+    assert.equal(await sizeWith(0x03), 4)
+    assert.equal(await sizeWith(0x07), 5)
+    // an in-program blocklist: the sender's and the receiver's entries
+    assert.equal(await sizeWith(0x00), 2)
+  })
+
   it('M3: a one-direction pause under Squads is refused before any RPC', async () => {
     const { POOL_GROUP_PAUSE_OPERATIONS } = await import('./operations/pauses.ts')
     const chain = chainWith(new Map())

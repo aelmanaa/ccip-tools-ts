@@ -20,7 +20,12 @@ import type { SolanaChain } from '../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../solana/utils.ts'
 import type { MultiTokenPoolLaneFinding } from '../../multi-token-pool.ts'
 import { decodePoolGroupIdlAccount, poolGroupPdas } from './accounts.ts'
-import { HOOK_FLAG_EXTERNAL_BLOCKLIST, decodeSections } from './decode.ts'
+import {
+  HOOK_FLAG_EXTERNAL_BLOCKLIST,
+  HOOK_FLAG_EXTERNAL_ENTRIES,
+  HOOK_FLAG_EXTERNAL_RAW_ENTRY,
+  decodeSections,
+} from './decode.ts'
 import { type PoolGroupLaneState, isUnread, laneSectionsFor } from './lane.ts'
 import type { PoolGroupHookConfig } from './types.ts'
 
@@ -114,9 +119,14 @@ export function laneHook(state: PoolGroupLaneState): PoolGroupHookConfig | null 
  * @internal
  */
 export function laneHookHasExternalBlocklist(state: PoolGroupLaneState): boolean {
+  return (externalFlags(state) & HOOK_FLAG_EXTERNAL_BLOCKLIST) !== 0
+}
+
+/** The lane's SECURITY hook flags (`HOOK_FLAG_EXTERNAL_*`); 0 inline or unreadable. */
+function externalFlags(state: PoolGroupLaneState): number {
   const sections = laneSectionsFor(state, 'security')
-  if (!sections || isUnread(sections)) return false
-  return (sections.security.hookFlags & HOOK_FLAG_EXTERNAL_BLOCKLIST) !== 0
+  if (!sections || isUnread(sections)) return 0
+  return sections.security.hookFlags
 }
 
 /**
@@ -141,7 +151,18 @@ export function laneSendFootprint(state: PoolGroupLaneState): Set<string> {
   const group = state.ext?.poolGroupAddress
   if (!hook || !group) return keys
   if (hook.allowlist) keys.add(`allowlist-entry:${hook.allowlist}:sender`)
-  if (hook.blocklist) {
+  const flags = externalFlags(state)
+  if (hook.blocklist && flags & HOOK_FLAG_EXTERNAL_BLOCKLIST) {
+    // review R2b (`hook_send_keys`): the external list and its program (statics only: 2 keys);
+    // entries mode adds the sender's and the receiver's entries (4), the raw entry one more (5)
+    keys.add(`external-list:${hook.blocklist}`)
+    keys.add(`external-program:${hook.blocklist}`)
+    if (flags & HOOK_FLAG_EXTERNAL_ENTRIES) {
+      keys.add(`external-entry:${hook.blocklist}:sender`)
+      keys.add(`external-entry:${hook.blocklist}:receiver`)
+      if (flags & HOOK_FLAG_EXTERNAL_RAW_ENTRY) keys.add(`external-entry:${hook.blocklist}:raw`)
+    }
+  } else if (hook.blocklist) {
     keys.add(`blocklist-entry:${hook.blocklist}:sender`)
     keys.add(`blocklist-entry:${hook.blocklist}:receiver`)
   }
