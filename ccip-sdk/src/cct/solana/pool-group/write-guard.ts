@@ -75,7 +75,7 @@ import {
   laneSectionsFor,
   laneTrustSections,
 } from './lane.ts'
-import { isMintCcvFailure, laneOnMintCopy } from './mint-ccv.ts'
+import { isMintCcvFailure, laneOnMintCopy, scheduleInKeySpelling } from './mint-ccv.ts'
 import { checkSolanaMultiTokenPoolLane } from './multi-token-pool-check.ts'
 import { listPoolGroupLaneRequests } from './operations/get-pool-group-lane.ts'
 import {
@@ -253,7 +253,9 @@ function effectiveCcvs(state: PoolGroupLaneState) {
     schedule.pending && state.now !== undefined && state.now < schedule.pending.activatesAt
       ? schedule.pending
       : null
-  return { current: fromMint, thresholds, pending: upcoming }
+  // review R5: in the lane copy's key spelling, so an equal set compares equal across a move
+  const spelled = scheduleInKeySpelling({ current: fromMint, pending: upcoming })
+  return { current: spelled.current, thresholds, pending: spelled.pending }
 }
 
 /**

@@ -119,6 +119,37 @@ export type MintCcvSchedule = {
   pending: { outbound: string[]; inbound: string[]; epoch: bigint; activatesAt: bigint } | null
 }
 
+/**
+ * A CCV list in the program's key spelling: `decodeCCVs` spells `INCLUDE_DEFAULT_CCVS` as
+ * `'default'` (the mint copy), the raw readers (records, lane copies) as the all-zero key. Every
+ * comparison of a mint copy with a record or a lane copy goes through this one normaliser (gate 40
+ * F-15, review R5, R6). @internal
+ */
+export const ccvKeySpelling = (list: readonly string[]): string[] =>
+  list.map((k) => (k === 'default' ? PublicKey.default.toBase58() : k))
+
+/** A CCV schedule (mint copy) with its lists in the program's key spelling. @internal */
+export const scheduleInKeySpelling = <
+  T extends {
+    current: { outbound: readonly string[]; inbound: readonly string[] }
+    pending: { outbound: readonly string[]; inbound: readonly string[] } | null
+  },
+>(
+  c: T,
+): T => ({
+  ...c,
+  current: {
+    ...c.current,
+    outbound: ccvKeySpelling(c.current.outbound),
+    inbound: ccvKeySpelling(c.current.inbound),
+  },
+  pending: c.pending && {
+    ...c.pending,
+    outbound: ccvKeySpelling(c.pending.outbound),
+    inbound: ccvKeySpelling(c.pending.inbound),
+  },
+})
+
 /** A decoded `MintCcvSection`. @internal */
 export type MintCcvSection = {
   /** The SECURITY source: the default key for the group's own records, else the `Policy`. */

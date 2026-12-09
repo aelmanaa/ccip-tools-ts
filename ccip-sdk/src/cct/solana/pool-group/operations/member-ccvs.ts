@@ -62,6 +62,7 @@ import {
   laneOnMintCopy,
   laneSecuritySource,
   readMintCcvSection,
+  scheduleInKeySpelling,
 } from '../mint-ccv.ts'
 import { createPoolGroupProgram, requireStage } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
@@ -343,7 +344,12 @@ const defaultMoved = (
   section: MintCcvSection,
   defaultNow: ReturnType<typeof ccvScheduleAt>,
   now: bigint,
-): boolean => !ccvSchedulesEqual(mintScheduleAt(section.sets[section.defaultSet]!, now), defaultNow)
+): boolean =>
+  // review R6: the mint copy's lists in the source's key spelling
+  !ccvSchedulesEqual(
+    mintScheduleAt(scheduleInKeySpelling(section.sets[section.defaultSet]!), now),
+    defaultNow,
+  )
 
 /**
  * A member's work in slices (recheck R-M2): each the longest run, at most

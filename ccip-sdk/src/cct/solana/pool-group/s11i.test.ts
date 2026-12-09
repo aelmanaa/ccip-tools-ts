@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { PublicKey } from '@solana/web3.js'
+import { Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import '../../../all-chains.ts'
 import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts'
@@ -37,6 +37,7 @@ import {
   section,
   sectionBody,
   stateWith,
+  withPending,
 } from './__tests__/b3a-fixtures.ts'
 import { LANE_LINKED_MARKER, poolGroupPdas, poolGroupsCoder } from './accounts.ts'
 import { typeBit } from './decode.ts'
@@ -49,9 +50,11 @@ import {
   PROGRAM,
   SEPOLIA,
   STATE,
+  NOW,
   V2_ADDR,
   bn,
   chainConfigData,
+  chainConfigV2Data,
   chainWith,
   groupChainData,
   lane,
@@ -73,9 +76,11 @@ import {
   memberCcvHeapFits,
   memberCcvLocks,
   memberSectionHeap,
+  sectionMayShrink,
   syncMemberCcvsInstruction,
 } from './operations/member-ccvs.ts'
 import { bigField, field } from './operations/write-common.ts'
+import { judgePoolGroupWrite } from './write-guard.ts'
 
 const SYNC = poolGroupPdas.groupSync(PROGRAM, GROUP)
 const OTHER = key(77)
@@ -241,6 +246,108 @@ describe('S11i: a flagged lane', () => {
     // the lane failed closed (GroupCcvsNotSynced), so the write guard treated it as not live
     assert.equal(sync.synced, true)
     assert.deepEqual(codesOf(s), [])
+  })
+
+  it('gate 40 F-15 (review): a pending set naming INCLUDE_DEFAULT_CCVS in the record and the copy is synced before activation', async () => {
+    const zero = PublicKey.default
+    const at = NOW + 3_600n
+    const s = await readLane(
+      laneAccounts({
+        record: {
+          ccvs: [zero],
+          pending: { outbound: [zero], inbound: [], epoch: 2n, activatesAt: at },
+        },
+        sections: [section(sectionBody({ sets: [withPending(ccvSet([zero]), [zero], at)] }))],
+      }),
+    )
+    const sync = laneCcvSync(s)
+    assert.ok(sync && !isUnread(sync) && sync.source === 'mint-copy')
+    assert.equal(sync.synced, true)
+    assert.deepEqual(codesOf(s), [])
+  })
+
+  it('review R5: a SECURITY move of a flagged lane onto an equal inline set (naming the defaults) needs no confirmCCVChanges', async () => {
+    const zero = PublicKey.default
+    const before = laneAccounts({
+      record: { ccvs: [zero] },
+      sections: [section(sectionBody({ sets: [ccvSet([zero])] }))],
+    })
+    // the move: SECURITY inline (source 0), the flag cleared, the lane's own list equal
+    const move = (outboundCcvs: PublicKey[]) => {
+      const after = chainConfigV2Data({
+        group: GROUP,
+        sources: [1, 1, 1, 0],
+        counted: true,
+        rev1: { remotePool: 1, destOverhead: 1 },
+        outboundCcvs,
+      })
+      const post = new Map([[V2_ADDR.toBase58(), after]])
+      const chain = chainWith(before, {
+        features: '2i-b3a',
+        getProgramAccounts: async () => [],
+        simulate: async (_tx, config?: unknown) => {
+          const addresses = (config as { accounts: { addresses: string[] } }).accounts.addresses
+          return {
+            context: { slot: 101 },
+            value: {
+              err: null,
+              logs: [],
+              accounts: addresses.map((a) => {
+                const data = post.get(a) ?? before.get(a)?.data
+                return data
+                  ? {
+                      data: [data.toString('base64'), 'base64'],
+                      owner: PROGRAM.toBase58(),
+                      lamports: 1,
+                    }
+                  : null
+              }),
+            },
+          }
+        },
+      })
+      Object.assign(chain.connection, { getSlot: async () => 100 })
+      return judgePoolGroupWrite({
+        operation: 'op',
+        chain,
+        program: PROGRAM,
+        group: GROUP,
+        payer: Keypair.generate().publicKey,
+        instructions: [
+          new TransactionInstruction({
+            programId: PROGRAM,
+            keys: [{ pubkey: V2_ADDR, isSigner: false, isWritable: true }],
+            data: Buffer.alloc(8),
+          }),
+        ],
+        checkLane: async () => ({ findings: [] }),
+        failsClosedSeverity: 'warning',
+      })
+    }
+    const j = await move([zero])
+    assert.deepEqual(j.affectedLanes, [
+      { tokenAddress: MINT.toBase58(), remoteChainSelector: SEPOLIA },
+    ])
+    // a different set is still a change to confirm
+    await assert.rejects(
+      move([CCV]),
+      (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'confirmCCVChanges',
+    )
+  })
+
+  it('review R6: a stored default set naming INCLUDE_DEFAULT_CCVS equal to the source default has not moved', () => {
+    const zero = PublicKey.default
+    const parsed = decodeMintCcvSection(sectionBody({ sets: [ccvSet([zero])] }))
+    assert.ok(!isMintCcvFailure(parsed))
+    assert.equal(
+      sectionMayShrink(
+        parsed,
+        false,
+        { outbound: [zero.toBase58()], inbound: [], upcoming: null },
+        NOW,
+      ),
+      false,
+    )
   })
 
   it('a stale copy fails GroupCcvsNotSynced; a missing one MintCcvCopyMissing, both ways', async () => {
