@@ -316,8 +316,15 @@ describe('S9b: the accounts per listed fee token', () => {
     const ixs = created.get(MINT.toBase58()) ?? []
     // FEE's vault exists; key(6) (Token-2022) is created idempotently under its owner program
     assert.equal(ixs.length, 1)
-    const want = listedFeeVault(PROGRAM, MINT, key(6), TOKEN_2022_PROGRAM_ID)
+    // review G2-8: the Router's `vault_ata` (ccip-common seed.rs:80-95, qualifier = the pool's
+    // mint): the ATA, under the fee mint's token program, of PDA[b"fee_vault", mint] of the pool
+    const [vaultAuthority] = PublicKey.findProgramAddressSync(
+      [Buffer.from('fee_vault'), MINT.toBuffer()],
+      PROGRAM,
+    )
+    const want = getAssociatedTokenAddressSync(key(6), vaultAuthority, true, TOKEN_2022_PROGRAM_ID)
     assert.ok(ixs[0]!.keys[1]!.pubkey.equals(want))
+    assert.ok(ixs[0]!.keys[2]!.pubkey.equals(vaultAuthority))
     assert.deepEqual([...ixs[0]!.data], [1])
   })
   it('review G2-3: a join of 3 members x 4 listed fee tokens, or 1 x 12 (no vaults), plans transactions within the 64-entry instruction trace', async () => {

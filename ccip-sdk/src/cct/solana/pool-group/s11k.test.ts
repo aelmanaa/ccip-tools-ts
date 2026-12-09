@@ -712,19 +712,22 @@ describe('S11k: the member crank, behaviour', () => {
       [MINT, MINT2, MINT3]
         .filter((m) => ix.keys.some((k) => k.pubkey.equals(deriveTokenPoolConfigPda(PROGRAM, m))))
         .map((m) => m.toBase58())
-    const firstAt = new Map<string, number>()
-    const count = new Map<string, number>()
+    const at = new Map<string, number[]>()
     ixs.forEach((ix, i) => {
       const mints = mintsOf(ix)
       // one slice per member per instruction (the program merges one request per member)
       assert.equal(new Set(mints).size, mints.length)
-      for (const m of mints) {
-        if (!firstAt.has(m)) firstAt.set(m, i)
-        count.set(m, (count.get(m) ?? 0) + 1)
-      }
+      for (const m of mints) at.set(m, [...(at.get(m) ?? []), i])
     })
-    // each member in two slices (6 + 1), the second in a later instruction than the first
-    assert.deepEqual([...count.values()], [2, 2, 2])
+    // each member in two slices (6 + 1), the second in a later instruction than the first (the
+    // program merges a later slice into the section the first one wrote)
+    assert.deepEqual(
+      [...at.values()].map((v) => v.length),
+      [2, 2, 2],
+    )
+    for (const [m, [first, second]] of at) assert.ok(first! < second!, `${m}: ${first}, ${second}`)
+    // review R4 (G2-8): later slices batch again: some instruction carries two members
+    assert.ok(ixs.length < 6, `${ixs.length} instructions for 6 slices`)
   })
 
   it('admits: two small members share one instruction; three heavy sections do not (fe831ec heap)', async () => {
