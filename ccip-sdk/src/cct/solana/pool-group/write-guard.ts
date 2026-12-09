@@ -510,10 +510,19 @@ function tooLargeToJudge(
       `the write does not fit one transaction${bytes ? ` (${bytes} bytes, above ${PACKET_DATA_SIZE})` : ''}${hint ? " without the pool group's record lookup table" : ''}: ${missing.length} of its accounts are in no lookup table passed${hint || '; put them in a lookup table (createLookupTable, appendToLookupTable) and pass budget.lookupTableAddresses'} (context.missingAddresses lists the accounts to add)`,
       { ...options, context: { missingAddresses: missing } },
     )
+  const size = bytes ? ` (${bytes} bytes, above ${PACKET_DATA_SIZE})` : ''
+  // one instruction: its own data (a list it writes whole) is too large for any transaction
+  if (input.instructions.length === 1)
+    return new CCTParamsInvalidError(
+      operation,
+      'budget',
+      `the write does not fit one transaction${size}, even with every account in a lookup table: its instruction data (${input.instructions[0]!.data.length} bytes) is too large; write less in one call (fewer members, chains or entries)`,
+      options,
+    )
   return new CCTParamsInvalidError(
     operation,
     'budget',
-    `the instructions judged together do not fit one transaction to simulate${bytes ? ` (${bytes} bytes, above ${PACKET_DATA_SIZE})` : ''}: judge them per transaction (an SDK bug when an op builds them), or split the write`,
+    `the instructions judged together do not fit one transaction to simulate${size}: judge them per transaction (an SDK bug when an op builds them), or split the write`,
     options,
   )
 }

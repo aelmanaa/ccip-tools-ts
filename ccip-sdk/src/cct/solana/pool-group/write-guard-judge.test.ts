@@ -485,6 +485,14 @@ describe('judgePoolGroupWrite', () => {
       judge(chainFor(before, new Map()), { instructions: [big] }),
       (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'budget',
     )
+    // gate 40 round 2 (item 43): one instruction whose data alone is too large is named so (a
+    // 256-chain member list), not an SDK bug
+    await assert.rejects(judge(chainFor(before, new Map()), { instructions: [big] }), (e) => {
+      assert.ok(e instanceof CCTParamsInvalidError)
+      assert.match(e.message, /instruction data \(1300 bytes\) is too large/)
+      assert.doesNotMatch(e.message, /SDK bug/)
+      return true
+    })
   })
 
   it('gate 40 round 2 (F-4): a write just over the packet (serializable, refused by the RPC) is refused by name, pointing at a lookup table', async () => {
