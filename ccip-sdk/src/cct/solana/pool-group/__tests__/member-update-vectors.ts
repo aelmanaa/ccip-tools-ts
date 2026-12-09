@@ -9,9 +9,12 @@
  * module dropped, `anchor_lang` shimmed), draws the same cases with the program's generators, and
  * runs `check_update_shape`, `plan_update`, `owner_may_update` (`member_list` false, true) and
  * `apply_planned`. Each line: `[input hash, outcome]`, the outcome an error name or `[result hash,
- * result length, chain_count, entry_count, owner (MemberList off), owner (MemberList on)]`; hashes
- * are FNV-1a 64 (the input: the old section, the removals as u64 LE, the set as a section, the
- * uniform as 0 keep, 1 clear, 2 + u32 length + token + decimals).
+ * result length, chain_count, entry_count, owner (MemberList off), owner (MemberList on), result +
+ * tail hash, tail length]` (review 43 n-1: the update run again with {@link tailOf} after the
+ * section, `rewrite_with_tail`); hashes are FNV-1a 64 (the input: the old section, the removals as
+ * u64 LE, the set as a section, the uniform as 0 keep, 1 clear, 2 + u32 length + token +
+ * decimals). After the random cases come {@link CORRUPT_CASES} whose stored list lists a chain
+ * twice: the re-validation refuses them (`InvalidMemberRemoteTokens`).
  */
 
 import { Buffer } from 'buffer'
@@ -214,5 +217,35 @@ export function* programCases(n: number) {
     const old = randomList(rng, i % 7 === 0 ? 256 : 40, universe)
     const update = randomUpdate(rng, old, universe)
     yield { old, update }
+  }
+}
+
+/** The bytes after the section in case `i` (`tail_of`): 1-97 bytes. */
+export const tailOf = (i: number): Buffer =>
+  Buffer.from(Array.from({ length: 1 + (i % 97) }, (_, k) => (k * 31 + i) & 0xff))
+
+/** The generator's corrupt cases, after the random ones (`CORRUPT`). */
+export const CORRUPT_CASES = 20
+
+/**
+ * `corrupt_case(k)`: a random list (its own seed) with an explicit entry appended that lists its
+ * first chain again, and an update setting one fresh chain.
+ */
+export function corruptCase(k: number): {
+  old: MemberSectionEntry[]
+  update: MemberRemoteTokensUpdate
+} {
+  const rng = new Rng(0xbad0n + BigInt(k))
+  let old = randomList(rng, 40, 60)
+  while (old.every((e) => !e.chains.length)) old = randomList(rng, 40, 60)
+  const first = old.find((e) => e.chains.length)!.chains[0]!
+  old.push(entry([first], token(99, 20), 6))
+  return {
+    old,
+    update: {
+      remove: [],
+      set: [entry([1060n + BigInt(k)], token(3, 20), 18)],
+      uniform: { kind: 'keep' },
+    },
   }
 }

@@ -10,7 +10,15 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
-import { fnv, inputBytes, programCases, token } from './__tests__/member-update-vectors.ts'
+import {
+  CORRUPT_CASES,
+  corruptCase,
+  fnv,
+  inputBytes,
+  programCases,
+  tailOf,
+  token,
+} from './__tests__/member-update-vectors.ts'
 import {
   type MemberRemoteTokensMeaning,
   type MemberRemoteTokensUpdate,
@@ -46,7 +54,7 @@ const errorOf = (old: MemberSectionEntry[], u: MemberRemoteTokensUpdate) => {
   return out.ok ? 'ok' : out.error
 }
 
-type Vector = [string, string | [string, number, number, number, number, number]]
+type Vector = [string, string | [string, number, number, number, number, number, string, number]]
 const VECTORS = JSON.parse(
   readFileSync(new URL('./__tests__/member-update-vectors-f00a2e9.json', import.meta.url), 'utf8'),
 ) as Vector[]
@@ -55,7 +63,7 @@ describe('2i-d simulator: the program outcomes (f00a2e9 member_section.rs, its o
   it('every case: same refusal, or the same section bytes, counts and owner gate', () => {
     let i = 0
     const seen = { ok: 0, refused: 0, ownerOk: 0, big: 0 }
-    for (const { old, update } of programCases(VECTORS.length)) {
+    for (const { old, update } of programCases(VECTORS.length - CORRUPT_CASES)) {
       const [input, want] = VECTORS[i]!
       assert.equal(fnv(inputBytes(old, update)), input, `case ${i}: the ported generator drifted`)
       const got = run(old, update)
@@ -71,6 +79,13 @@ describe('2i-d simulator: the program outcomes (f00a2e9 member_section.rs, its o
           want.slice(0, 4),
           `case ${i}`,
         )
+        // review 43 n-1: with bytes after the section, they follow the written section intact
+        const tail = tailOf(i)
+        assert.deepEqual(
+          [fnv(Buffer.concat([bytes, tail])), tail.length],
+          want.slice(6),
+          `case ${i}: section + tail`,
+        )
         for (const [memberList, allowed] of [
           [false, want[4]],
           [true, want[5]],
@@ -85,6 +100,19 @@ describe('2i-d simulator: the program outcomes (f00a2e9 member_section.rs, its o
       i++
     }
     assert.equal(i, 1000)
+    // review 43 n-1: a stored list listing a chain twice is refused by the re-validation
+    for (let k = 0; k < CORRUPT_CASES; k++) {
+      const { old, update } = corruptCase(k)
+      const [input, want] = VECTORS[1000 + k]!
+      assert.equal(fnv(inputBytes(old, update)), input, `corrupt case ${k}: the port drifted`)
+      assert.equal(want, 'InvalidMemberRemoteTokens')
+      const got = run(old, update)
+      assert.ok(
+        !got.ok && got.error === want && /the result is invalid/.test(got.reason),
+        `corrupt case ${k}`,
+      )
+    }
+    assert.equal(VECTORS.length, 1000 + CORRUPT_CASES)
     // the corpus exercises each outcome
     assert.ok(
       seen.ok > 300 && seen.refused > 300 && seen.ownerOk > 50 && seen.big > 5,
