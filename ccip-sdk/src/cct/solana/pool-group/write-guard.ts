@@ -83,6 +83,7 @@ import {
   type PoolGroupPostState,
   readPoolGroupLaneStates,
 } from './operations/lane.ts'
+import { recordTableHint } from './packer.ts'
 import { poolGroupProgramError } from './program-errors.ts'
 import { laneRemotePools } from './remote-lane.ts'
 import { rateLimitsOf as sectionRateLimits, sectionValue } from './sections.ts'
@@ -466,6 +467,37 @@ async function simulateWrite(
     tx.serialize()
   } catch (cause) {
     // web3.js throws an untyped RangeError past a packet (live P7-S1): a judged unit must fit
+    const hint = recordTableHint(input.instructions)
+    if (hint) {
+      // gate 40 finding 1: a whole-set writer passes every chain record; without the group's record
+      // lookup table (or with one missing some) the write cannot fit, which the caller fixes
+      const held = new Set(
+        (input.lookupTables ?? []).flatMap((t) => t.state.addresses.map((a) => a.toBase58())),
+      )
+      const signers = new Set(
+        input.instructions.flatMap((ix) =>
+          ix.keys.filter((k) => k.isSigner).map((k) => k.pubkey.toBase58()),
+        ),
+      )
+      signers.add(payer.toBase58())
+      const missing = [
+        ...new Set(
+          input.instructions.flatMap((ix) => [
+            ...ix.keys.map((k) => k.pubkey.toBase58()),
+            ix.programId.toBase58(),
+          ]),
+        ),
+      ].filter((a) => !held.has(a) && !signers.has(a))
+      throw new CCTParamsInvalidError(
+        operation,
+        'budget.lookupTableAddresses',
+        `the write does not fit one transaction without the pool group's record lookup table: ${missing.length} of its accounts are in no lookup table passed${hint} (context.missingAddresses lists the accounts to add)`,
+        {
+          cause: cause instanceof Error ? cause : undefined,
+          context: { missingAddresses: missing },
+        },
+      )
+    }
     throw new CCTParamsInvalidError(
       operation,
       'budget',

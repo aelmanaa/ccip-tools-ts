@@ -13,7 +13,7 @@ import bs58 from 'bs58'
 import '../../../index.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import type { MultiTokenPoolLaneFinding } from '../../multi-token-pool.ts'
-import { LANE_LINKED_MARKER } from './accounts.ts'
+import { LANE_LINKED_MARKER, poolGroupInstructionDiscriminator } from './accounts.ts'
 import {
   type Accounts,
   type Tail,
@@ -485,6 +485,33 @@ describe('judgePoolGroupWrite', () => {
       judge(chainFor(before, new Map()), { instructions: [big] }),
       (e: unknown) => e instanceof CCTParamsInvalidError && e.context.param === 'budget',
     )
+  })
+
+  it('gate 40 finding 1: a whole-set writer past a packet is refused by name, pointing at the record lookup table', async () => {
+    const before = linked({ sources: [0, 0, 0, 0] }, groupChainData())
+    // set_group_default over 60 chain records, no lookup table
+    const records = Array.from({ length: 60 }, () => ({
+      pubkey: Keypair.generate().publicKey,
+      isSigner: false,
+      isWritable: true,
+    }))
+    const wholeSet = new TransactionInstruction({
+      programId: PROGRAM,
+      keys: [...writeOf().keys, ...records],
+      data: Buffer.concat([
+        Buffer.from(poolGroupInstructionDiscriminator('set_group_default'), 'hex'),
+        Buffer.alloc(8),
+      ]),
+    })
+    await assert.rejects(judge(chainFor(before, new Map()), { instructions: [wholeSet] }), (e) => {
+      assert.ok(e instanceof CCTParamsInvalidError)
+      assert.equal(e.context.param, 'budget.lookupTableAddresses')
+      assert.match(e.message, /record lookup table/)
+      assert.doesNotMatch(e.message, /SDK bug/)
+      const missing = e.context.missingAddresses as string[]
+      for (const r of records) assert.ok(missing.includes(r.pubkey.toBase58()))
+      return true
+    })
   })
 })
 
