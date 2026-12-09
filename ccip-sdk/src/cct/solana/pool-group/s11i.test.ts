@@ -452,6 +452,42 @@ describe('S11i: a flagged lane', () => {
         e instanceof CCTLaneFailsClosedError && e.context.programError === 'MintCcvCopyWrongSource',
     )
   })
+
+  it('review R3-5: a callee code numbered like a copy refusal is not a copy refusal (the raiser is checked first)', async () => {
+    const code = BASE_2I.errors.find((e) => e.name === 'MintCcvCopyWrongSource')!.code
+    const engine = Keypair.generate().publicKey.toBase58()
+    const hex = `0x${code.toString(16)}`
+    const chain = chainWith(laneAccounts(), {
+      features: '2i-b3a',
+      simulate: async () => ({
+        context: { slot: 0 },
+        value: {
+          err: { InstructionError: [1, { Custom: code }] },
+          logs: [
+            `Program ${PROGRAM.toBase58()} invoke [1]`,
+            `Program ${engine} invoke [2]`,
+            `Program ${engine} failed: custom program error: ${hex}`,
+            `Program ${PROGRAM.toBase58()} failed: custom program error: ${hex}`,
+          ],
+          unitsConsumed: 0,
+          returnData: null,
+        },
+      }),
+    })
+    await assert.rejects(
+      new GetPoolGroupRequiredCCVs().query(chain, {
+        poolProgramAddress: PROGRAM.toBase58(),
+        tokenAddress: MINT.toBase58(),
+        remoteChainSelector: SEPOLIA,
+        amount: 1n,
+        direction: 'inbound',
+      }),
+      (e) =>
+        e instanceof CCTLaneFailsClosedError &&
+        e.context.programError === undefined &&
+        e.context.failingProgram === engine,
+    )
+  })
 })
 
 describe('S11i: sync_member_ccvs', () => {

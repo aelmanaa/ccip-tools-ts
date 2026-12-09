@@ -24,7 +24,7 @@ import { type MintCcvFailureCode, isMintCcvFailureCode, laneOnMintCopy } from '.
 import { POOL_GROUP_PROGRAM_ERROR_RECOVERY, poolGroupProgramError } from '../program-errors.ts'
 import { createPoolGroupProgram } from '../program.ts'
 import type { GetPoolGroupRequiredCCVsParams, GetPoolGroupRequiredCCVsResult } from '../types.ts'
-import { orThrow, simulationRefused, validateSelector } from './common.ts'
+import { orThrow, simulationRefused, validateSelector, viewRefusalRaiser } from './common.ts'
 
 type Parsed = {
   program?: PublicKey
@@ -146,9 +146,12 @@ export class GetPoolGroupRequiredCCVs extends SolanaQuery<
       .view()
       .catch((err: unknown) => {
         // the account reads and the simulation may land on different slots: a copy refusal the
-        // reads did not see is still reported by name
+        // reads did not see is still reported by name; review R3-5: only when the pool raised it
+        // (a callee's code with the same number is not a copy refusal)
         const code = customInstructionErrorCode(err)
-        const named = code === undefined ? undefined : poolGroupProgramError(code).name
+        const { raiser } = viewRefusalRaiser(err)
+        const byPool = !raiser || raiser === program.toBase58()
+        const named = code === undefined || !byPool ? undefined : poolGroupProgramError(code).name
         if (named && isMintCcvFailureCode(named))
           throw mintCopyRefusal(this.name, p, named, 'the simulation reverted')
         return simulationRefused(this.name, err, 'get_required_ccvs', program)

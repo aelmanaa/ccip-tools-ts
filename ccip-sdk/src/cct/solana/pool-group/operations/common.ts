@@ -287,6 +287,24 @@ function viewLogs(err: unknown): string[] | undefined {
  * @throws `err` otherwise
  * @internal
  */
+/**
+ * The program that raised a view's refusal (review G2-7, R3-5): the first `Program <id> failed`
+ * line (a failed CPI cannot be caught, so every caller logs its own `failed` line after the
+ * raiser's), else what Anchor's error names, else unknown (truncated logs). `top` is the program
+ * the view invoked (`invoke [1]`).
+ * @internal
+ */
+export function viewRefusalRaiser(err: unknown): { raiser?: string; top?: string } {
+  const logs = viewLogs(err)
+  const raiser =
+    logs?.map((l) => /^Program (\w+) failed/.exec(l)?.[1]).find((id) => id !== undefined) ??
+    (err instanceof AnchorError || err instanceof ProgramError
+      ? err.program?.toBase58()
+      : undefined)
+  const top = logs?.map((l) => /^Program (\w+) invoke \[1\]/.exec(l)?.[1]).find((id) => !!id)
+  return { ...(raiser && { raiser }), ...(top && { top }) }
+}
+
 export function simulationRefused(
   operation: string,
   err: unknown,
@@ -307,15 +325,13 @@ export function simulationRefused(
     (err instanceof AnchorError ? err.error.errorCode.number : undefined) ??
     (err instanceof ProgramError ? err.code : undefined) ??
     anchorLogError(logs)?.code
-  // the program that raised it: the first `Program <id> failed` line (a failed CPI aborts every
-  // caller after it), else what Anchor's error names
-  const raiser =
-    logs?.map((l) => /^Program (\w+) failed/.exec(l)?.[1]).find((id) => id !== undefined) ??
-    (err instanceof AnchorError || err instanceof ProgramError
-      ? err.program?.toBase58()
-      : undefined)
+  const { raiser, top } = viewRefusalRaiser(err)
   const notPool = !!pool && (raiser ? raiser !== pool.toBase58() : pool.equals(PublicKey.default))
-  if (notPool && named !== undefined && named >= 6000) {
+  // review R3-5: a program the view calls (an engine, the SPL Token program) is named as itself for
+  // any code, an Anchor framework one (< 6000) included; only the invoked program's own framework
+  // code means it lacks the view
+  const callee = !!raiser && !!top && raiser !== top
+  if (notPool && named !== undefined && (named >= 6000 || callee)) {
     const logged = anchorLogError(logs)
     throw new CCTLaneFailsClosedError(
       operation,

@@ -230,3 +230,60 @@ describe('review R3-3: setPoolGroupFeeTokens back-fills every listed token, so a
     assert.doesNotMatch(w.reason, /let the next join do it/)
   })
 })
+
+describe('review R3-5: a view refusal is named by the program that raised it', () => {
+  const pool = Keypair.generate().publicKey
+  const callee = Keypair.generate().publicKey
+  const refusal = async (code: number, logs: string[]) => {
+    const { ProgramError } = await import('@coral-xyz/anchor')
+    return new ProgramError(code, 'x', logs)
+  }
+  const refused = async (err: unknown) => {
+    const { simulationRefused } = await import('./operations/common.ts')
+    try {
+      simulationRefused('test', err, 'get_pool_fee', pool)
+    } catch (e) {
+      return e as Error & { context: Record<string, unknown> }
+    }
+    assert.fail('not thrown')
+  }
+
+  it('a callee raising a code below 6000 (an SPL Token error) is named as the callee, not as a missing view', async () => {
+    const { CCTLaneFailsClosedError } = await import('../../errors.ts')
+    // SPL Token `InsufficientFunds` = 1 (token/program/src/error.rs)
+    const e = await refused(
+      await refusal(1, [
+        `Program ${pool.toBase58()} invoke [1]`,
+        `Program ${callee.toBase58()} invoke [2]`,
+        'Program log: Error: insufficient funds',
+        `Program ${callee.toBase58()} failed: custom program error: 0x1`,
+        `Program ${pool.toBase58()} failed: custom program error: 0x1`,
+      ]),
+    )
+    assert.ok(e instanceof CCTLaneFailsClosedError, e.constructor.name)
+    assert.equal(e.context.failingProgram, callee.toBase58())
+    assert.equal(e.context.programError, undefined)
+  })
+
+  it('the invoked program itself without the view (Anchor 101) is still unsupported', async () => {
+    const { CCTOperationUnsupportedError } = await import('../../errors.ts')
+    const e = await refused(
+      await refusal(101, [
+        `Program ${pool.toBase58()} invoke [1]`,
+        'Program log: AnchorError occurred. Error Code: InstructionFallbackNotFound. Error Number: 101. Error Message: Fallback functions are not supported.',
+        `Program ${pool.toBase58()} failed: custom program error: 0x65`,
+      ]),
+    )
+    assert.ok(e instanceof CCTOperationUnsupportedError, e.constructor.name)
+  })
+
+  it('truncated logs (no failed line, no program named) fall back to the pool naming', async () => {
+    const { CCTLaneFailsClosedError } = await import('../../errors.ts')
+    const { IDL } = await import('../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts')
+    const pending = IDL.errors.find((x) => x.name === 'GroupSyncPending')!
+    const e = await refused(await refusal(pending.code, ['Log truncated']))
+    assert.ok(e instanceof CCTLaneFailsClosedError, e.constructor.name)
+    assert.equal(e.context.programError, 'GroupSyncPending')
+    assert.equal(e.context.failingProgram, undefined)
+  })
+})
