@@ -404,8 +404,9 @@ const SECTION_FIXED_BYTES = 1 + 32 + 4 + 1 + 4
  * Review R3: slice k lands after slices 0..k-1 grew the section, and the program sizes its merge on
  * the section stored then; each slice is sized, and returned, with that projected shape: the
  * stored one plus the entries and sets the earlier slices add (`grows`: a new chain entry, and the
- * set its record adds when no stored or earlier set has that schedule), sets capped at
- * {@link MAX_MINT_CCV_SETS}. Without `grows` the shape stays the stored one.
+ * set its record adds when no stored or earlier set has that schedule), the set count capped at
+ * {@link MAX_MINT_CCV_SETS} but every new set's bytes added (review R3-2: the program swaps sets).
+ * Without `grows` the shape stays the stored one.
  *
  * Review G2-2: once slice 0 lands the stored body is the program's `encoded_len` of the merged
  * section (`mint_ccv.rs` `SectionRef::encoded_len`: 42 fixed bytes, every set's `copy_len`, 9 B
@@ -504,10 +505,14 @@ function grownShape<W>(
 ): { shape: SectionShape; keys: ReadonlySet<string> } {
   let next = { ...from }
   const setKeys = new Set(keys)
+  // review R3-2: at the 8-set cap the program swaps sets (`merge_section` carries only the sets an
+  // entry still uses, then places the record's), so a new set's bytes still count: the body holds
+  // at most 8 sets, all from the stored ones, the records' and the default, so the sum over that
+  // union is an upper bound; only the count is capped
   const addSet = (set: MemberSliceSet) => {
-    if (setKeys.has(set.key) || next.sets >= MAX_MINT_CCV_SETS) return
+    if (setKeys.has(set.key)) return
     setKeys.add(set.key)
-    next.sets += 1
+    next.sets = Math.min(MAX_MINT_CCV_SETS, next.sets + 1)
     next.bodyLength += set.bytes
   }
   if (first) {
