@@ -11,8 +11,8 @@ import { BN, BorshAccountsCoder } from '@coral-xyz/anchor'
 import { Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import { sighash, sizedCoder } from '../../../solana/coder.ts'
-import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-f00a2e9/BASE_TOKEN_POOL.ts'
-import { IDL as BM_2I } from '../../../solana/idl/pool-groups-f00a2e9/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-9aa10b7/BASE_TOKEN_POOL.ts'
+import { IDL as BM_2I } from '../../../solana/idl/pool-groups-9aa10b7/BURN_MINT_TOKEN_POOL.ts'
 import {
   CCTDataDecodeError,
   CCTOperationUnsupportedError,

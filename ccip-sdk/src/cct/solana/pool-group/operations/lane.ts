@@ -10,7 +10,7 @@ import {
 } from '@solana/web3.js'
 
 import type { LaneRecordType } from '../../../../chain.ts'
-import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-f00a2e9/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-9aa10b7/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
   deriveTokenPoolChainConfigOverridePda,

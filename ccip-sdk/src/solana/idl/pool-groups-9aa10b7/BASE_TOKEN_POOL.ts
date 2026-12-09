@@ -3,11 +3,12 @@
  * P-H, P-T, P-G, b1, b2, b3a, 2i-c and 2i-d merged): the shared types, events and errors of the
  * pool-groups burn-mint program. Has no instructions.
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@f00a2e9 (branch
- * solana-groups-2i-d: 8047eab + `update_member_remote_tokens`), contracts/target/idl/base_token_pool.json.
- * Error codes and events are a superset of `pool-groups-7b2843b` (2h) and `pool-groups-f00a2e9`:
- * 2i-d appends the event `GroupMemberRemoteTokensUpdated` and the error `MemberRemoteChainNotListed`
- * (6215); every earlier code keeps its name.
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@9aa10b7 (branch
+ * solana-groups-2i-d: 8047eab + `update_member_remote_tokens`, fix rounds 1 and 2),
+ * contracts/target/idl/base_token_pool.json. Error codes and events are a superset of
+ * `pool-groups-7b2843b` (2h) and `pool-groups-224494d` (2i through 2i-c): 2i-d appends the event
+ * `GroupMemberRemoteTokensUpdated` (with `rent_receiver` before `uniform`) and the error
+ * `MemberRemoteChainNotListed` (6215); every earlier code keeps its name.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * event discriminator checked against the IDL's; regenerate rather than edit. Newtypes are inlined
@@ -1034,6 +1035,12 @@ export type BaseTokenPoolGroups = {
         { name: 'mint'; type: 'publicKey'; index: false },
         { name: 'removed'; type: { vec: 'u64' }; index: false },
         { name: 'set'; type: { vec: { defined: 'MemberRemoteToken' } }; index: false },
+        {
+          name: 'rentReceiver'
+          docs: ["The member's rent receiver after the update (as `GroupMemberRemoteTokensSet`)."]
+          type: 'publicKey'
+          index: false
+        },
         { name: 'uniform'; type: { defined: 'UniformUpdate' }; index: false },
         {
           name: 'chainCount'
@@ -3966,6 +3973,12 @@ export const IDL: BaseTokenPoolGroups = {
         { name: 'mint', type: 'publicKey', index: false },
         { name: 'removed', type: { vec: 'u64' }, index: false },
         { name: 'set', type: { vec: { defined: 'MemberRemoteToken' } }, index: false },
+        {
+          name: 'rentReceiver',
+          docs: ["The member's rent receiver after the update (as `GroupMemberRemoteTokensSet`)."],
+          type: 'publicKey',
+          index: false,
+        },
         { name: 'uniform', type: { defined: 'UniformUpdate' }, index: false },
         {
           name: 'chainCount',

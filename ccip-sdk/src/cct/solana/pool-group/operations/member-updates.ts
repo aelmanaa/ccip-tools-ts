@@ -63,6 +63,7 @@ const idlUpdate = (mint: PublicKey, u: MemberRemoteTokensUpdate) => ({
     token: { address: e.token },
     decimals: e.decimals,
   })),
+  rentReceiver: null,
   uniform:
     u.uniform.kind === 'keep'
       ? { keep: {} }

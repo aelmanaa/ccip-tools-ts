@@ -10,7 +10,7 @@ import { describe, it } from 'node:test'
 import { type AccountMeta, type PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import '../../../all-chains.ts'
-import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-f00a2e9/BASE_TOKEN_POOL.ts'
+import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-9aa10b7/BASE_TOKEN_POOL.ts'
 import { simulateTransaction } from '../../../solana/utils.ts'
 import {
   CCTDataDecodeError,

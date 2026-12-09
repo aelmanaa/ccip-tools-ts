@@ -85,10 +85,12 @@ describe('S11 2i-d: the stage and the builder', () => {
           token: { address: e.token },
           decimals: e.decimals,
         })),
+        rentReceiver: null,
         uniform: { set: { token: { address: Buffer.alloc(20, 2) }, decimals: 6 } },
       },
     })
-    // the program's Borsh layout: discriminator, mint, remove, set, uniform (variant 1 = Set)
+    // the program's Borsh layout (9aa10b7): discriminator, mint, remove, set, rent_receiver (None),
+    // uniform (last; variant 1 = Set)
     const expected = Buffer.concat([
       createHash('sha256').update('global:update_member_remote_tokens').digest().subarray(0, 8),
       MINT.toBuffer(),
@@ -99,6 +101,7 @@ describe('S11 2i-d: the stage and the builder', () => {
         return b
       })(),
       encodeMemberSection(update.set),
+      Buffer.from([0]),
       Buffer.from([1]),
       u32(20),
       Buffer.alloc(20, 2),
@@ -376,6 +379,7 @@ describe('S11 2i-d: event, error, reads', () => {
       u32(1),
       removed,
       encodeMemberSection(set),
+      POOL_OWNER.toBuffer(), // rent_receiver (9aa10b7: before uniform)
       Buffer.from([2]), // UniformUpdate::Clear
       counts,
     ])
@@ -391,12 +395,14 @@ describe('S11 2i-d: event, error, reads', () => {
     const d = e.data as unknown as {
       removed: { toString(): string }[]
       set: { remoteChainSelectors: { toString(): string }[]; decimals: number }[]
+      rentReceiver: PublicKey
       uniform: Record<string, unknown>
       chainCount: number
       entryCount: number
       dataLen: number
     }
     assert.deepEqual(d.removed.map(String), ['5'])
+    assert.ok(d.rentReceiver.equals(POOL_OWNER))
     assert.deepEqual(d.set[0]!.remoteChainSelectors.map(String), ['7'])
     assert.ok('clear' in d.uniform)
     assert.deepEqual([d.chainCount, d.entryCount, d.dataLen], [12, 3, 1_234])

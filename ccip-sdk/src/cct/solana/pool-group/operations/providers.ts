@@ -16,7 +16,7 @@ import {
   SystemProgram,
 } from '@solana/web3.js'
 
-import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-f00a2e9/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-9aa10b7/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
 import { toLeArray } from '../../../../utils.ts'

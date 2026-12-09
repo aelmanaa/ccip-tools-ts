@@ -5,10 +5,12 @@
  * policies and member assignment, fenced groups with paged group-wide writes, the mint-level CCV
  * copy, incremental member remote tokens with in-place member access).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@f00a2e9 (branch
- * solana-groups-2i-d: 8047eab + `update_member_remote_tokens`), contracts/target/idl/burnmint_token_pool.json.
- * Codes and encodings are a superset of `pool-groups-7b2843b` (2h) and of `pool-groups-f00a2e9`
- * (2i through 2i-c): one instruction and its two types are added, nothing else changes.
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@9aa10b7 (branch
+ * solana-groups-2i-d: 8047eab + `update_member_remote_tokens`, fix rounds 1 and 2),
+ * contracts/target/idl/burnmint_token_pool.json. Codes and encodings are a superset of
+ * `pool-groups-7b2843b` (2h) and of `pool-groups-224494d` (2i through 2i-c): one instruction and its
+ * two types are added (`UpdateMemberRemoteTokensParams` ends `rent_receiver`, `uniform`), nothing
+ * else changes.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * instruction and account discriminator checked against the IDL's; regenerate rather than edit.
@@ -6549,8 +6551,21 @@ export type BurnmintTokenPoolGroups = {
             type: { vec: { defined: 'MemberRemoteToken' } }
           },
           {
+            name: 'rentReceiver'
+            docs: [
+              "A new rent receiver for the member (token owner only, as `set_member_remote_tokens`'s",
+              '`rent_receiver`); the passed rent receiver account must be it. An update that only changes',
+              'the receiver is allowed (a member too large for one `set` can still change it).',
+            ]
+            type: { option: 'publicKey' }
+          },
+          {
             name: 'uniform'
-            docs: ['Last: the uniform entry kept, replaced or dropped.']
+            docs: [
+              'Last: the uniform entry kept, replaced or dropped. The last field on purpose: a client that',
+              'appends bytes after a unit variant (the generated Go encoder writes `Keep`/`Clear` with a',
+              'trailing 0 byte) leaves them as trailing data, which the program ignores.',
+            ]
             type: { defined: 'UniformUpdate' }
           },
         ]
@@ -13252,8 +13267,21 @@ export const IDL: BurnmintTokenPoolGroups = {
             type: { vec: { defined: 'MemberRemoteToken' } },
           },
           {
+            name: 'rentReceiver',
+            docs: [
+              "A new rent receiver for the member (token owner only, as `set_member_remote_tokens`'s",
+              '`rent_receiver`); the passed rent receiver account must be it. An update that only changes',
+              'the receiver is allowed (a member too large for one `set` can still change it).',
+            ],
+            type: { option: 'publicKey' },
+          },
+          {
             name: 'uniform',
-            docs: ['Last: the uniform entry kept, replaced or dropped.'],
+            docs: [
+              'Last: the uniform entry kept, replaced or dropped. The last field on purpose: a client that',
+              'appends bytes after a unit variant (the generated Go encoder writes `Keep`/`Clear` with a',
+              'trailing 0 byte) leaves them as trailing data, which the program ignores.',
+            ],
             type: { defined: 'UniformUpdate' },
           },
         ],
