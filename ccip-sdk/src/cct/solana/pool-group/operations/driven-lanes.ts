@@ -83,10 +83,15 @@ import { readPausedExits } from './group-exit.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
 import { meta } from './lanes.ts'
 import {
+  type MemberRemoteTokenResolution,
+  memberResolution,
+  memberSourceReader,
+  memberWants,
+} from './member-sources.ts'
+import {
   type CloseLaneEntry,
   chainRunsDriven,
   closeLaneEntry,
-  memberChainsOf,
   requireAdmissionAcknowledged,
   requireDrained,
 } from './members-common.ts'
@@ -540,9 +545,14 @@ export class SetPoolGroupChainLanes extends PoolGroupWriteOperation<
         ref,
         'finding the members this write admits needs it; use an RPC that serves getProgramAccounts',
       )
+      // note 45: a member wants the chain under its scope's remote-token source (`member_wants`),
+      // not only when its list names it (a uniform entry or a provider serves it too)
+      const resolveOf = await sourceResolver(chain, parsed.programStage, ref, group, [
+        ...all.values(),
+      ])
       const opened = [...all.values()].filter(
         (m) =>
-          memberChainsOf(m).has(selector) &&
+          memberWants(resolveOf(m, selector)) &&
           admits(mode, after, m.memberIndex) &&
           (!chainRunsDriven(record) || !admits(before.mode, before.bitmap, m.memberIndex)),
       )
@@ -939,12 +949,18 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
         }),
       )
     const prefixOf = (m: PoolGroupMemberAccount) => prefixes.get(scopeKey(m)) ?? provider
+    // note 45: a new lane needs the member to want the chain under its scope's source (its list,
+    // its uniform entry, or the provider), as `resolve_remote_token` resolves it
+    const resolveOf = await sourceResolver(chain, parsed.programStage, ref, group, members, (m) =>
+      connectionId(m),
+    )
     members.forEach((m, i) => {
       if (excluded.has(m.mint)) return
       const mint = new PublicKey(m.mint)
       const where = `the driven lane of ${m.mint} toward ${selector}`
       const s = states[i]
-      const listed = memberChainsOf(m).get(selector)
+      const resolved = resolveOf(m, selector)
+      const listed = memberWants(resolved)
       const admitted = admitsOf(m)
       const paid = m.lanePayers.some((p) => p.remoteChainSelector === selector)
       if (!s) {
@@ -956,7 +972,7 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
             'tokenAddresses',
             !admitted
               ? `${where} is not admitted by the chain record (GroupLaneNotEnabled): admit it with setPoolGroupChainLanes`
-              : `${m.mint} does not list chain ${selector} (MemberRemoteTokenMissing): add it with setPoolGroupMemberRemoteTokens`,
+              : `${m.mint} has no remote token for chain ${selector} under its remote-token source (MemberRemoteTokenMissing): add it with setPoolGroupMemberRemoteTokens`,
           )
         }
         if (paid) {
@@ -979,9 +995,11 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
         }
         if (!parsed.resync || !listed || !sourcePaused(m)) return
         const remote = s.chainConfig.base.remote
+        // a provider's answer is known only to the program: its lanes are always re-synced
         if (
-          Buffer.from(remote.tokenAddress.address).equals(listed.token) &&
-          remote.decimals === listed.decimals
+          resolved.kind === 'entry' &&
+          Buffer.from(remote.tokenAddress.address).equals(resolved.token) &&
+          remote.decimals === resolved.decimals
         )
           return
         if (!paid) {
@@ -1398,6 +1416,11 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
         ] as const
       }),
     )
+    // note 45: `close_group_lanes` judges the member under the lane's scope source
+    // (`member_wants_in_place`), so a lane a uniform entry or a provider serves is still enabled
+    const resolveOf = await sourceResolver(chain, parsed.programStage, ref, group, members, (m) =>
+      namedIdOf(m, states[members.indexOf(m)]),
+    )
     const lanes: { entry: CloseLaneEntry; state: PoolGroupLaneState }[] = []
     // 2i P-G a1: a paused opt-out waits for the owner's exit notice (checked after the loop)
     const paused: {
@@ -1423,7 +1446,7 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
         namedId === null
           ? poolGroupChainAdmits(record, data, m.memberIndex)
           : (namedAdmits.get(namedId)?.(m.memberIndex) ?? false)
-      const enabled = admitted && memberChainsOf(m).has(selector)
+      const enabled = admitted && memberWants(resolveOf(m, selector, namedId))
       if (enabled && !parsed.asGroupRole) {
         if (!explicit) return
         throw new CCTParamsInvalidError(
@@ -1668,4 +1691,33 @@ function resyncRecordsOfNewLane(
           ],
     ),
   )
+}
+
+/**
+ * `resolve_member_remote_token` for each member under its scope's remote-token source (note 45):
+ * the group's source, or (b1) the named connection policy `scopeId` names. Sources are read once.
+ * @internal
+ */
+async function sourceResolver(
+  chain: SolanaChain,
+  stage: PoolGroupProgramStage,
+  ref: ParsedPoolGroupRef,
+  group: Parameters<typeof memberSourceReader>[4],
+  members: readonly PoolGroupMemberAccount[],
+  scopeId: (m: PoolGroupMemberAccount) => number | null = () => null,
+): Promise<
+  (m: PoolGroupMemberAccount, selector: bigint, id?: number | null) => MemberRemoteTokenResolution
+> {
+  const scopeOf = (id: number | null) =>
+    id === null ? undefined : poolGroupPdas.policy(ref.program, ref.group, id)
+  const sourceOf = await memberSourceReader(
+    chain,
+    stage,
+    ref.program,
+    ref.group,
+    group,
+    members.flatMap((m) => scopeOf(scopeId(m)) ?? []),
+  )
+  return (m, selector, id) =>
+    memberResolution(m, selector, sourceOf(scopeOf(id === undefined ? scopeId(m) : id)))
 }

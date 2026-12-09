@@ -19,9 +19,9 @@ import type { Buffer } from 'buffer'
 import { PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
-import { type GroupAccount, groupExt2i } from '../accounts.ts'
+import { type GroupAccount, type PoolGroupMemberAccount, groupExt2i } from '../accounts.ts'
 import { type PoolGroupProgramStage, stageAtLeast } from '../program.ts'
-import type { MemberChains } from './members-common.ts'
+import { type MemberChains, memberChainsOf } from './members-common.ts'
 import {
   type PoolGroupProviderConfig,
   GROUP_HAS_REMOTE_TOKEN_SOURCE,
@@ -71,6 +71,27 @@ export const sameResolvedToken = (
     : a.kind === b.kind
 
 const MEMBER_LIST: MemberRemoteTokenSource = { kind: 'memberList' }
+
+/**
+ * `resolve_member_remote_token` for a decoded member (its list and uniform entry) on `chain` under
+ * `source` (note 45: the materialize, admission and close checks read the list only, so a lane a
+ * uniform entry or a provider serves was refused, not acknowledged, or called not enabled).
+ * @internal
+ */
+export function memberResolution(
+  member: Pick<PoolGroupMemberAccount, 'remoteTokens'>,
+  chain: bigint,
+  source: MemberRemoteTokenSource,
+): MemberRemoteTokenResolution {
+  const uniform =
+    member.remoteTokens.find((t) => !t.remoteChainSelectors.length && t.token.length > 0) ?? null
+  return resolveMemberRemoteToken(
+    memberChainsOf(member),
+    uniform && { token: uniform.token, decimals: uniform.decimals },
+    chain,
+    source,
+  )
+}
 
 /**
  * The remote-token source of each scope a write's lanes are judged by, read once: the group's

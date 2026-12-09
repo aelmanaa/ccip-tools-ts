@@ -156,7 +156,7 @@ export function parseMemberChains(operation: string, param: string, value: unkno
 }
 
 /** A decoded member's chains. @internal */
-export function memberChainsOf(member: PoolGroupMemberAccount): MemberChains {
+export function memberChainsOf(member: Pick<PoolGroupMemberAccount, 'remoteTokens'>): MemberChains {
   const out: MemberChains = new Map()
   for (const t of member.remoteTokens)
     for (const s of t.remoteChainSelectors) out.set(s, { token: t.token, decimals: t.decimals })
