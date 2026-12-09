@@ -477,11 +477,12 @@ export class SetPoolGroupFence extends PoolGroupWriteOperation<
           ...(await recordTableFollowUps(
             chain,
             parsed.budget?.lookupTableAddresses,
-            new Set(
-              chainRecordMetas(ref.program, ref.group, group.chainSelectors).map((m) =>
+            new Set([
+              ref.group.toBase58(),
+              ...chainRecordMetas(ref.program, ref.group, group.chainSelectors).map((m) =>
                 m.pubkey.toBase58(),
               ),
-            ),
+            ]),
             [poolGroupPdas.groupSync(ref.program, ref.group)],
             'add its GroupSync (transfers and Begins carry it from now on)',
           )),

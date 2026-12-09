@@ -346,7 +346,7 @@ function groupChain(
   patch: (v: Record<string, unknown>) => void = () => {},
   record: Parameters<typeof groupChainData>[0] = {},
   features: 'all' | '2g' = 'all',
-  opts: Pick<NonNullable<Parameters<typeof chainWith>[1]>, 'getProgramAccounts'> = {},
+  opts: Pick<NonNullable<Parameters<typeof chainWith>[1]>, 'getProgramAccounts' | 'simulate'> = {},
 ) {
   const accounts: Accounts = new Map([
     [
@@ -411,6 +411,46 @@ describe('2g gates: op pre-flight', () => {
       ),
       ['CONFIG_ROLE', 'POLICY_ROLE'],
     )
+  })
+
+  it('gate 40 round 2: a table holding only the group (no chain yet) is the record table the new record extends', async () => {
+    const table = Keypair.generate().publicKey
+    const chain = groupChain((v) => Object.assign(v, { chainSelectors: [] }), {}, 'all', {
+      simulate: async () => ({
+        context: { slot: 1 },
+        value: { err: null, logs: [], unitsConsumed: 20_000, accounts: [] },
+      }),
+    })
+    Object.assign(chain.connection, {
+      getSlot: async () => 100,
+      getLatestBlockhash: async () => ({
+        blockhash: PublicKey.default.toBase58(),
+        lastValidBlockHeight: 1,
+      }),
+      getRecentPrioritizationFees: async () => [],
+      getAddressLookupTable: async (k: PublicKey) => ({
+        value: k.equals(table)
+          ? {
+              key: table,
+              state: {
+                addresses: [GROUP],
+                deactivationSlot: BigInt(2) ** BigInt(64) - BigInt(1),
+                lastExtendedSlot: 0,
+                lastExtendedSlotStartIndex: 0,
+              },
+              isActive: () => true,
+            }
+          : null,
+      }),
+    })
+    const r = await ops.addPoolGroupChain.generate(chain, {
+      ...asAuthority(holder('CONFIG_ROLE')),
+      remoteChainSelector: 5009297550715157269n,
+      budget: { lookupTableAddresses: [table.toBase58()] },
+    })
+    const ext = r.followUps?.find((f) => f.operation === 'extendLookupTable')
+    assert.ok(ext, JSON.stringify(r.followUps?.map((f) => f.operation)))
+    assert.equal((ext.inputs as { lookupTable: string }).lookupTable, table.toBase58())
   })
 
   it('setPoolGroupChainPolicy: remote pools are REMOTE_POOL; FEE and CONNECTION are refused', async () => {

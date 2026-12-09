@@ -171,11 +171,13 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
       .remainingAccounts(counterHookMetas(fenced, ref.program, ref.group))
       .instruction()
     // a table that holds the other chain records (for set_group_default) needs the new one too
-    const others = new Set(
-      chainRecordMetas(ref.program, ref.group, group.chainSelectors).map((m) =>
+    // (or the group itself: a group with no chain yet has a table of the group's accounts only)
+    const others = new Set([
+      ref.group.toBase58(),
+      ...chainRecordMetas(ref.program, ref.group, group.chainSelectors).map((m) =>
         m.pubkey.toBase58(),
       ),
-    )
+    ])
     const tableFollowUps = await recordTableFollowUps(
       chain,
       parsed.budget?.lookupTableAddresses,
