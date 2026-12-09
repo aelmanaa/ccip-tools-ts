@@ -307,7 +307,8 @@ export async function fittedItems<E>(
     /** Whether to size by simulation too; defaults to `true`. */
     simulate?: boolean
     /** The one-transaction checks (tests inject them); defaults to {@link oneTransactionChecks}. */
-    checks?: Awaited<ReturnType<typeof oneTransactionChecks>>
+    checks?: Omit<Awaited<ReturnType<typeof oneTransactionChecks>>, 'why'> &
+      Partial<Pick<Awaited<ReturnType<typeof oneTransactionChecks>>, 'why'>>
     /**
      * Instructions a chunk's transaction carries before its own (fee vault creations): counted when
      * the chunk is fitted, so the item with them still fits one transaction.
@@ -368,12 +369,15 @@ export async function fittedItems<E>(
       ...(earlier.length && preludeOf && { simulateAfter: movedOf(earlier) }),
     }
   }
-  const tooBig = (entry: E) =>
-    new CCTParamsInvalidError(
+  // gate 40 round 2 (item 15): the refusal says which limit (a lookup table helps bytes, not locks)
+  const tooBig = async (entry: E) => {
+    const why = await checks.why?.([await itemOf([entry])])
+    return new CCTParamsInvalidError(
       operation,
       'budget',
-      `${describe(entry)} does not fit a transaction alone`,
+      `${describe(entry)} does not fit a transaction alone${why ? ` (${why})` : ''}`,
     )
+  }
   const checks =
     injected ??
     (await oneTransactionChecks({
@@ -400,16 +404,17 @@ export async function fittedItems<E>(
           continue
         }
       }
-      throw tooBig(entry)
+      throw await tooBig(entry)
     }
     chunks.push(current)
     current = [entry]
     // the new chunk's first entry: if it fits only without its prelude, the prelude goes first;
     // if it does not fit even then, it fits no transaction (review m5)
     if (!(await checks.fits([await itemOf(current)]))) {
-      if (!(preludeOf && splitPrelude?.(entry) && movedOf([entry]).length)) throw tooBig(entry)
+      if (!(preludeOf && splitPrelude?.(entry) && movedOf([entry]).length))
+        throw await tooBig(entry)
       split.add(entry)
-      if (!(await checks.fits([await itemOf(current)]))) throw tooBig(entry)
+      if (!(await checks.fits([await itemOf(current)]))) throw await tooBig(entry)
     }
   }
   if (current.length) chunks.push(current)

@@ -761,6 +761,20 @@ describe('S9b review fixes in S9c', () => {
     )
     assert.ok(items.every((i) => traceOf([i]) <= 64))
   })
+  it('gate 40 round 2 (item 15): an entry that fits no transaction is refused with the limit it breaks', async () => {
+    const ix = new TransactionInstruction({ programId: PROGRAM, keys: [], data: Buffer.alloc(1) })
+    await assert.rejects(
+      fittedItems('op', {} as never, { payer: PAYER } as never, [1], async () => ix, {
+        describe: () => 'the member',
+        checks: {
+          fits: async () => false,
+          why: async () => '70 account locks, above 64',
+          tooHeavy: async () => false,
+        } as never,
+      }),
+      /the member does not fit a transaction alone \(70 account locks, above 64\)/,
+    )
+  })
   it('m6: mapLimit keeps order and bounds concurrency', async () => {
     let live = 0
     let peak = 0

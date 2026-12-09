@@ -619,12 +619,16 @@ export async function firstTransactionItemCount(input: PackPoolGroupInput): Prom
  */
 export async function oneTransactionChecks(input: PackPoolGroupInput): Promise<{
   fits: (items: PoolGroupPackItem[]) => Promise<boolean>
+  /** Why `items` do not fit one transaction (bytes, locks, trace, heap), or `undefined`. */
+  why: (items: PoolGroupPackItem[]) => Promise<string | undefined>
   tooHeavy: (items: PoolGroupPackItem[]) => Promise<boolean>
 }> {
   const limits = await resolveLimits(input)
+  const why = async (items: PoolGroupPackItem[]) =>
+    misfit({ ...input, items }, limits, items, await prefundedPdas({ ...input, items }))
   return {
-    fits: async (items) =>
-      !misfit({ ...input, items }, limits, items, await prefundedPdas({ ...input, items })),
+    fits: async (items) => !(await why(items)),
+    why,
     tooHeavy: async (items) => {
       const instructions = items.flatMap((i) => i.instructions)
       try {
