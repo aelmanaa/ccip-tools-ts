@@ -89,15 +89,20 @@ export const listing = (accounts: Accounts) => async (program: PublicKey, config
     .map(([k, a]) => ({ pubkey: new Key(k), account: { ...a, lamports: 1, executable: false } }))
 }
 /**
- * The group (CONNECTION held by HOLDER), the member with `section` (and `payers`: its lanes), its
- * pool `State`; `patch` edits the group.
+ * The group (CONNECTION, or `roles`, held by HOLDER), the member with `section` (and `payers`: its
+ * lanes), its pool `State`; `patch` edits the group.
  */
 export function accountsWith(
   section: MemberSectionEntry[],
-  o: { payers?: bigint[]; patch?: (g: Record<string, unknown>) => void } = {},
+  o: {
+    payers?: bigint[]
+    patch?: (g: Record<string, unknown>) => void
+    /** Roles HOLDER holds (default: CONNECTION_ROLE). */
+    roles?: string[]
+  } = {},
 ): Accounts {
   const a = groupAccounts({
-    inline: [['CONNECTION_ROLE', [HOLDER]]],
+    inline: (o.roles ?? ['CONNECTION_ROLE']).map((r) => [r, [HOLDER]]),
     ...(o.patch && { patch: o.patch }),
   })
   put(a, MEMBER, memberData(section, { ...(o.payers && { payers: o.payers }) }))

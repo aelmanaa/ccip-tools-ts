@@ -11,8 +11,11 @@ import { describe, it } from 'node:test'
 import { type VersionedTransaction, Keypair, PublicKey } from '@solana/web3.js'
 
 import '../../../index.ts'
+import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
+import { deriveTokenPoolChainConfigPda } from '../programs/token-pool.ts'
 import { HOLDER, OWNER, POOL_OWNER, base, groupAccounts, put } from './__tests__/b1-fixtures.ts'
 import {
+  type Ix,
   EVM,
   accountsWith,
   chainFrom,
@@ -25,8 +28,19 @@ import {
   upsertOf,
 } from './__tests__/member-list-fixtures.ts'
 import { modelUpdateCost, modelUpdateWork } from './__tests__/update-cost.ts'
-import { poolGroupPdas, poolGroupsCoder } from './accounts.ts'
-import { GROUP, MINT, PROGRAM, STATE, account, encodeType } from './fixtures.test.helpers.ts'
+import { LANE_DRIVEN_MARKER, poolGroupPdas, poolGroupsCoder } from './accounts.ts'
+import {
+  GROUP,
+  MINT,
+  PROGRAM,
+  SEPOLIA,
+  STATE,
+  account,
+  chainConfigData,
+  chainConfigV2Data,
+  encodeType,
+  groupChainData,
+} from './fixtures.test.helpers.ts'
 import {
   type MemberRemoteTokensMeaning,
   type MemberSectionEntry,
@@ -35,6 +49,7 @@ import {
 } from './member-remote-tokens.ts'
 import { decodedMemberUpdate, updateComputeExtra } from './operations/member-updates.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './operations/membership.ts'
+import { field } from './operations/write-common.ts'
 
 const op = POOL_GROUP_MEMBERSHIP_OPERATIONS.setPoolGroupMemberRemoteTokens
 const UNIFORM: MemberSectionEntry = { chains: [], token: Buffer.alloc(32, 0x5a), decimals: 9 }
@@ -260,5 +275,149 @@ describe('review m-2: the join follow-up names who signs it', () => {
     // may not list a new chain (owner_transition_ok, member_section.rs:214-223)
     assert.deepEqual(follow?.signerRoles, ['CONNECTION_ROLE', 'CONFIG_ROLE', 'TOKEN_MANAGER_ROLE'])
     assert.match(follow!.reason, /unlisted/)
+  })
+})
+
+// ─── review m-7: lanes in the chunked path ────────────────────────────────────────────────────
+
+/** A driven lane of member 0 toward `c`, paused outbound (closable once confirmed drained). */
+function putLane(a: Map<string, { data: Buffer; owner: PublicKey }>, c: bigint) {
+  put(a, deriveTokenPoolChainConfigPda(PROGRAM, c, MINT), chainConfigData(LANE_DRIVEN_MARKER))
+  const v2 = chainConfigV2Data({
+    group: GROUP,
+    sources: [1, 1, 1, 1],
+    rev1: { remotePool: 1, destOverhead: 1 },
+    driven: true,
+    memberIndex: 0,
+    pausedOutbound: true,
+  })
+  // the fixture names Sepolia: the lane's own chain instead (`remote_chain_selector`)
+  const le = (x: bigint) => {
+    const b = Buffer.alloc(8)
+    b.writeBigUInt64LE(x)
+    return b
+  }
+  le(c).copy(v2, v2.indexOf(le(SEPOLIA)))
+  put(a, deriveTokenPoolChainConfigV2Pda(PROGRAM, c, MINT), v2)
+  put(a, poolGroupPdas.groupChain(PROGRAM, GROUP, c), groupChainData({ selector: c }))
+}
+const laneOf = (c: bigint) => ({ tokenAddress: MINT.toBase58(), remoteChainSelector: c })
+/** Per transaction: its updates (decoded) and the chains its close_group_lanes name. */
+const txsOf = (r: { transactions: { instructions: Ix[] }[] }) =>
+  r.transactions.map((t) => {
+    const ixs = t.instructions.filter((i) => i.programId.equals(PROGRAM))
+    return {
+      updates: ixs
+        .filter((i) => nameOf(i) === 'updateMemberRemoteTokens')
+        .map((i) => decodedMemberUpdate(poolGroupsCoder.instruction.decode(i.data)!.data).update),
+      closes: ixs
+        .filter((i) => nameOf(i) === 'closeGroupLanes')
+        .map((i) =>
+          BigInt(
+            String(field(poolGroupsCoder.instruction.decode(i.data)!.data, 'remoteChainSelector')),
+          ),
+        ),
+    }
+  })
+
+describe('review m-7: lane closes ride with the chunk that drops their chain', () => {
+  it('at the cap: a removed chain with a live lane closes in the transaction carrying its removal; kept lanes stay listed throughout', async () => {
+    const removed = EVM.slice(0, 25)
+    const dropped = [removed[0]!, removed[10]!, removed[20]!]
+    const kept = [EVM[100]!, EVM[200]!]
+    const accounts = accountsWith(distinct(0, 256), { payers: [...dropped, ...kept] })
+    for (const c of [...dropped, ...kept]) putLane(accounts, c)
+    const r = await op.generate(chainFrom(accounts), {
+      ...base(HOLDER),
+      upsert: upsertOf(256, 25),
+      removeChains: removed.map(laneOf),
+      closeDroppedLanes: true,
+      confirmDroppedLanes: dropped.map(laneOf),
+      confirmInFlightDrained: dropped.map(laneOf),
+    })
+    const txs = txsOf(r)
+    assert.ok(txs.filter((t) => t.updates.length).length > 1)
+    for (const c of dropped) {
+      const at = txs.findIndex((t) => t.closes.includes(c))
+      assert.ok(at >= 0, `no close of ${c}`)
+      // the update removing c is in the same transaction, before the close
+      assert.ok(
+        txs[at]!.updates.some((u) => u.remove.includes(c)),
+        `close of ${c} apart from its removal`,
+      )
+      assert.ok(txs.slice(0, at).every((t) => t.updates.every((u) => !u.remove.includes(c))))
+    }
+    // replay: a kept lane's chain is listed after every update
+    let section = distinct(0, 256)
+    for (const t of txs)
+      for (const u of t.updates) {
+        const out = simulateMemberRemoteTokensUpdate(section, u)
+        assert.ok(out.ok)
+        section = out.section
+        for (const c of kept)
+          assert.ok(
+            section.some((e) => e.chains.includes(c)),
+            `${c} unlisted`,
+          )
+      }
+  })
+
+  it('review M-2: a lane only the uniform served closes with the update that drops the uniform', async () => {
+    const accounts = withSource([...distinct(0, 10), UNIFORM], { memberUniform: {} })
+    putLane(accounts, SERVED)
+    const r = await op.generate(chainFrom(accounts), {
+      ...base(HOLDER),
+      upsert: upsertOf(10, 110),
+      uniformRemoteTokens: [{ tokenAddress: MINT.toBase58(), remoteToken: null }],
+      closeDroppedLanes: true,
+      confirmDroppedLanes: [servedLane],
+      confirmInFlightDrained: [servedLane],
+    })
+    const txs = txsOf(r)
+    const at = txs.findIndex((t) => t.closes.includes(SERVED))
+    assert.ok(at >= 0)
+    assert.ok(txs[at]!.updates.some((u) => u.uniform.kind === 'clear'))
+  })
+})
+
+describe('review m-7: lanes created paused ride with the chunk that lists their chain', () => {
+  it('over 3+ chunks, each materialize_group_lanes + set_lane_pause is in the transaction of the update that first lists its chain', async () => {
+    const accounts = accountsWith(distinct(0, 10), { roles: ['CONNECTION_ROLE', 'PAUSER_ROLE'] })
+    const running = [EVM[15]!, EVM[60]!, EVM[110]!]
+    for (const c of running)
+      put(
+        accounts,
+        poolGroupPdas.groupChain(PROGRAM, GROUP, c),
+        groupChainData({ selector: c, laneMode: 'allMembers' }),
+      )
+    const r = await op.generate(chainFrom(accounts), {
+      ...base(HOLDER),
+      upsert: upsertOf(10, 110),
+      createLanesPaused: true,
+    })
+    const txs = r.transactions.map((t) => t.instructions.filter((i) => i.programId.equals(PROGRAM)))
+    assert.ok(
+      txs.filter((t) => t.some((i) => nameOf(i) === 'updateMemberRemoteTokens')).length >= 3,
+    )
+    for (const c of running) {
+      const lists = (i: Ix) =>
+        nameOf(i) === 'updateMemberRemoteTokens' &&
+        decodedMemberUpdate(poolGroupsCoder.instruction.decode(i.data)!.data).update.set.some((e) =>
+          e.chains.includes(c),
+        )
+      const at = txs.findIndex((t) => t.some(lists))
+      assert.ok(at >= 0)
+      const names = txs[at]!.map(nameOf)
+      // the update first, then the lane created and paused in the same transaction
+      assert.ok(names.indexOf('materializeGroupLanes') > names.indexOf('updateMemberRemoteTokens'))
+      assert.ok(names.includes('setLanePause'))
+      const v2 = deriveTokenPoolChainConfigV2Pda(PROGRAM, c, MINT)
+      assert.ok(
+        txs[at]!.some(
+          (i) => nameOf(i) === 'materializeGroupLanes' && i.keys.some((k) => k.pubkey.equals(v2)),
+        ),
+        `the lane toward ${c} is created apart from its chunk`,
+      )
+    }
   })
 })
