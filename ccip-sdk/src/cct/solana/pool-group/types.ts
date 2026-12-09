@@ -35,7 +35,9 @@ import type { PoolGroupFollowUp } from './write-types.ts'
  * b1's encodings and account orders (review 33-B m-6: a program before b1 misreads them).
  * `parity2iB2` (2i group b2: fenced groups, the `GroupSync` and paged group-wide writes; probed with
  * `group_fence`) selects b2's account conventions on fenced groups. `parity2iB3a` (2i b3a: the
- * mint-level CCV copy; probed with `sync_member_ccvs`) selects the member CCV sync.
+ * mint-level CCV copy; probed with `sync_member_ccvs`) selects the member CCV sync. `parity2iD`
+ * (2i-d: incremental member remote tokens and in-place member access; probed with
+ * `update_member_remote_tokens`) selects the update chunks of a member list too large for one write.
  */
 export const POOL_GROUP_FEATURES = [
   'groups',
@@ -48,6 +50,7 @@ export const POOL_GROUP_FEATURES = [
   'parity2iB1',
   'parity2iB2',
   'parity2iB3a',
+  'parity2iD',
 ] as const
 /** One pool-group feature. */
 export type PoolGroupFeature = (typeof POOL_GROUP_FEATURES)[number]
@@ -55,10 +58,19 @@ export type PoolGroupFeature = (typeof POOL_GROUP_FEATURES)[number]
 /**
  * The stages of a pool-groups program, oldest first: `2g`, `2h` (`parity2h`), `2i` (`parity2i`: P-L,
  * P-H, P-T, P-G), `2i-b1` (`parity2iB1`: b1 on 2i), `2i-b2` (`parity2iB2`: b2 on b1, fenced groups)
- * and `2i-b3a` (`parity2iB3a`: b3a on b2, the mint-level CCV copy). The SDK picks its encodings by
- * the stage the program answers; a later 2i group adds its stage at the end.
+ * `2i-b3a` (`parity2iB3a`: b3a on b2, the mint-level CCV copy) and `2i-d` (`parity2iD`: 2i-d on b3a
+ * and 2i-c, `update_member_remote_tokens`). The SDK picks its encodings by the stage the program
+ * answers; a later 2i group adds its stage at the end.
  */
-export const POOL_GROUP_PROGRAM_STAGES = ['2g', '2h', '2i', '2i-b1', '2i-b2', '2i-b3a'] as const
+export const POOL_GROUP_PROGRAM_STAGES = [
+  '2g',
+  '2h',
+  '2i',
+  '2i-b1',
+  '2i-b2',
+  '2i-b3a',
+  '2i-d',
+] as const
 /** One pool-groups program stage. */
 export type PoolGroupProgramStage = (typeof POOL_GROUP_PROGRAM_STAGES)[number]
 

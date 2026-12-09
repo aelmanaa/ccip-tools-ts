@@ -119,8 +119,9 @@ export async function readRoleGrants(
 
 /**
  * The instructions whose handler takes trailing role grants (`take_role_grants!`, re-derived from
- * the handlers at `7915cf6`: b1 added `assign_member_policies`; b2's `group_fence` (owner by
- * address), `sync_group_records` and b3a's `sync_member_ccvs` (permissionless) take none).
+ * the handlers at `f00a2e9`: b1 added `assign_member_policies`, 2i-d `update_member_remote_tokens`;
+ * b2's `group_fence` (owner by address), `sync_group_records` and b3a's `sync_member_ccvs`
+ * (permissionless) take none).
  * Another instruction parses its remaining accounts positionally, so a grant appended to it would be
  * read as one of them: never append there.
  * @internal
@@ -170,6 +171,7 @@ export const GRANT_GATED_INSTRUCTIONS: ReadonlySet<string> = new Set([
   'setRateLimitDecimals',
   'setSendBudget',
   'setTokenPause',
+  'updateMemberRemoteTokens',
   'withdrawMemberFeeTokens',
 ])
 

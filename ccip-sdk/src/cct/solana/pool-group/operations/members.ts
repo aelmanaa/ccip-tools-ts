@@ -1,6 +1,6 @@
-import { decodeRemoteAddress } from '../../../remote-address.ts'
 import type { PoolGroupMemberAccount } from '../accounts.ts'
 import type { PoolGroupMember } from '../types.ts'
+import { memberTokenText } from './members-common.ts'
 
 /**
  * A decoded `GroupMember` in public form: each remote token decoded for its first chain, and the
@@ -17,10 +17,8 @@ export function toPoolGroupMember(address: string, m: PoolGroupMemberAccount): P
     rentReceiver: m.rentReceiver,
     remoteTokens: m.remoteTokens.map((t) => ({
       remoteChainSelectors: t.remoteChainSelectors,
-      token:
-        t.remoteChainSelectors[0] === undefined
-          ? `0x${t.token.toString('hex')}`
-          : decodeRemoteAddress(t.token, t.remoteChainSelectors[0]),
+      // the uniform entry (no chain) as hex, the exclusion entry (empty token) as `0x`
+      token: memberTokenText(t.token, t.remoteChainSelectors[0]),
       decimals: t.decimals,
     })),
     lanePayers: m.lanePayers,

@@ -1932,6 +1932,24 @@ export type SetPoolGroupMemberRemoteTokensParams = PoolGroupWriteParams & {
   /** Per token: chains to drop. */
   removeChains?: PoolGroupLaneKey[]
   /**
+   * Per token (2i program): its uniform entry, the remote token of every chain the member does not
+   * list, which lanes use under the group's `memberUniform` source: `{ token, decimals }` sets or
+   * replaces it, `null` drops it; a token not named keeps its entry. `token` is the hex of the bytes
+   * each lane stores (`0x…`, 1-64 bytes, not all zero; an EVM token as its 32-byte ABI word). The
+   * pool owner may only drop it. A replacement is one write, never a drop then a set.
+   */
+  uniformRemoteTokens?: {
+    /** The member's mint. */
+    tokenAddress: string
+    /** The new uniform entry, or `null` to drop it. */
+    remoteToken: {
+      /** The hex of the stored bytes (`0x…`, 1-64 bytes, not all zero). */
+      token: string
+      /** The remote token's decimals. */
+      decimals: number
+    } | null
+  }[]
+  /**
    * Live driven lanes the caller agrees to drop. A dropped lane keeps working (the transfer path
    * never reads the member) until someone closes it, and anyone can; closing strands inbound
    * in-flight messages. Required for each dropped live lane.
@@ -2052,7 +2070,14 @@ export type SetPoolGroupFeeTokensResult = {
    * The members' missing fee vaults created for listed tokens (decision 40-2; review R3-3: every
    * listed token, so a rerun with the same list creates what an earlier run missed).
    */
-  vaultsCreated: { tokenAddress: string; feeTokenMint: string; vault: string }[]
+  vaultsCreated: {
+    /** The member's mint. */
+    tokenAddress: string
+    /** The listed fee token. */
+    feeTokenMint: string
+    /** The fee vault created (its token account for the fee token). */
+    vault: string
+  }[]
 }
 
 /**

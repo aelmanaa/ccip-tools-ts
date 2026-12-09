@@ -1,0 +1,271 @@
+/**
+ * 2i-d `update_member_remote_tokens` in the member writes: the builder, the decoder of a proposal's
+ * updates, and the items of a member list change too large for one `set_member_remote_tokens`
+ * (split by {@link planMemberRemoteTokensUpdates}, each update checked to fit one transaction).
+ *
+ * Program of record: chainlink-ccip-solana f00a2e9, `burnmint-token-pool/src/instructions/groups/
+ * members.rs` `update_member_remote_tokens`: the `GroupMembers` accounts of
+ * `set_member_remote_tokens`, then the remaining `[ProviderConfig (optional), State, GroupMember
+ * (w), rent receiver (w)]` and the signer's role grants last (`take_role_grants!`); the rent
+ * receiver is the member's own (`require_rent_receiver` on every update).
+ *
+ * @packageDocumentation
+ */
+
+import { Buffer } from 'buffer'
+
+import { BN } from '@coral-xyz/anchor'
+import { type TransactionInstruction, PublicKey, SystemProgram } from '@solana/web3.js'
+
+import type { SolanaChain } from '../../../../solana/index.ts'
+import { CCTParamsInvalidError } from '../../../errors.ts'
+import { type PoolGroupMemberAccount, poolGroupPdas } from '../accounts.ts'
+import {
+  type MemberRemoteTokensMeaning,
+  type MemberRemoteTokensUpdate,
+  type MemberSectionEntry,
+  type MemberUpdateStep,
+  planMemberRemoteTokensUpdates,
+  simulateMemberRemoteTokensUpdate,
+} from '../member-remote-tokens.ts'
+import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
+import type { createPoolGroupProgram } from '../program.ts'
+import { attachRoleGrants } from '../role-grants.ts'
+import type { ParsedPoolGroupWrite, StagedPoolGroupWrite } from '../write-operation.ts'
+import type { ParsedPoolGroupRef } from './common.ts'
+import { meta } from './lanes.ts'
+import { bigField, eventAccounts, field } from './write-common.ts'
+
+/** A decoded member's stored section, in order. @internal */
+export const memberSectionOf = (member: PoolGroupMemberAccount): MemberSectionEntry[] =>
+  member.remoteTokens.map((t) => ({
+    chains: [...t.remoteChainSelectors],
+    token: t.token,
+    decimals: t.decimals,
+  }))
+
+/** A decoded member's uniform entry (the first entry with a token and no chain). @internal */
+export function memberUniformOf(
+  member: PoolGroupMemberAccount,
+): { token: Buffer; decimals: number } | null {
+  const u = member.remoteTokens.find((t) => !t.remoteChainSelectors.length && t.token.length > 0)
+  return u ? { token: u.token, decimals: u.decimals } : null
+}
+
+/** An update in the IDL's form (`UpdateMemberRemoteTokensParams`). */
+const idlUpdate = (mint: PublicKey, u: MemberRemoteTokensUpdate) => ({
+  mint,
+  remove: u.remove.map((c) => new BN(c.toString())),
+  set: u.set.map((e) => ({
+    remoteChainSelectors: e.chains.map((c) => new BN(c.toString())),
+    token: { address: e.token },
+    decimals: e.decimals,
+  })),
+  uniform:
+    u.uniform.kind === 'keep'
+      ? { keep: {} }
+      : u.uniform.kind === 'clear'
+        ? { clear: {} }
+        : { set: { token: { address: u.uniform.token }, decimals: u.uniform.decimals } },
+})
+
+/**
+ * `update_member_remote_tokens` for one member: `GroupMembers` (no approver) and the remaining
+ * `[State, GroupMember (w), rent receiver (w)]`; the signer's grants are appended by the write
+ * base. No group `ProviderConfig` is passed, as `set_member_remote_tokens` passes none: the token
+ * owner's removals are then judged strictly while the group has a remote-token source.
+ * @internal
+ */
+export function updateMemberRemoteTokensInstruction(
+  client: ReturnType<typeof createPoolGroupProgram>,
+  ref: ParsedPoolGroupRef,
+  authority: PublicKey,
+  member: { mint: PublicKey; state: PublicKey; rentReceiver: PublicKey },
+  update: MemberRemoteTokensUpdate,
+): Promise<TransactionInstruction> {
+  return client.methods
+    .updateMemberRemoteTokens(idlUpdate(member.mint, update))
+    .accountsStrict({
+      group: ref.group,
+      groupRegistry: poolGroupPdas.groupRegistry(ref.program, ref.group),
+      groupApprover: null,
+      authority,
+      systemProgram: SystemProgram.programId,
+      ...eventAccounts(ref.program),
+    })
+    .remainingAccounts([
+      meta(member.state, false),
+      meta(poolGroupPdas.groupMember(ref.program, member.mint), true),
+      meta(member.rentReceiver, true),
+    ])
+    .instruction()
+}
+
+/** A decoded `MemberRemoteToken` list (IDL form) as section entries. */
+function entriesOfData(v: unknown): MemberSectionEntry[] {
+  return (Array.isArray(v) ? v : []).map((t: unknown) => {
+    const token = field(t, 'token', 'address')
+    const chains = field(t, 'remoteChainSelectors')
+    return {
+      chains: (Array.isArray(chains) ? chains : []).map((c: unknown) => bigField(c) ?? 0n),
+      token: Buffer.from(token instanceof Uint8Array ? token : []),
+      decimals: Number(field(t, 'decimals') ?? 0),
+    }
+  })
+}
+
+/**
+ * The update a decoded `update_member_remote_tokens` carries (a proposal's), with its mint.
+ * @internal
+ */
+export function decodedMemberUpdate(data: unknown): {
+  mint: PublicKey | undefined
+  update: MemberRemoteTokensUpdate
+} {
+  const params = field(data, 'params')
+  const mint = field(params, 'mint')
+  const uniform = field(params, 'uniform')
+  const set = field(uniform, 'set')
+  return {
+    mint: mint instanceof PublicKey ? mint : undefined,
+    update: {
+      remove: (() => {
+        const r = field(params, 'remove')
+        return (Array.isArray(r) ? r : []).map((c: unknown) => bigField(c) ?? 0n)
+      })(),
+      set: entriesOfData(field(params, 'set')),
+      uniform:
+        set !== undefined
+          ? {
+              kind: 'set',
+              token: (() => {
+                const t = field(set, 'token', 'address')
+                return Buffer.from(t instanceof Uint8Array ? t : [])
+              })(),
+              decimals: Number(field(set, 'decimals') ?? 0),
+            }
+          : field(uniform, 'clear') !== undefined
+            ? { kind: 'clear' }
+            : { kind: 'keep' },
+    },
+  }
+}
+
+/** A decoded `set_member_remote_tokens` / `join_group` list's uniform entry, if any. @internal */
+export function uniformOfData(v: unknown): { token: Buffer; decimals: number } | null {
+  const u = entriesOfData(v).find((e) => !e.chains.length && e.token.length > 0)
+  return u ? { token: u.token, decimals: u.decimals } : null
+}
+
+/**
+ * The section after a proposal's updates, replayed on the member's current section (in order).
+ * @throws {@link CCTParamsInvalidError} if the program would refuse one of them on the current
+ *   state (the proposal is stale)
+ * @internal
+ */
+export function replayMemberUpdates(
+  operation: string,
+  mint: string,
+  section: readonly MemberSectionEntry[],
+  updates: readonly MemberRemoteTokensUpdate[],
+): MemberSectionEntry[] {
+  let now = [...section]
+  for (const [i, u] of updates.entries()) {
+    const out = simulateMemberRemoteTokensUpdate(now, u)
+    if (!out.ok)
+      throw new CCTParamsInvalidError(
+        operation,
+        'transactions',
+        `update ${i} of ${mint} is refused on the member's current list (${out.error}): ${out.reason}`,
+      )
+    now = out.section
+  }
+  return now
+}
+
+/**
+ * The CU an update needs beyond its simulation, which runs on the list as it is before the write's
+ * earlier updates land: the program walks the stored entries several times (~1.1k CU each at 256
+ * entries) and searches a merge target per `set` entry (~16k CU per entry at 256 stored entries:
+ * ~64 CU per stored entry), and validates every listed chain. Measured at f00a2e9
+ * (`41-implementation-2i-d.md` §4.3: 67k / 258k / 497k CU for 13 `set` entries at 21 / 125 / 255
+ * stored entries, ~1.84k CU per entry; 298k for one entry at 256); each term rounded up.
+ * @internal
+ */
+export function updateComputeExtra(
+  before: readonly MemberSectionEntry[],
+  now: readonly MemberSectionEntry[],
+  update: MemberRemoteTokensUpdate,
+): number {
+  const chains = (s: readonly MemberSectionEntry[]) => s.reduce((n, e) => n + e.chains.length, 0)
+  const entries = Math.max(0, now.length - before.length)
+  const listed = Math.max(0, chains(now) - chains(before))
+  return Math.ceil(entries * (1_150 + 64 * update.set.length) + listed * 120)
+}
+
+/**
+ * The items of one member's list change as `update_member_remote_tokens` chunks (2i-d), each as
+ * large as one transaction fits with its postlude (the lanes it closes or creates paused), in plan
+ * order. Every chunk is valid on its own against the current list (it is simulated before the
+ * earlier ones land) and the plan ends at `target` exactly ({@link planMemberRemoteTokensUpdates}).
+ * @param postludeOf - The instructions a chunk's transaction carries after the update (for the
+ *   chains its steps touch).
+ * @throws {@link CCTParamsInvalidError} (`budget`) if one chain's change does not fit a transaction
+ * @internal
+ */
+export async function memberUpdateItems(
+  operation: string,
+  chain: SolanaChain,
+  parsed: StagedPoolGroupWrite<ParsedPoolGroupWrite>,
+  member: {
+    mint: PublicKey
+    state: PublicKey
+    rentReceiver: PublicKey
+    section: readonly MemberSectionEntry[]
+  },
+  target: MemberRemoteTokensMeaning,
+  build: (update: MemberRemoteTokensUpdate) => Promise<TransactionInstruction>,
+  postludeOf: (steps: readonly MemberUpdateStep[]) => Promise<{
+    instructions: TransactionInstruction[]
+    createdPdas?: PublicKey[]
+  }>,
+  signerRoles: PoolGroupPackItem['signerRoles'],
+): Promise<PoolGroupPackItem[]> {
+  const checks = await oneTransactionChecks({
+    operation,
+    chain,
+    payer: parsed.payer,
+    items: [],
+    ...(parsed.budget && { budget: parsed.budget }),
+    ...(parsed.durableNonces && { durableNonces: parsed.durableNonces }),
+  })
+  const itemOf = async (
+    update: MemberRemoteTokensUpdate,
+    steps: readonly MemberUpdateStep[],
+  ): Promise<PoolGroupPackItem> => {
+    const post = await postludeOf(steps)
+    return {
+      tokenAddresses: [member.mint.toBase58()],
+      instructions: attachRoleGrants(parsed.program, parsed.signerGrants, [
+        await build(update),
+        ...post.instructions,
+      ]),
+      ...(post.createdPdas?.length && { createdPdas: post.createdPdas }),
+      ...(signerRoles && { signerRoles }),
+    }
+  }
+  const chunks = await planMemberRemoteTokensUpdates(
+    operation,
+    member.section,
+    target,
+    async (update, steps) => checks.fits([await itemOf(update, steps)]),
+  )
+  let now: readonly MemberSectionEntry[] = member.section
+  const items: PoolGroupPackItem[] = []
+  for (const c of chunks) {
+    const extra = updateComputeExtra(member.section, now, c.update)
+    items.push({ ...(await itemOf(c.update, c.steps)), ...(extra > 0 && { computeExtra: extra }) })
+    now = c.section
+  }
+  return items
+}

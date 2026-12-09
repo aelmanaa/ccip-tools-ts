@@ -197,6 +197,9 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
       "a lane leaves the mint copy only onto a current lane copy: run syncPoolGroupCCVs (or syncPoolGroupPolicyCCVs) for the lane first in the same transaction, with the lane's record",
     MintCcvBatchTooLarge:
       "the member sync would exhaust the instruction heap: split the batch (fewer members, or a member's lanes over two calls)",
+    // 2i-d (incremental member remote tokens)
+    MemberRemoteChainNotListed:
+      "an update_member_remote_tokens removes a chain the member does not list (EVM InlineRecordNotFound): the list changed since the write was planned; re-plan it from the member's current list (setPoolGroupMemberRemoteTokens does)",
   }
 
 /** Anchor's `AccountDidNotDeserialize`. */

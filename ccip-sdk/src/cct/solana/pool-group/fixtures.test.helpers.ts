@@ -439,9 +439,18 @@ const PROBE_TAGS = [
   'assign_member_policies', // `parity2iB1` (2i b1), S11 phase 2
   'group_fence', // `parity2iB2` (2i b2), S11 phase 3
   'sync_member_ccvs', // `parity2iB3a` (2i b3a), S11 phase 3
+  'update_member_remote_tokens', // `parity2iD` (2i-d)
 ].map((n) => sighash('global', n))
 /** The probe index of each stage's feature (`2h` from `parity2h` on). */
-const STAGE_PROBE = { '2g': 4, all: 5, '2i': 6, '2i-b1': 7, '2i-b2': 8, '2i-b3a': 9 } as const
+const STAGE_PROBE = {
+  '2g': 4,
+  all: 5,
+  '2i': 6,
+  '2i-b1': 7,
+  '2i-b2': 8,
+  '2i-b3a': 9,
+  '2i-d': 10,
+} as const
 /** What the feature probes answer: a stage, or `'all'` (a 2h program). */
 export type ProbeFeatures = keyof typeof STAGE_PROBE
 
@@ -460,7 +469,8 @@ function probeAnswer(accounts: Accounts, tx: VersionedTransaction, features: Pro
   if (at < 0 || !first || accounts.has(first.toBase58())) return undefined
   // a program answers InstructionFallbackNotFound to every probe of a later stage than its own: a
   // 2g program (61671e4) to parity2h, a 2h one (the default, `'all'`) to parity2i, 6b40498 to
-  // parity2iB1, 15f978b to parity2iB2, b2 without b3a to parity2iB3a; 224494d, fe831ec and 7915cf6 answer every probe
+  // parity2iB1, 15f978b to parity2iB2, b2 without b3a to parity2iB3a, 7915cf6 to parity2iD; f00a2e9
+  // answers every probe
   const code = at > STAGE_PROBE[features] ? 101 : 3012
   return {
     context: { slot: 100 },
@@ -493,7 +503,7 @@ export function chainWith(
     /**
      * What the feature probes of `PROGRAM` answer: a 2h program (default, every feature up to
      * `parity2h`), a 2i program of a stage (`'2i'` 6b40498, `'2i-b1'` 15f978b, `'2i-b2'` b2,
-     * `'2i-b3a'` 7915cf6: every feature up to that stage's), a 2g program (no `parity2h`), or `'none'`: no
+     * `'2i-b3a'` 7915cf6, `'2i-d'` f00a2e9: every feature up to that stage's), a 2g program (no `parity2h`), or `'none'`: no
      * program data and no probe answers (the test mocks them itself). A test that puts
      * `PROGRAM`'s program data in `accounts` probes on its own too.
      */

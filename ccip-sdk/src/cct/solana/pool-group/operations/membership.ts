@@ -46,9 +46,20 @@ import { decodeParity, decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
 import { MAX_EXIT_NOTICES, readExitNotices, requirePausedExit } from '../exits.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
-import type { PoolGroupPackItem } from '../packer.ts'
-import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
+import {
+  type MemberRemoteTokensUpdate,
+  type MemberUpdateStep,
+  meaningOf,
+} from '../member-remote-tokens.ts'
+import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
+import {
+  type PoolGroupProgramStage,
+  createPoolGroupProgram,
+  requireStage,
+  stageAtLeast,
+} from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
+import { attachRoleGrants } from '../role-grants.ts'
 import { finalityNarrower, passesGate, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey } from '../types.ts'
 import {
@@ -108,7 +119,17 @@ import {
   v1LanesUncheckedFinding,
 } from './member-slots.ts'
 import {
+  decodedMemberUpdate,
+  memberSectionOf,
+  memberUniformOf,
+  memberUpdateItems,
+  replayMemberUpdates,
+  uniformOfData,
+  updateMemberRemoteTokensInstruction,
+} from './member-updates.ts'
+import {
   type CloseLaneEntry,
+  type MemberChainToken,
   type MemberChains,
   CLOSE_MEMBER_ACCOUNTS,
   admitsLive,
@@ -524,55 +545,67 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       if (ixs.length) prelude.set(e.mint.toBase58(), ixs)
       if (withdraw.length) withdrawals.set(e.mint.toBase58(), withdraw)
     }
-    const items = await fittedItems(
-      this.name,
-      chain,
-      parsed,
-      lanes,
-      (chunk) =>
-        client.methods
-          .joinGroup({ rentReceiver, members: chunk.map((l) => l.entry) })
-          .accountsStrict({
-            group: ref.group,
-            groupRegistry: registryAddress,
-            groupApprover: owner,
-            authority,
-            systemProgram: SystemProgram.programId,
-            ...eventAccounts(ref.program),
-          })
-          .remainingAccounts([
-            meta(rentReceiver, true),
-            ...chunk.flatMap((l) => l.metas),
-            // the left groups the chunk's members name, once each (members.rs:296-305)
-            ...proofs
-              .filter((p) => chunk.some((l) => l.left === p.toBase58()))
-              .map((p) => meta(p, false)),
-          ])
-          .instruction(),
-      {
-        signerRoles: {
-          [authority.toBase58()]: 'pool-owner',
-          ...(owner && !owner.equals(authority) && { [owner.toBase58()]: 'pool-group-role' }),
-        },
-        tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
-        describe: (l) =>
-          `the member ${l.mint.toBase58()}${listed.length ? ` (with 2 accounts per each of the ${listed.length} listed fee token(s); pass budget.lookupTableAddresses with a table holding the group, its registry, the fee mints and the member's fee vaults)` : ''}`,
-        // a fee vault created or emptied in the same transaction, first: its simulation needs it
-        simulate: prelude.size === 0,
-        ...joinPackOptions(
-          ref.program,
-          prelude,
-          withdrawals,
-          inMintVaults,
-          new Set(memberAddresses.map((a) => a.toBase58())),
-        ),
-        // review G2-3: the member PDAs (and a missing registry) weigh in the fitted trace
-        createdPdasOf: (chunk) => [
-          ...(!registryInfo ? [registryAddress] : []),
-          ...chunk.map((l) => poolGroupPdas.groupMember(ref.program, l.mint)),
-        ],
-      },
+    const joinIx = (chunk: typeof lanes) =>
+      client.methods
+        .joinGroup({ rentReceiver, members: chunk.map((l) => l.entry) })
+        .accountsStrict({
+          group: ref.group,
+          groupRegistry: registryAddress,
+          groupApprover: owner,
+          authority,
+          systemProgram: SystemProgram.programId,
+          ...eventAccounts(ref.program),
+        })
+        .remainingAccounts([
+          meta(rentReceiver, true),
+          ...chunk.flatMap((l) => l.metas),
+          // the left groups the chunk's members name, once each (members.rs:296-305)
+          ...proofs
+            .filter((p) => chunk.some((l) => l.left === p.toBase58()))
+            .map((p) => meta(p, false)),
+        ])
+        .instruction()
+    // 2i-d (design §7): a member list too large for join_group joins with what fits; the rest is
+    // the follow-up's update_member_remote_tokens chunks, once the join has landed
+    const deferred = stageAtLeast(parsed.programStage, '2i-d')
+      ? await trimJoinLists(
+          this.name,
+          chain,
+          parsed,
+          lanes,
+          (i) => entries[i]!.chains,
+          joinIx,
+          // with the member's prelude, so a trimmed member is never split from it (its judgement
+          // simulates them together)
+          (i) => prelude.get(entries[i]!.mint.toBase58()) ?? [],
+        )
+      : []
+    const deferredLane = new Set(
+      deferred.flatMap((d) => [...d.chains.keys()].map((c) => `${d.mint}:${c}`)),
     )
+    const items = await fittedItems(this.name, chain, parsed, lanes, joinIx, {
+      signerRoles: {
+        [authority.toBase58()]: 'pool-owner',
+        ...(owner && !owner.equals(authority) && { [owner.toBase58()]: 'pool-group-role' }),
+      },
+      tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
+      describe: (l) =>
+        `the member ${l.mint.toBase58()}${listed.length ? ` (with 2 accounts per each of the ${listed.length} listed fee token(s); pass budget.lookupTableAddresses with a table holding the group, its registry, the fee mints and the member's fee vaults)` : ''}`,
+      // a fee vault created or emptied in the same transaction, first: its simulation needs it
+      simulate: prelude.size === 0,
+      ...joinPackOptions(
+        ref.program,
+        prelude,
+        withdrawals,
+        inMintVaults,
+        new Set(memberAddresses.map((a) => a.toBase58())),
+      ),
+      // review G2-3: the member PDAs (and a missing registry) weigh in the fitted trace
+      createdPdasOf: (chunk) => [
+        ...(!registryInfo ? [registryAddress] : []),
+        ...chunk.map((l) => poolGroupPdas.groupMember(ref.program, l.mint)),
+      ],
+    })
     const rule4 = stops.filter((st) => st.rule === 4)
     return {
       group: ref.group,
@@ -618,7 +651,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         ...sealLanes('acknowledgeStoppedLanes', parsed.stoppedAcknowledged),
         ...(parsed.withdrawFirst && { 'join.withdrawFirst': true }),
       },
-      goingLive: admitted,
+      goingLive: admitted.filter((l) => !deferredLane.has(laneId(l))),
       findings: [
         ...takenSlotFindings(
           pools.map((p, i) => ({ mint: entries[i]!.mint, tail: p.tail })),
@@ -634,13 +667,34 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         ...entries.flatMap((e, i) => inheritedFinalityFindings(e, perMint[i]!.lanes, records)),
       ],
       expectedEvents: ['GroupMemberJoined'],
-      ...(rule4.length && {
+      ...((rule4.length || deferred.length) && {
         followUps: () => [
-          {
-            operation: 'bindPoolGroupMembers',
-            reason: `${rule4.length} hand-linked lane(s) of the joining mints in this group fail closed until counted (MemberLaneNotCounted): bind the members after the join`,
-            inputs: { tokenAddresses: [...new Set(rule4.map((st) => st.key.tokenAddress))] },
-          },
+          ...(rule4.length
+            ? [
+                {
+                  operation: 'bindPoolGroupMembers',
+                  reason: `${rule4.length} hand-linked lane(s) of the joining mints in this group fail closed until counted (MemberLaneNotCounted): bind the members after the join`,
+                  inputs: {
+                    tokenAddresses: [...new Set(rule4.map((st) => st.key.tokenAddress))],
+                  },
+                },
+              ]
+            : []),
+          ...(deferred.length
+            ? [
+                {
+                  operation: 'setPoolGroupMemberRemoteTokens',
+                  reason: `${deferred.length} member list(s) did not fit join_group whole: the join lists the chains that fit; once it has landed, add the rest (update_member_remote_tokens chunks)`,
+                  inputs: {
+                    upsert: deferred.map((d) => ({
+                      tokenAddress: d.mint,
+                      remoteTokens: publicRemoteTokens(d.chains),
+                    })),
+                    acknowledgeLiveAdmission: admitted.filter((l) => deferredLane.has(laneId(l))),
+                  },
+                },
+              ]
+            : []),
         ],
       }),
       extra: {
@@ -683,6 +737,69 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       stoppedAcknowledged: unsealLanes(sealed, 'acknowledgeStoppedLanes'),
     }
   }
+}
+
+/**
+ * 2i-d: trims each member list that does not fit one `join_group` alone (with the member's prelude)
+ * to the longest prefix that does (its chains in entry order, so whole addresses go first), and
+ * returns the rest per mint. A member that does not fit even with an empty list is left whole
+ * (`fittedItems` refuses it).
+ * @internal
+ */
+export async function trimJoinLists<
+  L extends { mint: PublicKey; entry: { mint: PublicKey; remoteTokens: unknown[] } },
+>(
+  operation: string,
+  chain: SolanaChain,
+  parsed: StagedPoolGroupWrite<ParsedGroupWrite>,
+  lanes: L[],
+  chainsOf: (i: number) => MemberChains,
+  joinIx: (chunk: L[]) => Promise<TransactionInstruction>,
+  preludeOf: (i: number) => TransactionInstruction[],
+): Promise<{ mint: string; chains: MemberChains }[]> {
+  const checks = await oneTransactionChecks({
+    operation,
+    chain,
+    payer: parsed.payer,
+    items: [],
+    ...(parsed.budget && { budget: parsed.budget }),
+    ...(parsed.durableNonces && { durableNonces: parsed.durableNonces }),
+  })
+  const out: { mint: string; chains: MemberChains }[] = []
+  for (const [i, lane] of lanes.entries()) {
+    const fitsWith = async (chains: MemberChains) => {
+      const l = { ...lane, entry: { mint: lane.mint, remoteTokens: memberEntriesOf(chains) } }
+      return checks.fits([
+        {
+          tokenAddresses: [],
+          instructions: attachRoleGrants(parsed.program, parsed.signerGrants, [
+            ...preludeOf(i),
+            await joinIx([l]),
+          ]),
+        },
+      ])
+    }
+    const all = chainsOf(i)
+    if (await fitsWith(all)) continue
+    // per address, in entry order
+    const ordered = memberEntriesOf(all).flatMap((e) =>
+      e.remoteChainSelectors.map((s): [bigint, MemberChainToken] => [
+        BigInt(s.toString()),
+        all.get(BigInt(s.toString()))!,
+      ]),
+    )
+    if (!(await fitsWith(new Map()))) continue
+    let lo = 0
+    let hi = ordered.length - 1
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2)
+      if (await fitsWith(new Map(ordered.slice(0, mid)))) lo = mid
+      else hi = mid - 1
+    }
+    lane.entry = { mint: lane.mint, remoteTokens: memberEntriesOf(new Map(ordered.slice(0, lo))) }
+    out.push({ mint: lane.mint.toBase58(), chains: new Map(ordered.slice(lo)) })
+  }
+  return out
 }
 
 /**
@@ -946,12 +1063,67 @@ function chainsOfData(v: unknown): MemberChains {
   return out
 }
 
+/**
+ * Parses a uniform entry: `null` (drop) or `{ token, decimals }`, the token as the hex of its stored
+ * bytes (1-64, not all zero).
+ * @throws {@link CCTParamsInvalidError} if it is malformed (`InvalidMemberRemoteTokens`)
+ */
+function parseUniformRemoteToken(operation: string, param: string, v: unknown): MemberUniform {
+  if (v === null) return null
+  const token: unknown = Reflect.get(Object(v), 'token')
+  const decimals: unknown = Reflect.get(Object(v), 'decimals')
+  if (typeof token !== 'string' || !/^0x([0-9a-fA-F]{2}){1,64}$/.test(token))
+    throw new CCTParamsInvalidError(
+      operation,
+      `${param}.token`,
+      'must be the hex of 1-64 bytes (0x…), as each lane stores it',
+    )
+  const bytes = Buffer.from(token.slice(2), 'hex')
+  if (bytes.every((b) => b === 0))
+    throw new CCTParamsInvalidError(
+      operation,
+      `${param}.token`,
+      'must not be all zero (InvalidMemberRemoteTokens)',
+    )
+  if (typeof decimals !== 'number' || !Number.isInteger(decimals) || decimals < 0 || decimals > 255)
+    throw new CCTParamsInvalidError(operation, `${param}.decimals`, 'must be an integer 0-255')
+  return { token: bytes, decimals }
+}
+
+const sameUniform = (a: MemberUniform, b: MemberUniform) =>
+  !a || !b ? !a && !b : a.token.equals(b.token) && a.decimals === b.decimals
+
+/** A list's entries for an instruction: the per-chain entries, then the uniform entry. */
+const entriesWithUniform = (chains: MemberChains, uniform: MemberUniform) => [
+  ...memberEntriesOf(chains),
+  ...(uniform
+    ? [{ remoteChainSelectors: [], token: { address: uniform.token }, decimals: uniform.decimals }]
+    : []),
+]
+
 // ─── set_member_remote_tokens ────────────────────────────────────────────────────────────────
+
+/** A member's uniform entry (no chain, a token), or none. */
+type MemberUniform = { token: Buffer; decimals: number } | null
+
+/**
+ * One member's change: chains to add or replace, chains to drop, the uniform entry's change
+ * (`undefined` keeps it); from a proposal, the full list (`replace`, with its uniform entry) or the
+ * `update_member_remote_tokens` chunks it replays (`deltas`, 2i-d).
+ */
+type MemberWrite = {
+  upsert: MemberChains
+  remove: Set<bigint>
+  uniform?: MemberUniform
+  replace?: MemberChains
+  replaceUniform?: MemberUniform
+  deltas?: MemberRemoteTokensUpdate[]
+}
 
 type ParsedSetRemoteTokens = ParsedGroupWrite & {
   rentReceiver?: PublicKey
-  /** Per mint: chains to add or replace, and chains to drop (or, from a proposal, the full list). */
-  updates: Map<string, { upsert: MemberChains; remove: Set<bigint>; replace?: MemberChains }>
+  /** Per mint. */
+  updates: Map<string, MemberWrite>
   confirmDroppedLanes: PoolGroupLaneKey[]
   closeDroppedLanes: boolean
   confirmInFlightDrained: PoolGroupLaneKey[]
@@ -974,7 +1146,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
   ): ParsedSetRemoteTokens {
     const updates: ParsedSetRemoteTokens['updates'] = new Map()
     const slot = (mint: string) => {
-      const u = updates.get(mint) ?? { upsert: new Map(), remove: new Set<bigint>() }
+      const u: MemberWrite = updates.get(mint) ?? { upsert: new Map(), remove: new Set<bigint>() }
       updates.set(mint, u)
       return u
     }
@@ -994,6 +1166,24 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       ))
         slot(mint).upsert.set(s, t)
     })
+    const uniforms: unknown = params.uniformRemoteTokens ?? []
+    if (!Array.isArray(uniforms))
+      throw new CCTParamsInvalidError(this.name, 'uniformRemoteTokens', 'must be an array')
+    uniforms.forEach((u: unknown, i) => {
+      const at = `uniformRemoteTokens[${i}]`
+      const mint = parsePublicKey(
+        this.name,
+        `${at}.tokenAddress`,
+        Reflect.get(Object(u), 'tokenAddress'),
+      ).toBase58()
+      if (slot(mint).uniform !== undefined)
+        throw new CCTParamsInvalidError(this.name, at, `${mint} is named twice`)
+      slot(mint).uniform = parseUniformRemoteToken(
+        this.name,
+        `${at}.remoteToken`,
+        Reflect.get(Object(u), 'remoteToken'),
+      )
+    })
     for (const l of parseLaneKeys(this.name, 'removeChains', params.removeChains)) {
       if (slot(l.tokenAddress).upsert.has(l.remoteChainSelector))
         throw new CCTParamsInvalidError(
@@ -1007,7 +1197,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       throw new CCTParamsInvalidError(
         this.name,
         'upsert',
-        'give upsert, removeChains or rentReceiver',
+        'give upsert, removeChains, uniformRemoteTokens or rentReceiver',
       )
     const close: unknown = params.closeDroppedLanes
     if (close !== undefined && typeof close !== 'boolean')
@@ -1058,8 +1248,14 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
   }
 
   /**
-   * `set_member_remote_tokens` with each member's merged list, then (with `closeDroppedLanes`)
-   * `close_group_lanes` per chain for the lanes the write drops, in the same transaction. With
+   * `set_member_remote_tokens` with each member's merged list (its uniform entry kept unless
+   * `uniformRemoteTokens` names it), then (with `closeDroppedLanes`)
+   * `close_group_lanes` per chain for the lanes the write drops, in the same transaction. On a 2i-d
+   * program, a member whose list does not fit one transaction is written in
+   * `update_member_remote_tokens` chunks instead ({@link memberUpdateItems}): each chain's change in
+   * one chunk with the lanes it closes or creates paused, removals last unless the 256-chain cap
+   * needs room, a uniform replacement in one chunk; every chunk is valid on the current list, so a
+   * partial run leaves a valid list and running the write again resumes it. With
    * `createLanesPaused`, each member's write goes in its own transaction with
    * `materialize_group_lanes` and `set_lane_pause(true, true)` for every lane a running chain admits
    * and the member lists without a lane yet: those lanes exist, paused, from the moment they become
@@ -1097,15 +1293,30 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       const [info] = await getMultipleAccountsInfoPaged(chain.connection, [parsed.rentReceiver])
       requireRentReceiver(this.name, parsed.rentReceiver, info)
     }
-    // the lists after the write
+    // the lists after the write (2i: with the uniform entry, kept unless named)
     const after = members.map(({ mint, member, chains }) => {
       const u = parsed.updates.get(mint)!
-      if (u.replace) return { mint, member, before: chains, chains: u.replace }
+      const uniformBefore = memberUniformOf(member)
+      const base = { mint, member, before: chains, uniformBefore }
+      if (u.deltas) {
+        // a proposal's update chunks, replayed on the current list (2i-d)
+        const m = meaningOf(replayMemberUpdates(this.name, mint, memberSectionOf(member), u.deltas))
+        return { ...base, chains: m.chains as MemberChains, uniform: m.uniform }
+      }
+      if (u.replace) return { ...base, chains: u.replace, uniform: u.replaceUniform ?? null }
       const next: MemberChains = new Map(chains)
       for (const s of u.remove) next.delete(s)
       for (const [s, t] of u.upsert) next.set(s, t)
-      return { mint, member, before: chains, chains: next }
+      return { ...base, chains: next, uniform: u.uniform === undefined ? uniformBefore : u.uniform }
     })
+    if ([...parsed.updates.values()].some((u) => u.uniform !== undefined))
+      requireStage(
+        parsed.programStage,
+        '2i',
+        ref.program,
+        this.name,
+        'a member uniform entry (uniformRemoteTokens)',
+      )
     requireMemberChainCap(this.name, 'upsert', after, parsed.programStage)
     requireOwnRemoteTokens(
       this.name,
@@ -1116,11 +1327,14 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
     // 2g (members.rs set_member_remote_tokens): any change is CONNECTION's (token_gate); the pool
     // owner may only drop chains (its opt-out), and alone replaces the rent receiver
     const byTokenOwner = pools.every((p) => p.state.owner.equals(authority))
-    const onlyDrops = after.every(({ before, chains }) =>
-      [...chains].every(([s, t]) => {
-        const old = before.get(s)
-        return !!old && old.token.equals(t.token) && old.decimals === t.decimals
-      }),
+    // 2i: the uniform entry kept or dropped, never set anew (`owner_uniform_ok`)
+    const onlyDrops = after.every(
+      ({ before, chains, uniform, uniformBefore }) =>
+        [...chains].every(([s, t]) => {
+          const old = before.get(s)
+          return !!old && old.token.equals(t.token) && old.decimals === t.decimals
+        }) &&
+        (!uniform || sameUniform(uniform, uniformBefore)),
     )
     if (parsed.rentReceiver && !byTokenOwner)
       throw new CCTParamsInvalidError(
@@ -1222,7 +1436,8 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
           rentReceiver: parsed.rentReceiver ?? null,
           members: indices.map((i) => ({
             mint: new PublicKey(after[i]!.mint),
-            remoteTokens: memberEntriesOf(after[i]!.chains),
+            // the uniform entry is part of the list: a set without it would drop it
+            remoteTokens: entriesWithUniform(after[i]!.chains, after[i]!.uniform),
           })),
         })
         .accountsStrict({
@@ -1290,23 +1505,20 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         'set_lane_pause (the paused creation)',
       )
     // created paused: each member's write with its lanes' creation and pause, one transaction each
-    const pausedIxs = parsed.createLanesPaused
+    const pausedPrefix = parsed.createLanesPaused
+      ? await materializeProviderPrefix(chain, parsed.programStage, ref.program, ref.group, group)
+      : undefined
+    const pausedIxs = pausedPrefix
       ? await pausedLaneInstructions(
           chain,
           ref,
           parsed.payer,
           authority,
           createPaused,
-          await materializeProviderPrefix(
-            chain,
-            parsed.programStage,
-            ref.program,
-            ref.group,
-            group,
-          ),
+          pausedPrefix,
         )
       : undefined
-    const items = pausedIxs
+    const whole = pausedIxs
       ? await Promise.all(
           after.map(async ({ mint }, i) => {
             const own = createPaused.filter((l) => l.tokenAddress === mint)
@@ -1345,6 +1557,31 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
               signerRoles,
             },
           ]
+    // 2i-d: a member whose write does not fit one transaction is written in
+    // update_member_remote_tokens chunks instead (design 2i-d §12)
+    const items = stageAtLeast(parsed.programStage, '2i-d')
+      ? await this.chunkedItems(chain, parsed, whole, {
+          after,
+          pools,
+          setIxOf,
+          signerRoles,
+          closeIxsOf: (entries) =>
+            closeLanesInstructions(
+              chain,
+              ref,
+              parsed.payer,
+              authority,
+              group.owner,
+              entries,
+              parsed.programStage,
+            ),
+          toClose,
+          createPaused,
+          pausedIxsOf: async (lanes) =>
+            pausedLaneInstructions(chain, ref, parsed.payer, authority, lanes, pausedPrefix!),
+        })
+      : whole
+    const uniforms = after.filter((a) => a.uniformBefore || a.uniform)
     return {
       group: ref.group,
       items,
@@ -1355,6 +1592,15 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
           mint,
           publicRemoteTokens(before),
         ]),
+        // 2i: the uniform entries the write keeps, replaces or drops
+        ...(uniforms.length && {
+          'members.uniformRemoteTokens': uniforms.map(({ mint, uniformBefore }) => [
+            mint,
+            uniformBefore
+              ? `0x${uniformBefore.token.toString('hex')}:${uniformBefore.decimals}`
+              : null,
+          ]),
+        }),
         [`members.lanePayers`]: after.map(({ mint, member }) => [
           mint,
           member.lanePayers.map((p) => p.remoteChainSelector),
@@ -1378,6 +1624,129 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
     }
   }
 
+  /**
+   * 2i-d: the write's items when each fits one transaction; otherwise, per member, its
+   * `set_member_remote_tokens` item when that one fits, else its list change as
+   * `update_member_remote_tokens` chunks ({@link memberUpdateItems}), each with the lanes it closes
+   * (`closeDroppedLanes`) or creates paused (`createLanesPaused`) for the chains it touches. Lanes
+   * whose chain no chunk touches (a lane on a chain the list did not hold; a listed chain without
+   * a lane) follow in their own items. The rent receiver changes only with a whole-list
+   * `set_member_remote_tokens`.
+   * @throws {@link CCTParamsInvalidError} (`rentReceiver`) if a member needing chunks also changes
+   *   its rent receiver; (`budget`) if one chain's change does not fit a transaction
+   */
+  private async chunkedItems(
+    chain: SolanaChain,
+    parsed: StagedPoolGroupWrite<ParsedSetRemoteTokens>,
+    whole: PoolGroupPackItem[],
+    o: {
+      after: {
+        mint: string
+        member: PoolGroupMemberAccount
+        chains: MemberChains
+        uniform: MemberUniform
+      }[]
+      pools: { address: PublicKey }[]
+      setIxOf: (indices: number[]) => Promise<TransactionInstruction>
+      signerRoles: PoolGroupPackItem['signerRoles']
+      closeIxsOf: (entries: CloseLaneEntry[]) => Promise<TransactionInstruction[]>
+      toClose: { key: PoolGroupLaneKey; entry?: CloseLaneEntry }[]
+      createPaused: PoolGroupLaneKey[]
+      pausedIxsOf: (lanes: PoolGroupLaneKey[]) => Promise<Map<string, TransactionInstruction[]>>
+    },
+  ): Promise<PoolGroupPackItem[]> {
+    const checks = await oneTransactionChecks({
+      operation: this.name,
+      chain,
+      payer: parsed.payer,
+      items: [],
+      ...(parsed.budget && { budget: parsed.budget }),
+      ...(parsed.durableNonces && { durableNonces: parsed.durableNonces }),
+    })
+    const fits = (item: PoolGroupPackItem) =>
+      checks.fits([
+        {
+          ...item,
+          instructions: attachRoleGrants(parsed.program, parsed.signerGrants, item.instructions),
+        },
+      ])
+    let allFit = true
+    for (const item of whole) if (!(await fits(item))) allFit = false
+    if (allFit) return whole
+    const { ref, authority } = parsed
+    const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
+    const items: PoolGroupPackItem[] = []
+    for (const [i, a] of o.after.entries()) {
+      const closes = o.toClose.filter((d) => d.key.tokenAddress === a.mint)
+      const paused = o.createPaused.filter((l) => l.tokenAddress === a.mint)
+      const lanesOf = async (closing: typeof closes, creating: PoolGroupLaneKey[]) => ({
+        instructions: [
+          ...(closing.length ? await o.closeIxsOf(closing.map((d) => d.entry!)) : []),
+          ...(creating.length ? ((await o.pausedIxsOf(creating)).get(a.mint) ?? []) : []),
+        ],
+        ...(creating.length && { createdPdas: pausedLanePdas(ref.program, creating) }),
+      })
+      const own = await lanesOf(closes, paused)
+      const setItem: PoolGroupPackItem = {
+        tokenAddresses: [a.mint],
+        instructions: [await o.setIxOf([i]), ...own.instructions],
+        ...(own.createdPdas && { createdPdas: own.createdPdas }),
+        ...(o.signerRoles && { signerRoles: o.signerRoles }),
+      }
+      if (await fits(setItem)) {
+        items.push(setItem)
+        continue
+      }
+      if (parsed.rentReceiver)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'rentReceiver',
+          `the list of ${a.mint} does not fit one set_member_remote_tokens, so it is written in update_member_remote_tokens chunks, which keep the rent receiver: change the rent receiver in a write of its own (a list that fits one transaction)`,
+        )
+      const mint = new PublicKey(a.mint)
+      const member = {
+        mint,
+        state: o.pools[i]!.address,
+        rentReceiver: new PublicKey(a.member.rentReceiver),
+      }
+      const touched = new Set<bigint>()
+      items.push(
+        ...(await memberUpdateItems(
+          this.name,
+          chain,
+          parsed,
+          { ...member, section: memberSectionOf(a.member) },
+          { chains: a.chains, uniform: a.uniform },
+          (update) => updateMemberRemoteTokensInstruction(client, ref, authority, member, update),
+          (steps: readonly MemberUpdateStep[]) => {
+            const chains = new Set(steps.flatMap((s) => (s.kind === 'uniform' ? [] : [s.chain])))
+            for (const c of chains) touched.add(c)
+            return lanesOf(
+              closes.filter((d) => chains.has(d.key.remoteChainSelector)),
+              paused.filter((l) => chains.has(l.remoteChainSelector)),
+            )
+          },
+          o.signerRoles,
+        )),
+      )
+      // lanes on chains no chunk touches: their own items, after the chunks
+      for (const d of closes.filter((x) => !touched.has(x.key.remoteChainSelector))) {
+        const lane = await lanesOf([d], [])
+        items.push({ tokenAddresses: [a.mint], instructions: lane.instructions })
+      }
+      for (const l of paused.filter((x) => !touched.has(x.remoteChainSelector))) {
+        const lane = await lanesOf([], [l])
+        items.push({
+          tokenAddresses: [a.mint],
+          instructions: lane.instructions,
+          ...(lane.createdPdas && { createdPdas: lane.createdPdas }),
+          ...(o.signerRoles && { signerRoles: o.signerRoles }),
+        })
+      }
+    }
+    return items
+  }
+
   /** The full lists a proposal writes, and the lanes it closes after. */
   protected fromInstructions(
     ref: ParsedPoolGroupRef,
@@ -1388,12 +1757,19 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
     const ixs = decodeOne(
       this.name,
       instructions,
-      ['setMemberRemoteTokens', 'closeGroupLanes', 'materializeGroupLanes', 'setLanePause'],
+      [
+        'setMemberRemoteTokens',
+        'updateMemberRemoteTokens',
+        'closeGroupLanes',
+        'materializeGroupLanes',
+        'setLanePause',
+      ],
       false,
     )
     const sets = ixs.filter((d) => d.name === 'setMemberRemoteTokens')
-    const set = sets[0]
-    if (!set)
+    const chunks = ixs.filter((d) => d.name === 'updateMemberRemoteTokens')
+    const first = sets[0] ?? chunks[0]
+    if (!first)
       throw new CCTParamsInvalidError(
         this.name,
         'transactions',
@@ -1407,9 +1783,26 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
           upsert: new Map(),
           remove: new Set(),
           replace: chainsOfData(field(m, 'remoteTokens')),
+          replaceUniform: uniformOfData(field(m, 'remoteTokens')),
         })
     }
-    const receiver = field(set.data, 'params', 'rentReceiver')
+    // 2i-d: a member's update chunks, in order, replayed on its list at the re-check
+    for (const c of chunks) {
+      const { mint, update } = decodedMemberUpdate(c.data)
+      if (!mint)
+        throw new CCTParamsInvalidError(this.name, 'transactions', 'an update names no mint')
+      const at = updates.get(mint.toBase58())
+      if (at?.replace)
+        throw new CCTParamsInvalidError(
+          this.name,
+          'transactions',
+          `the proposal both sets and updates the list of ${mint.toBase58()}`,
+        )
+      if (at) at.deltas!.push(update)
+      else updates.set(mint.toBase58(), { upsert: new Map(), remove: new Set(), deltas: [update] })
+    }
+    const set = sets[0]
+    const receiver = set && field(set.data, 'params', 'rentReceiver')
     const closes = ixs.some((d) => d.name === 'closeGroupLanes')
     // the paused creation is re-planned from current state: the proposal must create exactly
     // the lanes the plan does (the sealed list), each paused both ways
@@ -1425,7 +1818,7 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         )
     }
     return {
-      ...proposalBase(ref, set.ix.keys[3]!.pubkey, guardOptions),
+      ...proposalBase(ref, first.ix.keys[3]!.pubkey, guardOptions),
       updates,
       ...(receiver instanceof PublicKey && { rentReceiver: receiver }),
       // every gate runs again with what the caller confirmed when it was built (S5 review M1)

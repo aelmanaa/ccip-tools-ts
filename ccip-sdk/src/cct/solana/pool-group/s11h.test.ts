@@ -663,7 +663,7 @@ describe('S11h: group-wide writers on a fenced group', () => {
 })
 
 describe('S11h: tables derived from the handlers at 7915cf6', () => {
-  it('GRANT_GATED_INSTRUCTIONS: the 45 handlers calling take_role_grants! (b1 added assign_member_policies; b2/b3a none)', () => {
+  it('GRANT_GATED_INSTRUCTIONS: the 46 handlers calling take_role_grants! (b1 added assign_member_policies, 2i-d update_member_remote_tokens; b2/b3a none)', () => {
     const derived = [
       'activateGroupCcvsNow',
       'addGroupChain',
@@ -709,6 +709,7 @@ describe('S11h: tables derived from the handlers at 7915cf6', () => {
       'setRateLimitDecimals',
       'setSendBudget',
       'setTokenPause',
+      'updateMemberRemoteTokens',
       'withdrawMemberFeeTokens',
     ]
     assert.deepEqual([...GRANT_GATED_INSTRUCTIONS].sort(), derived)

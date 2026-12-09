@@ -218,6 +218,26 @@ async function probeInstruction(
           program: poolProgram,
         })
         .instruction()
+    case 'parity2iD':
+      // `update_member_remote_tokens` (2i-d, on `GroupMembers`): the group is its first account, so
+      // a 2i-d program answers AccountNotInitialized; a program before 2i-d has no such instruction
+      return program.methods
+        .updateMemberRemoteTokens({
+          mint: PublicKey.default,
+          remove: [],
+          set: [],
+          uniform: { keep: {} },
+        })
+        .accountsStrict({
+          group,
+          groupRegistry: Keypair.generate().publicKey,
+          groupApprover: null,
+          authority: SIMULATION_PAYER,
+          systemProgram: SystemProgram.programId,
+          eventAuthority,
+          program: poolProgram,
+        })
+        .instruction()
     case 'parity2i':
       // `set_group_providers` (2i P-H, on `GroupWrite`): the group is its first account, so a 2i
       // program answers AccountNotInitialized; a 2h program has no such instruction
@@ -363,6 +383,7 @@ const STAGE_FEATURE: Readonly<Record<PoolGroupProgramStage, PoolGroupFeature>> =
   '2i-b1': 'parity2iB1',
   '2i-b2': 'parity2iB2',
   '2i-b3a': 'parity2iB3a',
+  '2i-d': 'parity2iD',
 }
 
 /** Whether `stage` is `min` or later ({@link POOL_GROUP_PROGRAM_STAGES} order). @internal */
@@ -401,6 +422,8 @@ const STAGE_REMEDY: Readonly<Record<PoolGroupProgramStage, string>> = {
   '2i-b1': 'upgrade it to the 2i release with b1 (named lane modes and member assignment) first',
   '2i-b2': 'upgrade it to the 2i release with b2 (fenced groups and paged group-wide writes) first',
   '2i-b3a': 'upgrade it to the 2i release with b3a (the mint-level CCV copy) first',
+  '2i-d':
+    'upgrade it to the 2i release with 2i-d (update_member_remote_tokens, in-place members) first',
 }
 
 /**

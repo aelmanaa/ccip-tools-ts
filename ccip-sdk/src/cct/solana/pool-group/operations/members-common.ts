@@ -179,13 +179,23 @@ export function memberEntriesOf(chains: MemberChains) {
   }))
 }
 
+/**
+ * A stored member token in public form: in `selector`'s spelling; the exclusion entry's empty token
+ * (2i a11, the member's opt-out) as `0x`; with no chain (the uniform entry) as hex.
+ * @internal
+ */
+export const memberTokenText = (token: Buffer, selector: bigint | undefined): string =>
+  selector === undefined || token.length === 0
+    ? `0x${token.toString('hex')}`
+    : decodeRemoteAddress(token, selector)
+
 /** A member's chains in public form (first chain's spelling per entry). @internal */
 export function publicRemoteTokens(chains: MemberChains): PoolGroupMemberRemoteToken[] {
   return memberEntriesOf(chains).map((e) => {
     const selectors = e.remoteChainSelectors.map((s) => BigInt(s.toString()))
     return {
       remoteChainSelectors: selectors,
-      token: decodeRemoteAddress(e.token.address, selectors[0]!),
+      token: memberTokenText(e.token.address, selectors[0]),
       decimals: e.decimals,
     }
   })
@@ -210,6 +220,8 @@ export function requireOwnRemoteTokens(
   const all = [...others.filter((o) => !writes.some((w) => w.mint === o.mint)), ...writes]
   for (const w of writes)
     for (const [selector, t] of w.chains) {
+      // two members excluding one chain (2i a11 opt-outs, empty tokens) share nothing
+      if (!t.token.length) continue
       const shared = all.filter(
         (o) =>
           o.mint !== w.mint &&

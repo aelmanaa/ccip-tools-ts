@@ -51,7 +51,7 @@ import { POOL_GROUP_SECURITY_OPERATIONS } from '../operations/security.ts'
 import { poolGroupProgramStage, stageAtLeast } from '../program.ts'
 import { policyTypes } from '../roles.ts'
 import { DEFAULT_TYPES } from '../sections.ts'
-import type { PoolGroupLaneKey, PoolGroupSections } from '../types.ts'
+import type { PoolGroupLaneKey, PoolGroupMemberRemoteToken, PoolGroupSections } from '../types.ts'
 import type { PoolGroupSectionUpdate } from '../write-types.ts'
 import {
   type Expansion,
@@ -256,13 +256,19 @@ export function parseEnablement(params: GenerateEnableMultiTokenPoolChainParams)
   }
 }
 
-/** The member's stored remote token on `selector` equals the given one. */
-function memberHas(
-  remoteTokens: Parameters<typeof parseMemberChains>[2],
+/** The member's stored remote token on `selector` equals the given one. @internal */
+export function memberHas(
+  remoteTokens: readonly PoolGroupMemberRemoteToken[],
   selector: bigint,
   want: { token: string; decimals: number },
 ): boolean {
-  const have = parseMemberChains(NAME, 'member', remoteTokens).get(selector)
+  // only the entry listing `selector` (a 2i uniform entry lists no chain, an exclusion entry has
+  // no token: neither parses as a list, and neither is a token for the chain)
+  const entry = remoteTokens.find((t) => t.remoteChainSelectors.includes(selector))
+  if (!entry || entry.token === '0x') return false
+  const have = parseMemberChains(NAME, 'member', [
+    { remoteChainSelectors: [selector], token: entry.token, decimals: entry.decimals },
+  ]).get(selector)
   if (!have) return false
   const w = parseMemberChains(NAME, 'remoteTokens', [
     { remoteChainSelectors: [selector], token: want.token, decimals: want.decimals },
