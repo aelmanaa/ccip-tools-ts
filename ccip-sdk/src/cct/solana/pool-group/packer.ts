@@ -641,7 +641,7 @@ async function prefundedPdas(input: PackPoolGroupInput): Promise<Set<string>> {
     pdas
       .filter((_, i) => {
         const a = accounts[i]
-        return !!a && a.lamports > 0 && (!a.owner || a.owner.equals(SystemProgram.programId))
+        return !!a && a.lamports > 0 && a.owner.equals(SystemProgram.programId)
       })
       .map((p) => p.toBase58()),
   )
