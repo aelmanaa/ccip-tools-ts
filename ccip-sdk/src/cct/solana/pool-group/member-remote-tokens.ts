@@ -461,12 +461,15 @@ export async function planMemberRemoteTokensUpdates(
   const others = steps.filter((s) => s.kind !== 'remove')
   const listedBefore = new Set(meaningOf(before).chains.keys())
   let count = listedBefore.size
-  const tooBig = (step: MemberUpdateStep) =>
-    new CCTParamsInvalidError(
+  // review 43 n-4: the update also carries the removals the cap pulls in with the step
+  const tooBig = (step: MemberUpdateStep, steps: readonly MemberUpdateStep[] = [step]) => {
+    const pulled = steps.filter((s) => s !== step && s.kind === 'remove').length
+    return new CCTParamsInvalidError(
       operation,
       'budget',
-      `one update_member_remote_tokens with only ${describeStep(step)} does not fit a transaction`,
+      `one update_member_remote_tokens with only ${describeStep(step)}${pulled ? ` and the ${pulled} removal(s) the ${MAX_MEMBER_REMOTE_CHAINS}-chain cap needs with it` : ''} does not fit a transaction`,
     )
+  }
   const defect = (reason: string) =>
     new CCTParamsInvalidError(operation, 'upsert', `${reason} (an SDK defect)`)
   const runs: MemberUpdateStep[][] = []
@@ -478,9 +481,12 @@ export async function planMemberRemoteTokensUpdates(
     const free = pending.filter((s) => !next.includes(s))
     return over > 0 ? [...next, ...free.slice(0, over)] : next
   }
+  let refused: MemberUpdateStep[] = []
   const accept = async (next: MemberUpdateStep[]) => {
     const steps = withRoom(next)
-    return (await fits(memberUpdateOf(steps), steps)) ? steps : undefined
+    if (await fits(memberUpdateOf(steps), steps)) return steps
+    refused = steps
+    return undefined
   }
   const close = () => {
     if (!run.length) return
@@ -498,7 +504,7 @@ export async function planMemberRemoteTokensUpdates(
     }
     close()
     const alone = await accept([step])
-    if (!alone) throw tooBig(step)
+    if (!alone) throw tooBig(step, refused)
     run = alone
   }
   // the removals left go last: with the last set update when they fit it, then on their own

@@ -336,6 +336,17 @@ describe('2i-d planner (design §12, review m7)', () => {
     assert.ok(sameMeaning(meaningOf(chunks.at(-1)!.section), want))
   })
 
+  it('review 43 n-4: a step that does not fit with the removals the cap pulls in says so', async () => {
+    const before = distinct(1, 256)
+    const want = target([...distinct(2, 255), ...distinct(1000, 1)])
+    // one step fits; a set at the cap with its pulled removal (2 steps) does not
+    await assert.rejects(
+      planMemberRemoteTokensUpdates('test', before, want, async (_, steps) => steps.length < 2),
+      (e: unknown) =>
+        e instanceof Error && /the 1 removal\(s\) the 256-chain cap needs/.test(e.message),
+    )
+  })
+
   it('a uniform replacement is one set (never a clear then a set); a dropped uniform is one clear', async () => {
     const before = [e([1], token(1, 20), 18), e([], token(2, 20), 6)]
     const replaced = memberUpdateSteps(before, {
