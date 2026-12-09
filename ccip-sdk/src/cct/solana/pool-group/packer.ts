@@ -130,7 +130,8 @@ export type PoolGroupPackItem = {
    * The item works on state an earlier transaction of the same write grows (a member's later CCV
    * slice merges into the section its earlier slices grew), so its simulation, run before those
    * landed, under-measures it: its transaction's compute limit is the simulated CU times this
-   * factor (the state's projected over its stored size), at least the usual 1.1, at most 1.4M.
+   * factor (the state's projected over its simulated size), at least the usual 1.1. A transaction
+   * whose scaled compute passes 1.4M is split, and an item alone above it refused (review G2-1).
    */
   computeFactor?: number
 }
@@ -565,6 +566,7 @@ async function sizeBySimulation(
     ...prefix(limits, MAX_COMPUTE_UNIT_LIMIT, 0, input.durableNonces?.[0]),
     ...items.flatMap((i) => [...(i.simulateAfter ?? []), ...i.instructions]),
   ]
+  let unitsConsumed: number | undefined
   try {
     const result = await simulateTransaction(input.chain, {
       payerKey: input.payer,
@@ -572,7 +574,7 @@ async function sizeBySimulation(
       addressLookupTableAccounts: limits.tables,
       allowV1: false,
     })
-    return [{ items, unitsConsumed: result.unitsConsumed ?? MAX_COMPUTE_UNIT_LIMIT }]
+    unitsConsumed = result.unitsConsumed ?? MAX_COMPUTE_UNIT_LIMIT
   } catch (err) {
     if (!isBatchTooHeavy(err)) throw err
     if (items.length === 1)
@@ -582,13 +584,42 @@ async function sizeBySimulation(
         `the item for ${items[0]!.tokenAddresses.join(', ') || 'no mint'} exceeds the compute, heap or instruction-trace limit alone`,
         { cause: err instanceof Error ? err : undefined },
       )
-    // halving after a simulation failure is safe: nothing landed
-    const half = Math.ceil(items.length / 2)
-    return [
-      ...(await sizeBySimulation(input, limits, items.slice(0, half))),
-      ...(await sizeBySimulation(input, limits, items.slice(half))),
-    ]
   }
+  if (unitsConsumed !== undefined) {
+    // review G2-1: a transaction landing on state an earlier one grows needs its scaled compute,
+    // which a capped limit would not give: it is split like a compute failure
+    if (!scaledComputeOver(items, unitsConsumed)) return [{ items, unitsConsumed }]
+    if (items.length === 1)
+      throw new CCTParamsInvalidError(
+        input.operation,
+        'budget',
+        `the item for ${items[0]!.tokenAddresses.join(', ') || 'no mint'} needs about ${Math.ceil(unitsConsumed * computeFactorOf(items))} CU on the state the write's earlier transactions grow (simulated at ${unitsConsumed} CU before they land), above the ${MAX_COMPUTE_UNIT_LIMIT} a transaction may take`,
+      )
+  }
+  // halving after a simulation failure (or a scaled compute above the cap) is safe: nothing landed
+  const half = Math.ceil(items.length / 2)
+  return [
+    ...(await sizeBySimulation(input, limits, items.slice(0, half))),
+    ...(await sizeBySimulation(input, limits, items.slice(half))),
+  ]
+}
+
+/** The largest compute factor of `items` (at least the usual 1.1). */
+const computeFactorOf = (items: readonly PoolGroupPackItem[]): number =>
+  Math.max(1.1, ...items.map((i) => i.computeFactor ?? 1.1))
+
+/**
+ * Whether `items`, simulated at `unitsConsumed` before the earlier transactions of the write land,
+ * need more than {@link MAX_COMPUTE_UNIT_LIMIT} once scaled by their compute factor (review G2-1).
+ * Only items with a factor count: the usual 1.1 margin over an exact simulation may be capped.
+ * @internal
+ */
+export function scaledComputeOver(
+  items: readonly PoolGroupPackItem[],
+  unitsConsumed: number,
+): boolean {
+  if (!items.some((i) => (i.computeFactor ?? 1.1) > 1.1)) return false
+  return Math.ceil(unitsConsumed * computeFactorOf(items)) > MAX_COMPUTE_UNIT_LIMIT
 }
 
 /** The items' PDAs that already hold lamports (their creation costs 3 trace entries, not 1). */
@@ -648,10 +679,13 @@ export async function oneTransactionChecks(input: PackPoolGroupInput): Promise<{
           addressLookupTableAccounts: limits.tables,
           allowV1: false,
         })
+        const units = result.unitsConsumed ?? MAX_COMPUTE_UNIT_LIMIT
+        // review G2-1: scaled for the state an earlier transaction grows, it must still fit
+        if (scaledComputeOver(items, units)) return true
         // inside a Squads vault the execute instruction's own compute comes on top (S3b N6)
         if (!limits.squads) return false
         const overhead = squadsExecuteOverhead(instructions)
-        return (result.unitsConsumed ?? MAX_COMPUTE_UNIT_LIMIT) + overhead > MAX_COMPUTE_UNIT_LIMIT
+        return units + overhead > MAX_COMPUTE_UNIT_LIMIT
       } catch (err) {
         if (!isBatchTooHeavy(err)) throw err
         return true
@@ -752,11 +786,7 @@ export async function packPoolGroupTransactions(
     ]
     const price = await priceFor(chain.connection, budget, writable)
     const nonce = nonces?.[i]
-    const limit = computeLimitFor(
-      body,
-      unitsConsumed,
-      Math.max(1.1, ...group.map((g) => g.computeFactor ?? 1.1)),
-    )
+    const limit = computeLimitFor(body, unitsConsumed, computeFactorOf(group))
     // S8 §2.6 item 2: a wallet that prepends its own budget may leave the default 200k per
     // instruction, which a whole-set writer over full records exceeds
     const nonBudget = body.filter(

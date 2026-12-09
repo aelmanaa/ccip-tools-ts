@@ -30,6 +30,7 @@ import {
   SQUADS_EXECUTE_TRACE_ENTRIES,
   executePoolGroupTransactions,
   measureTransaction,
+  oneTransactionChecks,
   packPoolGroupTransactions,
   squadsExecuteOverhead,
   withPoolGroupDurableNonce,
@@ -184,6 +185,35 @@ describe('packPoolGroupTransactions', () => {
     )
     assert.deepEqual(sims, [4, 2, 2])
     await assert.rejects(pack([item(10)], {}, { maxItems: 0 }), CCTParamsInvalidError)
+  })
+
+  it('review G2-1: a batch whose scaled compute passes the 1.4M a transaction may take is halved, not capped', async () => {
+    // 4 items simulated at 200k each (800k); one carries a factor of 2.5 (2M): above 1.4M
+    const items = [item(10), item(10, 2, { computeFactor: 2.5 }), item(10), item(10)]
+    const { transactions, sims } = await pack(items, {}, { units: 200_000 })
+    assert.deepEqual(sims, [4, 2, 2])
+    // every transaction's limit covers its scaled need: simulated CU x factor, within 1.4M
+    for (const tx of transactions) {
+      const scaled = ownIxs(tx).length * 200_000 * (tx === transactions[0] ? 2.5 : 1.1)
+      assert.ok(scaled <= 1_400_000, `${scaled}`)
+      assert.ok(tx.computeUnitLimit >= Math.ceil(scaled), `${tx.computeUnitLimit} < ${scaled}`)
+    }
+    // one item alone whose scaled compute passes 1.4M fits no transaction: refused by name
+    await assert.rejects(
+      pack([item(10, 2, { computeFactor: 8 })], {}, { units: 200_000 }),
+      /needs about 1600000 CU on the state the write's earlier transactions grow/,
+    )
+    // the usual 1.1 margin over an exact simulation is still capped (no factor)
+    const exact = await pack([item(10)], {}, { units: 1_350_000 })
+    assert.equal(exact.transactions[0]!.computeUnitLimit, 1_400_000)
+  })
+
+  it('review G2-1: the one-transaction check calls a chunk whose scaled compute passes 1.4M too heavy', async () => {
+    const { chain } = connection({ units: 300_000 })
+    const checks = await oneTransactionChecks({ operation: 'test', chain, payer: PAYER, items: [] })
+    // 300k simulated; a factor of 4 needs 1.2M (fits), 5 needs 1.5M (too heavy)
+    assert.equal(await checks.tooHeavy([item(10, 2, { computeFactor: 4 })]), false)
+    assert.equal(await checks.tooHeavy([item(10, 2, { computeFactor: 5 })]), true)
   })
 
   it('refuses an item that does not fit alone, and counts pre-funded PDAs as 3 trace entries', async () => {
