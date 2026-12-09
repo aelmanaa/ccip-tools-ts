@@ -197,6 +197,49 @@ export const MEMBER_CCV_SLICE = 6
 /** Fixed account locks: group, payer, system, event authority, program, compute budget. */
 const FIXED_LOCKS = 6
 
+/**
+ * Review R3-1/R3-4: the compute a later member slice needs beyond its simulation, in CU, by the
+ * program's loops over what grows between the simulation (on the stored section) and the landing
+ * (on the section its earlier slices grew), `sync_member_ccvs` at `8047eab`:
+ * - {@link MEMBER_CCV_CU_PER_SET_COMPARE}: one `same_schedule` call. `walk_changed`
+ *   (`base-token-pool/src/mint_ccv.rs`) documents ~1.5k CU for a maximal schedule (8 + 8 keys in
+ *   force, 8 + 8 pending); a smaller one costs less, so 1.5k bounds every pair.
+ * - {@link MEMBER_CCV_CU_PER_BYTE}: each body byte passes three linear loops, the in-place
+ *   `MintCcvSectionView::parse` and `MintCcvSection::decode` of the old body and
+ *   `SectionRef::serialize` of the new one. The comparison figure gives ~1.4 CU per byte
+ *   (1.5k over a maximal set's 1,065-byte `copy_len`); 2 CU per byte per loop.
+ * - {@link MEMBER_CCV_CU_PER_ENTRY}: per old entry `merge_section` scans `evict`, `lanes_on` and
+ *   the passed records (`.contains`, `.any`, `.find`; together at most the 64 accounts an
+ *   instruction locks, ~5 CU an iteration) and binary-searches the builder (`require_new`, twice);
+ *   per old and new entry both `walk_changed` walks step and Borsh decodes or encodes it.
+ */
+export const MEMBER_CCV_CU_PER_SET_COMPARE = 1_500
+/** @see {@link MEMBER_CCV_CU_PER_SET_COMPARE} */
+export const MEMBER_CCV_CU_PER_BYTE = 6
+/** @see {@link MEMBER_CCV_CU_PER_SET_COMPARE} */
+export const MEMBER_CCV_CU_PER_ENTRY = 500
+
+/**
+ * The `same_schedule` calls of one member's merge, at most (review R3-4): `Builder::place`
+ * compares a placed set with set 0 and then with every set held, so up to `newSets` calls per
+ * placement; placements are each old set kept (once, `kept[]`), each old entry whose record is
+ * passed and each lane moving on. Then `changed_count` and `changed_entries_sized` each walk the
+ * entries and compare every (new set, old set) pair once (`same_sets`).
+ * @internal
+ */
+export function memberMergeCompares(oldSets: number, newSets: number, placements: number): number {
+  return (oldSets + placements) * newSets + 2 * newSets * oldSets
+}
+
+/**
+ * The CU another member's records add to a later slice's merge (review R3-4): each record of the
+ * instruction whose chain has an entry in this member's grown section is placed again
+ * (`merge_section` passes every record to every member), up to 8 `same_schedule` calls each.
+ * @internal
+ */
+export const foreignPlacementExtra = (hits: number): number =>
+  MEMBER_CCV_CU_PER_SET_COMPARE * MAX_MINT_CCV_SETS * hits
+
 /** One member's part of a sync: its accounts and what it asks. @internal */
 export type MemberCcvSyncRequest = {
   mint: PublicKey
@@ -426,7 +469,7 @@ export function memberSlices<
   shape: SectionShape,
   groupChains: number,
   grows?: MemberSliceGrowth<W>,
-): { part: W[]; shape: SectionShape; computeRatio?: number }[] {
+): { part: W[]; shape: SectionShape; computeExtra?: number }[] {
   let projected = { ...shape }
   let setKeys: ReadonlySet<string> = new Set(grows?.storedSets ?? [])
   const fits = (part: readonly W[]) =>
@@ -441,7 +484,7 @@ export function memberSlices<
       ],
       groupChains,
     )
-  const out: { part: W[]; shape: SectionShape; computeRatio?: number }[] = []
+  const out: { part: W[]; shape: SectionShape; computeExtra?: number }[] = []
   const close = (part: W[]) => {
     if (!grows) {
       out.push({ part, shape: projected })
@@ -449,19 +492,27 @@ export function memberSlices<
     }
     const first = !out.length
     const next = grownShape(projected, setKeys, part, grows, first, true)
-    // review G2-1: a later slice is simulated alone on the stored section, before its earlier
-    // slices land; its merge reads the old body and writes the new one, so its compute scales by
-    // (projected old + new) over (stored old + what the slice alone writes on it)
-    const simulated = first
-      ? undefined
-      : shape.bodyLength +
-        grownShape(shape, new Set(grows.storedSets), part, grows, true, false).shape.bodyLength
+    // review G2-1, R3-1/R3-4: a later slice is simulated alone on the stored section, before its
+    // earlier slices land; the landing reads the projected old body and writes the new one. What
+    // grows is added to the simulated CU (never a multiple of it: the fixed part does not grow):
+    // the bytes and entries over the simulated ones, and every set comparison of the landing
+    let computeExtra: number | undefined
+    if (!first) {
+      const alone = grownShape(shape, new Set(grows.storedSets), part, grows, true, false).shape
+      const over = (k: 'bodyLength' | 'entries') =>
+        Math.max(0, projected[k] + next.shape[k] - (shape[k] + alone[k]))
+      // placements: the slice's own chains (another member's records hitting its entries are
+      // counted per instruction, `foreignPlacementExtra`)
+      computeExtra =
+        MEMBER_CCV_CU_PER_BYTE * over('bodyLength') +
+        MEMBER_CCV_CU_PER_ENTRY * over('entries') +
+        MEMBER_CCV_CU_PER_SET_COMPARE *
+          memberMergeCompares(projected.sets, next.shape.sets, part.length)
+    }
     out.push({
       part,
       shape: projected,
-      ...(simulated !== undefined && {
-        computeRatio: (projected.bodyLength + next.shape.bodyLength) / Math.max(1, simulated),
-      }),
+      ...(computeExtra !== undefined && { computeExtra }),
     })
     projected = next.shape
     setKeys = next.keys
@@ -589,9 +640,10 @@ type Slice = {
   laneCopySyncs: { chain: bigint; mint: PublicKey; owner: PublicKey }[]
   /**
    * Not the member's first slice: it lands on the section its earlier slices grew, and its
-   * simulation (on the stored section) under-measures its compute by this ratio (review G2-1).
+   * simulation (on the stored section) under-measures its compute by at most this many CU
+   * (review G2-1, R3-1).
    */
-  computeRatio?: number
+  computeExtra?: number
 }
 
 /**
@@ -969,7 +1021,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         }),
       }
       const grown = new Set(entries)
-      for (const { part, shape: projected, computeRatio } of memberSlices(
+      for (const { part, shape: projected, computeExtra } of memberSlices(
         work,
         heapShape,
         groupChains,
@@ -978,7 +1030,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         const entryChains = new Set(grown)
         for (const w of part) if (grows.of(w).entry) grown.add(w.chain)
         slices.push({
-          ...(computeRatio !== undefined && { computeRatio }),
+          ...(computeExtra !== undefined && { computeExtra }),
           request: {
             mint,
             owner: pool.state.owner,
@@ -1091,15 +1143,21 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
                   }),
                   groupChains,
                 )),
-            // gate 40 round 2 (item 43), review G2-1: a later slice was simulated on the stored
-            // section; the merge's cost is linear in the old and new bodies, so its compute scales
-            // by their projected over their simulated size; a transaction whose scaled compute
-            // passes 1.4M is split (the packer), never capped
-            computeFactorOf: (chunk) => {
-              const factors = chunk.flatMap((sl) =>
-                sl.computeRatio === undefined ? [] : [sl.computeRatio],
-              )
-              return factors.length ? Math.max(...factors) : undefined
+            // gate 40 round 2 (item 43), review G2-1, R3-1: a later slice was simulated on the
+            // stored section; the CU its landing adds is summed over the chunk's members (each
+            // merges its own section); a transaction whose bound passes 1.4M is split (the
+            // packer), never capped
+            computeExtraOf: (chunk) => {
+              const records = chunkRecords(chunk)
+              const extras = chunk.flatMap((sl) => {
+                if (sl.computeExtra === undefined) return []
+                const own = new Set(sl.records.map((r) => r.chain))
+                const hits = records.filter(
+                  (r) => sl.entryChains.has(r.chain) && !own.has(r.chain),
+                ).length
+                return [sl.computeExtra + foreignPlacementExtra(hits)]
+              })
+              return extras.length ? extras.reduce((a, b) => a + b, 0) : undefined
             },
             preludeOf: (chunk) => [
               ...chunkRecords(chunk).flatMap((r) => {

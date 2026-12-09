@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
 import '../../../all-chains.ts'
+import { type ModelSection, type ModelSet, modelCost, modelMerge } from './__tests__/merge-cost.ts'
 import { memberSlices } from './operations/member-ccvs.ts'
 
 // the program's sizes (`base-token-pool/src/mint_ccv.rs`): `copy_len` of a CcvCopy (`:382-391`)
@@ -57,4 +58,57 @@ describe('S11 round 4 (review R3)', () => {
       assert.equal(later.shape.sets, 8)
     }
   })
+
+  // review R3-1: a first sync whose default-schedule chains sort last (5 default chains and 7
+  // chain-specific schedules of 13 chains: the crank orders by how many chains share a schedule)
+  const firstSync = (def: ModelSet) => {
+    const specific = Array.from({ length: 7 }, (_, i) => ({
+      key: `s${i}`,
+      bytes: copyLen(8, 8, [8, 8]),
+    }))
+    const recordOf = new Map<bigint, ModelSet>()
+    for (let i = 0; i < 91; i++) recordOf.set(BigInt(i + 1), specific[Math.floor(i / 13)]!)
+    for (let i = 91; i < 96; i++) recordOf.set(BigInt(i + 1), def)
+    const work = [...recordOf.keys()].map((chain) => ({
+      record: true,
+      lane: { off: false },
+      chain,
+    }))
+    const slices = memberSlices(work, { bodyLength: 0, entries: 0, sets: 0 }, 96, {
+      of: (w) => {
+        const r = recordOf.get(w.chain)!
+        return r.key === def.key ? { entry: false } : { entry: true, set: r }
+      },
+      storedSets: [],
+      default: { set: def, fresh: true },
+    })
+    return { slices, recordOf }
+  }
+
+  for (const [name, def] of [
+    ['maximal', { key: 'default', bytes: copyLen(8, 8, [8, 8]) }],
+    ['4 + 4', { key: 'default', bytes: copyLen(4, 4) }],
+    ['empty', { key: 'default', bytes: copyLen(0, 0) }],
+  ] as const) {
+    it(`review R3-1: a later slice adding no entry (${name} default) is planned within 1.4M and its extra covers the program's added work`, () => {
+      const { slices, recordOf } = firstSync(def)
+      const last = slices.at(-1)!
+      assert.ok(last.part.every((w) => recordOf.get(w.chain) === def))
+      // what the landing adds over the simulation, by the program's merge (test model)
+      let stored: ModelSection | undefined
+      for (const [k, slice] of slices.entries()) {
+        const chains = slice.part.map((w) => w.chain)
+        const passed = new Map(chains.map((c) => [c, recordOf.get(c)!]))
+        const landed = modelMerge(stored, def, passed, chains)
+        if (k > 0) {
+          const simulated = modelMerge(undefined, def, passed, chains)
+          const added = modelCost(landed) - modelCost(simulated)
+          assert.ok(slice.computeExtra! >= added, `slice ${k}: ${slice.computeExtra} < ${added}`)
+          // the live fixed part (~94k simulated, gate 40) plus the bound stays within a transaction
+          assert.ok(94_000 + slice.computeExtra! <= 1_400_000, `slice ${k}: ${slice.computeExtra}`)
+        } else assert.equal(slice.computeExtra, undefined)
+        stored = landed.section
+      }
+    })
+  }
 })

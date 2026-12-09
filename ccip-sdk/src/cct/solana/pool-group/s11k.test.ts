@@ -550,10 +550,11 @@ describe('S11k: the member crank, behaviour', () => {
     )
   })
 
-  it('gate 40 round 2 (item 43), review G2-1/G2-8: a later slice scales its compute by its merge bodies, projected over simulated', async () => {
+  it('gate 40 round 2 (item 43), review G2-1/G2-8, R3-1: a later slice adds to its simulated CU what the program does more on the grown section', async () => {
     const { computeLimitFor } = await import('./packer.ts')
     const { TransactionInstruction } = await import('@solana/web3.js')
     const { poolGroupInstructionDiscriminator } = await import('./accounts.ts')
+    const { modelCost, modelMerge } = await import('./__tests__/merge-cost.ts')
     const body = [
       new TransactionInstruction({
         programId: PROGRAM,
@@ -561,11 +562,11 @@ describe('S11k: the member crank, behaviour', () => {
         data: Buffer.from(poolGroupInstructionDiscriminator('sync_member_ccvs'), 'hex'),
       }),
     ]
-    // the limit: 1.1 x (with the whole-set margin), or the factor x the simulated CU
+    // the limit: 1.1 x (with the whole-set margin), plus the extra
     assert.equal(computeLimitFor(body, 400_000), 450_000)
-    assert.equal(computeLimitFor(body, 400_000, 3), 1_200_000)
+    assert.equal(computeLimitFor(body, 400_000, 300_000), Math.ceil(400_000 * 1.1) + 300_000)
     // the item-43 shape: a first section (nothing stored), a default and 3 distinct record sets
-    const def = copyLen(4, 4)
+    const def = { key: 'default', bytes: copyLen(4, 4) }
     const setOf = (c: bigint) => ({ key: `s${c % 3n}`, bytes: copyLen(8, 8, [8, 8]) })
     const work = Array.from({ length: 18 }, (_, i) => ({
       record: true,
@@ -575,27 +576,25 @@ describe('S11k: the member crank, behaviour', () => {
     const slices = memberSlices(work, { bodyLength: 0, entries: 0, sets: 0 }, 18, {
       of: (w) => ({ entry: true, set: setOf(w.chain) }),
       storedSets: [],
-      default: { set: { key: 'default', bytes: def }, fresh: true },
+      default: { set: def, fresh: true },
     })
     assert.ok(slices.length >= 3)
-    assert.equal(slices[0]!.computeRatio, undefined)
-    // the program's merge reads the old body and writes the new one (`merge_section`,
-    // `SectionRef::serialize`): the landing works on the bodies after slices 0..k-1 and 0..k;
-    // the simulation (nothing stored) only on what slice k alone writes
-    const lens = (parts: (typeof work)[]) => {
-      const ws = parts.flat()
-      return encodedLen(
-        [def, ...new Map(ws.map((w) => [setOf(w.chain).key, setOf(w.chain).bytes])).values()],
-        ws.length,
-      )
-    }
-    for (let k = 1; k < slices.length; k++) {
-      const before = slices.slice(0, k).map((x) => x.part)
-      const landing = lens(before) + lens([...before, slices[k]!.part])
-      const simulated = 0 + lens([slices[k]!.part])
-      assert.equal(slices[k]!.computeRatio, landing / simulated)
-      // bounded: never the stored-size ratio of a first section (projected / 64)
-      assert.ok(slices[k]!.computeRatio! < 10, `${slices[k]!.computeRatio}`)
+    assert.equal(slices[0]!.computeExtra, undefined)
+    // the program's merge (test model of `merge_section`, `walk_changed`, `encoded_len`): the
+    // landing merges into the section slices 0..k-1 wrote, the simulation into nothing
+    let stored: Parameters<typeof modelMerge>[0]
+    for (const [k, slice] of slices.entries()) {
+      const chains = slice.part.map((w) => w.chain)
+      const passed = new Map(chains.map((c) => [c, setOf(c)]))
+      const landed = modelMerge(stored, def, passed, chains)
+      if (k > 0) {
+        const added = modelCost(landed) - modelCost(modelMerge(undefined, def, passed, chains))
+        assert.ok(added > 0)
+        assert.ok(slice.computeExtra! >= added, `slice ${k}: ${slice.computeExtra} < ${added}`)
+        // bounded: never the whole simulated CU multiplied (the item-43 live fixed part ~94k)
+        assert.ok(94_000 + slice.computeExtra! <= 1_400_000, `${slice.computeExtra}`)
+      }
+      stored = landed.section
     }
   })
 

@@ -129,11 +129,12 @@ export type PoolGroupPackItem = {
   /**
    * The item works on state an earlier transaction of the same write grows (a member's later CCV
    * slice merges into the section its earlier slices grew), so its simulation, run before those
-   * landed, under-measures it: its transaction's compute limit is the simulated CU times this
-   * factor (the state's projected over its simulated size), at least the usual 1.1. A transaction
-   * whose scaled compute passes 1.4M is split, and an item alone above it refused (review G2-1).
+   * landed, under-measures it by at most this many CU: its transaction's compute limit is 1.1 × the
+   * simulated CU plus the items' extras. A transaction whose simulated CU plus extras passes 1.4M
+   * is split, and an item alone above it refused (review G2-1, R3-1: added, never a multiple of the
+   * simulation, whose fixed part does not grow).
    */
-  computeFactor?: number
+  computeExtra?: number
 }
 
 /** Input of {@link packPoolGroupTransactions}. @internal */
@@ -586,14 +587,14 @@ async function sizeBySimulation(
       )
   }
   if (unitsConsumed !== undefined) {
-    // review G2-1: a transaction landing on state an earlier one grows needs its scaled compute,
+    // review G2-1: a transaction landing on state an earlier one grows needs its extra compute,
     // which a capped limit would not give: it is split like a compute failure
     if (!scaledComputeOver(items, unitsConsumed)) return [{ items, unitsConsumed }]
     if (items.length === 1)
       throw new CCTParamsInvalidError(
         input.operation,
         'budget',
-        `the item for ${items[0]!.tokenAddresses.join(', ') || 'no mint'} needs about ${Math.ceil(unitsConsumed * computeFactorOf(items))} CU on the state the write's earlier transactions grow (simulated at ${unitsConsumed} CU before they land), above the ${MAX_COMPUTE_UNIT_LIMIT} a transaction may take`,
+        `the item for ${items[0]!.tokenAddresses.join(', ') || 'no mint'} needs up to ${unitsConsumed + computeExtraOf(items)} CU on the state the write's earlier transactions grow (simulated at ${unitsConsumed} CU before they land), above the ${MAX_COMPUTE_UNIT_LIMIT} a transaction may take`,
       )
   }
   // halving after a simulation failure (or a scaled compute above the cap) is safe: nothing landed
@@ -604,22 +605,23 @@ async function sizeBySimulation(
   ]
 }
 
-/** The largest compute factor of `items` (at least the usual 1.1). */
-const computeFactorOf = (items: readonly PoolGroupPackItem[]): number =>
-  Math.max(1.1, ...items.map((i) => i.computeFactor ?? 1.1))
+/** The CU `items` need beyond their simulation (each item's own state grows: summed). */
+const computeExtraOf = (items: readonly PoolGroupPackItem[]): number =>
+  items.reduce((a, i) => a + (i.computeExtra ?? 0), 0)
 
 /**
  * Whether `items`, simulated at `unitsConsumed` before the earlier transactions of the write land,
- * need more than {@link MAX_COMPUTE_UNIT_LIMIT} once scaled by their compute factor (review G2-1).
- * Only items with a factor count: the usual 1.1 margin over an exact simulation may be capped.
+ * may need more than {@link MAX_COMPUTE_UNIT_LIMIT} once their extra compute is added (review
+ * G2-1, R3-1). Only items with an extra count: the usual 1.1 margin over an exact simulation may
+ * be capped.
  * @internal
  */
 export function scaledComputeOver(
   items: readonly PoolGroupPackItem[],
   unitsConsumed: number,
 ): boolean {
-  if (!items.some((i) => (i.computeFactor ?? 1.1) > 1.1)) return false
-  return Math.ceil(unitsConsumed * computeFactorOf(items)) > MAX_COMPUTE_UNIT_LIMIT
+  const extra = computeExtraOf(items)
+  return extra > 0 && unitsConsumed + extra > MAX_COMPUTE_UNIT_LIMIT
 }
 
 /** The items' PDAs that already hold lamports (their creation costs 3 trace entries, not 1). */
@@ -680,7 +682,7 @@ export async function oneTransactionChecks(input: PackPoolGroupInput): Promise<{
           allowV1: false,
         })
         const units = result.unitsConsumed ?? MAX_COMPUTE_UNIT_LIMIT
-        // review G2-1: scaled for the state an earlier transaction grows, it must still fit
+        // review G2-1: with the extra for the state an earlier transaction grows, it must still fit
         if (scaledComputeOver(items, units)) return true
         // inside a Squads vault the execute instruction's own compute comes on top (S3b N6)
         if (!limits.squads) return false
@@ -733,18 +735,19 @@ export function recordTableHint(body: readonly TransactionInstruction[]): string
 }
 
 /**
- * The compute limit of a transaction simulated at `unitsConsumed`: 1.1 × the simulated CU, and for a
- * whole-set writer at least 50,000 CU above it (the records it parses can grow between the
- * simulation and the landing, a multisig delay), capped at 1.4M (S8 §2.6 item 1).
+ * The compute limit of a transaction simulated at `unitsConsumed`: 1.1 × the simulated CU plus
+ * `extra` (the CU state grown by an earlier transaction of the write adds, review R3-1), and for a
+ * whole-set writer at least 50,000 CU above the simulation (the records it parses can grow between
+ * the simulation and the landing, a multisig delay), capped at 1.4M (S8 §2.6 item 1).
  * @internal
  */
 export function computeLimitFor(
   body: readonly TransactionInstruction[],
   unitsConsumed: number,
-  factor = 1.1,
+  extra = 0,
 ): number {
   const wholeSet = hasWholeSetWriter(body)
-  const base = Math.ceil(unitsConsumed * Math.max(1.1, factor))
+  const base = Math.ceil(unitsConsumed * 1.1) + extra
   return Math.min(MAX_COMPUTE_UNIT_LIMIT, wholeSet ? Math.max(base, unitsConsumed + 50_000) : base)
 }
 
@@ -786,7 +789,7 @@ export async function packPoolGroupTransactions(
     ]
     const price = await priceFor(chain.connection, budget, writable)
     const nonce = nonces?.[i]
-    const limit = computeLimitFor(body, unitsConsumed, computeFactorOf(group))
+    const limit = computeLimitFor(body, unitsConsumed, computeExtraOf(group))
     // S8 §2.6 item 2: a wallet that prepends its own budget may leave the default 200k per
     // instruction, which a whole-set writer over full records exceeds
     const nonBudget = body.filter(

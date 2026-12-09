@@ -187,33 +187,44 @@ describe('packPoolGroupTransactions', () => {
     await assert.rejects(pack([item(10)], {}, { maxItems: 0 }), CCTParamsInvalidError)
   })
 
-  it('review G2-1: a batch whose scaled compute passes the 1.4M a transaction may take is halved, not capped', async () => {
-    // 4 items simulated at 200k each (800k); one carries a factor of 2.5 (2M): above 1.4M
-    const items = [item(10), item(10, 2, { computeFactor: 2.5 }), item(10), item(10)]
+  it('review G2-1, R3-1: a batch whose simulated CU plus extra passes the 1.4M a transaction may take is halved, not capped', async () => {
+    // 4 items simulated at 200k each (800k); one adds 700k on the state it lands on (1.5M)
+    const items = [item(10), item(10, 2, { computeExtra: 700_000 }), item(10), item(10)]
     const { transactions, sims } = await pack(items, {}, { units: 200_000 })
     assert.deepEqual(sims, [4, 2, 2])
-    // every transaction's limit covers its scaled need: simulated CU x factor, within 1.4M
+    // every transaction's limit covers its need: 1.1 x the simulated CU plus the extras, within 1.4M
     for (const tx of transactions) {
-      const scaled = ownIxs(tx).length * 200_000 * (tx === transactions[0] ? 2.5 : 1.1)
-      assert.ok(scaled <= 1_400_000, `${scaled}`)
-      assert.ok(tx.computeUnitLimit >= Math.ceil(scaled), `${tx.computeUnitLimit} < ${scaled}`)
+      const need =
+        Math.ceil(ownIxs(tx).length * 200_000 * 1.1) + (tx === transactions[0] ? 700_000 : 0)
+      assert.ok(need <= 1_400_000, `${need}`)
+      assert.ok(tx.computeUnitLimit >= need, `${tx.computeUnitLimit} < ${need}`)
     }
-    // one item alone whose scaled compute passes 1.4M fits no transaction: refused by name
-    await assert.rejects(
-      pack([item(10, 2, { computeFactor: 8 })], {}, { units: 200_000 }),
-      /needs about 1600000 CU on the state the write's earlier transactions grow/,
+    // extras of a transaction's items add up (each merges its own member's section): 400k + 1.2M
+    const two = await pack(
+      [item(10, 2, { computeExtra: 600_000 }), item(10, 2, { computeExtra: 600_000 })],
+      {},
+      { units: 200_000 },
     )
-    // the usual 1.1 margin over an exact simulation is still capped (no factor)
+    assert.deepEqual(two.sims, [2, 1, 1])
+    // one item alone whose simulated CU plus extra passes 1.4M fits no transaction: refused by name
+    await assert.rejects(
+      pack([item(10, 2, { computeExtra: 1_300_000 })], {}, { units: 200_000 }),
+      /needs up to 1500000 CU on the state the write's earlier transactions grow/,
+    )
+    // the extra is added, never a multiple: a large simulation with a small extra still fits
+    const added = await pack([item(10, 2, { computeExtra: 100_000 })], {}, { units: 1_000_000 })
+    assert.equal(added.transactions[0]!.computeUnitLimit, 1_200_000)
+    // the usual 1.1 margin over an exact simulation is still capped (no extra)
     const exact = await pack([item(10)], {}, { units: 1_350_000 })
     assert.equal(exact.transactions[0]!.computeUnitLimit, 1_400_000)
   })
 
-  it('review G2-1: the one-transaction check calls a chunk whose scaled compute passes 1.4M too heavy', async () => {
+  it('review G2-1, R3-1: the one-transaction check calls a chunk whose simulated CU plus extra passes 1.4M too heavy', async () => {
     const { chain } = connection({ units: 300_000 })
     const checks = await oneTransactionChecks({ operation: 'test', chain, payer: PAYER, items: [] })
-    // 300k simulated; a factor of 4 needs 1.2M (fits), 5 needs 1.5M (too heavy)
-    assert.equal(await checks.tooHeavy([item(10, 2, { computeFactor: 4 })]), false)
-    assert.equal(await checks.tooHeavy([item(10, 2, { computeFactor: 5 })]), true)
+    // 300k simulated: 1.1M more fits (1.4M), 1.1M + 1 does not
+    assert.equal(await checks.tooHeavy([item(10, 2, { computeExtra: 1_100_000 })]), false)
+    assert.equal(await checks.tooHeavy([item(10, 2, { computeExtra: 1_100_001 })]), true)
   })
 
   it('refuses an item that does not fit alone, and counts pre-funded PDAs as 3 trace entries', async () => {

@@ -298,7 +298,7 @@ export async function fittedItems<E>(
     admits,
     cpisOf,
     createdPdasOf,
-    computeFactorOf,
+    computeExtraOf,
     simulatedPrelude,
   }: {
     /** The signers' roles of every item. */
@@ -350,10 +350,10 @@ export async function fittedItems<E>(
      */
     createdPdasOf?: (chunk: E[]) => PublicKey[]
     /**
-     * The compute factor of a chunk working on state an earlier item of the write grows (its
-     * simulation ran on the smaller state); `undefined` for none.
+     * The CU a chunk working on state an earlier item of the write grows needs beyond its
+     * simulation (which ran on the smaller state); `undefined` for none.
      */
-    computeFactorOf?: (chunk: E[]) => number | undefined
+    computeExtraOf?: (chunk: E[]) => number | undefined
     /**
      * Which instructions of a moved prelude an item's simulation runs first (default: all): a
      * leave needs only the recipient accounts its moving sweeps pay, and all of them would overflow
@@ -386,7 +386,7 @@ export async function fittedItems<E>(
       instructions,
       ...(cpisOf && { cpis: cpisOf(instructions) }),
       ...(createdPdasOf && { createdPdas: createdPdasOf(chunk) }),
-      ...(computeFactorOf?.(chunk) !== undefined && { computeFactor: computeFactorOf(chunk) }),
+      ...(computeExtraOf?.(chunk) !== undefined && { computeExtra: computeExtraOf(chunk) }),
       ...(signerRoles && { signerRoles }),
       // a split prelude landed in an earlier transaction: simulated before this item
       ...(earlier.length &&
