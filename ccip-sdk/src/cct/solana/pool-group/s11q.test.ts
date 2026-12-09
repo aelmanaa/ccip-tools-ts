@@ -8,7 +8,7 @@ import { Buffer } from 'buffer'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { Keypair, PublicKey } from '@solana/web3.js'
+import { type VersionedTransaction, Keypair, PublicKey } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { HOLDER, base, put } from './__tests__/b1-fixtures.ts'
@@ -17,13 +17,14 @@ import {
   accountsWith,
   chainFrom,
   distinct,
+  evmToken,
   isParam,
   nameOf,
   programIxs,
   upsertOf,
 } from './__tests__/member-list-fixtures.ts'
 import { modelUpdateCost, modelUpdateWork } from './__tests__/update-cost.ts'
-import { poolGroupPdas } from './accounts.ts'
+import { poolGroupPdas, poolGroupsCoder } from './accounts.ts'
 import { GROUP, MINT, PROGRAM, account, encodeType } from './fixtures.test.helpers.ts'
 import {
   type MemberRemoteTokensMeaning,
@@ -31,7 +32,7 @@ import {
   planMemberRemoteTokensUpdates,
   simulateMemberRemoteTokensUpdate,
 } from './member-remote-tokens.ts'
-import { updateComputeExtra } from './operations/member-updates.ts'
+import { decodedMemberUpdate, updateComputeExtra } from './operations/member-updates.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './operations/membership.ts'
 
 const op = POOL_GROUP_MEMBERSHIP_OPERATIONS.setPoolGroupMemberRemoteTokens
@@ -195,5 +196,45 @@ describe('review M-1: the per-chain CU of a later update, from the program loops
       )
       assert.ok(1.1 * (FIXED + p.simulated) + p.extra <= 1_400_000, `chunk ${k}`)
     }
+  })
+})
+
+describe('review n-3: a later chunk whose simulation plus extra passes 1.4M is planned shorter', () => {
+  /** CU growing with the chains a transaction's updates carry: 1M + 4k per chain. */
+  const unitsOf = (tx: VersionedTransaction) => {
+    const keys = tx.message.staticAccountKeys
+    let chains = 0
+    for (const ix of tx.message.compiledInstructions) {
+      if (!keys[ix.programIdIndex]?.equals(PROGRAM)) continue
+      const d = poolGroupsCoder.instruction.decode(Buffer.from(ix.data))
+      if (d?.name === 'updateMemberRemoteTokens')
+        chains += decodedMemberUpdate(d.data).update.set.reduce((n, e) => n + e.chains.length, 0)
+    }
+    return 1_000_000 + 4_000 * chains
+  }
+
+  it('200 chains of one address: chunk 2 at 85 chains would need 1.34M + its extra; the plan halves the chunks', async () => {
+    const accounts = accountsWith([])
+    const r = await op.generate(chainFrom(accounts, '2i-d', unitsOf), {
+      ...base(HOLDER),
+      upsert: [
+        {
+          tokenAddress: MINT.toBase58(),
+          remoteTokens: [
+            { remoteChainSelectors: EVM.slice(0, 200), token: evmToken(0), decimals: 18 },
+          ],
+        },
+      ],
+    })
+    const sizes = programIxs(r).map(
+      (ix) =>
+        decodedMemberUpdate(poolGroupsCoder.instruction.decode(ix.data)!.data).update.set[0]!.chains
+          .length,
+    )
+    assert.equal(
+      sizes.reduce((a, b) => a + b, 0),
+      200,
+    )
+    assert.ok(sizes.length > 3 && sizes.every((n) => n <= 43), String(sizes))
   })
 })

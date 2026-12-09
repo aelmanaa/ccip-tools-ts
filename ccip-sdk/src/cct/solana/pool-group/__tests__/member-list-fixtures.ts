@@ -6,7 +6,7 @@
 
 import { Buffer } from 'buffer'
 
-import { type PublicKey, PublicKey as Key } from '@solana/web3.js'
+import { type PublicKey, type VersionedTransaction, PublicKey as Key } from '@solana/web3.js'
 import bs58 from 'bs58'
 
 import SELECTORS from '../../../../selectors.ts'
@@ -104,18 +104,23 @@ export function accountsWith(
   put(a, STATE, ownedState())
   return a
 }
-/** A chain over `accounts` whose simulations succeed at `unitsConsumed` (default 50k). */
+/** A chain over `accounts` whose simulations succeed at `unitsConsumed` (default 50k), or its answer per transaction. */
 export const chainFrom = (
   accounts: Accounts,
   features: '2i-b3a' | '2i-d' = '2i-d',
-  unitsConsumed = 50_000,
+  unitsConsumed: number | ((tx: VersionedTransaction) => number) = 50_000,
 ) => {
   const chain = chainWith(accounts, {
     features,
     getProgramAccounts: listing(accounts),
-    simulate: async () => ({
+    simulate: async (tx) => ({
       context: { slot: 0 },
-      value: { err: null, logs: [], unitsConsumed, returnData: null },
+      value: {
+        err: null,
+        logs: [],
+        unitsConsumed: typeof unitsConsumed === 'number' ? unitsConsumed : unitsConsumed(tx),
+        returnData: null,
+      },
     }),
   })
   Object.assign(chain.connection, { getSlot: async () => 100 })

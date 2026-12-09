@@ -24,6 +24,7 @@ import {
   type MemberRemoteTokensMeaning,
   type MemberRemoteTokensUpdate,
   type MemberSectionEntry,
+  type MemberUpdateChunk,
   type MemberUpdateStep,
   planMemberRemoteTokensUpdates,
   simulateMemberRemoteTokensUpdate,
@@ -227,6 +228,8 @@ export function updateComputeExtra(
  * large as one transaction fits with its postlude (the lanes it closes or creates paused), in plan
  * order. Every chunk is valid on its own against the current list (it is simulated before the
  * earlier ones land) and the plan ends at `target` exactly ({@link planMemberRemoteTokensUpdates}).
+ * A later chunk whose simulation plus {@link updateComputeExtra} passes 1.4M CU is planned again
+ * with chunks half its length (review 43 n-3).
  * @param postludeOf - The instructions a chunk's transaction carries after the update (for the
  *   chains its steps touch).
  * @throws {@link CCTParamsInvalidError} (`budget`) if one chain's change does not fit a transaction
@@ -273,18 +276,51 @@ export async function memberUpdateItems(
       ...(signerRoles && { signerRoles }),
     }
   }
-  const chunks = await planMemberRemoteTokensUpdates(
-    operation,
-    member.section,
-    target,
-    async (update, steps) => checks.fits([await itemOf(update, steps)]),
-  )
-  let now: readonly MemberSectionEntry[] = member.section
-  const items: PoolGroupPackItem[] = []
-  for (const c of chunks) {
-    const extra = updateComputeExtra(member.section, now, c.update)
-    items.push({ ...(await itemOf(c.update, c.steps)), ...(extra > 0 && { computeExtra: extra }) })
-    now = c.section
+  // review 43 n-3: a later chunk's simulation (before the earlier ones land) plus its extra must
+  // fit a transaction, or the packer refuses it alone: such a plan is redone with shorter chunks
+  let cap = Number.POSITIVE_INFINITY
+  for (;;) {
+    const chunks = await planMemberRemoteTokensUpdates(
+      operation,
+      member.section,
+      target,
+      async (update, steps) => steps.length <= cap && checks.fits([await itemOf(update, steps)]),
+    )
+    let now: readonly MemberSectionEntry[] = member.section
+    const items: PoolGroupPackItem[] = []
+    let heavy: MemberUpdateChunk | undefined
+    for (const c of chunks) {
+      const extra = updateComputeExtra(member.section, now, c.update)
+      const item = {
+        ...(await itemOf(c.update, c.steps)),
+        ...(extra > 0 && { computeExtra: extra }),
+      }
+      if (extra > 0 && (await checks.tooHeavy([item]))) {
+        heavy = c
+        break
+      }
+      items.push(item)
+      now = c.section
+    }
+    if (!heavy) return items
+    // a lone step that does not fit is the packer's refusal (with its figures)
+    if (heavy.steps.length <= 1) return [...items, ...(await rest(chunks, heavy, now))]
+    cap = Math.ceil(heavy.steps.length / 2)
   }
-  return items
+
+  /** The items from `heavy` on, unchecked (the packer names the one it refuses). */
+  async function rest(
+    chunks: readonly MemberUpdateChunk[],
+    heavy: MemberUpdateChunk,
+    from: readonly MemberSectionEntry[],
+  ): Promise<PoolGroupPackItem[]> {
+    let now = from
+    const out: PoolGroupPackItem[] = []
+    for (const c of chunks.slice(chunks.indexOf(heavy))) {
+      const extra = updateComputeExtra(member.section, now, c.update)
+      out.push({ ...(await itemOf(c.update, c.steps)), ...(extra > 0 && { computeExtra: extra }) })
+      now = c.section
+    }
+    return out
+  }
 }
