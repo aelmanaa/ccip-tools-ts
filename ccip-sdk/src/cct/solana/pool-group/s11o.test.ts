@@ -379,3 +379,32 @@ describe('review 43 m-5: the body bound counts the 8 sets that can coexist', () 
       assert.equal(later.shape.bodyLength, encodedLen(Array(8).fill(large), 14))
   })
 })
+
+describe('review 43 m-5: a lone later slice too heavy for a transaction is retried one chain at a time', () => {
+  it('memberSlices gives every later slice of several chains its one-chain slices, landing in turn', () => {
+    const def = { key: 'default', bytes: copyLen(4, 4) }
+    const setOf = (c: bigint) => ({ key: `s${c % 3n}`, bytes: copyLen(8, 8, [8, 8]) })
+    const work = Array.from({ length: 18 }, (_, i) => ({
+      record: true,
+      lane: { off: false },
+      chain: BigInt(i + 1),
+    }))
+    const slices = memberSlices(work, { bodyLength: 0, entries: 0, sets: 0 }, 18, {
+      of: (w) => ({ entry: true, set: setOf(w.chain) }),
+      storedSets: [],
+      default: { set: def, fresh: true },
+    })
+    assert.equal(slices[0]!.shorter, undefined)
+    for (const s of slices.slice(1)) {
+      assert.deepEqual(
+        s.shorter!.map((o) => o.part),
+        s.part.map((w) => [w]),
+      )
+      // the first one-chain slice starts where the slice starts; each later one on the one before
+      assert.deepEqual(s.shorter![0]!.shape, s.shape)
+      assert.ok(s.shorter!.every((o) => o.computeExtra !== undefined))
+      for (let i = 1; i < s.shorter!.length; i++)
+        assert.equal(s.shorter![i]!.shape.entries, s.shape.entries + i)
+    }
+  })
+})

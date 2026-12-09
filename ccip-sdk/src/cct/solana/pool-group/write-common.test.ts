@@ -25,6 +25,8 @@ const build = async (chunk: number[]) =>
     data: Buffer.alloc(0),
   })
 const size = (item: PoolGroupPackItem) => item.instructions[0]!.keys.length
+/** An instruction carrying `n` accounts per entry of size `n`. */
+const build3 = async (chunk: number[]) => build(chunk.flatMap((n) => Array<number>(n).fill(n)))
 
 describe('fittedItems', () => {
   it('splits a chunk in halves until each simulates, keeping the order', async () => {
@@ -62,5 +64,15 @@ describe('fittedItems', () => {
       (e: unknown) =>
         e instanceof CCTParamsInvalidError && /does not fit a transaction alone/.test(e.message),
     )
+  })
+
+  it('review 43 m-5: a lone entry too heavy alone is sized by its shorter entries, in order', async () => {
+    // an entry of 3 that runs out of compute alone, and its 3 one-account entries
+    const heavy = await fittedItems('op', chainWith(new Map()), parsed, [3], build3, {
+      describe: (e) => `entry ${e}`,
+      shorter: (e) => (e > 1 ? [1, 1, 1] : undefined),
+      checks: { fits: async () => true, tooHeavy: async ([item]) => size(item!) > 1 },
+    })
+    assert.deepEqual(heavy.map(size), [1, 1, 1])
   })
 })

@@ -301,6 +301,7 @@ export async function fittedItems<E>(
     createdPdasOf,
     computeExtraOf,
     simulatedPrelude,
+    shorter,
   }: {
     /** The signers' roles of every item. */
     signerRoles?: PoolGroupPackItem['signerRoles']
@@ -361,6 +362,11 @@ export async function fittedItems<E>(
      * the simulated transaction's trace (gate 40 round 2, item 15).
      */
     simulatedPrelude?: (ix: TransactionInstruction) => boolean
+    /**
+     * Smaller entries doing an entry's work, tried in order when the entry alone runs out of
+     * compute, heap or trace (a member's later CCV slice as one-chain slices, review 43 m-5).
+     */
+    shorter?: (entry: E) => E[] | undefined
   },
 ): Promise<PoolGroupPackItem[]> {
   if (!entries.length) return []
@@ -516,12 +522,18 @@ export async function fittedItems<E>(
       items.push(item)
       return
     }
-    if (chunk.length === 1)
+    if (chunk.length === 1) {
+      const parts = shorter?.(chunk[0]!)
+      if (parts?.length) {
+        for (const part of parts) await sized([part])
+        return
+      }
       throw new CCTParamsInvalidError(
         operation,
         'budget',
         `${describe(chunk[0]!)} exceeds the compute, heap or instruction-trace limit alone`,
       )
+    }
     // splitting after a simulation failure is safe: nothing landed
     const half = Math.ceil(chunk.length / 2)
     await sized(chunk.slice(0, half))

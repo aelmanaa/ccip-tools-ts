@@ -451,7 +451,9 @@ const SECTION_FIXED_BYTES = 1 + 32 + 4 + 1 + 4
  * stored one plus the entries and sets the earlier slices add (`grows`: a new chain entry, and the
  * set its record adds when no stored or earlier set has that schedule), the set count capped at
  * {@link MAX_MINT_CCV_SETS} but every new set's bytes added (review R3-2: the program swaps sets).
- * Without `grows` the shape stays the stored one.
+ * Without `grows` the shape stays the stored one. Review 43 m-5: a later slice of more than one
+ * chain also carries `shorter`, its chains as one-chain slices landing in turn from the same shape
+ * (tried when the slice alone is too heavy: most of its extra does not shrink with it).
  *
  * Review G2-2: once slice 0 lands the stored body is the program's `encoded_len` of the merged
  * section (`mint_ccv.rs` `SectionRef::encoded_len`: 42 fixed bytes, every set's `copy_len`, 9 B
@@ -471,7 +473,12 @@ export function memberSlices<
   shape: SectionShape,
   groupChains: number,
   grows?: MemberSliceGrowth<W>,
-): { part: W[]; shape: SectionShape; computeExtra?: number }[] {
+): {
+  part: W[]
+  shape: SectionShape
+  computeExtra?: number
+  shorter?: { part: W[]; shape: SectionShape; computeExtra?: number }[]
+}[] {
   let projected = { ...shape }
   const storedSizes = () => new Map((grows?.storedSets ?? []).map((x) => [x.key, x.bytes]))
   let setSizes: ReadonlyMap<string, number> = storedSizes()
@@ -487,36 +494,58 @@ export function memberSlices<
       ],
       groupChains,
     )
-  const out: { part: W[]; shape: SectionShape; computeExtra?: number }[] = []
-  const close = (part: W[]) => {
-    if (!grows) {
-      out.push({ part, shape: projected })
-      return
-    }
-    const first = !out.length
-    const next = grownShape(projected, setSizes, part, grows, first, true)
+  type Out = { part: W[]; shape: SectionShape; computeExtra?: number }
+  const out: (Out & { shorter?: Out[] })[] = []
+  // one slice landing on `from` (sets seen `sizes`): its entry and the state it leaves
+  const sliceAt = (
+    part: W[],
+    from: SectionShape,
+    sizes: ReadonlyMap<string, number>,
+    first: boolean,
+  ): { slice: Out; next: ReturnType<typeof grownShape> } => {
+    const g = grows!
+    const next = grownShape(from, sizes, part, g, first, true)
     // review G2-1, R3-1/R3-4: a later slice is simulated alone on the stored section, before its
     // earlier slices land; the landing reads the projected old body and writes the new one. What
     // grows is added to the simulated CU (never a multiple of it: the fixed part does not grow):
     // the bytes and entries over the simulated ones, and every set comparison of the landing
     let computeExtra: number | undefined
     if (!first) {
-      const alone = grownShape(shape, storedSizes(), part, grows, true, false).shape
+      const alone = grownShape(shape, storedSizes(), part, g, true, false).shape
       const over = (k: 'bodyLength' | 'entries') =>
-        Math.max(0, projected[k] + next.shape[k] - (shape[k] + alone[k]))
+        Math.max(0, from[k] + next.shape[k] - (shape[k] + alone[k]))
       // placements: the slice's own chains (another member's records hitting its entries are
       // counted per instruction, `foreignPlacementExtra`)
       computeExtra =
         MEMBER_CCV_CU_PER_BYTE * over('bodyLength') +
         MEMBER_CCV_CU_PER_ENTRY * over('entries') +
-        MEMBER_CCV_CU_PER_SET_COMPARE *
-          memberMergeCompares(projected.sets, next.shape.sets, part.length)
+        MEMBER_CCV_CU_PER_SET_COMPARE * memberMergeCompares(from.sets, next.shape.sets, part.length)
     }
-    out.push({
-      part,
-      shape: projected,
-      ...(computeExtra !== undefined && { computeExtra }),
-    })
+    return {
+      slice: { part, shape: from, ...(computeExtra !== undefined && { computeExtra }) },
+      next,
+    }
+  }
+  const close = (part: W[]) => {
+    if (!grows) {
+      out.push({ part, shape: projected })
+      return
+    }
+    const first = !out.length
+    const { slice, next } = sliceAt(part, projected, setSizes, first)
+    // review 43 m-5: a later slice the packer finds too heavy alone (its extra barely shrinks with
+    // it) is tried again as one-chain slices, each landing after the one before
+    let shorter: Out[] | undefined
+    if (!first && part.length > 1) {
+      shorter = []
+      let from = { shape: projected, sizes: setSizes }
+      for (const w of part) {
+        const one = sliceAt([w], from.shape, from.sizes, false)
+        shorter.push(one.slice)
+        from = one.next
+      }
+    }
+    out.push({ ...slice, ...(shorter && { shorter }) })
     projected = next.shape
     setSizes = next.sizes
   }
@@ -657,6 +686,11 @@ type Slice = {
    * (review G2-1, R3-1).
    */
   computeExtra?: number
+  /**
+   * The same chains as one-chain slices, in order (review 43 m-5): tried when this slice alone is
+   * too heavy (its simulation plus `computeExtra` above 1.4M CU).
+   */
+  shorter?: Slice[]
 }
 
 /**
@@ -1037,15 +1071,14 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         }),
       }
       const grown = new Set(entries)
-      for (const { part, shape: projected, computeExtra } of memberSlices(
-        work,
-        heapShape,
-        groupChains,
-        grows,
-      )) {
+      const sliceOf = (
+        part: Work[],
+        projected: SectionShape,
+        computeExtra: number | undefined,
+      ): Slice => {
         const entryChains = new Set(grown)
         for (const w of part) if (grows.of(w).entry) grown.add(w.chain)
-        slices.push({
+        return {
           ...(computeExtra !== undefined && { computeExtra }),
           request: {
             mint,
@@ -1063,6 +1096,18 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
           laneCopySyncs: part
             .filter((w) => w.lane?.off && w.record)
             .map((w) => ({ chain: w.chain, mint, owner: pool.state.owner })),
+        }
+      }
+      for (const s of memberSlices(work, heapShape, groupChains, grows)) {
+        // review 43 m-5: the one-chain slices first (each grows `grown` as it lands), then the
+        // slice itself from the same start
+        const start = new Set(grown)
+        const shorter = s.shorter?.map((o) => sliceOf(o.part, o.shape, o.computeExtra))
+        grown.clear()
+        for (const c of start) grown.add(c)
+        slices.push({
+          ...sliceOf(s.part, s.shape, s.computeExtra),
+          ...(shorter && { shorter }),
         })
       }
     })
@@ -1092,7 +1137,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         await pageRecordInstruction(b, payer, ref.group, policyId, r.address),
       )
     const laneSyncs = new Map<Slice, TransactionInstruction[]>()
-    for (const s of slices)
+    for (const s of slices.flatMap((x) => [x, ...(x.shorter ?? [])]))
       laneSyncs.set(
         s,
         await Promise.all(
@@ -1127,6 +1172,8 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             signerRoles: { [payer.toBase58()]: 'payer' },
             tokenAddressesOf: (chunk) => [...new Set(chunk.map((s) => s.request.mint.toBase58()))],
             describe: (s) => `the member ${s.request.mint.toBase58()}`,
+            // review 43 m-5: a lone later slice too heavy for one transaction, one chain at a time
+            shorter: (s) => s.shorter,
             // one slice per member per instruction; the program's heap budget and the lock limit
             // a lone slice is always tried (the simulation decides, and a refused batch splits)
             // review R4: a later slice is sized on its projected shape (R3), so it batches like a
