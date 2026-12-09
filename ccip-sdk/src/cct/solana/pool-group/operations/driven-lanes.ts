@@ -428,7 +428,8 @@ export class SetPoolGroupChainLanes extends PoolGroupWriteOperation<
    * last carries the final mode, pause and index changes). Lanes it makes live run the lane check
    * as the write leaves them; members it makes materializable on a running chain need
    * `acknowledgeLiveAdmission`, unless `createLanesPaused` creates them paused in the same
-   * transaction (S6 review M6).
+   * transaction (S6 review M6). A write that only lifts the driven-lane pause asks it only for
+   * members without a lane: their existing lanes are judged by the live check.
    * @throws {@link CCTParamsInvalidError} if `authority` lacks the gate (`CONFIG_ROLE`, `POLICY_ROLE`
    *   or `CONNECTION_ROLE` for lane changes; the owner or `PAUSER_ROLE` / `UNPAUSER_ROLE` for the
    *   pause flag, which a lane writer may set only in the enabling write), a bound is broken, enabling from `'off'` is not
@@ -555,7 +556,18 @@ export class SetPoolGroupChainLanes extends PoolGroupWriteOperation<
         createPaused = opened.filter((m) => !hasLane(m)).map(key)
         admitted = opened.filter(hasLane).map(key)
       } else admitted = opened.map(key)
-      requireAdmissionAcknowledged(this.name, admitted, parsed.acknowledged)
+      // gate 40 finding 2: a pause-only lift admits nobody new (`admits` is unchanged): the lanes
+      // that exist go live and the judge runs the live check on them; only a member without a
+      // lane needs the acknowledgement (anyone can materialize it live after the lift)
+      requireAdmissionAcknowledged(
+        this.name,
+        lanesChange
+          ? admitted
+          : opened
+              .filter((m) => !hasLane(m) && !createPaused.some((l) => l.tokenAddress === m.mint))
+              .map(key),
+        parsed.acknowledged,
+      )
     }
     if (createPaused.length)
       requirePauseGate(this.name, group, authority, [false, false], [true, true], 'set_lane_pause')

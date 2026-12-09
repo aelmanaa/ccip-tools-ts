@@ -11,11 +11,14 @@ import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../errors.ts'
+import { memberData } from './__tests__/b1-fixtures.ts'
+import { poolGroupPdas } from './accounts.ts'
 import {
   type Accounts,
   EVM_POOL,
   GCP,
   GROUP,
+  MINT,
   PROGRAM,
   SEPOLIA,
   account,
@@ -343,6 +346,7 @@ function groupChain(
   patch: (v: Record<string, unknown>) => void = () => {},
   record: Parameters<typeof groupChainData>[0] = {},
   features: 'all' | '2g' = 'all',
+  opts: Pick<NonNullable<Parameters<typeof chainWith>[1]>, 'getProgramAccounts'> = {},
 ) {
   const accounts: Accounts = new Map([
     [
@@ -367,7 +371,7 @@ function groupChain(
     [GCP.toBase58(), { data: groupChainData(record), owner: PROGRAM }],
     [SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER }],
   ])
-  return chainWith(accounts, { features })
+  return chainWith(accounts, { features, ...opts })
 }
 
 const ref = { poolProgramAddress: PROGRAM.toBase58(), poolGroupAddress: GROUP.toBase58() }
@@ -638,6 +642,36 @@ describe('review S7 M5: op-level gate wiring', () => {
       ),
       ['PAUSER_ROLE', 'OWNER'],
     )
+  })
+
+  it('gate 40 finding 2: a pause-only lift acknowledges only members without a lane (the lanes that exist are judged live)', async () => {
+    const op = POOL_GROUP_DRIVEN_LANE_OPERATIONS.setPoolGroupChainLanes
+    const member = (paid: bigint[]) => ({
+      pubkey: poolGroupPdas.groupMember(PROGRAM, MINT),
+      account: {
+        data: memberData({ chains: [SEPOLIA], paid }),
+        owner: PROGRAM,
+        lamports: 1,
+        executable: false,
+      },
+    })
+    const lift = (paid: bigint[]) =>
+      op
+        .generate(
+          groupChain(() => {}, { laneMode: 'allMembers', drivenLanesPaused: true }, 'all', {
+            getProgramAccounts: async () => [member(paid)],
+          }),
+          { ...asAuthority(OWNER), remoteChainSelector: SEPOLIA, drivenLanesPaused: false },
+        )
+        .then(
+          () => 'built',
+          (e: unknown) =>
+            e instanceof CCTParamsInvalidError ? String(e.context.param) : String(e),
+        )
+    // the member's lane exists: the lift is judged (no simulation here), not refused for the ack
+    assert.notEqual(await lift([SEPOLIA]), 'acknowledgeLiveAdmission')
+    // no lane yet: anyone could materialize it live after the lift
+    assert.equal(await lift([]), 'acknowledgeLiveAdmission')
   })
 
   it('m2: setPoolGroupPause needs a pause role even when the flag is unchanged', async () => {

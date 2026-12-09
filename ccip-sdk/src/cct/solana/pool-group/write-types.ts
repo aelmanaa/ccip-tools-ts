@@ -2136,7 +2136,11 @@ export type SetPoolGroupChainLanesParams = PoolGroupWriteParams & {
   bitmapWrite?: PoolGroupBitmapWrite
   /** Accepts a bitmap write split over transactions on an unpaused chain. */
   acknowledgeNonAtomicBitmapWrite?: boolean
-  /** Lanes the write makes live or materializable on an unpaused chain; refused unless listed here. */
+  /**
+   * Lanes the write makes live or materializable on an unpaused chain; refused unless listed here.
+   * A write that only lifts the driven-lane pause needs it only for members without a lane (the
+   * lanes that exist are judged by the live check).
+   */
   acknowledgeLiveAdmission?: PoolGroupLaneKey[]
   /**
    * Create, in the same transaction, every lane the write admits on a running chain for a member
