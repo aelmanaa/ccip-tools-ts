@@ -492,18 +492,20 @@ describe('gate 40 finding 5: the stamp crank names its lane lookup table', () =>
     assert.equal(f.length, 1)
     assert.equal(f[0]!.operation, 'createLookupTable')
     const addresses = (f[0]!.inputs as { addresses: PublicKey[] }).addresses
-    // 3 per lane, the shared record, the event authority and the program
-    assert.equal(addresses.length, 20 * 3 + 3)
+    // 3 per lane, the shared record and the event authority; never the program (review R3 nit:
+    // a v0 message never loads an invoked program from a lookup table)
+    assert.equal(addresses.length, 20 * 3 + 2)
+    assert.ok(!addresses.some((a) => a.equals(PROGRAM)))
     // a passed table holding the record: only the rest
     const some = await stampTableFollowUp(tableChain([GCP]), PROGRAM, SEPOLIA, lanes, 3, [
       Keypair.generate().publicKey.toBase58(),
     ])
-    assert.equal((some[0]!.inputs as { addresses: PublicKey[] }).addresses.length, 62)
+    assert.equal((some[0]!.inputs as { addresses: PublicKey[] }).addresses.length, 61)
   })
 
   it('review G2-6: past 256 accounts, one createLookupTable per 256 (a table holds 256), none dropped', async () => {
     // 90 lanes on one selector, each with its own source record: 4 accounts a lane, plus the
-    // event authority and the program (362 accounts)
+    // event authority (361 accounts)
     const many = Array.from({ length: 90 }, () => ({
       mint: Keypair.generate().publicKey,
       records: [Keypair.generate().publicKey],
@@ -516,7 +518,7 @@ describe('gate 40 finding 5: the stamp crank names its lane lookup table', () =>
     )
     assert.ok(lists.every((l) => l.length <= 256))
     const all = lists.flat().map(String)
-    assert.equal(all.length, 90 * 4 + 2)
+    assert.equal(all.length, 90 * 4 + 1)
     assert.equal(new Set(all).size, all.length)
   })
 

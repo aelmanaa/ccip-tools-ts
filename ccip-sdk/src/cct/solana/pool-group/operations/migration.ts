@@ -992,7 +992,8 @@ export async function stampLaneRateLimitsInstruction(
  * The lane lookup table of a stamp crank (gate 40 finding 5): when the crank packs fewer lanes per
  * transaction than {@link STAMP_LANES_PER_INSTRUCTION} would allow, a `createLookupTable` follow-up
  * with the accounts no passed table holds (the lanes' `ChainConfig`, `ChainConfigV2` and FTF
- * override, their source records, the event authority and the program); passed back in
+ * override, their source records and the event authority; never the program, which a v0 message
+ * never loads from a table); passed back in
  * `budget.lookupTableAddresses`, a rerun packs 19 lanes per transaction instead of about 9. None when
  * the packing is already at the maximum.
  * @internal
@@ -1019,7 +1020,9 @@ export async function stampTableFollowUp(
       deriveTokenPoolChainConfigV2Pda(program, selector, l.mint),
       deriveTokenPoolChainConfigOverridePda(program, selector, l.mint),
     ]),
-    ...Object.values(eventAccounts(program)),
+    // review R3 nit: the event authority only; a v0 message never loads an invoked program
+    // from a table (the program is an invoked program of every stamp instruction)
+    eventAccounts(program).eventAuthority,
   ]).filter((a) => !held.has(a.toBase58()))
   if (!addresses.length) return []
   // review G2-6: a table holds 256 addresses; past that, one table per 256, all passed together
