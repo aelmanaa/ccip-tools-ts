@@ -512,7 +512,42 @@ describe('judgePoolGroupWrite', () => {
       assert.ok(e instanceof CCTParamsInvalidError)
       assert.equal(e.context.param, 'budget.lookupTableAddresses')
       assert.match(e.message, /does not fit one transaction.*lookup table/)
-      assert.equal((e.context.missingAddresses as string[]).length, 30 + 3)
+      // review G2-4: every account but the signers and the invoked program (a v0 message never
+      // loads a program it invokes from a table)
+      const want = ix.keys
+        .filter((k) => !k.isSigner && !k.pubkey.equals(PROGRAM))
+        .map((k) => k.pubkey.toBase58())
+      assert.deepEqual(
+        [...(e.context.missingAddresses as string[])].sort(),
+        [...new Set(want)].sort(),
+      )
+      assert.ok(!(e.context.missingAddresses as string[]).includes(PROGRAM.toBase58()))
+      return true
+    })
+  })
+
+  it('review G2-4: a whole-set writer over 256 chain records with no table is pointed at the record tables, not told to write less', async () => {
+    const before = linked({ sources: [0, 0, 0, 0] }, groupChainData())
+    const records = Array.from({ length: 260 }, () => ({
+      pubkey: Keypair.generate().publicKey,
+      isSigner: false,
+      isWritable: true,
+    }))
+    const wholeSet = new TransactionInstruction({
+      programId: PROGRAM,
+      keys: [...writeOf().keys, ...records],
+      data: Buffer.concat([
+        Buffer.from(poolGroupInstructionDiscriminator('set_group_default'), 'hex'),
+        Buffer.alloc(8),
+      ]),
+    })
+    await assert.rejects(judge(chainFor(before, new Map()), { instructions: [wholeSet] }), (e) => {
+      assert.ok(e instanceof CCTParamsInvalidError)
+      assert.equal(e.context.param, 'budget.lookupTableAddresses')
+      assert.match(e.message, /record lookup table/)
+      assert.doesNotMatch(e.message, /write less/)
+      // 260 records (more than one table holds) and the instruction's other accounts
+      assert.ok((e.context.missingAddresses as string[]).length > 256)
       return true
     })
   })

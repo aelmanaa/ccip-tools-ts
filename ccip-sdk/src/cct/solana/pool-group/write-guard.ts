@@ -445,6 +445,9 @@ export const longPoolDataBytes = (n: number): number => 192 + Math.ceil(n / 32) 
 
 const laneKey = (l: PoolGroupLaneKey) => `${l.tokenAddress}:${l.remoteChainSelector}`
 
+/** Addresses one lookup table can serve: a message indexes them with a u8. */
+const TABLE_ADDRESSES = 256
+
 /**
  * The typed refusal of a judged unit that does not fit one transaction (`bytes`, when it
  * serialized). When putting its accounts that no passed lookup table holds into one would make it
@@ -467,28 +470,33 @@ function tooLargeToJudge(
     ),
   )
   signers.add(payer.toBase58())
+  // review G2-4: a v0 message never loads an invoked program from a table, so programs are not
+  // asked for
+  const invoked = new Set(input.instructions.map((ix) => ix.programId.toBase58()))
   const missing = [
-    ...new Set(
-      input.instructions.flatMap((ix) => [
-        ...ix.keys.map((k) => k.pubkey.toBase58()),
-        ix.programId.toBase58(),
-      ]),
-    ),
-  ].filter((a) => !held.has(a) && !signers.has(a))
+    ...new Set(input.instructions.flatMap((ix) => ix.keys.map((k) => k.pubkey.toBase58()))),
+  ].filter((a) => !held.has(a) && !signers.has(a) && !invoked.has(a))
   const hint = recordTableHint(input.instructions)
-  // whether the unit fits once the missing accounts are in a table: compiled with one holding them
+  // whether the unit fits once the missing accounts are in tables: compiled with tables holding
+  // them, 256 each (a table's index is a u8; review G2-4)
   let tableFixes = false
   if (missing.length)
     try {
-      const all = new AddressLookupTableAccount({
-        key: PublicKey.default,
-        state: {
-          deactivationSlot: BigInt('18446744073709551615'),
-          lastExtendedSlot: 0,
-          lastExtendedSlotStartIndex: 0,
-          addresses: missing.map((a) => new PublicKey(a)),
-        },
-      })
+      const tables = Array.from(
+        { length: Math.ceil(missing.length / TABLE_ADDRESSES) },
+        (_, i) =>
+          new AddressLookupTableAccount({
+            key: new PublicKey(Buffer.alloc(32, i + 1)),
+            state: {
+              deactivationSlot: BigInt('18446744073709551615'),
+              lastExtendedSlot: 0,
+              lastExtendedSlotStartIndex: 0,
+              addresses: missing
+                .slice(i * TABLE_ADDRESSES, (i + 1) * TABLE_ADDRESSES)
+                .map((a) => new PublicKey(a)),
+            },
+          }),
+      )
       const withTable = new TransactionMessage({
         payerKey: payer,
         recentBlockhash: PLACEHOLDER_BLOCKHASH,
@@ -496,14 +504,15 @@ function tooLargeToJudge(
           ComputeBudgetProgram.setComputeUnitLimit({ units: MAX_COMPUTE_UNIT_LIMIT }),
           ...input.instructions,
         ],
-      }).compileToV0Message([...(input.lookupTables ?? []), all])
+      }).compileToV0Message([...(input.lookupTables ?? []), ...tables])
       tableFixes = new VersionedTransaction(withTable).serialize().length <= PACKET_DATA_SIZE
     } catch {
       // still too large with every account in a table: the data itself does not fit
       tableFixes = false
     }
   const options = { cause: cause instanceof Error ? cause : undefined }
-  if (tableFixes)
+  // review G2-4: a whole-set writer cannot write less; its fix is the record tables
+  if (tableFixes || (hint && missing.length))
     return new CCTParamsInvalidError(
       operation,
       'budget.lookupTableAddresses',
@@ -538,21 +547,22 @@ async function simulateWrite(
   minContextSlot: number,
 ): Promise<{ slot: bigint; accounts: (AccountInfo<Buffer> | null)[] }> {
   const { operation, chain, payer } = input
-  const message = new TransactionMessage({
-    payerKey: payer,
-    recentBlockhash: PLACEHOLDER_BLOCKHASH,
-    instructions: [
-      ComputeBudgetProgram.setComputeUnitLimit({ units: MAX_COMPUTE_UNIT_LIMIT }),
-      ...input.instructions,
-    ],
-  }).compileToV0Message(input.lookupTables ?? [])
   let tx: VersionedTransaction
   let bytes: number
   try {
+    const message = new TransactionMessage({
+      payerKey: payer,
+      recentBlockhash: PLACEHOLDER_BLOCKHASH,
+      instructions: [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: MAX_COMPUTE_UNIT_LIMIT }),
+        ...input.instructions,
+      ],
+    }).compileToV0Message(input.lookupTables ?? [])
     tx = new VersionedTransaction(message)
     bytes = tx.serialize().length
   } catch (cause) {
-    // web3.js throws an untyped RangeError far past a packet (live P7-S1): a judged unit must fit
+    // web3.js throws an untyped RangeError far past a packet (live P7-S1), and refuses more than
+    // 256 static keys when compiling (review G2-4): a judged unit must fit
     throw tooLargeToJudge(input, undefined, cause)
   }
   // gate 40 round 2 (F-4): web3.js serializes up to its own buffer, above the 1,232-byte packet the
