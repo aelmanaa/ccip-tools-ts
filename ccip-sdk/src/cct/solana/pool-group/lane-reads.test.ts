@@ -347,7 +347,8 @@ describe('getPoolGroupRequiredCCVs', () => {
         amount: 1n,
         direction: 'outbound',
       }),
-      CCTOperationUnsupportedError,
+      // a refusal naming one of the program's errors (6001): typed, with the name
+      CCTLaneFailsClosedError,
     )
   })
 })

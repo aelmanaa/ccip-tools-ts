@@ -18,6 +18,7 @@ import bs58 from 'bs58'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
 import {
+  anchorLogError,
   customInstructionErrorCode,
   getInstructionError,
   getMultipleAccountsInfoPaged,
@@ -261,6 +262,19 @@ export function isViewRefusal(err: unknown): boolean {
   return isSimulationFailure(err) || err instanceof AnchorError || err instanceof ProgramError
 }
 
+/** The logs a refused view's error carries (web3.js, Anchor, or Anchor's simulation response). */
+function viewLogs(err: unknown): string[] | undefined {
+  if (typeof err !== 'object' || err === null) return undefined
+  const direct: unknown = Reflect.get(err, 'logs')
+  if (Array.isArray(direct)) return direct.filter((l): l is string => typeof l === 'string')
+  const response: unknown = Reflect.get(err, 'simulationResponse')
+  const nested: unknown =
+    typeof response === 'object' && response !== null ? Reflect.get(response, 'logs') : undefined
+  return Array.isArray(nested)
+    ? nested.filter((l): l is string => typeof l === 'string')
+    : undefined
+}
+
 /**
  * Rethrows a refused simulation of a view: when the pool program names its error (a lane failing
  * closed: `GroupSyncPending`, `GroupSyncMissing`, `GroupCcvsNotSynced`, ...), as
@@ -276,8 +290,16 @@ export function isViewRefusal(err: unknown): boolean {
 export function simulationRefused(operation: string, err: unknown, view: string): never {
   if (!isViewRefusal(err)) throw err
   const code = customInstructionErrorCode(err)
+  // Anchor's `.view()` throws its own error, whose code is in its logs (or `simulationResponse`)
+  const logs = viewLogs(err)
+  const named =
+    code ??
+    (err instanceof AnchorError ? err.error.errorCode.number : undefined) ??
+    (err instanceof ProgramError ? err.code : undefined) ??
+    anchorLogError(logs)?.code
   // the program's own errors (6000 on); a framework code (a program without the view) is not one
-  const known = code !== undefined && code >= 6000 ? poolGroupProgramError(code) : undefined
+  const known =
+    named !== undefined && named >= 6000 ? poolGroupProgramError(named, logs) : undefined
   if (known && !known.name.startsWith('Custom('))
     throw new CCTLaneFailsClosedError(
       operation,

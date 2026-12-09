@@ -244,3 +244,25 @@ describe('S11j: getPoolGroupRequiredCCVs against an open session (A m-6)', () =>
     assert.equal(after.failsClosedAt, NOW - 1n)
   })
 })
+
+describe('gate 40 round 2 (F-1): an Anchor view refusal names the program error', () => {
+  it('ProgramError / AnchorError from .view() (no raw instruction error) throw CCTLaneFailsClosedError naming it', async () => {
+    const { ProgramError, AnchorError } = await import('@coral-xyz/anchor')
+    const { simulationRefused } = await import('./operations/common.ts')
+    const code = BASE_2I.errors.find((e) => e.name === 'GroupSyncPending')!.code
+    const logs = [
+      `Program log: AnchorError occurred. Error Code: GroupSyncPending. Error Number: ${code}. Error Message: x.`,
+    ]
+    for (const err of [
+      new ProgramError(code, 'x', logs),
+      new AnchorError({ code: 'GroupSyncPending', number: code }, 'x', [], logs),
+    ])
+      assert.throws(
+        () => simulationRefused('getMultiTokenPoolTransferQuote', err, 'get_pool_fee'),
+        (e) =>
+          e instanceof CCTLaneFailsClosedError &&
+          e.context.programError === 'GroupSyncPending' &&
+          /GroupSyncPending/.test(e.message),
+      )
+  })
+})
