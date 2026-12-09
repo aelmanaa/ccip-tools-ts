@@ -504,6 +504,8 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
     )
     const prelude = new Map<string, TransactionInstruction[]>()
     const withdrawals = new Map<string, TransactionInstruction[]>()
+    // review G2-3: the in-mint vaults the join's simulation needs (a listed vault may be absent)
+    const inMintVaults = new Set([...created.values()].map((ix) => ix.keys[1]!.pubkey.toBase58()))
     for (const [i, e] of entries.entries()) {
       const withdraw = await withdrawInstructions(
         chain,
@@ -556,14 +558,18 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
           `the member ${l.mint.toBase58()}${listed.length ? ` (with 2 accounts per each of the ${listed.length} listed fee token(s); pass budget.lookupTableAddresses with a table holding the group, its registry, the fee mints and the member's fee vaults)` : ''}`,
         // a fee vault created or emptied in the same transaction, first: its simulation needs it
         simulate: prelude.size === 0,
-        ...(prelude.size && {
-          preludeOf: (chunk: typeof lanes) =>
-            chunk.flatMap((l) => prelude.get(l.mint.toBase58()) ?? []),
-          // a fee vault's creation may go first on its own; `withdrawFirst`'s withdrawals stay in
-          // the join's transaction (nothing can dust the vault in between; review m5)
-          splitPrelude: () => true,
-          keptPreludeOf: (l: (typeof lanes)[number]) => withdrawals.get(l.mint.toBase58()) ?? [],
-        }),
+        ...joinPackOptions(
+          ref.program,
+          prelude,
+          withdrawals,
+          inMintVaults,
+          new Set(memberAddresses.map((a) => a.toBase58())),
+        ),
+        // review G2-3: the member PDAs (and a missing registry) weigh in the fitted trace
+        createdPdasOf: (chunk) => [
+          ...(!registryInfo ? [registryAddress] : []),
+          ...chunk.map((l) => poolGroupPdas.groupMember(ref.program, l.mint)),
+        ],
       },
     )
     const rule4 = stops.filter((st) => st.rule === 4)
@@ -596,7 +602,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       // is judged on its own (found at 10 members on the fork)
       judgeEach: items.length > 1,
       ...(withSplit(items, ref.program) && {
-        judgeGroups: judgedWithPreludes(items, ref.program),
+        judgeGroups: judgedWithPreludes(items, ref.program, inMintVaults),
       }),
       expected: {
         'group.owner': group.owner.toBase58(),
@@ -675,6 +681,56 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       withdrawFirst: decoded.some((d) => d.name === 'withdrawFeeTokens'),
       stoppedAcknowledged: unsealLanes(sealed, 'acknowledgeStoppedLanes'),
     }
+  }
+}
+
+/**
+ * The join's prelude options for {@link fittedItems} (review G2-3): per member, the in-mint vault's
+ * creation and the listed fee tokens' vault creations (`created first, may go on their own`), and
+ * `withdrawFirst`'s withdrawals (kept in the join's transaction: nothing can dust the vault in
+ * between, review m5). Each idempotent creation weighs {@link ATA_CREATION_CPIS} CPIs in the trace;
+ * a pool-program instruction 2 per member it names (the `State` tail's rent transfer and the
+ * `GroupMemberJoined` event CPI, `members.rs` `join_group`) plus 1 (the registry's growth); the
+ * PDAs' creations are counted apart (`createdPdas`). The join's simulation runs after the
+ * in-mint vaults' creations only: a listed vault may be absent (`require_listed_vault_empty`).
+ * @internal
+ */
+export function joinPackOptions<L extends { mint: PublicKey }>(
+  program: PublicKey,
+  prelude: ReadonlyMap<string, TransactionInstruction[]>,
+  withdrawals: ReadonlyMap<string, TransactionInstruction[]>,
+  inMintVaults: ReadonlySet<string>,
+  /** The joining members' `GroupMember` PDAs. */
+  memberKeys: ReadonlySet<string>,
+): {
+  preludeOf?: (chunk: L[]) => TransactionInstruction[]
+  splitPrelude?: () => boolean
+  keptPreludeOf?: (l: L) => TransactionInstruction[]
+  simulatedPrelude?: (ix: TransactionInstruction) => boolean
+  cpisOf: (instructions: readonly TransactionInstruction[]) => number
+} {
+  const members = (ix: TransactionInstruction) =>
+    ix.keys.filter((k) => memberKeys.has(k.pubkey.toBase58())).length
+  return {
+    cpisOf: (instructions) =>
+      instructions.reduce(
+        (n, ix) =>
+          n +
+          (ix.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID)
+            ? ATA_CREATION_CPIS
+            : ix.programId.equals(program)
+              ? 2 * Math.max(1, members(ix)) + 1
+              : 0),
+        0,
+      ),
+    ...(prelude.size && {
+      preludeOf: (chunk: L[]) => chunk.flatMap((l) => prelude.get(l.mint.toBase58()) ?? []),
+      splitPrelude: () => true,
+      keptPreludeOf: (l: L) => withdrawals.get(l.mint.toBase58()) ?? [],
+      simulatedPrelude: (ix: TransactionInstruction) =>
+        !ix.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID) ||
+        inMintVaults.has(ix.keys[1]?.pubkey.toBase58() ?? ''),
+    }),
   }
 }
 

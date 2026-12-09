@@ -297,6 +297,7 @@ export async function fittedItems<E>(
     keptPreludeOf,
     admits,
     cpisOf,
+    createdPdasOf,
     computeFactorOf,
     simulatedPrelude,
   }: {
@@ -344,6 +345,11 @@ export async function fittedItems<E>(
      */
     cpisOf?: (instructions: readonly TransactionInstruction[]) => number
     /**
+     * The PDAs a chunk's instruction creates (1 trace entry each, 3 when pre-funded), counted when
+     * the chunk is fitted (review G2-3: a join's member PDAs).
+     */
+    createdPdasOf?: (chunk: E[]) => PublicKey[]
+    /**
      * The compute factor of a chunk working on state an earlier item of the write grows (its
      * simulation ran on the smaller state); `undefined` for none.
      */
@@ -379,6 +385,7 @@ export async function fittedItems<E>(
       tokenAddresses: tokenAddressesOf(chunk),
       instructions,
       ...(cpisOf && { cpis: cpisOf(instructions) }),
+      ...(createdPdasOf && { createdPdas: createdPdasOf(chunk) }),
       ...(computeFactorOf?.(chunk) !== undefined && { computeFactor: computeFactorOf(chunk) }),
       ...(signerRoles && { signerRoles }),
       // a split prelude landed in an earlier transaction: simulated before this item

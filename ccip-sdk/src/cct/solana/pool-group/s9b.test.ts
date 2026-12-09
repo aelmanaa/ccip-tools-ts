@@ -320,6 +320,134 @@ describe('S9b: the accounts per listed fee token', () => {
     assert.ok(ixs[0]!.keys[1]!.pubkey.equals(want))
     assert.deepEqual([...ixs[0]!.data], [1])
   })
+  it('review G2-3: a join of 3 members x 4 listed fee tokens, or 1 x 12 (no vaults), plans transactions within the 64-entry instruction trace', async () => {
+    const { createAssociatedTokenAccountIdempotentInstruction } = await import('@solana/spl-token')
+    const { oneTransactionChecks, packPoolGroupTransactions } = await import('./packer.ts')
+    const { joinPackOptions } = await import('./operations/membership.ts')
+    const { poolGroupPdas } = await import('./accounts.ts')
+    const payer = Keypair.generate().publicKey
+    const run = async (mints: PublicKey[], feeMints: PublicKey[]) => {
+      // the Router's `vault_ata` (ccip-common seed.rs): PDA[b"fee_vault", mint] of the pool, its ATA
+      const vaultOf = (mint: PublicKey, fee: PublicKey) =>
+        getAssociatedTokenAddressSync(
+          fee,
+          PublicKey.findProgramAddressSync([Buffer.from('fee_vault'), mint.toBuffer()], PROGRAM)[0],
+          true,
+          TOKEN_PROGRAM_ID,
+        )
+      const create = (mint: PublicKey, fee: PublicKey) =>
+        createAssociatedTokenAccountIdempotentInstruction(
+          payer,
+          vaultOf(mint, fee),
+          PublicKey.findProgramAddressSync([Buffer.from('fee_vault'), mint.toBuffer()], PROGRAM)[0],
+          fee,
+          TOKEN_PROGRAM_ID,
+        )
+      // per member: its in-mint vault, then the 4 listed vaults
+      const prelude = new Map(
+        mints.map((m) => [m.toBase58(), [create(m, m), ...feeMints.map((f) => create(m, f))]]),
+      )
+      const inMint = new Set(mints.map((m) => vaultOf(m, m).toBase58()))
+      const memberKeys = mints.map((m) => poolGroupPdas.groupMember(PROGRAM, m))
+      const join = (chunk: { mint: PublicKey }[]) =>
+        new TransactionInstruction({
+          programId: PROGRAM,
+          keys: chunk.map((l) => ({
+            pubkey: poolGroupPdas.groupMember(PROGRAM, l.mint),
+            isSigner: false,
+            isWritable: true,
+          })),
+          data: Buffer.alloc(40),
+        })
+      const conn = {
+        getMultipleAccountsInfo: async (keys: PublicKey[]) => keys.map(() => null),
+        getRecentPrioritizationFees: async () => [],
+        getSlot: async () => 1,
+        simulateTransaction: async () => ({
+          context: { slot: 1 },
+          value: { err: null, logs: [], unitsConsumed: 50_000, returnData: null },
+        }),
+      }
+      const chain = { connection: conn, logger: { debug() {}, info() {}, warn() {}, error() {} } }
+      const parsed = { payer, program: PROGRAM } as never
+      const checks = await oneTransactionChecks({
+        operation: 'joinPoolGroup',
+        chain: chain as never,
+        payer,
+        items: [],
+      })
+      const items = await fittedItems(
+        'joinPoolGroup',
+        chain as never,
+        parsed,
+        mints.map((mint) => ({ mint })),
+        async (chunk) => join(chunk),
+        {
+          describe: () => 'the member',
+          checks,
+          simulate: false,
+          ...joinPackOptions(
+            PROGRAM,
+            prelude,
+            new Map(),
+            inMint,
+            new Set(memberKeys.map((k) => k.toBase58())),
+          ),
+          createdPdasOf: (chunk) => chunk.map((l) => poolGroupPdas.groupMember(PROGRAM, l.mint)),
+        },
+      )
+      const { transactions } = await packPoolGroupTransactions({
+        operation: 'joinPoolGroup',
+        chain: chain as never,
+        payer,
+        items,
+      })
+      // the runtime's trace (64 entries): each top-level instruction, an idempotent creation's 5
+      // CPIs, the join's 2 per member (State tail rent, event) + 1 (registry growth) and 1 per
+      // member PDA it creates (`create_pda_account`, not pre-funded)
+      const ata = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'
+      for (const tx of transactions) {
+        const trace = tx.instructions.reduce((n, ix) => {
+          if (ix.programId.toBase58() === ata) return n + 1 + 5
+          if (!ix.programId.equals(PROGRAM)) return n + 1
+          const members = ix.keys.filter((k) => memberKeys.some((m) => m.equals(k.pubkey))).length
+          return n + 1 + 2 * members + 1 + members
+        }, 0)
+        assert.ok(trace <= 64, `a transaction of ${trace} trace entries`)
+      }
+      // every creation is sent, and every member joins
+      const sent = transactions.flatMap((t) => t.instructions)
+      assert.equal(
+        sent.filter((ix) => ix.programId.toBase58() === ata).length,
+        mints.length * (1 + feeMints.length),
+      )
+      assert.equal(
+        sent.filter((ix) => ix.programId.equals(PROGRAM)).flatMap((ix) => ix.keys).length,
+        mints.length,
+      )
+      // review G2-3: the join is simulated, and judged, after only the in-mint vaults (a listed
+      // vault may be absent: `require_listed_vault_empty`)
+      const joins = items.filter((i) => i.instructions.some((ix) => ix.programId.equals(PROGRAM)))
+      for (const j of joins)
+        for (const ix of j.simulateAfter ?? []) assert.ok(inMint.has(ix.keys[1]!.pubkey.toBase58()))
+      judgedWithPreludes(items, PROGRAM, inMint).forEach((group, i) => {
+        const moved = group.slice(0, group.length - joins[i]!.instructions.length)
+        for (const ix of moved) assert.ok(inMint.has(ix.keys[1]!.pubkey.toBase58()))
+      })
+      return joins
+    }
+    // (a) 3 members x 4 listed tokens: one join each, with its 5 creations (6 entries each)
+    const a = await run([key(31), key(32), key(33)], [key(41), key(42), key(43), key(44)])
+    assert.equal(a.length, 3)
+    // (b) 1 member x 12 listed tokens: 13 creations (78 entries) go first over two transactions;
+    // the join is simulated after its in-mint vault only
+    const b = await run(
+      [key(34)],
+      Array.from({ length: 12 }, (_, i) => key(50 + i)),
+    )
+    assert.equal(b.length, 1)
+    assert.equal(b[0]!.simulateAfter?.length, 1)
+  })
   it('gate 40 round 2 (item 15): the judged leave carries only the recipient creations its moving sweeps need', () => {
     const recipients = Array.from({ length: 13 }, (_, i) => key(40 + i))
     const creations = recipientAtaCreations(
