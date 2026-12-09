@@ -40,6 +40,7 @@ import {
   joinListedMetas,
   leaveListedMetas,
   listedFeeVault,
+  missingListedFeeVaults,
   ownerMustFail,
   predictSweep,
   recipientAtaCreations,
@@ -289,6 +290,34 @@ describe('S9b: the accounts per listed fee token', () => {
     // no recipient set: the vault stands in (the program never checks it then)
     const none = leaveListedMetas(PROGRAM, MINT, listed, PublicKey.default)
     assert.ok(none[3]!.pubkey.equals(none[2]!.pubkey))
+  })
+  it('gate 40 finding 4: the join creates the missing vaults of the listed fee tokens (the Router pays fee receipts there)', async () => {
+    const existing = listedFeeVault(PROGRAM, MINT, FEE, TOKEN_PROGRAM_ID)
+    const chain = {
+      connection: {
+        getMultipleAccountsInfo: async (keys: PublicKey[]) =>
+          keys.map((k) => (k.equals(existing) ? splMint() : null)),
+      },
+    } as unknown as Parameters<typeof missingListedFeeVaults>[0]
+    const payer = Keypair.generate().publicKey
+    const created = await missingListedFeeVaults(
+      chain,
+      PROGRAM,
+      payer,
+      [MINT],
+      [
+        ...listed,
+        // the member's own mint (its in-mint vault is created apart) and a closed mint: none
+        { mint: MINT, info: splMint() },
+        { mint: key(7), info: info(SystemProgram.programId, Buffer.alloc(0)) },
+      ],
+    )
+    const ixs = created.get(MINT.toBase58()) ?? []
+    // FEE's vault exists; key(6) (Token-2022) is created idempotently under its owner program
+    assert.equal(ixs.length, 1)
+    const want = listedFeeVault(PROGRAM, MINT, key(6), TOKEN_2022_PROGRAM_ID)
+    assert.ok(ixs[0]!.keys[1]!.pubkey.equals(want))
+    assert.deepEqual([...ixs[0]!.data], [1])
   })
   it('m2: one recipient ATA creation per fee mint, deduplicated; none without a recipient or for a closed mint', () => {
     const ixs = recipientAtaCreations(Keypair.generate().publicKey, RECIPIENT, [

@@ -1856,6 +1856,12 @@ export type PoolGroupMemberEntry = {
  * `join_group`. Member indices are assigned by the program in landing order, so the indices an
  * unsigned build returns are predictions; read `GroupMember` after landing before using one (for
  * example in a raw-index subset write).
+ *
+ * Before its join, each member's missing fee vaults are created (idempotent, the payer pays the
+ * rent): its own mint's, and one per fee token the group lists (`setPoolGroupFeeTokens`), where the
+ * Router pays a send's fee receipt to the pool when the sender pays in that token (a send paying
+ * in a fee token whose vault is missing fails, `InvalidAccountData`). List the fee tokens before
+ * members join: a later listing does not create the vaults of members already in the group.
  */
 export type JoinPoolGroupParams = PoolGroupWriteParams & {
   /** System-owned, non-executable; defaults to `authority`. Pre-flighted. */

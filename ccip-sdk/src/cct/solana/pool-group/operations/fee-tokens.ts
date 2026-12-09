@@ -491,6 +491,55 @@ export function recipientAtaCreations(
 }
 
 /**
+ * The idempotent creations of a member's missing vaults for the group's listed fee tokens (gate 40
+ * finding 4): the Router pays a send's fee receipt to the pool in the message's fee token, into the
+ * `[FEE_VAULT, mint]` PDA's token account for that fee mint (`ccip_common::seed::vault_ata`, Router
+ * `transfer_receipt_fee_to_issuer_ata`), and fails the send (`InvalidAccountData`) while it does not
+ * exist. Any payer may create it; a created vault is empty, which the join accepts
+ * (`require_listed_vault_empty`). A fee mint no token program owns (closed) gets none.
+ * @internal
+ */
+export async function missingListedFeeVaults(
+  chain: SolanaChain,
+  program: PublicKey,
+  payer: PublicKey,
+  mints: readonly PublicKey[],
+  listed: readonly ListedFeeToken[],
+): Promise<Map<string, TransactionInstruction[]>> {
+  const pairs = mints.flatMap((mint) =>
+    listed
+      .filter((t) => isTokenProgram(t.info?.owner) && !t.mint.equals(mint))
+      .map((t) => ({
+        mint,
+        t,
+        vault: listedFeeVault(program, mint, t.mint, t.info!.owner),
+      })),
+  )
+  const infos = pairs.length
+    ? await getMultipleAccountsInfoPaged(
+        chain.connection,
+        pairs.map((p) => p.vault),
+      )
+    : []
+  const out = new Map<string, TransactionInstruction[]>()
+  pairs.forEach(({ mint, t, vault }, i) => {
+    if (infos[i]) return
+    const ixs = out.get(mint.toBase58()) ?? []
+    ixs.push(
+      createAssociatedTokenAccountIdempotentInstruction(
+        payer,
+        vault,
+        deriveTokenPoolFeeVaultPda(program, mint),
+        t.mint,
+        t.info!.owner,
+      ),
+    )
+    out.set(mint.toBase58(), ixs)
+  })
+  return out
+}
+
+/**
  * The group's listed fee tokens and their mint accounts (one registry read, one paged mint read).
  * A missing registry lists none.
  * @internal

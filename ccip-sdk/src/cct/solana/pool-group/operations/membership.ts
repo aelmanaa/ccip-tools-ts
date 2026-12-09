@@ -83,6 +83,7 @@ import {
   joinListedMetas,
   leaveListedMetas,
   listedFeeVault,
+  missingListedFeeVaults,
   predictSweep,
   readListedFeeTokens,
   recipientAtaCreations,
@@ -492,6 +493,14 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
     })
     // per mint, before its join: its fee vault's creation, then `withdrawFirst`'s withdrawals
     const created = await missingFeeVaults(chain, ref.program, parsed.payer, pools)
+    // gate 40 finding 4: the vaults a send's fee receipt in a listed fee token pays into
+    const listedVaults = await missingListedFeeVaults(
+      chain,
+      ref.program,
+      parsed.payer,
+      entries.map((e) => e.mint),
+      listed,
+    )
     const prelude = new Map<string, TransactionInstruction[]>()
     const withdrawals = new Map<string, TransactionInstruction[]>()
     for (const [i, e] of entries.entries()) {
@@ -505,6 +514,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       )
       const ixs = [
         ...(created.get(e.mint.toBase58()) ? [created.get(e.mint.toBase58())!] : []),
+        ...(listedVaults.get(e.mint.toBase58()) ?? []),
         ...withdraw,
       ]
       if (ixs.length) prelude.set(e.mint.toBase58(), ixs)
