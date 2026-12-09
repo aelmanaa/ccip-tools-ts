@@ -627,13 +627,24 @@ export function scaledComputeOver(
   return extra > 0 && unitsConsumed + extra + squadsOverhead > MAX_COMPUTE_UNIT_LIMIT
 }
 
-/** The items' PDAs that already hold lamports (their creation costs 3 trace entries, not 1). */
+/**
+ * The items' PDAs that already hold lamports while the system program owns them (their creation
+ * costs 3 trace entries, not 1: `transfer`, `allocate`, `assign`). An account another program owns
+ * is not created again (an idempotent creation of an existing token account runs no CPI).
+ */
 async function prefundedPdas(input: PackPoolGroupInput): Promise<Set<string>> {
   const pdas = input.items.flatMap((i) => i.createdPdas ?? [])
   const accounts: (AccountInfo<Buffer> | null)[] = pdas.length
     ? await getMultipleAccountsInfoPaged(input.chain.connection, pdas)
     : []
-  return new Set(pdas.filter((_, i) => (accounts[i]?.lamports ?? 0) > 0).map((p) => p.toBase58()))
+  return new Set(
+    pdas
+      .filter((_, i) => {
+        const a = accounts[i]
+        return !!a && a.lamports > 0 && (!a.owner || a.owner.equals(SystemProgram.programId))
+      })
+      .map((p) => p.toBase58()),
+  )
 }
 
 /**

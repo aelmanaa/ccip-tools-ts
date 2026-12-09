@@ -6,6 +6,7 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
+import { ASSOCIATED_TOKEN_PROGRAM_ID } from '@solana/spl-token'
 import {
   type AccountMeta,
   type TransactionInstruction,
@@ -385,7 +386,9 @@ export async function fittedItems<E>(
       tokenAddresses: tokenAddressesOf(chunk),
       instructions,
       ...(cpisOf && { cpis: cpisOf(instructions) }),
-      ...(createdPdasOf && { createdPdas: createdPdasOf(chunk) }),
+      ...(createdPdasOf || instructions.some(isAtaCreation)
+        ? { createdPdas: [...(createdPdasOf?.(chunk) ?? []), ...ataCreationsOf(instructions)] }
+        : {}),
       ...(computeExtraOf?.(chunk) !== undefined && { computeExtra: computeExtraOf(chunk) }),
       ...(signerRoles && { signerRoles }),
       // a split prelude landed in an earlier transaction: simulated before this item
@@ -449,6 +452,7 @@ export async function fittedItems<E>(
     tokenAddresses: tokenAddressesOf(list),
     instructions,
     ...(cpisOf && { cpis: cpisOf(instructions) }),
+    ...(instructions.some(isAtaCreation) && { createdPdas: ataCreationsOf(instructions) }),
   })
   // one entry's moved prelude that fits no transaction whole (many idempotent creations, each
   // with its CPIs) goes over several, greedily by instruction
@@ -940,6 +944,17 @@ export function parseKeyList(
 
 /** Solana's address lookup table capacity (`LOOKUP_TABLE_MAX_ADDRESSES`). @internal */
 export const LOOKUP_TABLE_MAX_ADDRESSES = 256
+
+/** An associated-token-account creation (its account at `keys[1]`). */
+const isAtaCreation = (ix: TransactionInstruction) =>
+  ix.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID)
+
+/**
+ * The accounts an item's associated-token-account creations create (review R3 nit): each a created
+ * PDA for the trace (`create_account`, or 3 CPIs on an address already holding lamports).
+ */
+const ataCreationsOf = (instructions: readonly TransactionInstruction[]) =>
+  instructions.filter(isAtaCreation).map((ix) => ix.keys[1]!.pubkey)
 
 /**
  * The follow-ups that keep the caller's record lookup tables complete when `addresses` join the

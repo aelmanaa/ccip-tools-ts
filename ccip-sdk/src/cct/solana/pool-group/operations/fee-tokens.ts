@@ -497,11 +497,15 @@ export function recipientAtaCreations(
 }
 
 /**
- * CPIs one idempotent associated-token-account creation runs when it creates (the token program's
- * size query, the system account, the immutable owner, the init, and one spare): its instruction
- * trace weight beside its own top-level entry (gate 40 round 2, item 15). @internal
+ * CPIs one idempotent associated-token-account creation runs when it creates, besides creating the
+ * account (spl-associated-token-account `process_create_associated_token_account`: the token
+ * program's `GetAccountDataSize`, `InitializeImmutableOwner` and `InitializeAccount3`): its
+ * instruction trace weight beside its own top-level entry (gate 40 round 2, item 15). The account
+ * itself is a created PDA (`createdPdas`, which `fittedItems` fills from the creation): its
+ * `create_pda_account` runs `create_account` (1 CPI), or, on an address already holding lamports,
+ * `transfer`, `allocate` and `assign` (3; review R3 nit). @internal
  */
-export const ATA_CREATION_CPIS = 5
+export const ATA_CREATION_CPIS = 3
 
 /**
  * The idempotent creations of a member's missing vaults for the group's listed fee tokens (gate 40
@@ -910,6 +914,7 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
         tokenAddresses: [mint],
         instructions: [ix],
         cpis: ATA_CREATION_CPIS,
+        createdPdas: [ix.keys[1]!.pubkey],
         signerRoles: { [parsed.payer.toBase58()]: 'payer' as const },
       })),
     )

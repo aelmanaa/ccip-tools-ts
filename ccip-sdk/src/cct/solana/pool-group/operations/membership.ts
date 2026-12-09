@@ -689,7 +689,8 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
  * The join's prelude options for {@link fittedItems} (review G2-3): per member, the in-mint vault's
  * creation and the listed fee tokens' vault creations (`created first, may go on their own`), and
  * `withdrawFirst`'s withdrawals (kept in the join's transaction: nothing can dust the vault in
- * between, review m5). Each idempotent creation weighs {@link ATA_CREATION_CPIS} CPIs in the trace;
+ * between, review m5). Each idempotent creation weighs {@link ATA_CREATION_CPIS} CPIs in the trace
+ * besides its account's creation (a created PDA: 1, or 3 pre-funded);
  * a pool-program instruction 2 per member it names (the `State` tail's rent transfer and the
  * `GroupMemberJoined` event CPI, `members.rs` `join_group`) plus 1 (the registry's growth); the
  * PDAs' creations are counted apart (`createdPdas`). The join's simulation runs after the
@@ -1804,9 +1805,10 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
             !ix.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID) ||
             movingRecipients.has(ix.keys[1]?.pubkey.toBase58() ?? ''),
         }),
-        // gate 40 round 2 (item 15): an idempotent token-account creation runs about 5 CPIs (the
-        // token program's size query, the system account, the immutable owner, the init), the
-        // leave per member and swept token about 2 (the transfer, the event)
+        // gate 40 round 2 (item 15): an idempotent token-account creation runs the token
+        // program's size query, the immutable owner and the init, and creates its account (1 CPI,
+        // or 3 pre-funded: a created PDA, review R3 nit); the leave per member and swept token
+        // about 2 (the transfer, the event)
         cpisOf: (instructions) =>
           instructions.reduce(
             (n, ix) =>

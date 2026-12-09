@@ -333,7 +333,7 @@ describe('S9b: the accounts per listed fee token', () => {
     const { joinPackOptions } = await import('./operations/membership.ts')
     const { poolGroupPdas } = await import('./accounts.ts')
     const payer = Keypair.generate().publicKey
-    const run = async (mints: PublicKey[], feeMints: PublicKey[]) => {
+    const run = async (mints: PublicKey[], feeMints: PublicKey[], prefunded = false) => {
       // the Router's `vault_ata` (ccip-common seed.rs): PDA[b"fee_vault", mint] of the pool, its ATA
       const vaultOf = (mint: PublicKey, fee: PublicKey) =>
         getAssociatedTokenAddressSync(
@@ -355,6 +355,9 @@ describe('S9b: the accounts per listed fee token', () => {
         mints.map((m) => [m.toBase58(), [create(m, m), ...feeMints.map((f) => create(m, f))]]),
       )
       const inMint = new Set(mints.map((m) => vaultOf(m, m).toBase58()))
+      const vaults = new Set(
+        [...prelude.values()].flat().map((ix) => ix.keys[1]!.pubkey.toBase58()),
+      )
       const memberKeys = mints.map((m) => poolGroupPdas.groupMember(PROGRAM, m))
       const join = (chunk: { mint: PublicKey }[]) =>
         new TransactionInstruction({
@@ -367,7 +370,18 @@ describe('S9b: the accounts per listed fee token', () => {
           data: Buffer.alloc(40),
         })
       const conn = {
-        getMultipleAccountsInfo: async (keys: PublicKey[]) => keys.map(() => null),
+        // with `prefunded`, every vault address already holds lamports (a system account)
+        getMultipleAccountsInfo: async (keys: PublicKey[]) =>
+          keys.map((k) =>
+            prefunded && vaults.has(k.toBase58())
+              ? {
+                  lamports: 1,
+                  owner: SystemProgram.programId,
+                  data: Buffer.alloc(0),
+                  executable: false,
+                }
+              : null,
+          ),
         getRecentPrioritizationFees: async () => [],
         getSlot: async () => 1,
         simulateTransaction: async () => ({
@@ -409,13 +423,16 @@ describe('S9b: the accounts per listed fee token', () => {
         payer,
         items,
       })
-      // the runtime's trace (64 entries): each top-level instruction, an idempotent creation's 5
-      // CPIs, the join's 2 per member (State tail rent, event) + 1 (registry growth) and 1 per
-      // member PDA it creates (`create_pda_account`, not pre-funded)
+      // the runtime's trace (64 entries): each top-level instruction; an idempotent creation's
+      // CPIs (spl-associated-token-account 8.0.0 `process_create_associated_token_account`:
+      // `GetAccountDataSize`, `InitializeImmutableOwner`, `InitializeAccount3`, and
+      // `tools/account.rs` `create_pda_account`: `create_account`, or on an address holding
+      // lamports `transfer` + `allocate` + `assign`); the join's 2 per member (State tail rent,
+      // event) + 1 (registry growth) and 1 per member PDA it creates (`create_pda_account`)
       const ata = 'ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL'
       for (const tx of transactions) {
         const trace = tx.instructions.reduce((n, ix) => {
-          if (ix.programId.toBase58() === ata) return n + 1 + 5
+          if (ix.programId.toBase58() === ata) return n + 1 + 3 + (prefunded ? 3 : 1)
           if (!ix.programId.equals(PROGRAM)) return n + 1
           const members = ix.keys.filter((k) => memberKeys.some((m) => m.equals(k.pubkey))).length
           return n + 1 + 2 * members + 1 + members
@@ -443,9 +460,10 @@ describe('S9b: the accounts per listed fee token', () => {
       })
       return joins
     }
-    // (a) 3 members x 4 listed tokens: one join each, with its 5 creations (6 entries each)
+    // (a) 3 members x 4 listed tokens, 5 creations a member (5 entries each when created): two
+    // members fit one join (10 x 5 + the join 1 + 2 x 2 + 1 + 2 PDAs = 58), the third its own
     const a = await run([key(31), key(32), key(33)], [key(41), key(42), key(43), key(44)])
-    assert.equal(a.length, 3)
+    assert.equal(a.length, 2)
     // (b) 1 member x 12 listed tokens: 13 creations (78 entries) go first over two transactions;
     // the join is simulated after its in-mint vault only
     const b = await run(
@@ -454,6 +472,23 @@ describe('S9b: the accounts per listed fee token', () => {
     )
     assert.equal(b.length, 1)
     assert.equal(b[0]!.simulateAfter?.length, 1)
+    // review R3 nit: every vault address pre-funded (7 entries a creation): two members would
+    // take 2 x 35 + 8 = 78 entries, so each joins alone, still within 64
+    assert.equal(
+      (await run([key(35), key(36), key(37)], [key(41), key(42), key(43), key(44)], true)).length,
+      3,
+    )
+    // and 1 x 12 pre-funded: 13 creations of 7 entries go first, at most 9 a transaction
+    assert.equal(
+      (
+        await run(
+          [key(38)],
+          Array.from({ length: 12 }, (_, i) => key(70 + i)),
+          true,
+        )
+      ).length,
+      1,
+    )
   })
   it('gate 40 round 2 (item 15): the judged leave carries only the recipient creations its moving sweeps need', () => {
     const recipients = Array.from({ length: 13 }, (_, i) => key(40 + i))
