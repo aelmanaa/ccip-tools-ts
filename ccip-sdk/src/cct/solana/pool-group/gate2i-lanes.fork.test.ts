@@ -101,10 +101,13 @@ describe(
     })
 
     /** A group with `n` members joined (no lanes yet) and a runnable chain record. */
-    async function joined(n: number, o: { finalityDepth?: number } = {}) {
+    async function joined(n: number, o: { finalityDepth?: number; feeTokens?: string[] } = {}) {
       const cct = cctOf(local)
       const owner = await local.funded(500)
       const group = await newGroup(local, owner)
+      // gate 40 finding 4: fee tokens listed before the join, whose vaults the join then creates
+      if (o.feeTokens)
+        await cct.setPoolGroupFeeTokens({ ...group, feeTokens: o.feeTokens, wallet: wallet(owner) })
       const mints: string[] = []
       for (let i = 0; i < n; i++) mints.push(await newPoolToken(local, owner, 9))
       const remotes: { remoteToken: string; remotePool: string }[] = []
@@ -1380,7 +1383,8 @@ describe(
 
     it('10: a real Router send lands on a driven lane; two sends in one transaction land and their rate-limit events are read and joined', async () => {
       const cct = cctOf(local)
-      const { owner, group, mints } = await joined(1)
+      const { NATIVE_MINT } = await import('@solana/spl-token')
+      const { owner, group, mints } = await joined(1, { feeTokens: [NATIVE_MINT.toBase58()] })
       const [a] = mints as [string]
       // the record limits the lane (so the program consumes a bucket and says so)
       await cct.setPoolGroupChainPolicy({
@@ -1397,36 +1401,20 @@ describe(
         wallet: wallet(owner),
       })
       await cct.setPoolGroupChainLanes({ ...(await materializePaused(owner, group, mints)) })
-      // the Router pays the pool's fee receipt into the pool's fee vault account for the fee token
-      // (here wrapped SOL), which nothing creates for a new mint (the program repo's Go env
-      // creates it the same way for its token): scaffolding, not the SDK under test
+      // the Router pays the pool's fee receipt into the pool's fee vault for the fee token (wrapped
+      // SOL): gate 40 finding 4, the SDK's join created it (wSOL listed before the join)
       {
-        const {
-          createAssociatedTokenAccountIdempotentInstruction,
-          getAssociatedTokenAddressSync,
-          NATIVE_MINT,
-        } = await import('@solana/spl-token')
-        const {
-          PublicKey: Pk,
-          Transaction,
-          sendAndConfirmTransaction,
-        } = await import('@solana/web3.js')
-        const [vault] = Pk.findProgramAddressSync(
-          [Buffer.from('fee_vault'), new Pk(a).toBuffer()],
+        const { getAssociatedTokenAddressSync, NATIVE_MINT } = await import('@solana/spl-token')
+        const [vault] = PublicKey.findProgramAddressSync(
+          [Buffer.from('fee_vault'), new PublicKey(a).toBuffer()],
           local.pool,
         )
-        await sendAndConfirmTransaction(
-          local.connection,
-          new Transaction().add(
-            createAssociatedTokenAccountIdempotentInstruction(
-              owner.publicKey,
-              getAssociatedTokenAddressSync(NATIVE_MINT, vault, true),
-              vault,
-              NATIVE_MINT,
-            ),
-          ),
-          [owner],
+        const ata = getAssociatedTokenAddressSync(NATIVE_MINT, vault, true)
+        const info = await local.connection.getAccountInfo(ata)
+        console.log(
+          `10 evidence: the wSOL fee vault ${ata.toBase58()} exists after the join: ${!!info}`,
         )
+        assert.ok(info, 'the join created the listed fee token vault')
       }
       // a record write does not refill: the buckets start empty and refill at the rate
       await new Promise((r) => setTimeout(r, 3_000))

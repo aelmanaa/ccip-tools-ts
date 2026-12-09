@@ -28,8 +28,15 @@ import {
   waitSlots,
 } from './__tests__/local-2i-fenced.ts'
 import { type DrivenGroup, cctOf, drivenGroup, newGroup } from './__tests__/local-2i-group.ts'
-import { SQUADS_SO, squadsArgs, startLocal2iSquads } from './__tests__/local-2i-squads.ts'
-import { type Local2i, LOCAL_PROGRAMS, hasLocal2i, stopAll, wallet } from './__tests__/local-2i.ts'
+import { SQUADS_SO, squadsArgs } from './__tests__/local-2i-squads.ts'
+import {
+  type Local2i,
+  LOCAL_PROGRAMS,
+  hasLocal2i,
+  startLocal2i,
+  stopAll,
+  wallet,
+} from './__tests__/local-2i.ts'
 import { sendOutcome } from './__tests__/receive-outcome.ts'
 import { poolGroupPdas, poolGroupRecordTableAddresses } from './accounts.ts'
 import { SQUADS_V4_PROGRAM_ID } from './squads-v4-idl.test.helpers.ts'
@@ -46,6 +53,8 @@ const evidence = (item: string, ...what: unknown[]) =>
       typeof w === 'string' ? w : JSON.stringify(w, (_, v) => (typeof v === 'bigint' ? `${v}` : v)),
     ),
   )
+const js = (v: unknown) =>
+  JSON.stringify(v, (_, x: unknown) => (typeof x === 'bigint' ? `${x}` : x))
 const refusedWith = (code: RegExp) => (e: unknown) =>
   e instanceof CCTParamsInvalidError && code.test(e.message)
 
@@ -59,6 +68,8 @@ describe(
     let owner: Keypair
     let tables: string[] = []
     let extra: bigint[] = []
+    /** The table F-4 creates for the member's accounts (not a record table). */
+    let memberTable: string | undefined
     const lane0 = () => ({
       poolProgramAddress: g.group.poolProgramAddress,
       tokenAddress: g.mints[0]!,
@@ -84,7 +95,7 @@ describe(
 
     before(async () => {
       // a port of its own: a validator another suite just stopped may still answer on the default one
-      local = await startLocal2iSquads({
+      local = await startLocal2i({
         rpcPort: 19_200,
         // F-6: Squads v4 and its ProgramConfig, preloaded
         extraArgs: (work) =>
@@ -371,19 +382,50 @@ describe(
         if (chains === 120) {
           // F-4: one member lists 100 explicit chains on a fenced 120-chain group
           const chosen = extra.slice(0, 100)
-          const res = await cct().setPoolGroupMemberRemoteTokens({
-            ...ref(),
-            upsert: [
+          const upsert = (): Promise<{ transactions: unknown[] }> =>
+            cct().setPoolGroupMemberRemoteTokens({
+              ...ref(),
+              upsert: [
+                {
+                  tokenAddress: g.mints[1]!,
+                  remoteTokens: [
+                    {
+                      remoteChainSelectors: chosen,
+                      token: g.remotes[1]!.remoteToken,
+                      decimals: 18,
+                    },
+                  ],
+                },
+              ],
+              budget: { lookupTableAddresses: tables },
+              wallet: wallet(owner),
+            })
+          // round 2: the 100-chain list does not fit with the member's accounts inline; the SDK
+          // refuses it by name with the accounts to put in a table, which the operator then adds
+          const first = await upsert().then(
+            () => null,
+            (e: unknown) => e,
+          )
+          let res: { transactions: unknown[] }
+          if (first) {
+            assert.ok(
+              first instanceof CCTParamsInvalidError &&
+                first.context.param === 'budget.lookupTableAddresses',
+              first instanceof Error ? first.message : js(first),
+            )
+            const add = first.context.missingAddresses as string[]
+            evidence('F-4 refused by name', { param: first.context.param, missing: add.length })
+            const t = await runTableFollowUps(local, owner, tables, [
               {
-                tokenAddress: g.mints[1]!,
-                remoteTokens: [
-                  { remoteChainSelectors: chosen, token: g.remotes[1]!.remoteToken, decimals: 18 },
-                ],
+                operation: 'createLookupTable',
+                reason: 'the accounts the refusal names',
+                inputs: { addresses: add },
               },
-            ],
-            budget: { lookupTableAddresses: tables },
-            wallet: wallet(owner),
-          })
+            ])
+            memberTable = t.tables[t.tables.length - 1]
+            tables = t.tables
+            res = await upsert()
+          } else res = await upsert()
           const members = await cct().getPoolGroupMembers(ref())
           const m = members.poolGroupMembers.find((x) => x.tokenAddress === g.mints[1])
           const listed = new Set(
@@ -408,8 +450,9 @@ describe(
         const prev = await local.connection.getMinimumBalanceForRentExemption(x.before)
         assert.equal(x.rent, rent - prev, `rent at ${x.chains}`)
       }
-      // F-7: the record keys span two tables, both built from the SDK's follow-ups
-      assert.equal(tables.length, 2)
+      // F-7: the record keys span two tables, both built from the SDK's follow-ups (besides the
+      // member-accounts table of F-4)
+      assert.equal(tables.filter((t2) => t2 !== memberTable).length, 2, tables.join())
       const loaded = await loadTables(local.connection, tables)
       const held = new Set(loaded.flatMap((t2) => t2.state.addresses.map(String)))
       const wanted = poolGroupRecordTableAddresses(
@@ -547,7 +590,18 @@ describe(
     })
 
     it('F-1: a quote during an unpaged FEE session past effective_at reports GroupSyncPending by name', async () => {
-      // the Sepolia record follows the FEE default again (configureChainRecord detached it)
+      // the Sepolia record follows the FEE default again (configureChainRecord detached it); the
+      // default's dest bytes overhead must cover the long pool data first
+      await cct().setPoolGroupDefault({
+        ...ref(),
+        section: { recordType: 'destOverhead', destGasOverhead: 300_000, destBytesOverhead: 224 },
+        wallet: wallet(owner),
+      })
+      await cct().syncPoolGroupRecords({
+        ...ref(),
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
       await cct().setPoolGroupDefault({
         ...ref(),
         section: {
@@ -774,7 +828,7 @@ describe(
       const owedSession = (await cct().getPoolGroupSync(ref())).sessions.find(
         (x) => x.policyId === policyId,
       )
-      assert.ok(owedSession && owedSession.unstamped > 48, JSON.stringify(owedSession))
+      assert.ok(owedSession && owedSession.unstamped > 48, js(owedSession))
       // a bucket write on an owed follower: the page goes first, in the same transaction
       const bucket = (chainSel: bigint) =>
         cct().generateUnsignedSetPoolGroupPolicyRateLimitBucket({
@@ -912,7 +966,7 @@ describe(
       )
     })
 
-    it('30: the b1 notice move on a fenced group: refused during a SECURITY session; lands with the GroupSync after', async () => {
+    it('30 (part 1): a SECURITY move on a fenced group: refused during a SECURITY session by name; lands after', async () => {
       await cct().resetPoolGroupPolicySecurity({ ...ref(), policyId, wallet: wallet(owner) })
       const during = await cct()
         .generateUnsignedAssignPoolGroupMemberPolicies({
@@ -927,7 +981,8 @@ describe(
           (e: unknown) => String(e).slice(0, 300),
         )
       evidence('30 during session', during)
-      assert.match(during, /GroupSyncInProgress|session/)
+      // refused before sending: the SDK's guard names the GroupSyncPending the move would leave
+      assert.match(during, /GroupSyncInProgress|GroupSyncPending/)
       await cct().syncPoolGroupRecords({
         ...ref(),
         policyId,
@@ -942,6 +997,7 @@ describe(
           tokenAddresses: [g.mints[0]!],
           payer: owner.publicKey.toBase58(),
           confirmCCVChanges: [{ tokenAddress: g.mints[0]!, remoteChainSelector: local.evm }],
+          getChain: evm.getChain,
         })
         .then(
           (x) => x,
@@ -957,8 +1013,14 @@ describe(
       const keys = u.transactions[0]!.instructions.flatMap((i) =>
         i.keys.map((k) => k.pubkey.toBase58()),
       )
-      evidence('30 notice move', { txs: u.transactions.length, groupSync: keys.includes(syncPda) })
-      assert.ok(keys.includes(syncPda))
+      // this group has no CCV notice (delay 0): the move passes no records, so no GroupSync
+      // (member_policies.rs: the GroupSync leads the records only under a notice); the notice
+      // move on a fenced group is gate2i-assign48's second test
+      evidence('30 move (no notice)', {
+        txs: u.transactions.length,
+        groupSync: keys.includes(syncPda),
+      })
+      assert.ok(!keys.includes(syncPda))
       for (const tx of u.transactions) {
         const r = await sendRaw(local.connection, tx.instructions, [owner], tx.lookupTables)
         assert.ok(r.ok, r.ok ? '' : r.error)
@@ -1093,6 +1155,212 @@ describe(
         budget: { lookupTableAddresses: tables },
         wallet: wallet(owner),
       })
+    })
+
+    it("34: a fenced member sync bundles the owed record's page first; the GroupSync is read after the Policy", async () => {
+      // mint0 takes SECURITY from P since item 30; a paged Begin on P's default leaves its records owed
+      await cct().schedulePoolGroupCCVs({
+        ...ref(),
+        policyId,
+        outbound: ['default'],
+        inbound: ['default'],
+        wallet: wallet(owner),
+      })
+      const owed = (await cct().getPoolGroupSync(ref())).sessions.find(
+        (x) => x.policyId === policyId,
+      )
+      assert.ok(owed && owed.unstamped > 0, js(owed))
+      const u = await cct().generateUnsignedSyncPoolGroupMemberCCVs({
+        ...ref(),
+        policyId,
+        tokenAddresses: [g.mints[0]!],
+        payer: owner.publicKey.toBase58(),
+        budget: { lookupTableAddresses: tables },
+      })
+      const ixs = u.transactions.flatMap((t) =>
+        t.instructions.filter((i) => i.programId.equals(local.pool)),
+      )
+      const syncIx = ixs.find((i) => !isPage(i.data))!
+      const keys = syncIx.keys.map((k) => k.pubkey.toBase58())
+      const policyPda = poolGroupPdas
+        .policy(local.pool, new PublicKey(g.group.poolGroupAddress), policyId)
+        .toBase58()
+      const syncPda = poolGroupPdas
+        .groupSync(local.pool, new PublicKey(g.group.poolGroupAddress))
+        .toBase58()
+      evidence('34 bundle', {
+        txs: u.transactions.length,
+        firstIsPage: isPage(ixs[0]!.data),
+        policyAt: keys.indexOf(policyPda),
+        groupSyncAt: keys.indexOf(syncPda),
+        groupSyncWritable: syncIx.keys[keys.indexOf(syncPda)]?.isWritable,
+      })
+      assert.ok(isPage(ixs[0]!.data), 'the owed record is paged first, in the same transaction')
+      assert.ok(keys.indexOf(policyPda) >= 0 && keys.indexOf(syncPda) > keys.indexOf(policyPda))
+      assert.equal(syncIx.keys[keys.indexOf(syncPda)]!.isWritable, false)
+      // without the page, the member sync alone is refused (the record is owed)
+      const alone = await sendRaw(
+        local.connection,
+        u.transactions[0]!.instructions.filter(
+          (i) => !(i.programId.equals(local.pool) && isPage(i.data)),
+        ),
+        [owner],
+        u.transactions[0]!.lookupTables,
+      )
+      evidence('34 without the page', alone.ok ? 'landed' : alone.error)
+      assert.ok(
+        !alone.ok && /GroupSyncPending/.test(alone.error),
+        alone.ok ? 'landed' : alone.error,
+      )
+      for (const tx of u.transactions) {
+        const r = await sendRaw(local.connection, tx.instructions, [owner], tx.lookupTables)
+        assert.ok(r.ok, r.ok ? '' : r.error)
+      }
+      const view = await cct().getPoolGroupLane(lane0())
+      evidence('34 lane after', { failsClosed: view.failsClosed })
+      await cct().syncPoolGroupRecords({
+        ...ref(),
+        policyId,
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
+    })
+
+    it('36: on a flagged lane the transfer fails GroupSyncPending first, then GroupCcvsNotSynced once paged', async () => {
+      // an emergency set on P's default by the owner: a paged Begin, grace 0 (owed records close)
+      await cct().setPoolGroupFence({
+        ...ref(),
+        action: 'setGrace',
+        graceSecs: 0,
+        wallet: wallet(owner),
+      })
+      await cct().activatePoolGroupCCVsNow({
+        ...ref(),
+        policyId,
+        outbound: ['default', Keypair.generate().publicKey.toBase58()],
+        inbound: ['default'],
+        confirmCCVChanges: [{ tokenAddress: g.mints[0]!, remoteChainSelector: local.evm }],
+        wallet: wallet(owner),
+      })
+      const first = await sendOutcome(
+        local.chain,
+        local.router,
+        new PublicKey(g.mints[0]!),
+        local.evm,
+        owner.publicKey,
+      )
+      evidence('36 owed', first)
+      assert.match(first, /GroupSyncPending/)
+      await cct().syncPoolGroupRecords({
+        ...ref(),
+        policyId,
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
+      const second = await sendOutcome(
+        local.chain,
+        local.router,
+        new PublicKey(g.mints[0]!),
+        local.evm,
+        owner.publicKey,
+      )
+      evidence('36 paged, copy stale', second)
+      assert.match(second, /GroupCcvsNotSynced/)
+      const view = await cct().getPoolGroupLane(lane0())
+      evidence('36 view', view.failsClosed)
+      // the member sync repairs the copy
+      await cct().syncPoolGroupMemberCCVs({
+        ...ref(),
+        policyId,
+        tokenAddresses: [g.mints[0]!],
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
+      const third = await sendOutcome(
+        local.chain,
+        local.router,
+        new PublicKey(g.mints[0]!),
+        local.evm,
+        owner.publicKey,
+      )
+      evidence('36 after member sync', third)
+      assert.equal(third, 'ok')
+    })
+
+    it('F-8: a UID-factory session: the quote passes, the send fails GroupSyncPending, and the SDK names the difference', async () => {
+      const set = await cct().setPoolGroupProviders({
+        ...ref(),
+        uidFactory: {
+          program: LOCAL_PROGRAMS.testPolicyEngine,
+          staticAccounts: [],
+          perUidEntry: false,
+        },
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
+      evidence('F-8 set', {
+        txs: set.transactions.length,
+        followUps: set.followUps?.map((f) => f.operation),
+      })
+      const s = (await cct().getPoolGroupSync(ref())).sessions.find((x) => x.policyId === null)
+      evidence('F-8 session', s && { unstamped: s.unstamped, closingNow: s.closingNow })
+      const quote = await cct()
+        .getMultiTokenPoolTransferQuote({
+          ...lane0(),
+          poolAddress: lane0().poolProgramAddress,
+          amount: 1_000_000n,
+        })
+        .then(
+          (q) => `quoted ${q.tokenFeeBps} bps`,
+          (e: unknown) => String(e).slice(0, 200),
+        )
+      const sent = await sendOutcome(
+        local.chain,
+        local.router,
+        new PublicKey(g.mints[0]!),
+        local.evm,
+        owner.publicKey,
+      )
+      const view = await cct().getPoolGroupLane(lane0())
+      const named = JSON.stringify(view.failsClosed)
+      evidence('F-8 quote vs send', { quote, sent, view: named.slice(0, 400) })
+      assert.match(quote, /^quoted/)
+      assert.match(sent, /GroupSyncPending/)
+      assert.match(named, /UID factory, which a fee quote does not read/)
+      // paged: the lane's UID is now checked against the factory; removing the factory restores it
+      await cct().syncPoolGroupRecords({
+        ...ref(),
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
+      const paged = await sendOutcome(
+        local.chain,
+        local.router,
+        new PublicKey(g.mints[0]!),
+        local.evm,
+        owner.publicKey,
+      )
+      evidence('F-8 paged', paged)
+      await cct().setPoolGroupProviders({
+        ...ref(),
+        uidFactory: null,
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
+      await cct().syncPoolGroupRecords({
+        ...ref(),
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
+      const back = await sendOutcome(
+        local.chain,
+        local.router,
+        new PublicKey(g.mints[0]!),
+        local.evm,
+        owner.publicKey,
+      )
+      evidence('F-8 factory removed', back)
+      assert.equal(back, 'ok')
     })
 
     it('29: the 49th chain of an unfenced group is refused (GroupFenceRequired)', async () => {

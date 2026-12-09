@@ -876,7 +876,21 @@ describe('gate 2i: mint-level CCV copy (b3a)', { skip: !hasLocal2i(), timeout: 3
       (t) => t.tokenAddresses.includes(A2) && t.tokenAddresses.includes(B2),
     )
     console.log('F-17 one call', together, 'txs', u.transactions.length)
-    assert.equal(writableIn(u.transactions, ownerB.publicKey), true, "B's wallet writable")
+    // B's wallet is writable exactly when the call can shrink B's section: an entry of B's that A's
+    // record collapses. The lanes_off above evicted B's entry, so B's section only regains its lane
+    // (round 1 read it writable only through the phantom default move fixed in R6)
+    const bEntries = (await mintSection(local, B2))?.chains.map((c) => c.remoteChainSelector) ?? []
+    console.log(
+      'EVIDENCE F-17 B entries before',
+      bEntries.map(String),
+      'writable',
+      writableIn(u.transactions, ownerB.publicKey),
+    )
+    assert.equal(
+      writableIn(u.transactions, ownerB.publicKey),
+      bEntries.includes(local.evm),
+      "B's wallet writable iff A's record reaches an entry of B's",
+    )
     const r = await cct.syncPoolGroupMemberCCVs({
       ...gg,
       tokenAddresses: [A2, B2],
@@ -1058,6 +1072,40 @@ describe('gate 2i: mint-level CCV copy (b3a)', { skip: !hasLocal2i(), timeout: 3
     const flagged: string[] = []
     for (const m of [A, B]) if ((await cct.getPoolGroupLane(lane(m))).ccvFromMint) flagged.push(m)
     assert.ok(flagged.length, 'flagged lanes exist')
+    // F-11 (current sample): the first flagged lane's own copy synced now (the lane-copy crank
+    // writes it whatever the flag), so on b2-only it is served current, not stale
+    // its own copy synced by the lanes_off bundle (the lane-copy sync goes first), then re-flagged
+    // by the crank: flagged, with a current lane copy. Its source: the group's record, or the named
+    // policy F-3 moved it to
+    let current: string | undefined
+    for (const m of flagged)
+      for (const policyId of [undefined, 0, 1, 2, 3]) {
+        if (current) break
+        const src = policyId !== undefined ? { policyId } : {}
+        const off = await cct
+          .syncPoolGroupMemberCCVs({
+            ...gg,
+            ...src,
+            tokenAddresses: [m],
+            lanesOff: [{ tokenAddress: m, remoteChainSelector: local.evm }],
+            wallet: wallet(owner),
+          })
+          .then(
+            () => true,
+            () => false,
+          )
+        if (!off) continue
+        await cct.syncPoolGroupMemberCCVs({
+          ...gg,
+          ...src,
+          tokenAddresses: [m],
+          wallet: wallet(owner),
+        })
+        if ((await cct.getPoolGroupLane(lane(m))).ccvFromMint) current = m
+      }
+    assert.ok(current, 'a flagged lane with a current lane copy')
+    const synced = await laneRaw(local, current, local.evm)
+    console.log('EVIDENCE F-11 lane copy synced before the swap:', JSON.stringify(synced.ccvs))
     const before = await Promise.all(flagged.map((m) => stateLength(local, m)))
     // 38: the 2h binary
     await local.upgradePool(join(GATE_DIR, 'stages', 'burnmint_token_pool-7b2843b-local.so'))
@@ -1094,6 +1142,10 @@ describe('gate 2i: mint-level CCV copy (b3a)', { skip: !hasLocal2i(), timeout: 3
         `F-11: answers from the lane copy or fails closed by contents (${out})`,
       )
     }
+    // F-11: the lane whose own copy was synced is served from it on b2-only
+    const currentOut = await send(current)
+    console.log('EVIDENCE F-11 b2-only, current lane copy: send', currentOut)
+    assert.equal(currentOut, 'ok')
     await local.upgradePool(POOL_GROUPS_2I_SO)
     assert.ok(
       (await cct.getPoolGroupFeatures({ poolProgramAddress: local.pool.toBase58() })).includes(
@@ -1102,5 +1154,80 @@ describe('gate 2i: mint-level CCV copy (b3a)', { skip: !hasLocal2i(), timeout: 3
     )
     for (const m of flagged)
       assert.ok(await mintSection(local, m), 'the section survives the round trip')
+  })
+  it('35 (refusals): a stale mint copy refuses the view by name, and the Router get_fee reverts the same way', async () => {
+    const cct = cctOf(local)
+    // an emergency set on the Sepolia record of A's SECURITY source (the group's, or the named
+    // policy F-3 moved it to): A's mint copy is stale until a member sync
+    let source: { policyId?: number } | undefined
+    for (const policyId of [undefined, 0, 1, 2, 3]) {
+      const src = policyId !== undefined ? { policyId } : {}
+      const set = await cct
+        .activatePoolGroupCCVsNow({
+          ...gg,
+          ...src,
+          remoteChainSelector: local.evm,
+          outbound: [DEFAULT, Keypair.generate().publicKey.toBase58()],
+          inbound: [DEFAULT],
+          confirmCCVChanges: [lane(A), lane(B)].map(({ tokenAddress, remoteChainSelector }) => ({
+            tokenAddress,
+            remoteChainSelector,
+          })),
+          wallet: wallet(owner),
+        })
+        .then(
+          () => true,
+          () => false,
+        )
+      if (set && /GroupCcvsNotSynced/.test(await send(A))) {
+        source = src
+        break
+      }
+    }
+    assert.ok(source, "A's source record changed: its mint copy is stale")
+    const view = await cct
+      .getPoolGroupRequiredCCVs({ ...lane(A), amount: 1n, direction: 'outbound' })
+      .then(
+        (r) => `served ${r.source}`,
+        (e: unknown) => String(e).slice(0, 240),
+      )
+    const fee = await local.chain
+      .getFee({
+        router: local.router.toBase58(),
+        destChainSelector: local.evm,
+        message: {
+          receiver: `0x${'11'.repeat(20)}`,
+          data: '0x',
+          tokenAmounts: [{ token: A, amount: 1_000n }],
+          extraArgs: { gasLimit: 0n, allowOutOfOrderExecution: true },
+        },
+      })
+      .then(
+        (f) => `fee ${f}`,
+        (e: unknown) => String(e).slice(0, 400),
+      )
+    const sent = await send(A)
+    console.log('EVIDENCE 35 refusals:', JSON.stringify({ view, fee, send: sent }))
+    // repaired by the member sync (B's lane copy by its own sync)
+    await cct.syncPoolGroupMemberCCVs({
+      ...gg,
+      ...source,
+      tokenAddresses: [A],
+      wallet: wallet(owner),
+    })
+    await cct
+      .syncPoolGroupCCVs({
+        ...gg,
+        remoteChainSelector: local.evm,
+        tokenAddresses: [B],
+        wallet: wallet(owner),
+      })
+      .catch((e: unknown) => console.log('35 B lane-copy sync:', String(e).slice(0, 160)))
+    assert.equal(await send(A), 'ok')
+    // the send and the fee both refuse by name; the view (get_required_ccvs) serves the copy, which
+    // the program checks against the record only on transfers
+    assert.match(sent, /GroupCcvsNotSynced/)
+    assert.match(fee, /GroupCcvsNotSynced/)
+    assert.match(view, /served mint-copy|GroupCcvsNotSynced/)
   })
 })

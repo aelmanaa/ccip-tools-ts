@@ -23,7 +23,15 @@ import {
 import '../../../index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { type EvmRemoteMock, startEvmRemote } from './__tests__/evm-remote-mock.ts'
-import { type DrivenGroup, cctOf, drivenGroup, newGroup } from './__tests__/local-2i-group.ts'
+import {
+  type DrivenGroup,
+  cctOf,
+  configureChainRecord,
+  drivenGroup,
+  newGroup,
+  newPoolToken,
+  openDrivenLanes,
+} from './__tests__/local-2i-group.ts'
 import {
   type Local2i,
   POOL_GROUPS_2I_SHORT_SHA256,
@@ -142,6 +150,93 @@ describe(
       })
       const afterBal = await local.connection.getBalance(g.owner.publicKey)
       assert.ok(afterBal > before, 'the rent went back to the filer')
+    })
+
+    it("item 3: the token owner's opt-out close under a token pause: no notice, immature, matured, expired", async () => {
+      const cct = cctOf(local)
+      // a token owner holding no group role (a role's close passes any pause, G11)
+      const tokenOwner = await local.funded(100)
+      const group = await newGroup(local, g.owner, { openMembership: true })
+      const mints: string[] = []
+      for (let i = 0; i < 4; i++) mints.push(await newPoolToken(local, tokenOwner, 9))
+      const remotes: { remoteToken: string; remotePool: string }[] = []
+      for (const m of mints)
+        remotes.push(
+          await evm.addLane({
+            solanaMint: m,
+            solanaPoolProgram: local.pool.toBase58(),
+            solanaSelector: local.chain.network.chainSelector,
+          }),
+        )
+      await configureChainRecord(local, g.owner, group, { remotePools: [remotes[0]!.remotePool] })
+      await cct.joinPoolGroup({
+        ...group,
+        poolGroupMembers: mints.map((tokenAddress, i) => ({
+          tokenAddress,
+          remoteTokens: [
+            { remoteChainSelectors: [local.evm], token: remotes[i]!.remoteToken, decimals: 18 },
+          ],
+        })),
+        expectedOwner: g.owner.publicKey.toBase58(),
+        wallet: wallet(tokenOwner),
+      })
+      await openDrivenLanes(local, g.owner, group, evm.getChain, { tokenAddresses: mints })
+      const [none, immature, matured, expired] = mints as [string, string, string, string]
+      await cct.setPoolGroupTokenPause({
+        ...group,
+        tokenAddresses: mints,
+        pausedOutbound: true,
+        pausedInbound: true,
+        wallet: wallet(g.owner),
+      })
+      const optOut = (m: string) => {
+        const lane = { tokenAddress: m, remoteChainSelector: local.evm }
+        return cct
+          .setPoolGroupMemberRemoteTokens({
+            ...group,
+            removeChains: [lane],
+            confirmDroppedLanes: [lane],
+            closeDroppedLanes: true,
+            confirmInFlightDrained: [lane],
+            confirmRemoteOutboundStopped: [lane],
+            getChain: evm.getChain,
+            wallet: wallet(tokenOwner),
+          })
+          .then(
+            () => 'landed',
+            (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 240),
+          )
+      }
+      const laneExists = async (m: string) =>
+        !!(await local.connection.getAccountInfo(
+          deriveTokenPoolChainConfigV2Pda(local.pool, local.evm, new PublicKey(m)),
+        ))
+      const file = (m: string) =>
+        cct.filePoolGroupExitNotice({ ...group, tokenAddress: m, wallet: wallet(tokenOwner) })
+      await file(expired)
+      const expiredAt = await now()
+      await file(matured)
+      const maturedAt = await now()
+      const outcomes: Record<string, string> = {}
+      outcomes.none = await optOut(none)
+      await file(immature)
+      outcomes.immature = await optOut(immature)
+      await waitClock(maturedAt + delays.ownerExitDelay + 1n)
+      outcomes.matured = await optOut(matured)
+      await waitClock(expiredAt + delays.ownerExitDelay + delays.ownerExitWindow + 2n)
+      outcomes.expired = await optOut(expired)
+      const lanes = {
+        none: await laneExists(none),
+        immature: await laneExists(immature),
+        matured: await laneExists(matured),
+        expired: await laneExists(expired),
+      }
+      console.log('EVIDENCE 3 notice variants:', JSON.stringify({ outcomes, lanes }))
+      assert.notEqual(outcomes.none, 'landed')
+      assert.notEqual(outcomes.immature, 'landed')
+      assert.equal(outcomes.matured, 'landed')
+      assert.notEqual(outcomes.expired, 'landed')
+      assert.deepEqual(lanes, { none: true, immature: true, matured: false, expired: true })
     })
 
     it('the token leaves under a matured notice; its left slot is released after the delay (lane-PDA proof)', async () => {

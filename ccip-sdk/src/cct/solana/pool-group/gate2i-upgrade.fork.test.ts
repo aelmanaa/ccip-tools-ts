@@ -102,6 +102,67 @@ describe(
         poolProgramAddress: local.pool.toBase58(),
       })
       assert.ok(f.includes('parity2h') && !f.includes('parity2i'), `starts on 2h: ${f.join()}`)
+      // item 10 (2h slots): a real Router send on the 2h binary emits LaneRateLimitConsumed, which
+      // the SDK's event read decodes. The wSOL fee vault is created here directly: a 2h join does
+      // not create listed-token vaults (the SDK's join does on any stage, finding 4; this group was
+      // joined before any fee token was listed)
+      {
+        const {
+          createAssociatedTokenAccountIdempotentInstruction,
+          getAssociatedTokenAddressSync,
+          NATIVE_MINT,
+        } = await import('@solana/spl-token')
+        const mint = new PublicKey(g.mints[0]!)
+        const [vault] = PublicKey.findProgramAddressSync(
+          [Buffer.from('fee_vault'), mint.toBuffer()],
+          local.pool,
+        )
+        await sendAndConfirmTransaction(
+          local.connection,
+          new Transaction().add(
+            createAssociatedTokenAccountIdempotentInstruction(
+              owner.publicKey,
+              getAssociatedTokenAddressSync(NATIVE_MINT, vault, true),
+              vault,
+              NATIVE_MINT,
+            ),
+          ),
+          [owner],
+        )
+        await new Promise((r) => setTimeout(r, 3_000))
+        const sent = await local.chain
+          .sendMessage({
+            router: local.router.toBase58(),
+            destChainSelector: local.evm,
+            message: {
+              receiver: `0x${'11'.repeat(20)}`,
+              data: '0x',
+              tokenAmounts: [{ token: g.mints[0]!, amount: 1_000n }],
+              extraArgs: { gasLimit: 0n, allowOutOfOrderExecution: true },
+            },
+            wallet: wallet(owner),
+          })
+          .then(
+            (r) => r.tx.hash,
+            (e: unknown) => `refused: ${String(e).slice(0, 300)}`,
+          )
+        if (sent.startsWith('refused')) console.log('EVIDENCE 10 (2h): send', sent)
+        else {
+          const ev = await cctOf(local).getPoolGroupTransactionEvents({
+            poolProgramAddress: local.pool.toBase58(),
+            signature: sent,
+          })
+          console.log(
+            'EVIDENCE 10 (2h): send',
+            sent.slice(0, 12),
+            'events',
+            ev.events.map((e) => e.name).join(','),
+            'findings',
+            JSON.stringify(ev.findings.map((x) => x.check)),
+          )
+          assert.ok(ev.events.some((e) => e.name === 'LaneRateLimitConsumed'))
+        }
+      }
       await local.upgradePool(POOL_GROUPS_2I_SO)
     })
     after(async () => {
@@ -217,14 +278,22 @@ describe(
         'lanes to stamp:',
         unsigned.lanes.length,
       )
-      // with a lookup table holding the lanes' accounts the instruction carries up to 19 lanes
-      const keys = [
-        ...new Map(
-          unsigned.transactions
-            .flatMap((t) => t.instructions.filter((ix) => ix.programId.equals(local.pool)))
-            .flatMap((ix) => ix.keys.map((k) => [k.pubkey.toBase58(), k.pubkey] as const)),
-        ).values(),
-      ]
+      // gate 40 finding 5: packed below 19 per transaction, the op names the lane lookup table
+      const tableFollowUp = unsigned.followUps?.find((f) => f.operation === 'createLookupTable')
+      console.log(
+        'EVIDENCE 2 / finding 5: stamp follow-ups',
+        JSON.stringify(
+          unsigned.followUps?.map((f) => [
+            f.operation,
+            (f.inputs as { addresses?: unknown[] }).addresses?.length,
+          ]),
+        ),
+      )
+      assert.ok(unsigned.transactions.length > 1 && tableFollowUp, 'the op names the lane table')
+      // the table built from the follow-up's addresses: the instruction then carries up to 19 lanes
+      const keys = (tableFollowUp.inputs as { addresses: PublicKey[] }).addresses.map(
+        (a) => new PublicKey(a),
+      )
       const table = await makeTable(local, g.owner, keys)
       const budget = { lookupTableAddresses: [table.toBase58()] }
       const withTable = await cct.generateUnsignedStampPoolGroupLaneRateLimits({
@@ -244,6 +313,10 @@ describe(
         lanesPerIx,
       )
       assert.equal(withTable.transactions.length, 1, '19 lanes fit one transaction with the table')
+      assert.ok(
+        !withTable.followUps?.some((f) => f.operation === 'createLookupTable'),
+        'with the table passed: no table follow-up',
+      )
       const stamped = await cct.stampPoolGroupLaneRateLimits({
         ...w,
         tokenAddresses: g.mints,

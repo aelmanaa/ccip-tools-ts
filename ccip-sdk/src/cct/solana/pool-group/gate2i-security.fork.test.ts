@@ -290,7 +290,8 @@ describe(
           payer: sec.publicKey.toBase58(),
           getChain: evm.getChain,
         }),
-        isParam(/skipDetach|authority/),
+        // the a6 refusal by name (not the authority gate, which also refuses a stranger)
+        isParam('skipDetach', /group owner's .*2i a6/),
       )
       // a6, the program: the owner's build, signed by the SECURITY holder instead
       const built = await cct.generateUnsignedSetPoolGroupPolicyEngine({

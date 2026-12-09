@@ -14,7 +14,8 @@
  *
  * The suites skip when the inputs are missing, unless fork tests are requested (`FORK_TESTS=1`).
  * One validator runs at a time on this machine: {@link startLocal2i} takes a lock directory and waits
- * for the 1-minute load to drop under 12 before it starts.
+ * for the 1-minute load to drop under 12 before it starts; each run checks the RPC answers with the
+ * identity its own ledger generated, so two suites never share one validator.
  */
 
 import { type ChildProcess, execFileSync, spawn } from 'node:child_process'
@@ -216,7 +217,13 @@ const secretFile = (dir: string, name: string, k: Keypair) => {
  *   `poolSha256`: its pin, checked when given; `rpcPort`: the RPC port (the websocket takes the next).
  */
 export async function startLocal2i(
-  opts: { poolSo?: string; poolSha256?: string; rpcPort?: number } = {},
+  opts: {
+    poolSo?: string
+    poolSha256?: string
+    rpcPort?: number
+    /** More validator args (e.g. Squads v4 and its config, F-6), given the run's work directory. */
+    extraArgs?: (work: string) => string[]
+  } = {},
 ): Promise<Local2i> {
   const env = JSON.parse(readFileSync(join(snapshotDir(), 'env.json'), 'utf8')) as Local2iEnv
   const keys = Object.fromEntries(
@@ -265,6 +272,7 @@ export async function startLocal2i(
         join(GATE_DIR, 'programs', file),
         adminFile,
       )
+    args.push(...(opts.extraArgs?.(work) ?? []))
     // a validator left behind by a crashed suite would answer on the port instead of this one
     const stale = execFileSync('sh', ['-c', `lsof -ti tcp:${rpcPort} -sTCP:LISTEN || true`])
       .toString()
@@ -287,6 +295,26 @@ export async function startLocal2i(
       }
     }
     if (!up || child.exitCode !== null) throw new Error('the local validator did not start')
+    // `getIdentity` (raw RPC: web3.js has no typed method for it)
+    const res = await fetch(rpcUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getIdentity' }),
+    })
+    const answering = ((await res.json()) as { result?: { identity?: string } }).result?.identity
+    // the identity this run's ledger generated: the suite talks to this validator and no other
+    // (round 1 had two suites share one through a port race)
+    const identity = Keypair.fromSecretKey(
+      Uint8Array.from(
+        JSON.parse(
+          readFileSync(join(work, 'ledger', 'validator-keypair.json'), 'utf8'),
+        ) as number[],
+      ),
+    )
+    if (answering !== identity.publicKey.toBase58())
+      throw new Error(
+        `port ${rpcPort} is served by validator ${answering}, not the one this suite started: stop it first`,
+      )
 
     const fund = async (to: PublicKey, sol = 100) => {
       const sig = await connection.requestAirdrop(to, sol * LAMPORTS_PER_SOL)

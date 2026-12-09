@@ -17,19 +17,21 @@ import {
 
 import SELECTORS from '../../../../selectors.ts'
 import { anchorLogError } from '../../../../solana/utils.ts'
+import { laneFamilyOf } from '../../../remote-address.ts'
 import type { PoolGroupFollowUp } from '../write-types.ts'
 import { cctOf } from './local-2i-group.ts'
 import { type Local2i, LOCAL_PROGRAMS, wallet } from './local-2i.ts'
 
-/** `n` distinct real EVM selectors, never `exclude` (in the SDK's selector table order). */
+/**
+ * `n` distinct real EVM selectors the SDK resolves (in its selector table order), never `exclude`:
+ * each must resolve through the SDK's own `laneFamilyOf` (an entry without a name, as chain id
+ * 1338's, is no known chain to the address parser; round 1 picked those).
+ */
 export function evmSelectors(n: number, exclude: bigint[]): bigint[] {
   const out: bigint[] = []
-  for (const { selector, family } of Object.values(SELECTORS) as {
-    selector: bigint
-    family: string
-  }[])
-    if (family === 'EVM' && !exclude.includes(BigInt(selector)) && !out.includes(BigInt(selector)))
-      out.push(BigInt(selector))
+  for (const { selector } of Object.values(SELECTORS))
+    if (laneFamilyOf(selector) === 'EVM' && !exclude.includes(selector) && !out.includes(selector))
+      out.push(selector)
   if (out.length < n) throw new Error(`only ${out.length} EVM selectors`)
   return out.slice(0, n)
 }
@@ -110,14 +112,19 @@ export async function runTableFollowUps(
   const cct = cctOf(local)
   const ran: string[] = []
   const out = [...tables]
+  // an extension instruction carries about 20 addresses per transaction
+  const appendChunked = async (lookupTableAddress: string, addresses: string[]) => {
+    for (let i = 0; i < addresses.length; i += 20)
+      await cct.appendToLookupTable({
+        lookupTableAddress,
+        additionalAddresses: addresses.slice(i, i + 20),
+        wallet: wallet(owner),
+      })
+  }
   for (const f of followUps ?? []) {
     if (f.operation === 'extendLookupTable') {
       const inputs = f.inputs as { lookupTable: string; addresses: PublicKey[] | string[] }
-      await cct.appendToLookupTable({
-        lookupTableAddress: inputs.lookupTable,
-        additionalAddresses: inputs.addresses.map(String),
-        wallet: wallet(owner),
-      })
+      await appendChunked(inputs.lookupTable, inputs.addresses.map(String))
       ran.push(`extend ${inputs.lookupTable} +${inputs.addresses.length}`)
     } else if (f.operation === 'createLookupTable') {
       const inputs = f.inputs as { addresses: PublicKey[] | string[] }
@@ -126,11 +133,7 @@ export async function runTableFollowUps(
         wallet: wallet(owner),
       })
       await waitSlots(local.connection)
-      await cct.appendToLookupTable({
-        lookupTableAddress,
-        additionalAddresses: inputs.addresses.map(String),
-        wallet: wallet(owner),
-      })
+      await appendChunked(lookupTableAddress, inputs.addresses.map(String))
       out.push(lookupTableAddress)
       ran.push(`create ${lookupTableAddress} +${inputs.addresses.length}`)
     }
