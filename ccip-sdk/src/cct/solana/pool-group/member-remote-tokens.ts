@@ -356,10 +356,11 @@ export type MemberUpdateStep =
 const keyOf = (token: Buffer, decimals: number) => `${token.toString('hex')}:${decimals}`
 
 /**
- * The steps from `before` to `target`: the set steps grouped by token and decimals (one update entry
- * carries all chains of an address; explicit groups first, in the target's order, then the
- * exclusions), then the uniform change (one step: a replacement is a single `set`, never a clear
- * then a set), then the removals. Chains whose state does not change get no step.
+ * The steps from `before` to `target`: a new or replaced uniform entry first (one step: a single
+ * `set`, never a clear then a set; it makes no chain unwanted), the set steps grouped by token and
+ * decimals (one update entry carries all chains of an address; explicit groups first, in the
+ * target's order, then the exclusions), a dropped uniform entry, then the removals. Chains whose
+ * state does not change get no step.
  * @internal
  */
 export function memberUpdateSteps(
@@ -378,12 +379,15 @@ export function memberUpdateSteps(
   }
   const explicit = [...groups.entries()].filter(([k]) => !k.startsWith(':'))
   const exclusions = groups.get(keyOf(Buffer.alloc(0), 0)) ?? []
-  const steps: MemberUpdateStep[] = [...explicit.flatMap(([, g]) => g), ...exclusions]
+  const steps: MemberUpdateStep[] = []
   const u = target.uniform
   const o = now.uniform
+  // review 43 m-1: setting or replacing the uniform entry never makes a chain unwanted, so it goes
+  // first: no removal (pulled forward by the cap) lands before the uniform that serves its chain
   if (u && !(o && o.token.equals(u.token) && o.decimals === u.decimals))
     steps.push({ kind: 'uniform', update: { kind: 'set', token: u.token, decimals: u.decimals } })
-  else if (!u && o) steps.push({ kind: 'uniform', update: { kind: 'clear' } })
+  steps.push(...explicit.flatMap(([, g]) => g), ...exclusions)
+  if (!u && o) steps.push({ kind: 'uniform', update: { kind: 'clear' } })
   for (const chain of now.chains.keys())
     if (!target.chains.has(chain)) steps.push({ kind: 'remove', chain })
   return steps

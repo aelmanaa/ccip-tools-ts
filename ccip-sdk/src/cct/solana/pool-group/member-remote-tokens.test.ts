@@ -23,6 +23,7 @@ import {
   sameMeaning,
   simulateMemberRemoteTokensUpdate,
 } from './member-remote-tokens.ts'
+import { memberWants, resolveMemberRemoteToken } from './operations/member-sources.ts'
 
 const e = (chains: (number | bigint)[], t: Buffer, decimals: number): MemberSectionEntry => ({
   chains: chains.map(BigInt),
@@ -310,6 +311,28 @@ describe('2i-d planner (design §12, review m7)', () => {
       assert.ok(count <= MAX_MEMBER_REMOTE_CHAINS)
     }
     assert.ok(chunks[0]!.update.set.length > 0, 'the first update adds chains')
+    assert.ok(sameMeaning(meaningOf(chunks.at(-1)!.section), want))
+  })
+
+  it('review 43 m-1: at the cap, a new uniform lands no later than the removals it will serve (MemberUniform)', async () => {
+    const before = distinct(1, 256)
+    // 40 explicit chains out (the uniform serves them), 40 new explicit ones in, a new uniform
+    const U = { token: token(7, 20), decimals: 6 }
+    const want = { ...target([...distinct(41, 216), ...distinct(1000, 40)]), uniform: U }
+    const chunks = await planMemberRemoteTokensUpdates('test', before, want, byBytes())
+    assert.ok(chunks.length > 1)
+    // under MemberUniform (providers.rs resolve_member_remote_token) a removed chain stays wanted
+    // after every update: the uniform entry is there before its chain leaves the list
+    for (const c of chunks) {
+      const m = meaningOf(c.section)
+      for (let k = 1; k <= 40; k++)
+        assert.ok(
+          memberWants(
+            resolveMemberRemoteToken(m.chains, m.uniform, BigInt(k), { kind: 'memberUniform' }),
+          ),
+          `chain ${k} unwanted after an update`,
+        )
+    }
     assert.ok(sameMeaning(meaningOf(chunks.at(-1)!.section), want))
   })
 
