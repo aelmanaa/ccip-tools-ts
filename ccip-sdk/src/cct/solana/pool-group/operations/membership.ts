@@ -61,7 +61,7 @@ import {
 import type { PoolState } from '../remote-lane.ts'
 import { attachRoleGrants } from '../role-grants.ts'
 import { finalityNarrower, passesGate, requireGate, roleBit } from '../roles.ts'
-import type { PoolGroupLaneKey } from '../types.ts'
+import type { PoolGroupLaneKey, PoolGroupRole } from '../types.ts'
 import {
   type PoolGroupWritePlan,
   type StagedPoolGroupWrite,
@@ -690,7 +690,8 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
             ? [
                 {
                   operation: 'setPoolGroupMemberRemoteTokens',
-                  reason: `${deferred.length} member list(s) did not fit join_group whole: the join lists the chains that fit; once it has landed, add the rest (update_member_remote_tokens chunks)`,
+                  reason: `${deferred.length} member list(s) did not fit join_group whole: the join lists the chains that fit, and the rest stay unlisted (no lane) until this follow-up lands. Adding chains is not the pool owner's (owner_transition_ok): a CONNECTION_ROLE, CONFIG_ROLE or TOKEN_MANAGER_ROLE holder signs it (update_member_remote_tokens chunks)`,
+                  signerRoles: MEMBER_LIST_WRITERS,
                   inputs: {
                     upsert: deferred.map((d) => ({
                       tokenAddress: d.mint,
@@ -1105,6 +1106,16 @@ const entriesWithUniform = (chains: MemberChains, uniform: MemberUniform) => [
   ...(uniform
     ? [{ remoteChainSelectors: [], token: { address: uniform.token }, decimals: uniform.decimals }]
     : []),
+]
+
+/**
+ * Who may add chains to a member's list (`update_member_remote_tokens`, `token_gate` with
+ * CONNECTION: `state.rs:2008-2012`); the pool owner only drops (`owner_transition_ok`).
+ */
+const MEMBER_LIST_WRITERS: PoolGroupRole[] = [
+  'CONNECTION_ROLE',
+  'CONFIG_ROLE',
+  'TOKEN_MANAGER_ROLE',
 ]
 
 // ─── set_member_remote_tokens ────────────────────────────────────────────────────────────────

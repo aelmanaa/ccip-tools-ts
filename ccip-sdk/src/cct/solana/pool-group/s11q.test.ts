@@ -11,7 +11,7 @@ import { describe, it } from 'node:test'
 import { type VersionedTransaction, Keypair, PublicKey } from '@solana/web3.js'
 
 import '../../../index.ts'
-import { HOLDER, base, put } from './__tests__/b1-fixtures.ts'
+import { HOLDER, OWNER, POOL_OWNER, base, groupAccounts, put } from './__tests__/b1-fixtures.ts'
 import {
   EVM,
   accountsWith,
@@ -20,12 +20,13 @@ import {
   evmToken,
   isParam,
   nameOf,
+  ownedState,
   programIxs,
   upsertOf,
 } from './__tests__/member-list-fixtures.ts'
 import { modelUpdateCost, modelUpdateWork } from './__tests__/update-cost.ts'
 import { poolGroupPdas, poolGroupsCoder } from './accounts.ts'
-import { GROUP, MINT, PROGRAM, account, encodeType } from './fixtures.test.helpers.ts'
+import { GROUP, MINT, PROGRAM, STATE, account, encodeType } from './fixtures.test.helpers.ts'
 import {
   type MemberRemoteTokensMeaning,
   type MemberSectionEntry,
@@ -236,5 +237,28 @@ describe('review n-3: a later chunk whose simulation plus extra passes 1.4M is p
       200,
     )
     assert.ok(sizes.length > 3 && sizes.every((n) => n <= 43), String(sizes))
+  })
+})
+
+describe('review m-2: the join follow-up names who signs it', () => {
+  it('the chains a join defers are added by a CONNECTION, CONFIG or TOKEN_MANAGER holder, not the pool owner', async () => {
+    const accounts = groupAccounts({
+      patch: (g) => {
+        Object.assign(g, { openMembership: true })
+        Object.assign(g.parity as object, { rateLimitDecimals: 9, rateLimitDecimalsSet: true })
+        Object.assign(g.admin as object, { feeRecipient: OWNER })
+      },
+    })
+    put(accounts, STATE, ownedState())
+    const r = await POOL_GROUP_MEMBERSHIP_OPERATIONS.joinPoolGroup.generate(chainFrom(accounts), {
+      ...base(POOL_OWNER),
+      expectedOwner: OWNER.toBase58(),
+      poolGroupMembers: upsertOf(0, 60),
+    })
+    const follow = r.followUps?.find((f) => f.operation === 'setPoolGroupMemberRemoteTokens')
+    // update_member_remote_tokens: token_gate(CONNECTION) (state.rs:2008-2012); the token owner
+    // may not list a new chain (owner_transition_ok, member_section.rs:214-223)
+    assert.deepEqual(follow?.signerRoles, ['CONNECTION_ROLE', 'CONFIG_ROLE', 'TOKEN_MANAGER_ROLE'])
+    assert.match(follow!.reason, /unlisted/)
   })
 })

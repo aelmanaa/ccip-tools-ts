@@ -168,6 +168,8 @@ export type PoolGroupFollowUp = {
   reason: string
   /** Its inputs, when known. */
   inputs?: Record<string, unknown>
+  /** The pool group roles its signer must hold one of, when the write's own signer may not. */
+  signerRoles?: PoolGroupRole[]
 }
 
 /** The unsigned result of every pool-group write: transactions plus what a reviewer needs. */
