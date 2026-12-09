@@ -3,13 +3,14 @@
  * update semantics as a pure simulator, and the planner that splits a list change into update
  * chunks.
  *
- * Program of record: chainlink-ccip-solana f00a2e9 (branch `solana-groups-2i-d`),
+ * Program of record: chainlink-ccip-solana 9aa10b7 (branch `solana-groups-2i-d`, fix rounds 1-2),
  * `base-token-pool/src/member_section.rs`: `check_update_shape` (the shape refusals and their
  * order), `plan_update` (the merge targets, the not-listed and cap refusals, the appended
  * entries), `execute_update` (the compaction and byte order), `validate_section` (the re-check),
  * `owner_transition_ok` / `owner_uniform_ok` (the token owner's gate); and
  * `burnmint-token-pool/src/instructions/groups/members.rs` `update_member_remote_tokens` (the
- * refusal order: shape, not listed, cap, signer).
+ * refusal order: shape, not listed, cap, signer, the rent receiver's signer, the rent receiver
+ * account; a rent-receiver-only update skips the shape).
  *
  * The section is the Borsh `Vec<MemberRemoteToken>` at offset 114 of a `GroupMember`: an explicit
  * entry has chains and a token, the exclusion entry chains and an empty token (decimals 0), the
@@ -21,6 +22,8 @@
  */
 
 import { Buffer } from 'buffer'
+
+import type { PublicKey } from '@solana/web3.js'
 
 import { CCTParamsInvalidError } from '../../errors.ts'
 
@@ -42,8 +45,17 @@ export type MemberUniformUpdate =
 export type MemberRemoteTokensUpdate = {
   remove: bigint[]
   set: MemberSectionEntry[]
+  /**
+   * A new rent receiver for the member (the token owner only; the update's rent receiver account
+   * must be it). Alone (nothing removed or set, `keep`) it is a receiver-only update.
+   */
+  rentReceiver?: PublicKey
   uniform: MemberUniformUpdate
 }
+
+/** Whether `u` only changes the rent receiver (the program's `receiver_only`). @internal */
+export const isReceiverOnlyUpdate = (u: MemberRemoteTokensUpdate): boolean =>
+  !!u.rentReceiver && !u.remove.length && !u.set.length && u.uniform.kind === 'keep'
 
 /** The refusals the simulator models, by program error name. @internal */
 export type MemberUpdateRefusal =
@@ -51,6 +63,7 @@ export type MemberUpdateRefusal =
   | 'InvalidMemberRemoteTokens'
   | 'MemberRemoteChainNotListed'
   | 'Unauthorized'
+  | 'InvalidRentReceiver'
 
 /** The simulator's answer. @internal */
 export type MemberUpdateOutcome =
@@ -168,6 +181,9 @@ const refuse = (error: MemberUpdateRefusal, reason: string): MemberUpdateOutcome
  * sorted `drop` list (`remove` and every `set` chain).
  */
 function checkShape(u: MemberRemoteTokensUpdate): MemberUpdateOutcome | bigint[] {
+  // fix round 1 (SDK review r4 m-3): a receiver-only update is not an empty update; the shape is
+  // not checked (members.rs `receiver_only`)
+  if (isReceiverOnlyUpdate(u)) return []
   if (!u.remove.length && !u.set.length && u.uniform.kind === 'keep')
     return refuse('InvalidInputs', 'the update changes nothing')
   const invalid = (reason: string) => refuse('InvalidMemberRemoteTokens', reason)
@@ -202,9 +218,11 @@ function checkShape(u: MemberRemoteTokensUpdate): MemberUpdateOutcome | bigint[]
 }
 
 /**
- * `update_member_remote_tokens` on `section`, offline: the shape refusals, then a removed chain not
- * listed (`MemberRemoteChainNotListed`), then the cap (`InvalidMemberRemoteTokens`), then, with
- * `owner`, the token owner's gate (`Unauthorized`; a role holder passes it), then the re-validation.
+ * `update_member_remote_tokens` on `section`, offline: the shape refusals (none for a
+ * receiver-only update), then a removed chain not listed (`MemberRemoteChainNotListed`), then the
+ * cap (`InvalidMemberRemoteTokens`), then, with `owner`, the token owner's gate (`Unauthorized`; a
+ * role holder passes it), then, with `tokenOwner: false`, a new rent receiver (`Unauthorized`), then, with `rentReceiverAccount`, the passed rent receiver account against the
+ * receiver after the update (`InvalidRentReceiver`), then the re-validation.
  * On success the section is the program's, entry for entry and byte for byte: untouched entries
  * keep their place (chains removed in place, an emptied explicit or exclusion entry deleted); then
  * appended, each explicit `set` entry (the surviving chains of its merge target, the first old
@@ -212,14 +230,21 @@ function checkShape(u: MemberRemoteTokensUpdate): MemberUpdateOutcome | bigint[]
  * the exclusion entry (its old survivors, then the new chains) when the update sets one, and the
  * new uniform entry.
  *
- * Not modelled: the account checks before the shape (approver, accounts, `State`, member, mint)
- * and the rent receiver after the signer.
+ * Not modelled: the account checks before the shape (approver, accounts, `State`, member, mint).
+ * @param opts - `owner`: the signer is the token owner holding no role (its gate applies);
+ *   `tokenOwner`: whether the signer is the token owner, which a new rent receiver needs (`owner`
+ *   implies it; omitted, the receiver's signer is not checked); `rentReceiverAccount`: the
+ *   member's current receiver and the account passed (omitted, not checked).
  * @internal
  */
 export function simulateMemberRemoteTokensUpdate(
   section: readonly MemberSectionEntry[],
   update: MemberRemoteTokensUpdate,
-  opts: { owner?: { memberList: boolean } } = {},
+  opts: {
+    owner?: { memberList: boolean }
+    tokenOwner?: boolean
+    rentReceiverAccount?: { current: PublicKey; passed: PublicKey }
+  } = {},
 ): MemberUpdateOutcome {
   const shape = checkShape(update)
   if (!Array.isArray(shape)) return shape
@@ -281,6 +306,16 @@ export function simulateMemberRemoteTokensUpdate(
     )
       return refuse('Unauthorized', 'the token owner may not set a new uniform entry')
   }
+  // as `set`: only the token owner changes the rent receiver; the account passed must be the
+  // receiver after the update (`require_rent_receiver`, on every update)
+  if (update.rentReceiver && (opts.tokenOwner ?? (opts.owner ? true : undefined)) === false)
+    return refuse('Unauthorized', 'only the token owner sets a new rent receiver')
+  const account = opts.rentReceiverAccount
+  if (account && !account.passed.equals(update.rentReceiver ?? account.current))
+    return refuse(
+      'InvalidRentReceiver',
+      `the rent receiver account ${account.passed.toBase58()} is not the member's receiver after the update`,
+    )
   const survivors = (e: MemberSectionEntry | undefined) =>
     e ? e.chains.filter((c) => !drop.has(c)) : []
   const out: MemberSectionEntry[] = []
@@ -395,10 +430,14 @@ export function memberUpdateSteps(
 
 /**
  * The update of a run of steps: the removals (in step order), one `set` entry per token and
- * decimals (in first-step order), one exclusion entry, and the uniform change.
+ * decimals (in first-step order), one exclusion entry, the uniform change, and `rentReceiver` when
+ * given.
  * @internal
  */
-export function memberUpdateOf(steps: readonly MemberUpdateStep[]): MemberRemoteTokensUpdate {
+export function memberUpdateOf(
+  steps: readonly MemberUpdateStep[],
+  rentReceiver?: PublicKey,
+): MemberRemoteTokensUpdate {
   const remove: bigint[] = []
   const entries = new Map<string, MemberSectionEntry>()
   let uniform: MemberUniformUpdate = { kind: 'keep' }
@@ -414,7 +453,7 @@ export function memberUpdateOf(steps: readonly MemberUpdateStep[]): MemberRemote
   }
   // the exclusion entry after the explicit ones (as the program appends them)
   const set = [...entries.values()].sort((a, b) => Number(isExclusion(a)) - Number(isExclusion(b)))
-  return { remove, set, uniform }
+  return { remove, set, ...(rentReceiver && { rentReceiver }), uniform }
 }
 
 /**
@@ -442,9 +481,17 @@ export type MemberUpdateChunk = {
  *   it needs (the program applies them first): so every update stays valid on its own against
  *   `before` (its simulation before the earlier ones land) and after the earlier ones;
  * - every update is replayed by {@link simulateMemberRemoteTokensUpdate}, and the last section must
- *   mean `target` exactly.
+ *   mean `target` exactly;
+ * - a new rent receiver rides in the **last** update (or is a receiver-only update of its own when
+ *   it does not fit there, or when the list does not change). The program checks the passed rent
+ *   receiver account against the member's receiver on every update (`require_rent_receiver`), and
+ *   every update is simulated before the earlier ones land: so every earlier update passes the
+ *   current receiver, and the last one passes the new one as both its param and its account, each
+ *   valid on the current account. A partial run leaves the receiver unchanged, and running the
+ *   write again re-plans the rest with it.
  * @param operation - The write, for errors.
  * @param fits - Whether an update (with the steps it carries) fits one transaction.
+ * @param opts - `rentReceiver`: the member's new rent receiver.
  * @returns the updates (none when nothing changes)
  * @throws {@link CCTParamsInvalidError} (`budget`) if one step alone does not fit (`fits` refuses
  *   a single-step update); (`upsert`) if the replay disagrees with `target` (an SDK defect)
@@ -455,6 +502,7 @@ export async function planMemberRemoteTokensUpdates(
   before: readonly MemberSectionEntry[],
   target: MemberRemoteTokensMeaning,
   fits: (update: MemberRemoteTokensUpdate, steps: readonly MemberUpdateStep[]) => Promise<boolean>,
+  opts: { rentReceiver?: PublicKey } = {},
 ): Promise<MemberUpdateChunk[]> {
   const steps = memberUpdateSteps(before, target)
   const removals = steps.filter((s) => s.kind === 'remove')
@@ -519,11 +567,24 @@ export async function planMemberRemoteTokensUpdates(
     if (!(await fits(memberUpdateOf([step]), [step]))) throw tooBig(step)
     run = [step]
   }
+  // the rent receiver rides in the last update, else alone after it (see above)
+  const receiver = opts.rentReceiver
+  const rides = !!receiver && run.length > 0 && (await fits(memberUpdateOf(run, receiver), run))
   close()
+  if (receiver && !rides) {
+    if (!(await fits(memberUpdateOf([], receiver), [])))
+      throw new CCTParamsInvalidError(
+        operation,
+        'budget',
+        'one update_member_remote_tokens with only the new rent receiver does not fit a transaction',
+      )
+    runs.push([])
+  }
+  const receiverAt = receiver ? runs.length - 1 : -1
   const chunks: MemberUpdateChunk[] = []
   let section = [...before]
-  for (const r of runs) {
-    const update = memberUpdateOf(r)
+  for (const [i, r] of runs.entries()) {
+    const update = memberUpdateOf(r, i === receiverAt ? receiver : undefined)
     const out = simulateMemberRemoteTokensUpdate(section, update)
     if (!out.ok) throw defect(`a planned update is refused (${out.error}): ${out.reason}`)
     // review m7 / the cap rule: each update is valid on its own against `before`, too

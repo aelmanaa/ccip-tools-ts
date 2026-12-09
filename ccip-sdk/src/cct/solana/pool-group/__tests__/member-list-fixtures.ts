@@ -99,10 +99,12 @@ export function accountsWith(
     patch?: (g: Record<string, unknown>) => void
     /** Roles HOLDER holds (default: CONNECTION_ROLE). */
     roles?: string[]
+    /** Who holds them (default: HOLDER). */
+    holder?: PublicKey
   } = {},
 ): Accounts {
   const a = groupAccounts({
-    inline: (o.roles ?? ['CONNECTION_ROLE']).map((r) => [r, [HOLDER]]),
+    inline: (o.roles ?? ['CONNECTION_ROLE']).map((r) => [r, [o.holder ?? HOLDER]]),
     ...(o.patch && { patch: o.patch }),
   })
   put(a, MEMBER, memberData(section, { ...(o.payers && { payers: o.payers }) }))

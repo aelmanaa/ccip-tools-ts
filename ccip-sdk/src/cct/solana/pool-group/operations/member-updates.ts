@@ -3,11 +3,12 @@
  * updates, and the items of a member list change too large for one `set_member_remote_tokens`
  * (split by {@link planMemberRemoteTokensUpdates}, each update checked to fit one transaction).
  *
- * Program of record: chainlink-ccip-solana f00a2e9, `burnmint-token-pool/src/instructions/groups/
+ * Program of record: chainlink-ccip-solana 9aa10b7, `burnmint-token-pool/src/instructions/groups/
  * members.rs` `update_member_remote_tokens`: the `GroupMembers` accounts of
  * `set_member_remote_tokens`, then the remaining `[ProviderConfig (optional), State, GroupMember
  * (w), rent receiver (w)]` and the signer's role grants last (`take_role_grants!`); the rent
- * receiver is the member's own (`require_rent_receiver` on every update).
+ * receiver account is the member's receiver after the update (`require_rent_receiver` on every
+ * update: the new one when the update carries `rent_receiver`, which only the token owner sets).
  *
  * @packageDocumentation
  */
@@ -63,7 +64,7 @@ const idlUpdate = (mint: PublicKey, u: MemberRemoteTokensUpdate) => ({
     token: { address: e.token },
     decimals: e.decimals,
   })),
-  rentReceiver: null,
+  rentReceiver: u.rentReceiver ?? null,
   uniform:
     u.uniform.kind === 'keep'
       ? { keep: {} }
@@ -74,7 +75,8 @@ const idlUpdate = (mint: PublicKey, u: MemberRemoteTokensUpdate) => ({
 
 /**
  * `update_member_remote_tokens` for one member: `GroupMembers` (no approver) and the remaining
- * `[State, GroupMember (w), rent receiver (w)]`; the signer's grants are appended by the write
+ * `[State, GroupMember (w), rent receiver (w)]` (the update's new receiver when it carries one,
+ * else the member's `rentReceiver`); the signer's grants are appended by the write
  * base. No group `ProviderConfig` is passed, as `set_member_remote_tokens` passes none: the token
  * owner's removals are then judged strictly while the group has a remote-token source.
  * @internal
@@ -99,7 +101,7 @@ export function updateMemberRemoteTokensInstruction(
     .remainingAccounts([
       meta(member.state, false),
       meta(poolGroupPdas.groupMember(ref.program, member.mint), true),
-      meta(member.rentReceiver, true),
+      meta(update.rentReceiver ?? member.rentReceiver, true),
     ])
     .instruction()
 }
@@ -129,9 +131,11 @@ export function decodedMemberUpdate(data: unknown): {
   const mint = field(params, 'mint')
   const uniform = field(params, 'uniform')
   const set = field(uniform, 'set')
+  const receiver = field(params, 'rentReceiver')
   return {
     mint: mint instanceof PublicKey ? mint : undefined,
     update: {
+      ...(receiver instanceof PublicKey && { rentReceiver: receiver }),
       remove: (() => {
         const r = field(params, 'remove')
         return (Array.isArray(r) ? r : []).map((c: unknown) => bigField(c) ?? 0n)
@@ -218,8 +222,8 @@ export function replayMemberUpdates(
 }
 
 /**
- * The CU each stored chain costs an update, by the program's per-chain loops at f00a2e9
- * (`base-token-pool/src/member_section.rs`): up to three binary searches over the update's `drop`
+ * The CU each stored chain costs an update, by the program's per-chain loops at f00a2e9 (the same
+ * at 9aa10b7: fix round 1 sized the re-check's buffer only) (`base-token-pool/src/member_section.rs`): up to three binary searches over the update's `drop`
  * list (`plan_update` for every stored chain `:541-545`; then `survivors_of` for a lifted target
  * `:603-608`, or `execute_update`'s survivor count and, for an entry that changes or moves, its copy
  * loop `:698-718`), each a chain read and `ceil(log2(drop + 1))` steps at 24 CU; one 8-byte copy or
@@ -262,7 +266,8 @@ export function updateComputeExtra(
  * order. Every chunk is valid on its own against the current list (it is simulated before the
  * earlier ones land) and the plan ends at `target` exactly ({@link planMemberRemoteTokensUpdates}).
  * A later chunk whose simulation plus {@link updateComputeExtra} passes 1.4M CU is planned again
- * with chunks half its length (review 43 n-3).
+ * with chunks half its length (review 43 n-3). A new rent receiver (`member.newRentReceiver`) rides
+ * in the last chunk, or is a receiver-only update ({@link planMemberRemoteTokensUpdates}).
  * @param postludeOf - The instructions a chunk's transaction carries after the update (for the
  *   chains its steps touch).
  * @throws {@link CCTParamsInvalidError} (`budget`) if one chain's change does not fit a transaction
@@ -276,6 +281,8 @@ export async function memberUpdateItems(
     mint: PublicKey
     state: PublicKey
     rentReceiver: PublicKey
+    /** The member's new rent receiver, if the write changes it (token owner only). */
+    newRentReceiver?: PublicKey
     section: readonly MemberSectionEntry[]
   },
   target: MemberRemoteTokensMeaning,
@@ -318,6 +325,7 @@ export async function memberUpdateItems(
       member.section,
       target,
       async (update, steps) => steps.length <= cap && checks.fits([await itemOf(update, steps)]),
+      member.newRentReceiver ? { rentReceiver: member.newRentReceiver } : {},
     )
     let now: readonly MemberSectionEntry[] = member.section
     const items: PoolGroupPackItem[] = []

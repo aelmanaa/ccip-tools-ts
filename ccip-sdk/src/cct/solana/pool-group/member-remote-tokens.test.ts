@@ -10,6 +10,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
+import { PublicKey } from '@solana/web3.js'
+
 import {
   CORRUPT_CASES,
   corruptCase,
@@ -25,6 +27,7 @@ import {
   type MemberSectionEntry,
   MAX_MEMBER_REMOTE_CHAINS,
   encodeMemberSection,
+  isReceiverOnlyUpdate,
   meaningOf,
   memberUpdateSteps,
   planMemberRemoteTokensUpdates,
@@ -446,5 +449,160 @@ describe('2i-d planner (design §12, review m7)', () => {
       assert.equal(new Set(chains).size, chains.length, 'a chain in two updates')
     }
     assert.ok(i > 100)
+  })
+})
+
+/** Keys for the rent receiver cases (32 bytes each; only `equals` is read). */
+const KEY_A = new PublicKey(Buffer.alloc(32, 0xa1))
+const KEY_B = new PublicKey(Buffer.alloc(32, 0xb2))
+
+describe('2i-d fix rounds 1-2: the rent receiver in update_member_remote_tokens (9aa10b7)', () => {
+  const old = [e([1, 2], token(1, 20), 18), e([3], NONE, 0)]
+  const withReceiver = (u: MemberRemoteTokensUpdate, r = KEY_B): MemberRemoteTokensUpdate => ({
+    ...u,
+    rentReceiver: r,
+  })
+  const outcome = (
+    u: MemberRemoteTokensUpdate,
+    opts: Parameters<typeof simulateMemberRemoteTokensUpdate>[2] = {},
+  ) => {
+    const out = simulateMemberRemoteTokensUpdate(old, u, opts)
+    return out.ok ? 'ok' : out.error
+  }
+
+  it('a receiver-only update is accepted and leaves the list as it is; an empty one stays InvalidInputs', () => {
+    const only = withReceiver(up([], []))
+    assert.ok(isReceiverOnlyUpdate(only))
+    const out = simulateMemberRemoteTokensUpdate(old, only, { tokenOwner: true })
+    assert.ok(out.ok)
+    assert.deepEqual(out.section, old)
+    assert.deepEqual([out.chainCount, out.entryCount], [3, 2])
+    assert.equal(outcome(up([], [])), 'InvalidInputs')
+    // a Clear (or any change) with a receiver is not receiver-only: the shape is checked
+    assert.ok(!isReceiverOnlyUpdate(withReceiver(up([], [], { kind: 'clear' }))))
+    assert.equal(
+      outcome(withReceiver(up([], [e([], token(2, 20), 18)])), { tokenOwner: true }),
+      'InvalidMemberRemoteTokens',
+    )
+  })
+
+  it("refusal order (members.rs): shape, not listed, cap, the owner's gate, the receiver's signer, the receiver account", () => {
+    const account = (passed: PublicKey) => ({ current: KEY_A, passed })
+    // not listed comes before the receiver's signer
+    assert.equal(outcome(withReceiver(up([9], []))), 'MemberRemoteChainNotListed')
+    // the owner's gate (a new token) refuses first, with its own reason
+    const gate = simulateMemberRemoteTokensUpdate(
+      old,
+      withReceiver(up([], [e([9], token(3, 20), 18)])),
+      {
+        owner: { memberList: false },
+        rentReceiverAccount: account(KEY_A),
+      },
+    )
+    assert.ok(
+      !gate.ok && gate.error === 'Unauthorized' && /may not change chain 9/.test(gate.reason),
+    )
+    // a role holder (gate passed) that is not the token owner: Unauthorized for the receiver,
+    // before the account check
+    const role = simulateMemberRemoteTokensUpdate(
+      old,
+      withReceiver(up([], [e([9], token(3, 20), 18)])),
+      {
+        tokenOwner: false,
+        rentReceiverAccount: account(KEY_A),
+      },
+    )
+    assert.ok(!role.ok && role.error === 'Unauthorized' && /rent receiver/.test(role.reason))
+    // the token owner: the account must be the new receiver
+    const owner = { owner: { memberList: false } }
+    assert.equal(
+      outcome(withReceiver(up([], [e([7], NONE, 0)])), {
+        ...owner,
+        rentReceiverAccount: account(KEY_A),
+      }),
+      'InvalidRentReceiver',
+    )
+    assert.equal(
+      outcome(withReceiver(up([], [e([7], NONE, 0)])), {
+        ...owner,
+        rentReceiverAccount: account(KEY_B),
+      }),
+      'ok',
+    )
+    // a role holder that also owns the token
+    assert.equal(
+      outcome(withReceiver(up([], [e([9], token(3, 20), 18)])), {
+        tokenOwner: true,
+        rentReceiverAccount: account(KEY_B),
+      }),
+      'ok',
+    )
+    // without a new receiver the account must be the member's own
+    assert.equal(
+      outcome(up([1], []), { rentReceiverAccount: account(KEY_B) }),
+      'InvalidRentReceiver',
+    )
+    assert.equal(outcome(up([1], []), { rentReceiverAccount: account(KEY_A) }), 'ok')
+  })
+
+  it('the planner puts the receiver in the last update; every earlier update is valid on the current account, the last too', async () => {
+    const want = target(distinct(1, 120))
+    const chunks = await planMemberRemoteTokensUpdates('test', [], want, byBytes(), {
+      rentReceiver: KEY_B,
+    })
+    assert.ok(chunks.length > 3)
+    assert.deepEqual(
+      chunks.map((c) => !!c.update.rentReceiver),
+      chunks.map((_, i) => i === chunks.length - 1),
+    )
+    assert.ok(chunks.at(-1)!.update.rentReceiver!.equals(KEY_B))
+    assert.ok(chunks.at(-1)!.steps.length > 0, 'it rides with the last steps')
+    // simulated before the earlier ones land: each against the starting list and current receiver,
+    // passing the account the builder passes (the update's receiver, else the member's)
+    for (const c of chunks) {
+      const passed = c.update.rentReceiver ?? KEY_A
+      const out = simulateMemberRemoteTokensUpdate([], c.update, {
+        tokenOwner: true,
+        rentReceiverAccount: { current: KEY_A, passed },
+      })
+      assert.ok(out.ok, out.ok ? '' : out.reason)
+    }
+    assert.ok(sameMeaning(meaningOf(chunks.at(-1)!.section), want))
+  })
+
+  it('a receiver that does not fit the last update, or a list that does not change: a receiver-only update', async () => {
+    const want = target(distinct(1, 120))
+    const plain = await planMemberRemoteTokensUpdates('test', [], want, byBytes())
+    // a transaction that cannot take the receiver with any list change: it goes alone, last
+    const noRide = async (u: MemberRemoteTokensUpdate) =>
+      (await byBytes()(u)) && !(u.rentReceiver && (u.set.length || u.remove.length))
+    const split = await planMemberRemoteTokensUpdates('test', [], want, noRide, {
+      rentReceiver: KEY_B,
+    })
+    assert.equal(split.length, plain.length + 1)
+    assert.deepEqual(
+      split.slice(0, -1).map((c) => c.update),
+      plain.map((c) => c.update),
+    )
+    assert.ok(isReceiverOnlyUpdate(split.at(-1)!.update))
+    assert.deepEqual(split.at(-1)!.section, plain.at(-1)!.section)
+    // no change at all: exactly one receiver-only update
+    const list = distinct(1, 256)
+    const only = await planMemberRemoteTokensUpdates('test', list, target(list), byBytes(), {
+      rentReceiver: KEY_B,
+    })
+    assert.equal(only.length, 1)
+    assert.deepEqual(only[0]!.steps, [])
+    assert.ok(isReceiverOnlyUpdate(only[0]!.update))
+    assert.deepEqual(only[0]!.section, list)
+    // without a receiver, nothing to do
+    assert.deepEqual(await planMemberRemoteTokensUpdates('test', list, target(list), byBytes()), [])
+    // a receiver-only update that does not fit is a named budget refusal
+    await assert.rejects(
+      planMemberRemoteTokensUpdates('test', list, target(list), async () => false, {
+        rentReceiver: KEY_B,
+      }),
+      /only the new rent receiver/,
+    )
   })
 })

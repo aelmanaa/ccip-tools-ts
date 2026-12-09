@@ -1927,7 +1927,13 @@ export type JoinPoolGroupResult = {
  * `upsert` and `removeChains`, and writes the result (the instruction replaces the list).
  */
 export type SetPoolGroupMemberRemoteTokensParams = PoolGroupWriteParams & {
-  /** Replaces the members' rent receiver (system-owned, non-executable). */
+  /**
+   * Replaces the rent receiver of every member the write names (system-owned, non-executable; the
+   * pool owner only). To change only the receiver, name the member in `upsert` with
+   * `remoteTokens: []`. On a 2i-d program that is a receiver-only `update_member_remote_tokens`
+   * (any list size); with a list change written in update chunks, it rides in the member's last
+   * chunk.
+   */
   rentReceiver?: string
   /** Per token: entries to add or replace, keyed by chain; other chains are kept. */
   upsert?: PoolGroupMemberEntry[]

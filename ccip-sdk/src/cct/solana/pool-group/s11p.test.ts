@@ -1,5 +1,5 @@
 /**
- * S11 2i-d (program f00a2e9): the `2i-d` stage, the `update_member_remote_tokens` builder and its
+ * S11 2i-d (program f00a2e9; fix rounds 1-2 at 9aa10b7: the rent receiver in updates): the `2i-d` stage, the `update_member_remote_tokens` builder and its
  * proposal decode, `setPoolGroupMemberRemoteTokens` writing a list too large for one transaction as
  * update chunks (and keeping the uniform entry on a whole-list write), the join that lists what
  * fits and leaves the rest to a follow-up, the event `GroupMemberRemoteTokensUpdated`, error 6215,
@@ -16,7 +16,6 @@ import { type PublicKey, Keypair, PublicKey as Key } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { parseSolanaLogs } from '../../../solana/utils.ts'
-import { CCTParamsInvalidError } from '../../errors.ts'
 import { HOLDER, OWNER, POOL_OWNER, base, groupAccounts, put } from './__tests__/b1-fixtures.ts'
 import {
   EVM,
@@ -188,23 +187,6 @@ describe('S11 2i-d: setPoolGroupMemberRemoteTokens in update chunks', () => {
     // once removals start, no later update adds chains (they go last)
     const firstRemoval = updates.findIndex((u) => u.remove.length > 0)
     assert.ok(updates.slice(firstRemoval + 1).every((u) => !u.set.length))
-  })
-
-  it('a rent receiver change with a list that needs chunks is refused (only a whole-list set changes it)', async () => {
-    const accounts = accountsWith(distinct(0, 10))
-    const receiver = Keypair.generate().publicKey
-    accounts.set(receiver.toBase58(), {
-      data: Buffer.alloc(0),
-      owner: new Key('11111111111111111111111111111111'),
-    })
-    await assert.rejects(
-      op.generate(chainFrom(accounts), {
-        ...base(POOL_OWNER),
-        rentReceiver: receiver.toBase58(),
-        upsert: upsertOf(10, 110),
-      }),
-      (e: unknown) => e instanceof CCTParamsInvalidError,
-    )
   })
 
   it('a proposal of update chunks re-checks: replayed on the member list it was built on', async () => {
@@ -503,5 +485,170 @@ describe('S11 2i-d: event, error, reads', () => {
     assert.equal(memberHas(list, EVM[0]!, { token: evmToken(0), decimals: 6 }), false)
     assert.equal(memberHas(list, EVM[1]!, { token: evmToken(0), decimals: 18 }), false)
     assert.equal(memberHas(list, EVM[2]!, { token: evmToken(0), decimals: 18 }), false)
+  })
+})
+
+describe('S11 2i-d fix rounds 1-2: the rent receiver in update chunks (9aa10b7)', () => {
+  /** A system-owned receiver account in `accounts`. */
+  const receiverIn = (accounts: ReturnType<typeof accountsWith>) => {
+    const receiver = Keypair.generate().publicKey
+    accounts.set(receiver.toBase58(), {
+      data: Buffer.alloc(0),
+      owner: new Key('11111111111111111111111111111111'),
+    })
+    return receiver
+  }
+  const updatesOf = (r: Awaited<ReturnType<typeof op.generate>>) =>
+    programIxs(r).map((ix) => ({
+      ix,
+      ...decodedMemberUpdate(poolGroupsCoder.instruction.decode(ix.data)!.data),
+    }))
+
+  it('a receiver change with a list that needs chunks rides in the last update; earlier ones pass the current receiver', async () => {
+    // the pool owner also holds CONNECTION: it may add chains and change the receiver
+    const accounts = accountsWith(distinct(0, 10), { holder: POOL_OWNER })
+    const receiver = receiverIn(accounts)
+    const r = await op.generate(chainFrom(accounts), {
+      ...base(POOL_OWNER),
+      rentReceiver: receiver.toBase58(),
+      upsert: upsertOf(10, 110),
+    })
+    const updates = updatesOf(r)
+    assert.ok(updates.length > 3, String(updates.length))
+    assert.ok(updates.every((u) => nameOf(u.ix) === 'updateMemberRemoteTokens'))
+    let section = distinct(0, 10)
+    for (const [i, { ix, update }] of updates.entries()) {
+      const last = i === updates.length - 1
+      assert.equal(!!update.rentReceiver, last, `update ${i} carries the receiver`)
+      // the rent receiver account: the member's until the last update, then the new one
+      const account = ix.keys.at(-1)!
+      assert.ok(account.pubkey.equals(last ? receiver : POOL_OWNER) && account.isWritable)
+      // valid before the earlier ones land (against the stored list and receiver), and in turn
+      for (const from of [distinct(0, 10), section]) {
+        const out = simulateMemberRemoteTokensUpdate(from, update, {
+          tokenOwner: true,
+          rentReceiverAccount: { current: POOL_OWNER, passed: account.pubkey },
+        })
+        assert.ok(out.ok, out.ok ? '' : out.reason)
+      }
+      const out = simulateMemberRemoteTokensUpdate(section, update)
+      assert.ok(out.ok)
+      section = out.section
+    }
+    assert.ok(updates.at(-1)!.update.rentReceiver!.equals(receiver))
+    assert.ok(sameMeaning(meaningOf(section), meaningOf(distinct(0, 120))))
+  })
+
+  it('a receiver-only change on a 256-chain member is one receiver-only update (no list rewrite)', async () => {
+    const accounts = accountsWith(distinct(0, 256))
+    const receiver = receiverIn(accounts)
+    const r = await op.generate(chainFrom(accounts), {
+      ...base(POOL_OWNER),
+      rentReceiver: receiver.toBase58(),
+      upsert: [{ tokenAddress: MINT.toBase58(), remoteTokens: [] }],
+    })
+    const ixs = programIxs(r)
+    assert.deepEqual(ixs.map(nameOf), ['updateMemberRemoteTokens'])
+    // the program's layout: mint, remove [], set [], rent_receiver Some, uniform Keep (last)
+    assert.deepEqual(
+      Buffer.from(ixs[0]!.data),
+      Buffer.concat([
+        createHash('sha256').update('global:update_member_remote_tokens').digest().subarray(0, 8),
+        MINT.toBuffer(),
+        u32(0),
+        u32(0),
+        Buffer.from([1]),
+        receiver.toBuffer(),
+        Buffer.from([0]),
+      ]),
+    )
+    const tail = ixs[0]!.keys.slice(-3)
+    assert.ok(tail[1]!.pubkey.equals(MEMBER) && tail[2]!.pubkey.equals(receiver))
+    assert.ok(tail[2]!.isWritable)
+  })
+
+  it('on 2i-d a receiver-only change uses the update whatever the list size; below 2i-d it stays a set', async () => {
+    const accounts = accountsWith(distinct(0, 3))
+    const receiver = receiverIn(accounts)
+    const params = {
+      ...base(POOL_OWNER),
+      rentReceiver: receiver.toBase58(),
+      upsert: [{ tokenAddress: MINT.toBase58(), remoteTokens: [] }],
+    }
+    const d = await op.generate(chainFrom(accounts), params)
+    assert.deepEqual(programIxs(d).map(nameOf), ['updateMemberRemoteTokens'])
+    const b3a = await op.generate(chainFrom(accounts, '2i-b3a'), params)
+    assert.deepEqual(programIxs(b3a).map(nameOf), ['setMemberRemoteTokens'])
+  })
+
+  it('a receiver change from a role holder that does not own the token is still refused', async () => {
+    const accounts = accountsWith(distinct(0, 10))
+    const receiver = receiverIn(accounts)
+    await assert.rejects(
+      op.generate(chainFrom(accounts), {
+        ...base(HOLDER),
+        rentReceiver: receiver.toBase58(),
+        upsert: upsertOf(10, 110),
+      }),
+      isParam('rentReceiver', /pool owner/),
+    )
+  })
+
+  it('rentReceiver alone, with no member named, is refused (it named no member to write)', async () => {
+    const accounts = accountsWith(distinct(0, 3))
+    const receiver = receiverIn(accounts)
+    await assert.rejects(
+      op.generate(chainFrom(accounts), { ...base(POOL_OWNER), rentReceiver: receiver.toBase58() }),
+      isParam('upsert', /remoteTokens: \[\]/),
+    )
+  })
+
+  it('a proposal whose last chunk carries the receiver re-checks with it', async () => {
+    const accounts = accountsWith(distinct(0, 10), { holder: POOL_OWNER })
+    const receiver = receiverIn(accounts)
+    const chain = chainFrom(accounts)
+    const r = await op.generate(chain, {
+      ...base(POOL_OWNER),
+      rentReceiver: receiver.toBase58(),
+      upsert: upsertOf(10, 110),
+    })
+    assert.ok(r.snapshot)
+    const check = await op.recheck(
+      chain,
+      { program: PROGRAM, group: GROUP },
+      r.snapshot,
+      r.transactions,
+    )
+    assert.equal(check.ok, true, JSON.stringify(check.changed))
+  })
+
+  it('the builder writes Some(receiver) before the uniform, and the decoder reads it back', () => {
+    const receiver = Keypair.generate().publicKey
+    const data = poolGroupsCoder.instruction.encode('updateMemberRemoteTokens', {
+      params: {
+        mint: MINT,
+        remove: [new BN(5)],
+        set: [],
+        rentReceiver: receiver,
+        uniform: { clear: {} },
+      },
+    })
+    const b = Buffer.alloc(8)
+    b.writeBigUInt64LE(5n)
+    assert.deepEqual(
+      Buffer.from(data).subarray(8),
+      Buffer.concat([
+        MINT.toBuffer(),
+        u32(1),
+        b,
+        u32(0),
+        Buffer.from([1]),
+        receiver.toBuffer(),
+        Buffer.from([2]),
+      ]),
+    )
+    const decoded = decodedMemberUpdate(poolGroupsCoder.instruction.decode(Buffer.from(data))!.data)
+    assert.ok(decoded.update.rentReceiver?.equals(receiver))
+    assert.deepEqual(decoded.update.uniform, { kind: 'clear' })
   })
 })

@@ -52,6 +52,7 @@ import {
   type MemberRemoteTokensUpdate,
   type MemberUpdateStep,
   meaningOf,
+  memberUpdateSteps,
 } from '../member-remote-tokens.ts'
 import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
 import {
@@ -1211,12 +1212,14 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         `upsert[${i}].tokenAddress`,
         Reflect.get(Object(m), 'tokenAddress'),
       ).toBase58()
+      // named even with no entry: `remoteTokens: []` with `rentReceiver` changes only the receiver
+      const u = slot(mint)
       for (const [s, t] of parseMemberChains(
         this.name,
         `upsert[${i}].remoteTokens`,
         Reflect.get(Object(m), 'remoteTokens'),
       ))
-        slot(mint).upsert.set(s, t)
+        u.upsert.set(s, t)
     })
     const uniforms: unknown = params.uniformRemoteTokens ?? []
     if (!Array.isArray(uniforms))
@@ -1257,11 +1260,13 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         )
       u.upsert.set(l.remoteChainSelector, { token: Buffer.alloc(0), decimals: 0 })
     }
-    if (!updates.size && params.rentReceiver === undefined)
+    if (!updates.size)
       throw new CCTParamsInvalidError(
         this.name,
         'upsert',
-        'give upsert, removeChains, uniformRemoteTokens or rentReceiver',
+        params.rentReceiver === undefined
+          ? 'give upsert, removeChains, excludeChains or uniformRemoteTokens'
+          : 'name the members whose rent receiver changes: upsert with remoteTokens: [] changes only the receiver',
       )
     const close: unknown = params.closeDroppedLanes
     if (close !== undefined && typeof close !== 'boolean')
@@ -1741,10 +1746,11 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
    * `update_member_remote_tokens` chunks ({@link memberUpdateItems}), each with the lanes it closes
    * (`closeDroppedLanes`) or creates paused (`createLanesPaused`) for the chains it touches. Lanes
    * whose chain no chunk touches (a lane on a chain the list did not hold; a listed chain without
-   * a lane) follow in their own items. The rent receiver changes only with a whole-list
-   * `set_member_remote_tokens`.
-   * @throws {@link CCTParamsInvalidError} (`rentReceiver`) if a member needing chunks also changes
-   *   its rent receiver; (`budget`) if one chain's change does not fit a transaction
+   * a lane) follow in their own items. A new rent receiver rides in a member's last chunk (2i-d fix
+   * round 1); a member whose list does not change gets a receiver-only update instead of a
+   * whole-list `set_member_remote_tokens`, whatever its list's size.
+   * @throws {@link CCTParamsInvalidError} (`budget`) if one chain's change does not fit a
+   *   transaction
    */
   private async chunkedItems(
     chain: SolanaChain,
@@ -1782,8 +1788,12 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
           instructions: attachRoleGrants(parsed.program, parsed.signerGrants, item.instructions),
         },
       ])
-    let allFit = true
-    for (const item of whole) if (!(await fits(item))) allFit = false
+    // a member whose list does not change and whose rent receiver does: a receiver-only update
+    const receiverOnly = (a: (typeof o.after)[number]) =>
+      !!parsed.rentReceiver &&
+      !memberUpdateSteps(memberSectionOf(a.member), { chains: a.chains, uniform: a.uniform }).length
+    let allFit = !o.after.some(receiverOnly)
+    for (const item of whole) if (allFit && !(await fits(item))) allFit = false
     if (allFit) return whole
     const { ref, authority } = parsed
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
@@ -1805,21 +1815,16 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
         ...(own.createdPdas && { createdPdas: own.createdPdas }),
         ...(o.signerRoles && { signerRoles: o.signerRoles }),
       }
-      if (await fits(setItem)) {
+      if (!receiverOnly(a) && (await fits(setItem))) {
         items.push(setItem)
         continue
       }
-      if (parsed.rentReceiver)
-        throw new CCTParamsInvalidError(
-          this.name,
-          'rentReceiver',
-          `the list of ${a.mint} does not fit one set_member_remote_tokens, so it is written in update_member_remote_tokens chunks, which keep the rent receiver: change the rent receiver in a write of its own (a list that fits one transaction)`,
-        )
       const mint = new PublicKey(a.mint)
       const member = {
         mint,
         state: o.pools[i]!.address,
         rentReceiver: new PublicKey(a.member.rentReceiver),
+        ...(parsed.rentReceiver && { newRentReceiver: parsed.rentReceiver }),
       }
       const touched = new Set<bigint>()
       // review M-2: a lane on a chain neither list names is served (or no longer) by the uniform
@@ -1924,8 +1929,11 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       if (at) at.deltas!.push(update)
       else updates.set(mint.toBase58(), { upsert: new Map(), remove: new Set(), deltas: [update] })
     }
-    const set = sets[0]
-    const receiver = set && field(set.data, 'params', 'rentReceiver')
+    // the new rent receiver: a set's, or (2i-d) the update chunk that carries it
+    const receiver = [
+      ...sets.map((s) => field(s.data, 'params', 'rentReceiver')),
+      ...chunks.map((c) => decodedMemberUpdate(c.data).update.rentReceiver),
+    ].find((r) => r instanceof PublicKey)
     const closes = ixs.some((d) => d.name === 'closeGroupLanes')
     // the paused creation is re-planned from current state: the proposal must create exactly
     // the lanes the plan does (the sealed list), each paused both ways
