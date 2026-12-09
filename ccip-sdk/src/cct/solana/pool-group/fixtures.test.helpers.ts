@@ -230,6 +230,8 @@ export function chainConfigV2Data(tail?: Tail, mint = MINT): Buffer {
 }
 
 export type GroupChainOpts = {
+  /** Both direction flags (`set_group_chain_pause`) set. */
+  chainPaused?: boolean
   /** The record's fee is enabled with 192 bytes: it covers long pool data. */
   longFee?: boolean
   /** The RATE_LIMIT decimals binding (default 9, the fixture mint's); `null`: unbound. */
@@ -307,6 +309,7 @@ export function groupChainData(opts: GroupChainOpts = {}): Buffer {
       Object.assign(v, { maxBpsFee: opts.maxBpsFee, maxBpsFeeSet: true })
     // 2i b2: a fenced record and the epoch it was last stamped with
     if (opts.fenced) Object.assign(v, { fenced: true, syncedEpoch: opts.syncedEpoch ?? 0 })
+    if (opts.chainPaused) Object.assign(v, { pausedOutbound: true, pausedInbound: true })
     if (opts.longFee)
       Object.assign(
         (v.policy as { fee: { tokenTransferFeeConfig: Record<string, unknown> } }).fee

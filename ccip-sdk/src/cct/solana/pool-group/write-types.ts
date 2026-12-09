@@ -1192,8 +1192,11 @@ export type SetPoolGroupChainPauseParams = PoolGroupWriteParams & {
   /** The inbound flag; kept when omitted. */
   pausedInbound?: boolean
   /**
-   * The (member, chain) pairs a lift re-opens when the record's driven lanes run again (both
-   * directions were paused): refused unless each is listed here; sealed into the snapshot.
+   * The (member, chain) pairs a lift re-opens that have no lane yet: when the record's driven
+   * lanes run again (both directions were paused), each member it admits that lists the chain and
+   * has no lane there (materializable live by anyone after the lift). A lift is refused unless
+   * each is listed here; sealed into the snapshot. Members whose lane exists are not asked: their
+   * lanes go live under the write guard's live check.
    */
   acknowledgeLiveAdmission?: PoolGroupLaneKey[]
 }

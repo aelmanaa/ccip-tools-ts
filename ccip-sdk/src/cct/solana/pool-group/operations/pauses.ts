@@ -47,11 +47,7 @@ import type {
 import { type ParsedPoolGroupRef, decodeOwned, readPoolGroup, validateSelector } from './common.ts'
 import { readFenceOf } from './group-sync.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
-import {
-  reopenedAdmissions,
-  reopenedAdmissionsByLane,
-  requireAdmissionAcknowledged,
-} from './members-common.ts'
+import { reopenedAdmissionsByLane, requireAdmissionAcknowledged } from './members-common.ts'
 import {
   type ParsedGroupWrite,
   bigField,
@@ -390,7 +386,7 @@ export class SetPoolGroupChainPause extends PoolGroupWriteOperation<
     }
     if (current[0] === requested[0] && current[1] === requested[1])
       return { group: ref.group, items: [], judge: null, expected, extra: {} }
-    const reopened = await reopenedAdmissions(this.name, chain, ref, [
+    const { all: reopened, laneless } = await reopenedAdmissionsByLane(this.name, chain, ref, [
       {
         selector,
         record,
@@ -398,7 +394,11 @@ export class SetPoolGroupChainPause extends PoolGroupWriteOperation<
         after: { ...record, pausedOutbound: requested[0], pausedInbound: requested[1] },
       },
     ])
-    requireAdmissionAcknowledged(this.name, reopened, parsed.acknowledged)
+    // review R3-6 (as decision 40-4 for setPoolGroupPause): `set_group_chain_pause` writes only the
+    // two direction flags, never `lane_mode` or the subset, so a lift admits nobody new; the lanes
+    // that exist go live under the guard's live check, and only a member without a lane (which
+    // anyone could materialize live after the lift) needs the acknowledgement
+    requireAdmissionAcknowledged(this.name, laneless, parsed.acknowledged)
     const ix = await createPoolGroupProgram(chain, ref.program, parsed.payer)
       .methods.setGroupChainPause({
         remoteChainSelector: new BN(selector.toString()),
