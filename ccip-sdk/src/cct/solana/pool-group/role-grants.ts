@@ -30,7 +30,7 @@ import {
   SystemProgram,
 } from '@solana/web3.js'
 
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-f00a2e9/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { getMultipleAccountsInfoPaged } from '../../../solana/utils.ts'
 import {

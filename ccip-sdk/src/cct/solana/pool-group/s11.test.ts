@@ -11,8 +11,8 @@ import { BN, BorshAccountsCoder } from '@coral-xyz/anchor'
 import { Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import { sighash, sizedCoder } from '../../../solana/coder.ts'
-import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts'
-import { IDL as BM_2I } from '../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-f00a2e9/BASE_TOKEN_POOL.ts'
+import { IDL as BM_2I } from '../../../solana/idl/pool-groups-f00a2e9/BURN_MINT_TOKEN_POOL.ts'
 import {
   CCTDataDecodeError,
   CCTOperationUnsupportedError,
@@ -133,7 +133,7 @@ describe('S11: the vendored 2i IDL (6b40498) against 2h (7b2843b)', () => {
     assert.ok(checked > 100)
   })
 
-  it('the instructions 2i adds (P-L, P-H, P-T, P-G, b1, b2, b3a)', () => {
+  it('the instructions 2i adds (P-L, P-H, P-T, P-G, b1, b2, b3a, 2i-d)', () => {
     const had = new Set<string>(BM_2H.instructions.map((i) => i.name))
     assert.deepEqual(
       BM_2I.instructions
@@ -155,6 +155,7 @@ describe('S11: the vendored 2i IDL (6b40498) against 2h (7b2843b)', () => {
         'stampLaneRateLimits',
         'syncGroupRecords',
         'syncMemberCcvs',
+        'updateMemberRemoteTokens',
       ],
     )
   })

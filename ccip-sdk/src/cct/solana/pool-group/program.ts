@@ -20,8 +20,8 @@ import {
 import { memoize } from 'micro-memoize'
 
 import { newProgram } from '../../../solana/coder.ts'
-import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts'
-import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BASE_IDL } from '../../../solana/idl/pool-groups-f00a2e9/BASE_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-f00a2e9/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import {
   SIMULATION_PAYER,

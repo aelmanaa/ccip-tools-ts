@@ -22,7 +22,7 @@ import { Buffer } from 'buffer'
 import { type IdlTypes, BorshAccountsCoder } from '@coral-xyz/anchor'
 import type { AccountMeta, PublicKey } from '@solana/web3.js'
 
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-224494d/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-f00a2e9/BURN_MINT_TOKEN_POOL.ts'
 import { CCTDataDecodeError, CCTParamsInvalidError } from '../../errors.ts'
 import {
   type GroupAccount,

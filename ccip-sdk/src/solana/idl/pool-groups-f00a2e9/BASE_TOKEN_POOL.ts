@@ -1,11 +1,13 @@
 /**
  * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2i groups P-L,
- * P-H, P-T, P-G, b1, b2 and b3a merged): the shared types, events and errors of the pool-groups
- * burn-mint program. Has no instructions.
+ * P-H, P-T, P-G, b1, b2, b3a, 2i-c and 2i-d merged): the shared types, events and errors of the
+ * pool-groups burn-mint program. Has no instructions.
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@224494d (branch
- * solana-groups-2i: 15f978b + b2 + b3a), contracts/target/idl/base_token_pool.json. Error codes and
- * events are a superset of `pool-groups-7b2843b` (2h): every 2h code keeps its name.
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@f00a2e9 (branch
+ * solana-groups-2i-d: 8047eab + `update_member_remote_tokens`), contracts/target/idl/base_token_pool.json.
+ * Error codes and events are a superset of `pool-groups-7b2843b` (2h) and `pool-groups-f00a2e9`:
+ * 2i-d appends the event `GroupMemberRemoteTokensUpdated` and the error `MemberRemoteChainNotListed`
+ * (6215); every earlier code keeps its name.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * event discriminator checked against the IDL's; regenerate rather than edit. Newtypes are inlined
@@ -738,6 +740,26 @@ export type BaseTokenPoolGroups = {
         ]
       }
     },
+    {
+      name: 'UniformUpdate'
+      docs: [
+        "The uniform entry's change in `update_member_remote_tokens` (applied after `remove` and `set`).",
+      ]
+      type: {
+        kind: 'enum'
+        variants: [
+          { name: 'Keep' },
+          {
+            name: 'Set'
+            fields: [
+              { name: 'token'; type: { defined: 'RemoteAddress' } },
+              { name: 'decimals'; type: 'u8' },
+            ]
+          },
+          { name: 'Clear' },
+        ]
+      }
+    },
   ]
   events: [
     {
@@ -1003,6 +1025,27 @@ export type BaseTokenPoolGroups = {
         { name: 'mint'; type: 'publicKey'; index: false },
         { name: 'rentReceiver'; type: 'publicKey'; index: false },
         { name: 'remoteTokens'; type: { vec: { defined: 'MemberRemoteToken' } }; index: false },
+      ]
+    },
+    {
+      name: 'GroupMemberRemoteTokensUpdated'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'mint'; type: 'publicKey'; index: false },
+        { name: 'removed'; type: { vec: 'u64' }; index: false },
+        { name: 'set'; type: { vec: { defined: 'MemberRemoteToken' } }; index: false },
+        { name: 'uniform'; type: { defined: 'UniformUpdate' }; index: false },
+        {
+          name: 'chainCount'
+          docs: [
+            'After the update: listed chains (explicit and excluded), entries (every kind) and the',
+            "member account's length. A replay that disagrees has missed an event; re-read the account.",
+          ]
+          type: 'u16'
+          index: false
+        },
+        { name: 'entryCount'; type: 'u16'; index: false },
+        { name: 'dataLen'; type: 'u32'; index: false },
       ]
     },
     {
@@ -2886,6 +2929,11 @@ export type BaseTokenPoolGroups = {
       name: 'MintCcvBatchTooLarge'
       msg: 'The member batch would exceed the instruction heap: pass fewer members, lanes or records'
     },
+    {
+      code: 6215
+      name: 'MemberRemoteChainNotListed'
+      msg: "A removed chain is not listed in the member's remote tokens"
+    },
   ]
 }
 
@@ -3624,6 +3672,26 @@ export const IDL: BaseTokenPoolGroups = {
         ],
       },
     },
+    {
+      name: 'UniformUpdate',
+      docs: [
+        "The uniform entry's change in `update_member_remote_tokens` (applied after `remove` and `set`).",
+      ],
+      type: {
+        kind: 'enum',
+        variants: [
+          { name: 'Keep' },
+          {
+            name: 'Set',
+            fields: [
+              { name: 'token', type: { defined: 'RemoteAddress' } },
+              { name: 'decimals', type: 'u8' },
+            ],
+          },
+          { name: 'Clear' },
+        ],
+      },
+    },
   ],
   events: [
     {
@@ -3889,6 +3957,27 @@ export const IDL: BaseTokenPoolGroups = {
         { name: 'mint', type: 'publicKey', index: false },
         { name: 'rentReceiver', type: 'publicKey', index: false },
         { name: 'remoteTokens', type: { vec: { defined: 'MemberRemoteToken' } }, index: false },
+      ],
+    },
+    {
+      name: 'GroupMemberRemoteTokensUpdated',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'mint', type: 'publicKey', index: false },
+        { name: 'removed', type: { vec: 'u64' }, index: false },
+        { name: 'set', type: { vec: { defined: 'MemberRemoteToken' } }, index: false },
+        { name: 'uniform', type: { defined: 'UniformUpdate' }, index: false },
+        {
+          name: 'chainCount',
+          docs: [
+            'After the update: listed chains (explicit and excluded), entries (every kind) and the',
+            "member account's length. A replay that disagrees has missed an event; re-read the account.",
+          ],
+          type: 'u16',
+          index: false,
+        },
+        { name: 'entryCount', type: 'u16', index: false },
+        { name: 'dataLen', type: 'u32', index: false },
       ],
     },
     {
@@ -5771,6 +5860,11 @@ export const IDL: BaseTokenPoolGroups = {
       code: 6214,
       name: 'MintCcvBatchTooLarge',
       msg: 'The member batch would exceed the instruction heap: pass fewer members, lanes or records',
+    },
+    {
+      code: 6215,
+      name: 'MemberRemoteChainNotListed',
+      msg: "A removed chain is not listed in the member's remote tokens",
     },
   ],
 }

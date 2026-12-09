@@ -11,7 +11,7 @@ import { describe, it } from 'node:test'
 import type { PublicKey, VersionedTransaction } from '@solana/web3.js'
 
 import '../../../all-chains.ts'
-import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-224494d/BASE_TOKEN_POOL.ts'
+import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-f00a2e9/BASE_TOKEN_POOL.ts'
 import { CCTLaneFailsClosedError } from '../../errors.ts'
 import { chainOf } from './__tests__/b1-fixtures.ts'
 import { SYNC, syncData } from './__tests__/b2-fixtures.ts'

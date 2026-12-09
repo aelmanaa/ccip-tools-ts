@@ -1,14 +1,14 @@
 /**
  * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2i groups
- * P-L, P-H, P-T, P-G, b1, b2 and b3a merged: layouts and role grants, hooks and providers, the
- * transfer path and rate-limit events, governance and exits, lane modes on named policies and
- * member assignment, fenced groups with paged group-wide writes, the mint-level CCV copy).
+ * P-L, P-H, P-T, P-G, b1, b2, b3a, 2i-c and 2i-d merged: layouts and role grants, hooks and
+ * providers, the transfer path and rate-limit events, governance and exits, lane modes on named
+ * policies and member assignment, fenced groups with paged group-wide writes, the mint-level CCV
+ * copy, incremental member remote tokens with in-place member access).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@7915cf6 (= 8468bcc but one Go test; branch
- * solana-groups-2i-c: 224494d + the b3a follow-up + 2i-c; the encodings are 224494d's, only docs
- * changed), contracts/target/idl/burnmint_token_pool.json. Codes and
- * encodings are a superset of `pool-groups-7b2843b` (2h): errors and events are appended, new
- * instruction arguments are trailing bytes a 2h program ignores.
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@f00a2e9 (branch
+ * solana-groups-2i-d: 8047eab + `update_member_remote_tokens`), contracts/target/idl/burnmint_token_pool.json.
+ * Codes and encodings are a superset of `pool-groups-7b2843b` (2h) and of `pool-groups-f00a2e9`
+ * (2i through 2i-c): one instruction and its two types are added, nothing else changes.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * instruction and account discriminator checked against the IDL's; regenerate rather than edit.
@@ -2267,6 +2267,39 @@ export type BurnmintTokenPoolGroups = {
         { name: 'programData'; isMut: false; isSigner: false },
       ]
       args: [{ name: 'routerAddress'; type: 'publicKey' }]
+    },
+    {
+      name: 'updateMemberRemoteTokens'
+      docs: [
+        "Updates one member's remote tokens in place (increment 2i-d: remove, set, uniform; the",
+        "roles of `set_member_remote_tokens`, or the token owner's opt-outs).",
+      ]
+      accounts: [
+        { name: 'group'; isMut: false; isSigner: false },
+        {
+          name: 'groupRegistry'
+          isMut: true
+          isSigner: false
+          docs: ['join. Loaded and checked by the handlers.']
+        },
+        {
+          name: 'groupApprover'
+          isMut: false
+          isSigner: true
+          isOptional: true
+          docs: [
+            '`join_group` only: a `CONFIG` or `TOKEN_MANAGER` holder (EVM token registration), required',
+            'unless the group has open membership.',
+            'Checked by the handler (`Group::require_approver`), so a grant holder approves too',
+            '(recheck N9).',
+          ]
+        },
+        { name: 'authority'; isMut: true; isSigner: true },
+        { name: 'systemProgram'; isMut: false; isSigner: false },
+        { name: 'eventAuthority'; isMut: false; isSigner: false },
+        { name: 'program'; isMut: false; isSigner: false },
+      ]
+      args: [{ name: 'params'; type: { defined: 'UpdateMemberRemoteTokensParams' } }]
     },
     {
       name: 'updateSelfServedAllowed'
@@ -6443,6 +6476,26 @@ export type BurnmintTokenPoolGroups = {
       }
     },
     {
+      name: 'UniformUpdate'
+      docs: [
+        "The uniform entry's change in `update_member_remote_tokens` (applied after `remove` and `set`).",
+      ]
+      type: {
+        kind: 'enum'
+        variants: [
+          { name: 'Keep' },
+          {
+            name: 'Set'
+            fields: [
+              { name: 'token'; type: { defined: 'RemoteAddress' } },
+              { name: 'decimals'; type: 'u8' },
+            ]
+          },
+          { name: 'Clear' },
+        ]
+      }
+    },
+    {
       name: 'UnlinkLanesParams'
       type: {
         kind: 'struct'
@@ -6467,6 +6520,38 @@ export type BurnmintTokenPoolGroups = {
               'Appended: the 2h encoding is a prefix (a 2h program ignores it; this program needs it).',
             ]
             type: { option: { defined: 'LaneOwnLimits' } }
+          },
+        ]
+      }
+    },
+    {
+      name: 'UpdateMemberRemoteTokensParams'
+      type: {
+        kind: 'struct'
+        fields: [
+          { name: 'mint'; type: 'publicKey' },
+          {
+            name: 'remove'
+            docs: [
+              'Applied first: chains dropped from the explicit or exclusion entry that lists them. Each',
+              'must be listed (`MemberRemoteChainNotListed`, EVM `InlineRecordNotFound`).',
+            ]
+            type: { vec: 'u64' }
+          },
+          {
+            name: 'set'
+            docs: [
+              'Then: each entry lists at least one chain. A non-empty token moves its chains to that token',
+              "(merged into the member's first explicit entry with the same token and decimals, if any);",
+              'an empty token with decimals 0 moves them to the exclusion entry. At most one entry per',
+              '(token, decimals) and one exclusion entry; a chain at most once across `remove` and `set`.',
+            ]
+            type: { vec: { defined: 'MemberRemoteToken' } }
+          },
+          {
+            name: 'uniform'
+            docs: ['Last: the uniform entry kept, replaced or dropped.']
+            type: { defined: 'UniformUpdate' }
           },
         ]
       }
@@ -8841,6 +8926,39 @@ export const IDL: BurnmintTokenPoolGroups = {
         { name: 'programData', isMut: false, isSigner: false },
       ],
       args: [{ name: 'routerAddress', type: 'publicKey' }],
+    },
+    {
+      name: 'updateMemberRemoteTokens',
+      docs: [
+        "Updates one member's remote tokens in place (increment 2i-d: remove, set, uniform; the",
+        "roles of `set_member_remote_tokens`, or the token owner's opt-outs).",
+      ],
+      accounts: [
+        { name: 'group', isMut: false, isSigner: false },
+        {
+          name: 'groupRegistry',
+          isMut: true,
+          isSigner: false,
+          docs: ['join. Loaded and checked by the handlers.'],
+        },
+        {
+          name: 'groupApprover',
+          isMut: false,
+          isSigner: true,
+          isOptional: true,
+          docs: [
+            '`join_group` only: a `CONFIG` or `TOKEN_MANAGER` holder (EVM token registration), required',
+            'unless the group has open membership.',
+            'Checked by the handler (`Group::require_approver`), so a grant holder approves too',
+            '(recheck N9).',
+          ],
+        },
+        { name: 'authority', isMut: true, isSigner: true },
+        { name: 'systemProgram', isMut: false, isSigner: false },
+        { name: 'eventAuthority', isMut: false, isSigner: false },
+        { name: 'program', isMut: false, isSigner: false },
+      ],
+      args: [{ name: 'params', type: { defined: 'UpdateMemberRemoteTokensParams' } }],
     },
     {
       name: 'updateSelfServedAllowed',
@@ -13061,6 +13179,26 @@ export const IDL: BurnmintTokenPoolGroups = {
       },
     },
     {
+      name: 'UniformUpdate',
+      docs: [
+        "The uniform entry's change in `update_member_remote_tokens` (applied after `remove` and `set`).",
+      ],
+      type: {
+        kind: 'enum',
+        variants: [
+          { name: 'Keep' },
+          {
+            name: 'Set',
+            fields: [
+              { name: 'token', type: { defined: 'RemoteAddress' } },
+              { name: 'decimals', type: 'u8' },
+            ],
+          },
+          { name: 'Clear' },
+        ],
+      },
+    },
+    {
       name: 'UnlinkLanesParams',
       type: {
         kind: 'struct',
@@ -13085,6 +13223,38 @@ export const IDL: BurnmintTokenPoolGroups = {
               'Appended: the 2h encoding is a prefix (a 2h program ignores it; this program needs it).',
             ],
             type: { option: { defined: 'LaneOwnLimits' } },
+          },
+        ],
+      },
+    },
+    {
+      name: 'UpdateMemberRemoteTokensParams',
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'mint', type: 'publicKey' },
+          {
+            name: 'remove',
+            docs: [
+              'Applied first: chains dropped from the explicit or exclusion entry that lists them. Each',
+              'must be listed (`MemberRemoteChainNotListed`, EVM `InlineRecordNotFound`).',
+            ],
+            type: { vec: 'u64' },
+          },
+          {
+            name: 'set',
+            docs: [
+              'Then: each entry lists at least one chain. A non-empty token moves its chains to that token',
+              "(merged into the member's first explicit entry with the same token and decimals, if any);",
+              'an empty token with decimals 0 moves them to the exclusion entry. At most one entry per',
+              '(token, decimals) and one exclusion entry; a chain at most once across `remove` and `set`.',
+            ],
+            type: { vec: { defined: 'MemberRemoteToken' } },
+          },
+          {
+            name: 'uniform',
+            docs: ['Last: the uniform entry kept, replaced or dropped.'],
+            type: { defined: 'UniformUpdate' },
           },
         ],
       },
