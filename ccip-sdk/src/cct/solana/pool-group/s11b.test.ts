@@ -501,6 +501,25 @@ describe('gate 40 finding 5: the stamp crank names its lane lookup table', () =>
     assert.equal((some[0]!.inputs as { addresses: PublicKey[] }).addresses.length, 62)
   })
 
+  it('review G2-6: past 256 accounts, one createLookupTable per 256 (a table holds 256), none dropped', async () => {
+    // 90 lanes on one selector, each with its own source record: 4 accounts a lane, plus the
+    // event authority and the program (362 accounts)
+    const many = Array.from({ length: 90 }, () => ({
+      mint: Keypair.generate().publicKey,
+      records: [Keypair.generate().publicKey],
+    }))
+    const f = await stampTableFollowUp(tableChain([]), PROGRAM, SEPOLIA, many, 10, [])
+    const lists = f.map((x) => (x.inputs as { addresses: PublicKey[] }).addresses)
+    assert.deepEqual(
+      f.map((x) => x.operation),
+      ['createLookupTable', 'createLookupTable'],
+    )
+    assert.ok(lists.every((l) => l.length <= 256))
+    const all = lists.flat().map(String)
+    assert.equal(all.length, 90 * 4 + 2)
+    assert.equal(new Set(all).size, all.length)
+  })
+
   it('already at 19 per transaction: none', async () => {
     assert.deepEqual(await stampTableFollowUp(tableChain([]), PROGRAM, SEPOLIA, lanes, 2, []), [])
   })

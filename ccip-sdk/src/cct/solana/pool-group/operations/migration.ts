@@ -1022,13 +1022,18 @@ export async function stampTableFollowUp(
     ...Object.values(eventAccounts(program)),
   ]).filter((a) => !held.has(a.toBase58()))
   if (!addresses.length) return []
-  return [
-    {
-      operation: 'createLookupTable',
-      reason: `the stamp packs ${lanes.length} lanes in ${transactions} transactions; with these ${addresses.length} accounts in a lookup table passed in budget.lookupTableAddresses it packs ${STAMP_LANES_PER_INSTRUCTION} per transaction (${best}). Create it (createLookupTable, appendToLookupTable) and rerun, or run this plan as it is`,
-      inputs: { addresses: addresses.slice(0, LOOKUP_TABLE_MAX_ADDRESSES) },
+  // review G2-6: a table holds 256 addresses; past that, one table per 256, all passed together
+  const count = Math.ceil(addresses.length / LOOKUP_TABLE_MAX_ADDRESSES)
+  return Array.from({ length: count }, (_, i) => ({
+    operation: 'createLookupTable',
+    reason: `the stamp packs ${lanes.length} lanes in ${transactions} transactions; with these ${addresses.length} accounts in ${count === 1 ? 'a lookup table' : `${count} lookup tables (this is table ${i + 1})`} passed in budget.lookupTableAddresses it packs ${STAMP_LANES_PER_INSTRUCTION} per transaction (${best}). Create ${count === 1 ? 'it' : 'each'} (createLookupTable, appendToLookupTable) and rerun, or run this plan as it is`,
+    inputs: {
+      addresses: addresses.slice(
+        i * LOOKUP_TABLE_MAX_ADDRESSES,
+        (i + 1) * LOOKUP_TABLE_MAX_ADDRESSES,
+      ),
     },
-  ]
+  }))
 }
 
 /**
