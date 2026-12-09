@@ -22,9 +22,16 @@ import {
   programIxs,
   upsertOf,
 } from './__tests__/member-list-fixtures.ts'
+import { modelUpdateCost, modelUpdateWork } from './__tests__/update-cost.ts'
 import { poolGroupPdas } from './accounts.ts'
 import { GROUP, MINT, PROGRAM, account, encodeType } from './fixtures.test.helpers.ts'
-import type { MemberSectionEntry } from './member-remote-tokens.ts'
+import {
+  type MemberRemoteTokensMeaning,
+  type MemberSectionEntry,
+  planMemberRemoteTokensUpdates,
+  simulateMemberRemoteTokensUpdate,
+} from './member-remote-tokens.ts'
+import { updateComputeExtra } from './operations/member-updates.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './operations/membership.ts'
 
 const op = POOL_GROUP_MEMBERSHIP_OPERATIONS.setPoolGroupMemberRemoteTokens
@@ -123,5 +130,70 @@ describe('review M-2: lanes classified by the program resolution (member_wants)'
     })
     const resync = r.followUps?.find((f) => f.operation === 'materializePoolGroupLanes')
     assert.deepEqual(resync?.inputs, { lanes: [servedLane], resync: true })
+  })
+})
+
+describe('review M-1: the per-chain CU of a later update, from the program loops', () => {
+  /** What each chunk's landing adds over its simulation (test model), and its limit. */
+  const priced = async (target: MemberRemoteTokensMeaning, perUpdate: number) => {
+    const chunks = await planMemberRemoteTokensUpdates(
+      'test',
+      [],
+      target,
+      async (_, steps) => steps.length <= perUpdate,
+    )
+    let now: MemberSectionEntry[] = []
+    return chunks.map((c) => {
+      const alone = simulateMemberRemoteTokensUpdate([], c.update)
+      assert.ok(alone.ok)
+      const simulated = modelUpdateCost(modelUpdateWork([], c.update, alone.section))
+      const landed = modelUpdateCost(modelUpdateWork(now, c.update, c.section))
+      const extra = updateComputeExtra([], now, c.update)
+      now = c.section
+      return { chains: c.steps.length, simulated, landed, extra }
+    })
+  }
+  // the update's fixed part (accounts, discriminator, event): G1's 13-entry update at 21 entries
+  // measured 67k in all (41-implementation §4.3)
+  const FIXED = 50_000
+
+  it('256 chains of one address in 85 + 85 + 85 + 1: each later chunk within 1.4M, its extra covering the landing', async () => {
+    const token = Buffer.alloc(32, 7)
+    const chains = new Map(
+      Array.from({ length: 256 }, (_, i) => [BigInt(i + 1), { token, decimals: 18 }] as const),
+    )
+    const plan = await priced({ chains, uniform: null }, 85)
+    assert.deepEqual(
+      plan.map((p) => p.chains),
+      [85, 85, 85, 1],
+    )
+    for (const [k, p] of plan.entries()) {
+      assert.ok(
+        p.extra >= p.landed - p.simulated,
+        `chunk ${k}: ${p.extra} < ${p.landed - p.simulated}`,
+      )
+      assert.ok(1.1 * (FIXED + p.simulated) + p.extra <= 1_400_000, `chunk ${k}`)
+    }
+    // the last chunk lands on 255 chains of one entry: at least 300 CU each (review M-1)
+    assert.ok(plan[3]!.extra >= 255 * 300, String(plan[3]!.extra))
+  })
+
+  it('256 distinct addresses in chunks of 14: each later chunk within 1.4M, its extra covering the landing', async () => {
+    const chains = new Map(
+      Array.from({ length: 256 }, (_, i) => {
+        const token = Buffer.alloc(32)
+        token.writeUInt16BE(i + 1, 30)
+        return [BigInt(i + 1), { token, decimals: 18 }] as const
+      }),
+    )
+    const plan = await priced({ chains, uniform: null }, 14)
+    assert.equal(plan.length, 19)
+    for (const [k, p] of plan.entries()) {
+      assert.ok(
+        p.extra >= p.landed - p.simulated,
+        `chunk ${k}: ${p.extra} < ${p.landed - p.simulated}`,
+      )
+      assert.ok(1.1 * (FIXED + p.simulated) + p.extra <= 1_400_000, `chunk ${k}`)
+    }
   })
 })

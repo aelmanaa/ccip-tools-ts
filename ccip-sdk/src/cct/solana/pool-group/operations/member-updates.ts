@@ -184,12 +184,30 @@ export function replayMemberUpdates(
 }
 
 /**
+ * The CU each stored chain costs an update, by the program's per-chain loops at f00a2e9
+ * (`base-token-pool/src/member_section.rs`): up to three binary searches over the update's `drop`
+ * list (`plan_update` for every stored chain `:541-545`; then `survivors_of` for a lifted target
+ * `:603-608`, or `execute_update`'s survivor count and, for an entry that changes or moves, its copy
+ * loop `:698-718`), each a chain read and `ceil(log2(drop + 1))` steps at 24 CU; one 8-byte copy or
+ * push (40 CU); and `validate_section`'s push, sort and pairwise check `:782-790` (250 CU: the
+ * measured validation, 62k CU at 256 chains, `41-implementation-2i-d.md` §4.3, counted per chain).
+ * At least ~430 CU per chain (one chain dropped), ~1k at a 256-chain `drop` (review 43 M-1).
+ * @internal
+ */
+export function updateChainCu(dropLength: number): number {
+  const steps = Math.ceil(Math.log2(dropLength + 1))
+  return 3 * (24 + 24 * steps) + 40 + 250
+}
+
+/**
  * The CU an update needs beyond its simulation, which runs on the list as it is before the write's
- * earlier updates land: the program walks the stored entries several times (~1.1k CU each at 256
- * entries) and searches a merge target per `set` entry (~16k CU per entry at 256 stored entries:
- * ~64 CU per stored entry), and validates every listed chain. Measured at f00a2e9
- * (`41-implementation-2i-d.md` §4.3: 67k / 258k / 497k CU for 13 `set` entries at 21 / 125 / 255
- * stored entries, ~1.84k CU per entry; 298k for one entry at 256); each term rounded up.
+ * earlier updates land: per entry they added, the program walks the stored entries several times
+ * (~1.1k CU each at 256 entries) and searches a merge target per `set` entry (~16k CU per entry at
+ * 256 stored entries: ~64 CU per stored entry); per chain they added, {@link updateChainCu}.
+ * Measured at f00a2e9 (`41-implementation-2i-d.md` §4.3: 67k / 258k / 497k CU for 13 `set` entries
+ * at 21 / 125 / 255 stored entries, ~1.84k CU per entry; 298k for one entry at 256), each term
+ * rounded up; the per-chain term is priced from the loops, since every measured entry held one
+ * chain (review 43 M-1).
  * @internal
  */
 export function updateComputeExtra(
@@ -200,7 +218,8 @@ export function updateComputeExtra(
   const chains = (s: readonly MemberSectionEntry[]) => s.reduce((n, e) => n + e.chains.length, 0)
   const entries = Math.max(0, now.length - before.length)
   const listed = Math.max(0, chains(now) - chains(before))
-  return Math.ceil(entries * (1_150 + 64 * update.set.length) + listed * 120)
+  const drop = update.remove.length + update.set.reduce((n, e) => n + e.chains.length, 0)
+  return Math.ceil(entries * (1_150 + 64 * update.set.length) + listed * updateChainCu(drop))
 }
 
 /**

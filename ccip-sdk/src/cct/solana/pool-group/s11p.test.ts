@@ -45,7 +45,11 @@ import {
   sameMeaning,
   simulateMemberRemoteTokensUpdate,
 } from './member-remote-tokens.ts'
-import { decodedMemberUpdate, updateComputeExtra } from './operations/member-updates.ts'
+import {
+  decodedMemberUpdate,
+  updateChainCu,
+  updateComputeExtra,
+} from './operations/member-updates.ts'
 import { requireOwnRemoteTokens } from './operations/members-common.ts'
 import { toPoolGroupMember } from './operations/members.ts'
 import { POOL_GROUP_MEMBERSHIP_OPERATIONS } from './operations/membership.ts'
@@ -232,9 +236,10 @@ describe('S11 2i-d: setPoolGroupMemberRemoteTokens in update chunks', () => {
     const before = distinct(0, 21)
     const now = distinct(0, 125)
     const update = { remove: [], set: distinct(200, 13), uniform: { kind: 'keep' as const } }
-    // 104 entries more: ~1.98k CU each with 13 set entries, plus the chains (§4.3 measured ~1.84k)
+    // 104 entries more: ~1.98k CU each with 13 set entries (§4.3 measured ~1.84k), plus their
+    // chains at the per-chain loop price (review 43 M-1)
     const extra = updateComputeExtra(before, now, update)
-    assert.ok(extra >= 104 * 1_840 && extra <= 104 * 2_200, String(extra))
+    assert.ok(extra >= 104 * 1_840 && extra <= 104 * (2_000 + updateChainCu(13)), String(extra))
     assert.equal(updateComputeExtra(now, before, update), 0)
   })
 })
