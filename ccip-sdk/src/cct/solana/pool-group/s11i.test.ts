@@ -227,6 +227,22 @@ describe('S11i: a flagged lane', () => {
     assert.ok(own && !isUnread(own) && own.source === 'lane-copy')
   })
 
+  it('gate 40 F-15: a copy and a record naming INCLUDE_DEFAULT_CCVS are synced (the copy reads it as "default")', async () => {
+    const zero = PublicKey.default
+    const s = await readLane(
+      laneAccounts({
+        record: { ccvs: [zero] },
+        sections: [section(sectionBody({ sets: [ccvSet([zero])] }))],
+      }),
+    )
+    const sync = laneCcvSync(s)
+    assert.ok(sync && !isUnread(sync) && sync.source === 'mint-copy')
+    // on 6d2c71c7 the copy's 'default' never equalled the record's all-zero key: synced false and
+    // the lane failed closed (GroupCcvsNotSynced), so the write guard treated it as not live
+    assert.equal(sync.synced, true)
+    assert.deepEqual(codesOf(s), [])
+  })
+
   it('a stale copy fails GroupCcvsNotSynced; a missing one MintCcvCopyMissing, both ways', async () => {
     const stale = await readLane(
       laneAccounts({ sections: [section(sectionBody({ sets: [ccvSet([OTHER])] }))] }),

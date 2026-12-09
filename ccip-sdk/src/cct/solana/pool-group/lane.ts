@@ -1054,6 +1054,23 @@ export const OVERRIDE_GROUP_RATE_LIMITED = 2
 const sameList = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((v, i) => v === b[i])
 const keys = (ks: readonly PublicKey[]) => ks.map((k) => k.toBase58())
+/** A decoded CCV list (`'default'` for `INCLUDE_DEFAULT_CCVS`) in the key spelling `keys` uses. */
+const recordSpelling = (l: readonly string[]) =>
+  l.map((k) => (k === 'default' ? PublicKey.default.toBase58() : k))
+/** A mint copy's schedule with its lists in the record's spelling. */
+const asRecordKeys = <T extends CcvCopySchedule>(c: T): T => ({
+  ...c,
+  current: {
+    ...c.current,
+    outbound: recordSpelling(c.current.outbound),
+    inbound: recordSpelling(c.current.inbound),
+  },
+  pending: c.pending && {
+    ...c.pending,
+    outbound: recordSpelling(c.pending.outbound),
+    inbound: recordSpelling(c.pending.inbound),
+  },
+})
 
 /** A CCV copy as a schedule: the lists in force and a set still to come (lane or mint copy). */
 type CcvCopySchedule = {
@@ -1170,7 +1187,9 @@ export function laneCcvSync(
     if (isUnread(schedule)) return schedule
     if (isMintCcvFailure(schedule))
       return { epoch: 0n, synced: false, source: 'mint-copy', failure: schedule }
-    return { ...copySync(schedule, sections.security, now), source: 'mint-copy' }
+    // the mint copy's lists read INCLUDE_DEFAULT_CCVS as 'default' (decodeCCVs), the record's
+    // and a lane copy's as the all-zero key: compare in the record's spelling (gate 40, F-15)
+    return { ...copySync(asRecordKeys(schedule), sections.security, now), source: 'mint-copy' }
   }
   if (!v2) return unknown('the lane takes SECURITY from a policy but has no ChainConfigV2')
   const laneCopy: CcvCopySchedule = {
