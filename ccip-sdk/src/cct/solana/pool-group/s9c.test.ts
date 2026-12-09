@@ -726,6 +726,41 @@ describe('S9b review fixes in S9c', () => {
       /does not fit a transaction alone/,
     )
   })
+  it('gate 40 round 2 (item 15): prelude CPIs count in the trace; a prelude too heavy for one transaction goes over several', async () => {
+    const ixOf = (n: number) =>
+      new TransactionInstruction({ programId: PROGRAM, keys: [], data: Buffer.alloc(n) })
+    const creations = Array.from({ length: 13 }, () => ixOf(1))
+    const leave = ixOf(10)
+    // the trace: one entry per instruction plus its CPIs (5 per creation, 26 for the leave)
+    const traceOf = (items: { instructions: TransactionInstruction[]; cpis?: number }[]) =>
+      items.reduce((n, i) => n + i.instructions.length + (i.cpis ?? 0), 0)
+    const checks = {
+      fits: async (items: { instructions: TransactionInstruction[]; cpis?: number }[]) =>
+        traceOf(items) <= 64,
+      tooHeavy: async () => false,
+    } as never
+    const items = await fittedItems(
+      'op',
+      {} as never,
+      { payer: PAYER } as never,
+      [1],
+      async () => leave,
+      {
+        describe: () => 'the member',
+        checks,
+        simulate: false,
+        preludeOf: (chunk: number[]) => (chunk.length ? creations : []),
+        splitPrelude: () => true,
+        cpisOf: (ixs) => ixs.reduce((n, ix) => n + (ix === leave ? 26 : 5), 0),
+      },
+    )
+    // 13 creations x 6 = 78 entries: two prelude transactions, then the leave alone
+    assert.deepEqual(
+      items.map((i) => i.instructions.length),
+      [10, 3, 1],
+    )
+    assert.ok(items.every((i) => traceOf([i]) <= 64))
+  })
   it('m6: mapLimit keeps order and bounds concurrency', async () => {
     let live = 0
     let peak = 0

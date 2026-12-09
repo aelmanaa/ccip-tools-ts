@@ -15,6 +15,7 @@
  */
 
 import { BN } from '@coral-xyz/anchor'
+import { ASSOCIATED_TOKEN_PROGRAM_ID } from '@solana/spl-token'
 import {
   type AccountInfo,
   type AccountMeta,
@@ -1497,6 +1498,13 @@ type ParsedCloseMembers = ParsedGroupWrite & {
   lanes: { mints: PublicKey[] } | { members: PublicKey[] }
 }
 
+/**
+ * CPIs one idempotent associated-token-account creation runs when it creates (the token program's
+ * size query, the system account, the immutable owner, the init, and one spare): its instruction
+ * trace weight beside its own top-level entry (gate 40 round 2, item 15). @internal
+ */
+const ATA_CREATION_CPIS = 5
+
 /** Closes memberships: the token owner (leaving), or a `CONFIG_ROLE` / `TOKEN_MANAGER_ROLE` holder (removing). */
 export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
   ClosePoolGroupMembersParams,
@@ -1681,6 +1689,7 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
         ...listed.map((t) => ({ mint: t.mint, owner: t.info?.owner })),
       ])
     const withPrelude = !recipientWallet.equals(PublicKey.default)
+    const memberKeys = new Set(addresses.map((a) => a.toBase58()))
     const items = await fittedItems(
       this.name,
       chain,
@@ -1716,6 +1725,23 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
         // the recipient's accounts (idempotent) go first on their own when a member does not fit
         // one transaction with them (Squads)
         ...(withPrelude && { simulate: false, preludeOf: creations, splitPrelude: () => true }),
+        // gate 40 round 2 (item 15): an idempotent token-account creation runs about 5 CPIs (the
+        // token program's size query, the system account, the immutable owner, the init), the
+        // leave per member and swept token about 2 (the transfer, the event)
+        cpisOf: (instructions) =>
+          instructions.reduce(
+            (n, ix) =>
+              n +
+              (ix.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID)
+                ? ATA_CREATION_CPIS
+                : ix.programId.equals(ref.program)
+                  ? 2 *
+                      (1 + listed.length) *
+                      ix.keys.filter((k) => memberKeys.has(k.pubkey.toBase58())).length +
+                    2
+                  : 0),
+            0,
+          ),
       },
     )
     const sweeps = swept.map((sw, i) => ({

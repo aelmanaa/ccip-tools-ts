@@ -296,6 +296,7 @@ export async function fittedItems<E>(
     splitPrelude,
     keptPreludeOf,
     admits,
+    cpisOf,
   }: {
     /** The signers' roles of every item. */
     signerRoles?: PoolGroupPackItem['signerRoles']
@@ -333,6 +334,12 @@ export async function fittedItems<E>(
      * instruction, e.g. at most `MAX_EXIT_NOTICES` exit notices): a chunk it refuses is closed.
      */
     admits?: (chunk: E[]) => boolean
+    /**
+     * The inner instructions (CPIs) of instructions an item carries, for its instruction trace (a
+     * leave's recipient token-account creations and sweeps, gate 40 round 2): without it only the
+     * top-level instructions count.
+     */
+    cpisOf?: (instructions: readonly TransactionInstruction[]) => number
   },
 ): Promise<PoolGroupPackItem[]> {
   if (!entries.length) return []
@@ -345,15 +352,17 @@ export async function fittedItems<E>(
   }
   const itemOf = async (chunk: E[]): Promise<PoolGroupPackItem> => {
     const earlier = chunk.filter((e) => split.has(e))
+    // 2i a15: the signers' grants are counted while fitting (review A m2)
+    const instructions = attachRoleGrants(parsed.program, parsed.signerGrants ?? new Map(), [
+      ...(preludeOf?.(chunk.filter((e) => !split.has(e))) ?? []),
+      ...kept(earlier),
+      await build(chunk),
+      ...((await postludeOf?.(chunk)) ?? []),
+    ])
     return {
       tokenAddresses: tokenAddressesOf(chunk),
-      // 2i a15: the signers' grants are counted while fitting (review A m2)
-      instructions: attachRoleGrants(parsed.program, parsed.signerGrants ?? new Map(), [
-        ...(preludeOf?.(chunk.filter((e) => !split.has(e))) ?? []),
-        ...kept(earlier),
-        await build(chunk),
-        ...((await postludeOf?.(chunk)) ?? []),
-      ]),
+      instructions,
+      ...(cpisOf && { cpis: cpisOf(instructions) }),
       ...(signerRoles && { signerRoles }),
       // a split prelude landed in an earlier transaction: simulated before this item
       ...(earlier.length && preludeOf && { simulateAfter: movedOf(earlier) }),
@@ -407,18 +416,37 @@ export async function fittedItems<E>(
   const items: PoolGroupPackItem[] = []
   // split preludes: their own transactions, first (greedy by fit; each one alone fits by construction)
   let pending: E[] = []
-  const preludeItem = (list: E[]): PoolGroupPackItem => ({
+  const preludeItem = (list: E[], instructions = movedOf(list)): PoolGroupPackItem => ({
     tokenAddresses: tokenAddressesOf(list),
-    instructions: movedOf(list),
+    instructions,
+    ...(cpisOf && { cpis: cpisOf(instructions) }),
   })
+  // one entry's moved prelude that fits no transaction whole (many idempotent creations, each
+  // with its CPIs) goes over several, greedily by instruction
+  const pushPrelude = async (list: E[]) => {
+    const whole = preludeItem(list)
+    if (await checks.fits([whole])) {
+      items.push(whole)
+      return
+    }
+    let part: TransactionInstruction[] = []
+    for (const ix of whole.instructions) {
+      if (part.length && !(await checks.fits([preludeItem(list, [...part, ix])]))) {
+        items.push(preludeItem(list, part))
+        part = []
+      }
+      part.push(ix)
+    }
+    if (part.length) items.push(preludeItem(list, part))
+  }
   for (const entry of entries.filter((e) => split.has(e))) {
     if (pending.length && !(await checks.fits([preludeItem([...pending, entry])]))) {
-      items.push(preludeItem(pending))
+      await pushPrelude(pending)
       pending = []
     }
     pending.push(entry)
   }
-  if (pending.length) items.push(preludeItem(pending))
+  if (pending.length) await pushPrelude(pending)
   const heavy = async (item: PoolGroupPackItem): Promise<boolean> => {
     try {
       return await checks.tooHeavy([item])
