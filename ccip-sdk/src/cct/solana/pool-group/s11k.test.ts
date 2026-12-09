@@ -447,7 +447,10 @@ describe('S11k: the member crank, behaviour', () => {
         entry: true,
         set: w.chain <= 3n ? { key: `new${w.chain}`, bytes: fresh } : { key: 'a', bytes: setA },
       }),
-      storedSets: ['b', 'a'],
+      storedSets: [
+        { key: 'b', bytes: setB },
+        { key: 'a', bytes: setA },
+      ],
     }
     const slices = memberSlices(work, stored, 48, grows)
     assert.ok(slices.length >= 2)
@@ -525,7 +528,10 @@ describe('S11k: the member crank, behaviour', () => {
     }))
     const slices = memberSlices(work, stored, 48, {
       of: () => ({ entry: false, set: { key: 'a', bytes: setA } }),
-      storedSets: ['old', 'a'],
+      storedSets: [
+        { key: 'old', bytes: oldDef },
+        { key: 'a', bytes: setA },
+      ],
       default: { set: { key: 'new', bytes: newDef }, replaces: { key: 'old', bytes: oldDef } },
       // a stored entry whose record (passed by another member) moves it to a new schedule 'r'
       refreshed: [{ key: 'r', bytes: setR }],

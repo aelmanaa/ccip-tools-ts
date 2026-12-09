@@ -473,7 +473,8 @@ export function memberSlices<
   grows?: MemberSliceGrowth<W>,
 ): { part: W[]; shape: SectionShape; computeExtra?: number }[] {
   let projected = { ...shape }
-  let setKeys: ReadonlySet<string> = new Set(grows?.storedSets ?? [])
+  const storedSizes = () => new Map((grows?.storedSets ?? []).map((x) => [x.key, x.bytes]))
+  let setSizes: ReadonlyMap<string, number> = storedSizes()
   const fits = (part: readonly W[]) =>
     memberCcvHeapFits(
       part.filter((w) => w.record).length,
@@ -493,14 +494,14 @@ export function memberSlices<
       return
     }
     const first = !out.length
-    const next = grownShape(projected, setKeys, part, grows, first, true)
+    const next = grownShape(projected, setSizes, part, grows, first, true)
     // review G2-1, R3-1/R3-4: a later slice is simulated alone on the stored section, before its
     // earlier slices land; the landing reads the projected old body and writes the new one. What
     // grows is added to the simulated CU (never a multiple of it: the fixed part does not grow):
     // the bytes and entries over the simulated ones, and every set comparison of the landing
     let computeExtra: number | undefined
     if (!first) {
-      const alone = grownShape(shape, new Set(grows.storedSets), part, grows, true, false).shape
+      const alone = grownShape(shape, storedSizes(), part, grows, true, false).shape
       const over = (k: 'bodyLength' | 'entries') =>
         Math.max(0, projected[k] + next.shape[k] - (shape[k] + alone[k]))
       // placements: the slice's own chains (another member's records hitting its entries are
@@ -517,7 +518,7 @@ export function memberSlices<
       ...(computeExtra !== undefined && { computeExtra }),
     })
     projected = next.shape
-    setKeys = next.keys
+    setSizes = next.sizes
   }
   let part: W[] = []
   for (const w of work) {
@@ -538,33 +539,35 @@ export type SectionShape = Omit<Parameters<typeof memberSectionHeap>[0], 'lanes'
 /** What a member's slices add to its section ({@link memberSlices}). @internal */
 export type MemberSliceGrowth<W> = {
   of: (w: W) => { entry: boolean; set?: MemberSliceSet }
-  storedSets: readonly string[]
+  /** The stored section's sets, each with its `copy_len`. */
+  storedSets: readonly MemberSliceSet[]
   default?: { set: MemberSliceSet; fresh?: boolean; replaces?: MemberSliceSet }
   refreshed?: readonly MemberSliceSet[]
 }
 
 /**
- * The section after a slice lands on `from` (sets known by `keys`): with `first`, what slice 0
- * writes besides its chains (review G2-2: the default, and with `refreshed` the sets other members'
- * records add), then the slice's entries and new sets, at most {@link MAX_MINT_CCV_SETS}.
+ * The section after a slice lands on `from` (the sets seen so far in `sizes`, each with its
+ * `copy_len`): with `first`, what slice 0 writes besides its chains (review G2-2: the default, and
+ * with `refreshed` the sets other members' records add), then the slice's entries and new sets, at
+ * most {@link MAX_MINT_CCV_SETS}.
  */
 function grownShape<W>(
   from: SectionShape,
-  keys: ReadonlySet<string>,
+  sizes: ReadonlyMap<string, number>,
   part: readonly W[],
   grows: MemberSliceGrowth<W>,
   first: boolean,
   refreshed: boolean,
-): { shape: SectionShape; keys: ReadonlySet<string> } {
+): { shape: SectionShape; sizes: ReadonlyMap<string, number> } {
   let next = { ...from }
-  const setKeys = new Set(keys)
+  const seen = new Map(sizes)
   // review R3-2: at the 8-set cap the program swaps sets (`merge_section` carries only the sets an
-  // entry still uses, then places the record's), so a new set's bytes still count: the body holds
-  // at most 8 sets, all from the stored ones, the records' and the default, so the sum over that
-  // union is an upper bound; only the count is capped
+  // entry still uses, then places the record's), so a new set's bytes still count; review 43 m-5:
+  // the body holds at most 8 of the sets seen (stored, records', default), so their bytes are
+  // bounded by the 8 largest of that union as well as by the running sum
   const addSet = (set: MemberSliceSet) => {
-    if (setKeys.has(set.key)) return
-    setKeys.add(set.key)
+    if (seen.has(set.key)) return
+    seen.set(set.key, set.bytes)
     next.sets = Math.min(MAX_MINT_CCV_SETS, next.sets + 1)
     next.bodyLength += set.bytes
   }
@@ -572,12 +575,12 @@ function grownShape<W>(
     const d = grows.default
     if (d?.fresh) {
       next = { bodyLength: SECTION_FIXED_BYTES + d.set.bytes, entries: 0, sets: 1 }
-      setKeys.clear()
-      setKeys.add(d.set.key)
+      seen.clear()
+      seen.set(d.set.key, d.set.bytes)
     } else if (d?.replaces) {
       next.bodyLength += d.set.bytes - d.replaces.bytes
-      setKeys.delete(d.replaces.key)
-      setKeys.add(d.set.key)
+      seen.delete(d.replaces.key)
+      seen.set(d.set.key, d.set.bytes)
     }
     if (refreshed) for (const set of grows.refreshed ?? []) addSet(set)
   }
@@ -589,7 +592,15 @@ function grownShape<W>(
     }
     if (g.set) addSet(g.set)
   }
-  return { shape: next, keys: setKeys }
+  const largest = [...seen.values()]
+    .sort((a, b) => b - a)
+    .slice(0, MAX_MINT_CCV_SETS)
+    .reduce((a, b) => a + b, 0)
+  next.bodyLength = Math.min(
+    next.bodyLength,
+    SECTION_FIXED_BYTES + ENTRY_BYTES * next.entries + largest,
+  )
+  return { shape: next, sizes: seen }
 }
 
 /**
@@ -1004,7 +1015,10 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             set: { key: r.schedule, bytes: r.setBytes },
           }
         },
-        storedSets: (section?.sets ?? []).map(storedSetKey),
+        storedSets: (section?.sets ?? []).map((set) => ({
+          key: storedSetKey(set),
+          bytes: storedSetBytes(set),
+        })),
         // review G2-2: the default slice 0 writes, and the sets other members' records add
         ...(!section
           ? { default: { set: defaultSet, fresh: true } }

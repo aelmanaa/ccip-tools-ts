@@ -44,7 +44,10 @@ describe('S11 round 4 (review R3)', () => {
     const slices = memberSlices(work, stored, 14, {
       // a refresh: no new entry, the record's new schedule
       of: (w) => ({ entry: false, set: { key: `new${setOf(w.chain)}`, bytes: large } }),
-      storedSets: ['default', ...Array.from({ length: 7 }, (_, i) => `old${i + 1}`)],
+      storedSets: [
+        { key: 'default', bytes: small },
+        ...Array.from({ length: 7 }, (_, i) => ({ key: `old${i + 1}`, bytes: small })),
+      ],
       default: {
         set: { key: 'newDefault', bytes: large },
         replaces: { key: 'default', bytes: small },
@@ -343,5 +346,36 @@ describe('review 43 m-4: Builder::place compares set 0 twice', () => {
     assert.ok(work.compares <= memberMergeCompares(0, 8, lanes.length))
     // a foreign record placed again: up to 9 calls
     assert.equal(foreignPlacementExtra(1), 9 * MEMBER_CCV_CU_PER_SET_COMPARE)
+  })
+})
+
+describe('review 43 m-5: the body bound counts the 8 sets that can coexist', () => {
+  it('at the cap, 8 stored small sets all swapped for 8 large ones: later slices are sized on 8 large sets, not 16', () => {
+    const small = copyLen(1, 1)
+    const large = copyLen(1, 1, [8, 8])
+    const setOf = (c: bigint) => ((Number(c) - 1) % 7) + 1
+    const chains = Array.from({ length: 14 }, (_, i) => BigInt(i + 1))
+    const stored = { bodyLength: encodedLen(Array(8).fill(small), 14), entries: 14, sets: 8 }
+    const slices = memberSlices(
+      chains.map((chain) => ({ record: true, lane: { off: false }, chain })),
+      stored,
+      14,
+      {
+        of: (w) => ({ entry: false, set: { key: `new${setOf(w.chain)}`, bytes: large } }),
+        storedSets: [
+          { key: 'default', bytes: small },
+          ...Array.from({ length: 7 }, (_, i) => ({ key: `old${i + 1}`, bytes: small })),
+        ],
+        default: {
+          set: { key: 'newDefault', bytes: large },
+          replaces: { key: 'default', bytes: small },
+        },
+        refreshed: Array.from({ length: 7 }, (_, i) => ({ key: `new${i + 1}`, bytes: large })),
+      },
+    )
+    assert.ok(slices.length >= 2)
+    // SectionRef::encoded_len (mint_ccv.rs:273-281): at most 8 sets, so at most the 8 largest seen
+    for (const later of slices.slice(1))
+      assert.equal(later.shape.bodyLength, encodedLen(Array(8).fill(large), 14))
   })
 })
