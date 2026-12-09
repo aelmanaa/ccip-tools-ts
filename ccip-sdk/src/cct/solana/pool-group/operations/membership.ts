@@ -685,10 +685,17 @@ const withSplit = (items: readonly PoolGroupPackItem[], program: PublicKey) =>
 /**
  * The judge groups of items with split preludes: each pool-program item with the split
  * preludes before it (account creations its simulation needs), so no item is judged without them.
+ * @internal
  */
-function judgedWithPreludes(
+export function judgedWithPreludes(
   items: readonly PoolGroupPackItem[],
   program: PublicKey,
+  /**
+   * The created accounts the judged item needs (a leave: the recipients of the sweeps that move
+   * fees); other creations of its split prelude are left out, so the judged unit stays within
+   * one transaction's instruction trace (gate 40 round 2, item 15). Omitted: every one.
+   */
+  needed?: ReadonlySet<string>,
 ): TransactionInstruction[][] {
   return items
     .filter((i) => i.instructions.some((ix) => ix.programId.equals(program)))
@@ -701,6 +708,12 @@ function judgedWithPreludes(
             p.tokenAddresses.some((m) => mints.has(m)),
         )
         .flatMap((p) => p.instructions)
+        .filter(
+          (ix) =>
+            !needed ||
+            !ix.programId.equals(ASSOCIATED_TOKEN_PROGRAM_ID) ||
+            needed.has(ix.keys[1]?.pubkey.toBase58() ?? ''),
+        )
       return [...own, ...i.instructions]
     })
 }
@@ -1778,7 +1791,13 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
       // P7-S1): judge each as its own simulated transaction, as the other batched member ops do
       judgeEach: true,
       ...(withSplit(items, ref.program) && {
-        judgeGroups: judgedWithPreludes(items, ref.program),
+        judgeGroups: judgedWithPreludes(
+          items,
+          ref.program,
+          new Set(
+            sweeps.flatMap((m) => m.sweeps.flatMap((sw) => (sw.recipient ? [sw.recipient] : []))),
+          ),
+        ),
       }),
       findings,
       expected: {
