@@ -2716,6 +2716,11 @@ export type ExecuteInitPoolGroupLaneFtfBucketsResult = PoolGroupExecuteResult &
  * record edit refills them on next use as on EVM. Permissionless; needs a 2i program. Run it after
  * `migratePoolGroupLanes` (revision-0 lanes are refused, `LaneNotMigrated`) and before any old
  * client's `reset_lane_buckets` (refused on an unstamped lane).
+ *
+ * Packing: a transaction holds about 9 lanes when their accounts are passed inline, and 19 (one
+ * instruction's maximum) with a lookup table holding them in `budget.lookupTableAddresses`. When the
+ * plan packs fewer than 19 per transaction, the result's follow-ups include a `createLookupTable`
+ * with the accounts no passed table holds; create it and rerun to stamp in fewer transactions.
  */
 export type StampPoolGroupLaneRateLimitsParams = PoolGroupWriteParams & {
   /** The lanes' chain. */

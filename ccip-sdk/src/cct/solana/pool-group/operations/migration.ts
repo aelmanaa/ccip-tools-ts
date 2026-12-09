@@ -90,6 +90,7 @@ import { readMemberMemberships, registryView } from './token-membership.ts'
 import {
   type ParsedGroupWrite,
   type PoolGroupBuild,
+  LOOKUP_TABLE_MAX_ADDRESSES,
   bigField,
   decodeOne,
   eventAccounts,
@@ -988,6 +989,49 @@ export async function stampLaneRateLimitsInstruction(
 // ─── stamp_lane_rate_limits (2i P-T) ─────────────────────────────────────────────────────────
 
 /**
+ * The lane lookup table of a stamp crank (gate 40 finding 5): when the crank packs fewer lanes per
+ * transaction than {@link STAMP_LANES_PER_INSTRUCTION} would allow, a `createLookupTable` follow-up
+ * with the accounts no passed table holds (the lanes' `ChainConfig`, `ChainConfigV2` and FTF
+ * override, their source records, the event authority and the program); passed back in
+ * `budget.lookupTableAddresses`, a rerun packs 19 lanes per transaction instead of about 9. None when
+ * the packing is already at the maximum.
+ * @internal
+ */
+export async function stampTableFollowUp(
+  chain: SolanaChain,
+  program: PublicKey,
+  selector: bigint,
+  lanes: readonly { mint: PublicKey; records: readonly PublicKey[] }[],
+  transactions: number,
+  tables: readonly string[],
+): Promise<PoolGroupFollowUp[]> {
+  const best = Math.ceil(lanes.length / STAMP_LANES_PER_INSTRUCTION)
+  if (!lanes.length || transactions <= best) return []
+  const held = new Set<string>()
+  for (const t of tables) {
+    const { value } = await chain.connection.getAddressLookupTable(new PublicKey(t))
+    value?.state.addresses.forEach((a) => held.add(a.toBase58()))
+  }
+  const addresses = uniqueKeys([
+    ...lanes.flatMap((l) => [
+      ...l.records,
+      deriveTokenPoolChainConfigPda(program, selector, l.mint),
+      deriveTokenPoolChainConfigV2Pda(program, selector, l.mint),
+      deriveTokenPoolChainConfigOverridePda(program, selector, l.mint),
+    ]),
+    ...Object.values(eventAccounts(program)),
+  ]).filter((a) => !held.has(a.toBase58()))
+  if (!addresses.length) return []
+  return [
+    {
+      operation: 'createLookupTable',
+      reason: `the stamp packs ${lanes.length} lanes in ${transactions} transactions; with these ${addresses.length} accounts in a lookup table passed in budget.lookupTableAddresses it packs ${STAMP_LANES_PER_INSTRUCTION} per transaction (${best}). Create it (createLookupTable, appendToLookupTable) and rerun, or run this plan as it is`,
+      inputs: { addresses: addresses.slice(0, LOOKUP_TABLE_MAX_ADDRESSES) },
+    },
+  ]
+}
+
+/**
  * Stamps 2h-written linked lanes with the rate limits they apply (`stamp_lane_rate_limits`, the 2i
  * post-upgrade crank, permissionless).
  */
@@ -1107,6 +1151,16 @@ export class StampPoolGroupLaneRateLimits extends PoolGroupWriteOperation<
       tokenAddress,
       remoteChainSelector,
     }))
+    // gate 40 finding 5: without the lanes' accounts in a lookup table a transaction holds about 9
+    // lanes, with them 19 (the instruction's maximum): name the table that packs fewer transactions
+    const laneTable = await stampTableFollowUp(
+      chain,
+      ref.program,
+      selector,
+      lanes,
+      items.length,
+      parsed.budget?.lookupTableAddresses ?? [],
+    )
     return {
       group: ref.group,
       items,
@@ -1116,8 +1170,8 @@ export class StampPoolGroupLaneRateLimits extends PoolGroupWriteOperation<
       expected,
       expectedEvents: out.length ? ['LaneRateLimitStamped'] : [],
       extra: { lanes: out, notMigrated },
-      followUps: () =>
-        notMigrated.length
+      followUps: () => [
+        ...(notMigrated.length
           ? [
               {
                 operation: 'migratePoolGroupLanes',
@@ -1129,7 +1183,9 @@ export class StampPoolGroupLaneRateLimits extends PoolGroupWriteOperation<
                 },
               },
             ]
-          : [],
+          : []),
+        ...laneTable,
+      ],
     }
   }
 

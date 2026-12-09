@@ -47,6 +47,7 @@ import {
 } from './operations/fee-tokens.ts'
 import { FlipPoolGroupEngineScope, SetPoolGroupHookConfig } from './operations/hook-writes.ts'
 import { closeLanesInstructions } from './operations/membership.ts'
+import { stampTableFollowUp } from './operations/migration.ts'
 import { materializeLaneLayout } from './operations/paused-lanes.ts'
 import { pauseSlotPlan } from './operations/token-pause.ts'
 import { missingRateLimitEvents } from './operations/transaction-events.ts'
@@ -471,5 +472,36 @@ describe('S11b: the missing rate-limit event finding (P-T review B n3)', () => {
       await missingRateLimitEvents(chainWith(unlinked, { features: '2i' }), PROGRAM, [lob]),
       [],
     )
+  })
+})
+
+describe('gate 40 finding 5: the stamp crank names its lane lookup table', () => {
+  const lanes = Array.from({ length: 20 }, () => ({
+    mint: Keypair.generate().publicKey,
+    records: [GCP],
+  }))
+  const tableChain = (held: PublicKey[]) =>
+    ({
+      connection: {
+        getAddressLookupTable: async () => ({ value: { state: { addresses: held } } }),
+      },
+    }) as unknown as Parameters<typeof stampTableFollowUp>[0]
+
+  it('packed below 19 per transaction: a createLookupTable follow-up with the lanes not in a passed table', async () => {
+    const f = await stampTableFollowUp(tableChain([]), PROGRAM, SEPOLIA, lanes, 3, [])
+    assert.equal(f.length, 1)
+    assert.equal(f[0]!.operation, 'createLookupTable')
+    const addresses = (f[0]!.inputs as { addresses: PublicKey[] }).addresses
+    // 3 per lane, the shared record, the event authority and the program
+    assert.equal(addresses.length, 20 * 3 + 3)
+    // a passed table holding the record: only the rest
+    const some = await stampTableFollowUp(tableChain([GCP]), PROGRAM, SEPOLIA, lanes, 3, [
+      Keypair.generate().publicKey.toBase58(),
+    ])
+    assert.equal((some[0]!.inputs as { addresses: PublicKey[] }).addresses.length, 62)
+  })
+
+  it('already at 19 per transaction: none', async () => {
+    assert.deepEqual(await stampTableFollowUp(tableChain([]), PROGRAM, SEPOLIA, lanes, 2, []), [])
   })
 })
