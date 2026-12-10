@@ -13,6 +13,13 @@
  * limit, no `MintCcvBatchTooLarge`; after landing every member's entries sit on their record's set
  * and no section holds OLD.
  *
+ * SDK stage 2i-e (program 19508f7, review 46-B R1.8 gate): the members' stored entries go with their
+ * records alone (no lane passed, S-5). A second case fills B's and C's copies to 8 sets, makes a
+ * set visibly pending (R1' off) and moves one chain at once to a ninth schedule: one shared call
+ * drops that stale entry on both members (both owner wallets writable, S-7); the same call with C's
+ * wallet read only is refused `MintCcvOwnerWalletReadOnly` (6217) by name; the next plan re-adds the
+ * chain with its lane (its lane copy synced first, 8 sets in use: it moves off onto it, S-5, S-6).
+ *
  * Written for the orchestrator to run (not run by its author):
  * `FORK_TESTS=1 node --test src/cct/solana/pool-group/gate2i-batch.fork.test.ts`
  */
@@ -20,7 +27,7 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
-import { type Keypair, PublicKey } from '@solana/web3.js'
+import { type Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
@@ -29,6 +36,7 @@ import {
   type CcvGroup,
   DEFAULT,
   ccvGroup,
+  chainNow,
   evmTestnetSelectors,
   joinMembers,
   mintSection,
@@ -52,7 +60,18 @@ const key = (n: number) => new PublicKey(Buffer.alloc(32, n)).toBase58()
 /** The old set every record starts on, and the three sets they move to (chain i: i % 3). */
 const OLD = key(50)
 const NEW = [key(60), key(61), key(62)]
+/** 2i-e case: the schedules that fill the copies (0-3), the ninth one (4), the default's pending. */
+const EXTRA = [key(70), key(71), key(72), key(73), key(74)]
+const LATER = key(80)
 const listOf = (k: string) => [DEFAULT, k]
+/** The lane count of the `i`-th member request of a decoded `sync_member_ccvs`. */
+const lanesIn = (data: unknown, i: number): number => {
+  const params = typeof data === 'object' && data && 'params' in data ? data.params : undefined
+  const members =
+    typeof params === 'object' && params && 'members' in params ? params.members : undefined
+  const m: unknown = Array.isArray(members) ? members[i] : undefined
+  return typeof m === 'object' && m && 'laneCount' in m ? Number(m.laneCount) : 0
+}
 
 describe(
   'round 7: several 19-37-entry members per sync_member_ccvs (G2-2 gap 2, decision 8)',
@@ -145,7 +164,7 @@ describe(
       const callsOf = (t: PoolGroupUnsignedTx) =>
         poolInstructions(local, t)
           .filter((p) => p.decoded?.name === 'syncMemberCcvs')
-          .map(({ ix }) =>
+          .map(({ ix, decoded }) =>
             [...names.entries()]
               .map(([m, name]) => ({
                 name,
@@ -155,7 +174,11 @@ describe(
               }))
               .filter((x) => x.at >= 0)
               .sort((x, y) => x.at - y.at)
-              .map((x) => ({ name: x.name, ownerWritable: ix.keys[x.at + 1]!.isWritable })),
+              .map((x, i) => ({
+                name: x.name,
+                ownerWritable: ix.keys[x.at + 1]!.isWritable,
+                lanes: lanesIn(decoded?.data, i),
+              })),
           )
       const shape = plan.transactions.flatMap(callsOf)
       evidence('plan', {
@@ -177,6 +200,8 @@ describe(
       // A's wallet is writable in every call that names A (its OLD entries move or shrink)
       for (const c of shape)
         for (const m of c) if (m.name === 'A') assert.equal(m.ownerWritable, true)
+      // 2i-e S-5: A's stored entries go with their records alone, never with their lanes
+      for (const c of shape) for (const m of c) if (m.name === 'A') assert.equal(m.lanes, 0)
       const rows = await landRecorded(local, 'batch', plan.transactions, [owner])
       cu.push(...rows)
       assert.ok(rows.every((r) => r.landed <= r.limit))
@@ -203,6 +228,118 @@ describe(
           entries: sec.chains.length,
           body: sec.bodyLength,
         })
+      }
+    })
+
+    it('2i-e: a shared call drops a stale entry on two members (owners writable); a read-only owner is refused 6217 by name; the next plan re-adds it', async () => {
+      const [, B, C] = [...sizes.keys()]
+      const moveOne = (s: bigint, k: string) =>
+        cct().activatePoolGroupCCVsNow({
+          ...ref(),
+          remoteChainSelector: s,
+          outbound: listOf(k),
+          inbound: listOf(k),
+          confirmCCVChanges: lanesOn(s),
+          wallet: wallet(owner),
+        })
+      // B's and C's copies to 8 sets: the default, NEW 0-2 and four more schedules
+      for (const [k, s] of chains.slice(1, 5).entries()) await moveOne(s, EXTRA[k]!)
+      await cct().syncPoolGroupMemberCCVs({
+        ...ref(),
+        tokenAddresses: [B!, C!],
+        wallet: wallet(owner),
+      })
+      for (const m of [B!, C!]) assert.equal((await mintSection(local, m))?.sets.length, 8)
+      // something visibly pending (R1' off): the group default gains a pending set
+      await cct().schedulePoolGroupCCVs({
+        getChain: evm.getChain,
+        ...ref(),
+        outbound: listOf(LATER),
+        inbound: listOf(LATER),
+        activatesAt: (await chainNow(local)) + 86_400n,
+        wallet: wallet(owner),
+      })
+      // chain 6 (on NEW[0] with other chains) moves at once to a ninth schedule: its entry is
+      // stale, never heals, and nothing fits (R2)
+      const y = chains[6]!
+      await moveOne(y, EXTRA[4]!)
+      const plan = await cct().generateUnsignedSyncPoolGroupMemberCCVs({
+        ...ref(),
+        tokenAddresses: [B!, C!],
+        remoteChainSelectors: [y],
+        // opted out: by default the T4 rule takes the chain to its lane copy instead
+        spillToLaneCopies: false,
+        payer: owner.publicKey.toBase58(),
+      })
+      const stateOf = (m: string) => deriveTokenPoolConfigPda(local.pool, new PublicKey(m))
+      const calls = plan.transactions.flatMap((t) =>
+        poolInstructions(local, t).filter((p) => p.decoded?.name === 'syncMemberCcvs'),
+      )
+      const shared = calls.find(({ ix }) =>
+        [B!, C!].every((m) => ix.keys.some((k) => k.pubkey.equals(stateOf(m)))),
+      )
+      evidence('2i-e drop plan', {
+        txs: plan.transactions.length,
+        calls: calls.length,
+        shared: !!shared,
+      })
+      assert.ok(shared, 'B and C in one call')
+      for (const m of [B!, C!]) {
+        const at = shared.ix.keys.findIndex((k) => k.pubkey.equals(stateOf(m)))
+        assert.equal(shared.ix.keys[at + 1]!.isWritable, true, 'owner writable (S-7)')
+      }
+      // 6217: the same transactions with C's owner wallet read only
+      const cState = stateOf(C!)
+      const readOnly = plan.transactions.map((t) => ({
+        ...t,
+        instructions: t.instructions.map((ix) => {
+          const at = ix.keys.findIndex((k) => k.pubkey.equals(cState))
+          if (at < 0 || !ix.programId.equals(local.pool)) return ix
+          return new TransactionInstruction({
+            programId: ix.programId,
+            data: ix.data,
+            keys: ix.keys.map((k, i) => (i === at + 1 ? { ...k, isWritable: false } : k)),
+          })
+        }),
+      }))
+      const refused = await landRecorded(local, '6217', readOnly, [owner]).then(
+        () => 'landed',
+        (e: unknown) => (e instanceof Error ? e.message : String(e)),
+      )
+      evidence('6217', refused.slice(0, 300))
+      assert.match(refused, /MintCcvOwnerWalletReadOnly/)
+      // as planned: both entries dropped, both lanes still flagged (failing until re-added)
+      cu.push(...(await landRecorded(local, '2i-e drop', plan.transactions, [owner])))
+      for (const m of [B!, C!]) {
+        const sec = await mintSection(local, m)
+        assert.ok(!sec?.chains.some((c) => c.remoteChainSelector === y), 'dropped')
+        const lane = await cct().getPoolGroupLane({
+          poolProgramAddress: local.pool.toBase58(),
+          tokenAddress: m,
+          remoteChainSelector: y,
+        })
+        assert.equal(lane.ccvFromMint, true)
+      }
+      // S-6: the next plan re-adds the chain with its lane; 8 sets are in use, so its lane copy is
+      // synced first and it moves off onto it (working), never MintCcvMapFull
+      const readd = await cct().syncPoolGroupMemberCCVs({
+        ...ref(),
+        tokenAddresses: [B!, C!],
+        remoteChainSelectors: [y],
+        wallet: wallet(owner),
+      })
+      evidence('2i-e re-add', {
+        txs: readd.transactions.length,
+        over: readd.lanesOverCapacity,
+        dropped: readd.entriesDropped,
+      })
+      for (const m of [B!, C!]) {
+        const lane = await cct().getPoolGroupLane({
+          poolProgramAddress: local.pool.toBase58(),
+          tokenAddress: m,
+          remoteChainSelector: y,
+        })
+        assert.notEqual(lane.ccvFromMint, true)
       }
     })
   },

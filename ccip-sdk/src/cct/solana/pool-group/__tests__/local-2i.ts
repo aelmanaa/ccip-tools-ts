@@ -54,16 +54,26 @@ export const GATE_DIR =
   process.env.POOL_GROUPS_2I_GATE_DIR ??
   join(homedir(), 'projects/docs-cct-foundry-notes/solana-groups/runs/45-sdk-final-fork')
 
-/** The final 2i-d pool program (`9aa10b7`, the 2i-d release gate's v1 build), local program id. */
+/**
+ * The 2i-e pool program (SDK stage 2i-e, review 46-B M-1: the SDK's fork tests run on the 2i-e
+ * binary). Default: the 2i-e fix-round-1 v1 build (`62a8007`; `19508f7` adds docs and test evidence
+ * only, so the program is the same), local program id. The gate's cold build replaces it through
+ * `POOL_GROUPS_2I_SO` with its sha256 in `POOL_GROUPS_2I_SHA256`. The 2i-d gate used
+ * `runs/2i-d-gate/artifacts/burnmint_token_pool-9aa10b7-v1.so` (`a82f15d5…`).
+ */
 export const POOL_GROUPS_2I_SO =
   process.env.POOL_GROUPS_2I_SO ??
   join(
     homedir(),
-    'projects/docs-cct-foundry-notes/solana-groups/runs/2i-d-gate/artifacts/burnmint_token_pool-9aa10b7-v1.so',
+    'projects/docs-cct-foundry-notes/solana-groups/runs/2i-e/artifacts/burnmint_token_pool-2ie-fr1-v1.so',
   )
 export const POOL_GROUPS_2I_SHA256 =
-  'a82f15d50dbaf1615ab1673c68fe50fff73895e64b637b027923910675a314d1'
-/** The same sources with `short-governance-delays` (test only). */
+  process.env.POOL_GROUPS_2I_SHA256 ??
+  '0c174e01a6da6d43a9662914f095f025f5121c8d325276f4f64d3bd9e03afdaf'
+/**
+ * The same sources with `short-governance-delays` (test only). Still the 9aa10b7 build: no 2i-e
+ * short-delays build exists yet (its suite, `gate2i-exit`, exercises exits, not the mint copy).
+ */
 export const POOL_GROUPS_2I_SHORT_SO = join(
   homedir(),
   'projects/docs-cct-foundry-notes/solana-groups/runs/2i-d-gate/artifacts/burnmint_token_pool-9aa10b7-short-delays.so',

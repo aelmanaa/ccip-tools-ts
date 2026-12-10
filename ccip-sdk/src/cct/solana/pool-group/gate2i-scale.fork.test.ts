@@ -8,6 +8,13 @@
  * (the `MintCcvMapFull` exits during an open fenced SECURITY session) and F-16 (a batch refused in
  * simulation, then split).
  *
+ * SDK stage 2i-e (program 19508f7, review 46-B R1.8 gate; the binary `local-2i.ts` pins): R3-2 must
+ * land with no 6214 and no drop, its classes moving through the transient ninth set (records only);
+ * a delay-0 variant (E2-0 shape: every set moves at once) needs records only and ends at 8 sets;
+ * F-10's mid-session case now lands: opted out of the spill the stale entry is dropped (owner
+ * writable), a read-only owner is refused 6217 by name, and the next plan re-adds the chain onto
+ * its lane copy.
+ *
  * A fenced group grows to 256 chains; every record inherits a FEE and overhead default and gets
  * its CONNECTION pools; members A, B, C list every chain (A's list written in update chunks, CU
  * recorded) and have a driven lane (paused) on each; each chain record carries one of seven
@@ -20,9 +27,10 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
-import { Keypair, PublicKey } from '@solana/web3.js'
+import { Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import '../../../index.ts'
+import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import { type EvmRemoteMock, startEvmRemote } from './__tests__/evm-remote-mock.ts'
 import { DEFAULT, ccvGroup, chainNow, mintSection } from './__tests__/local-2i-ccv.ts'
 import { type CuRow, landRecorded, poolInstructions } from './__tests__/local-2i-cu.ts'
@@ -31,6 +39,7 @@ import { cctOf, newPoolToken } from './__tests__/local-2i-group.ts'
 import { squadsArgs } from './__tests__/local-2i-squads.ts'
 import { type Local2i, hasLocal2i, startLocal2i, stopAll, wallet } from './__tests__/local-2i.ts'
 import { poolGroupRecordTableAddresses } from './accounts.ts'
+import type { MintCcvSchedule } from './mint-ccv.ts'
 import { SQUADS_V4_PROGRAM_ID } from './squads-v4-idl.test.helpers.ts'
 import { SquadsHarness, squadsPdas } from './squads.test.helpers.ts'
 import { toPoolGroupSquadsTransaction } from './squads.ts'
@@ -85,9 +94,16 @@ describe(
     let chains: bigint[] = []
     const cu: CuRow[] = []
     const cct = () => cctOf(local)
-    /** The chain-specific set chain `i` is on: i % 7, chains 1-40 moved one on, chain 50 on 3. */
-    const currentSet = (i: number) =>
+    /** The chain-specific set chain `i` is on before the delay-0 move. */
+    const baseSet = (i: number) =>
       i === 50 && moved50 ? 3 : i >= 1 && i <= 40 && moved40 ? (i + 1) % 7 : i % 7
+    /**
+     * The chain-specific set chain `i` is on: i % 7, chains 1-40 moved one on, chain 50 on 3; after
+     * the 2i-e delay-0 move, 18 more (lists 18-24, distinct from every other list here).
+     */
+    const currentSet = (i: number) => baseSet(i) + (delay0Moved ? 18 : 0)
+    /** Whether the 2i-e delay-0 variant ran. */
+    let delay0Moved = false
     /** Whether the G2-1 change (chains 1-40) and F-14's (chain 50) ran (a filtered run skips them). */
     let moved40 = false
     let moved50 = false
@@ -428,8 +444,55 @@ describe(
         assert.equal((await mintSection(local, m))?.chains.length, entriesOf(m))
     })
 
-    it("F-10 (fenced, mid-session): during an open SECURITY session an incumbent's ninth set is refused MintCcvMapFull; the exits land with the owed pages bundled", async () => {
-      // a SECURITY Begin on the 256-record group: the session stays open (not cranked)
+    it('2i-e R3-2 delay 0 (E2-0 shape): every set moves at once to a new schedule; the crank needs records only, no drop, and ends at 8 sets', async () => {
+      // nothing pending anywhere (R1' on): each set's chains move to a schedule no set holds
+      for (const [i, s] of chains.entries())
+        await cct().activatePoolGroupCCVsNow({
+          getChain: evm.getChain,
+          ...ref,
+          remoteChainSelector: s,
+          outbound: maxList(18 + baseSet(i)),
+          inbound: maxList(18 + baseSet(i)),
+          confirmCCVChanges:
+            i === 0 ? [{ tokenAddress: A, remoteChainSelector: s }] : confirmAll(s),
+          budget: { lookupTableAddresses: tables },
+          wallet: wallet(owner),
+        })
+      delay0Moved = true
+      await cct()
+        .syncPoolGroupRecords({
+          ...ref,
+          budget: { lookupTableAddresses: tables },
+          wallet: wallet(owner),
+        })
+        .catch(() => undefined)
+      const { rows, shape } = await sync('R3-2 delay 0', [A])
+      const sec = await mintSection(local, A)
+      evidence('R3-2 delay 0', {
+        txs: rows.length,
+        lanesPassed: shape.flat(2).reduce((a, b) => a + b, 0),
+        sets: sec?.sets.length,
+        entries: sec?.chains.length,
+      })
+      assert.ok(rows.every((r) => r.landed <= r.limit))
+      // records only: no lane passed (no drop to re-add, no lane-copy sync)
+      assert.ok(
+        shape.flat(2).every((lanes) => lanes === 0),
+        'a lane was passed',
+      )
+      // no drop: every chain keeps an entry, on its record's schedule; the old sets are gone
+      assert.equal(sec?.chains.length, CHAINS)
+      assert.equal(sec.sets.length, 8)
+      const on = new Map<bigint, number>(sec.chains.map((c) => [c.remoteChainSelector, c.set]))
+      for (const [i, s] of chains.entries()) {
+        const set: MintCcvSchedule | undefined = sec.sets[on.get(s) ?? -1]
+        assert.ok(set?.current.outbound.includes(maxList(currentSet(i))[1]!), `chain ${i}`)
+      }
+    })
+
+    it('F-10 (fenced, mid-session, 2i-e): during an open SECURITY session a chain moved to a ninth schedule lands: a read-only owner is refused 6217; opted out of the spill its stale entry is dropped; the next plan re-adds it onto its lane copy', async () => {
+      // a SECURITY Begin on the 256-record group: the session stays open (not cranked); the
+      // default's pending set switches R1' off
       await cct().schedulePoolGroupCCVs({
         getChain: evm.getChain,
         ...ref,
@@ -451,18 +514,40 @@ describe(
         budget: { lookupTableAddresses: tables },
         wallet: wallet(owner),
       })
-      const err = await cct()
-        .syncPoolGroupMemberCCVs({
-          ...ref,
-          tokenAddresses: [A],
-          remoteChainSelectors: [c1],
-          budget: { lookupTableAddresses: tables },
-          wallet: wallet(owner),
-        })
-        .then(
-          () => 'landed',
-          (e: unknown) => errText(e),
-        )
+      // c1's entry is stale, never heals, and the 8 sets are all in use: the sync drops it (R2)
+      const plan = await cct().generateUnsignedSyncPoolGroupMemberCCVs({
+        ...ref,
+        tokenAddresses: [A],
+        remoteChainSelectors: [c1],
+        spillToLaneCopies: false,
+        payer: owner.publicKey.toBase58(),
+        budget: { lookupTableAddresses: tables },
+      })
+      // 6217 by name: the same transactions with A's owner wallet read only
+      const aState = deriveTokenPoolConfigPda(local.pool, new PublicKey(A))
+      const readOnly = plan.transactions.map((t) => ({
+        ...t,
+        instructions: t.instructions.map((ix) => {
+          const at = ix.keys.findIndex((k) => k.pubkey.equals(aState))
+          if (at < 0 || !ix.programId.equals(local.pool)) return ix
+          return new TransactionInstruction({
+            programId: ix.programId,
+            data: ix.data,
+            keys: ix.keys.map((k, i) => (i === at + 1 ? { ...k, isWritable: false } : k)),
+          })
+        }),
+      }))
+      const refused = await landRecorded(local, 'F-10 6217', readOnly, [owner]).then(
+        () => 'landed',
+        (e: unknown) => errText(e),
+      )
+      cu.push(...(await landRecorded(local, 'F-10 drop', plan.transactions, [owner])))
+      const dropped = await mintSection(local, A)
+      const lane0 = await cct().getPoolGroupLane({
+        poolProgramAddress: ref.poolProgramAddress,
+        tokenAddress: A,
+        remoteChainSelector: c1,
+      })
       const exit1 = await cct().syncPoolGroupMemberCCVs({
         ...ref,
         tokenAddresses: [A],
@@ -470,11 +555,11 @@ describe(
         budget: { lookupTableAddresses: tables },
         wallet: wallet(owner),
       })
-      const exit2 = await cct().syncPoolGroupMemberCCVs({
+      // S-6: the re-add (N, its lane copy synced first at 8 sets): it moves off onto its lane copy
+      const readd = await cct().syncPoolGroupMemberCCVs({
         ...ref,
         tokenAddresses: [A],
         remoteChainSelectors: [c1],
-        lanesOff: [{ tokenAddress: A, remoteChainSelector: c1 }],
         budget: { lookupTableAddresses: tables },
         wallet: wallet(owner),
       })
@@ -511,20 +596,23 @@ describe(
         session: JSON.parse(
           JSON.stringify(session, (_, v) => (typeof v === 'bigint' ? `${v}` : v)),
         ),
-        refusal: err.slice(0, 300),
-        exit1: exit1.transactions.length,
-        exit2: {
-          txs: exit2.transactions.length,
-          off: exit2.lanesOff.length,
-          ccvFromMint: lane1.ccvFromMint,
+        refused: refused.slice(0, 300),
+        dropped: {
+          txs: plan.transactions.length,
+          entry: dropped?.chains.some((c) => c.remoteChainSelector === c1),
+          ccvFromMint: lane0.ccvFromMint,
         },
+        exit1: exit1.transactions.length,
+        readd: { txs: readd.transactions.length, ccvFromMint: lane1.ccvFromMint },
         exit3: {
           txs: exit3.transactions.length,
           reflagged: exit3.reflagged.length,
           ccvFromMint: after3.ccvFromMint,
         },
       })
-      assert.match(err, /MintCcvMapFull/)
+      assert.match(refused, /MintCcvOwnerWalletReadOnly/)
+      assert.ok(!dropped?.chains.some((c) => c.remoteChainSelector === c1), 'c1 dropped')
+      assert.equal(lane0.ccvFromMint, true, 'a dropped lane stays flagged (failing until re-added)')
       assert.notEqual(lane1.ccvFromMint, true)
       assert.equal(after3.ccvFromMint, true)
     })
@@ -538,8 +626,8 @@ describe(
           getChain: evm.getChain,
           ...ref,
           remoteChainSelector: s,
-          outbound: maxList(9 + currentSet(i)),
-          inbound: maxList(9 + currentSet(i)),
+          outbound: maxList(9 + baseSet(i)),
+          inbound: maxList(9 + baseSet(i)),
           activatesAt: pendingAt,
           wallet: wallet(owner),
         })
@@ -571,7 +659,18 @@ describe(
         entries: sec?.chains.length,
       })
       assert.ok(rows.every((r) => r.landed <= r.limit))
+      assert.ok(
+        rows.every((r) => typeof r.simulated === 'number'),
+        'a planned transaction is refused (R3-2: 6211 on 9aa10b7)',
+      )
+      // 2i-e: no drop (every chain keeps an entry), records only (no lane re-add), the classes
+      // through the transient ninth set and back to 8
       assert.equal(sec?.chains.length, CHAINS)
+      assert.ok(
+        shape.flat(2).every((lanes) => lanes === 0),
+        'a lane was passed',
+      )
+      assert.ok(sec.sets.length <= 8)
     })
   },
 )
