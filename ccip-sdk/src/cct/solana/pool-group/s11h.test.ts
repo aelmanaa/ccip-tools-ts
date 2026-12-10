@@ -733,7 +733,9 @@ describe('S11h: tables derived from the handlers at 7915cf6', () => {
     // review B nit 9: the texts B m-5 corrected say what the program takes
     const r = POOL_GROUP_PROGRAM_ERROR_RECOVERY
     assert.match(r.MintCcvCopyWrongSource ?? '', /member's assigned source/)
-    assert.match(r.MintCcvMapFull ?? '', /slices a member's chains/)
+    // 2i-e S-8: 6211 now means only a flagged lane without an entry, with a stale lane copy
+    assert.match(r.MintCcvMapFull ?? '', /no entry/)
+    assert.match(r.MintCcvMapFull ?? '', /plans it last/)
     assert.match(r.MintCcvMapFull ?? '', /open SECURITY session/)
   })
 

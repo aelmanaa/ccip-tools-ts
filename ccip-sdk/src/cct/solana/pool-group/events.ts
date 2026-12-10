@@ -8,7 +8,9 @@
  * @packageDocumentation
  */
 
-import { type IdlEvents, BorshEventCoder } from '@coral-xyz/anchor'
+import { Buffer } from 'buffer'
+
+import { type IdlEvents, BorshEventCoder, eventDiscriminator } from '@coral-xyz/anchor'
 import { type PublicKey, PublicKey as Key } from '@solana/web3.js'
 
 import type { BaseTokenPoolGroups } from '../../../solana/idl/pool-groups-19508f7/BASE_TOKEN_POOL.ts'
@@ -32,13 +34,18 @@ export type PoolGroupEvent = {
     data: Events[K]
     /** The log index in the transaction. */
     index: number
+    /**
+     * A `MintCcvsSynced` a pre-2i-e writer emitted (no `entries_dropped`, chainlink-ccip-solana
+     * 9aa10b7 or older): decoded with an empty `entriesDropped` (S-2 fallback). Absent otherwise.
+     */
+    pre2iE?: true
   }
 }[keyof Events]
 
 /** A {@link PoolGroupEvent} before its log index is known (distributes over the union). */
 type PoolGroupEventBody = PoolGroupEvent extends infer E
   ? E extends PoolGroupEvent
-    ? Omit<E, 'index'>
+    ? Omit<E, 'index' | 'pre2iE'>
     : never
   : never
 
@@ -113,6 +120,25 @@ export function joinPoolGroupRateLimitEvents(events: readonly PoolGroupEvent[]):
 
 const eventCoder = new BorshEventCoder(POOL_GROUPS_PROGRAM_IDL)
 
+/** `MintCcvsSynced`'s Anchor event tag. */
+const MINT_CCVS_SYNCED_TAG = Buffer.from(eventDiscriminator('MintCcvsSynced'))
+
+/**
+ * S-2 (review 46-B §2.2): a `MintCcvsSynced` emitted before 2i-e lacks the trailing
+ * `entries_dropped` (`Vec<u64>`), so the 2i-e IDL reads past its end. Such an event (a local ledger
+ * of a 9aa10b7 binary: 9aa10b7 was never deployed) decodes again with 4 zero bytes appended, an
+ * empty `entries_dropped`, as the program's Go fixture does (`parseSyncedAnyVersion`).
+ */
+function decodePre2iE(data: string): ReturnType<BorshEventCoder['decode']> {
+  const bytes = Buffer.from(data, 'base64')
+  if (!bytes.subarray(0, 8).equals(MINT_CCVS_SYNCED_TAG)) return null
+  try {
+    return eventCoder.decode(Buffer.concat([bytes, Buffer.alloc(4)]).toString('base64'))
+  } catch {
+    return null
+  }
+}
+
 /** Whether a decoded event is one of the IDL's (narrows the coder's untyped result). */
 function isPoolGroupEvent(event: { name: string; data: unknown }): event is PoolGroupEventBody {
   return POOL_GROUPS_PROGRAM_IDL.events.some((e) => e.name === event.name)
@@ -140,9 +166,11 @@ export function decodePoolGroupEvents(
     try {
       event = eventCoder.decode(log.data)
     } catch {
-      continue
+      event = null
     }
-    if (event && isPoolGroupEvent(event)) out.push({ ...event, index: log.index })
+    const pre = event ? null : decodePre2iE(log.data)
+    if (pre && isPoolGroupEvent(pre)) out.push({ ...pre, index: log.index, pre2iE: true })
+    else if (event && isPoolGroupEvent(event)) out.push({ ...event, index: log.index })
   }
   return out
 }

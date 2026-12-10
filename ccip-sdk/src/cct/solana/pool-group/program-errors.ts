@@ -189,14 +189,22 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
       "the lane reads its CCVs from the mint's State and the mint has no CCV section: run syncPoolGroupMemberCCVs (permissionless); the CCV view reverts until then, it never answers no CCVs",
     MintCcvCopyWrongSource:
       "the mint's CCV section was copied from another SECURITY source than the lane's: run syncPoolGroupMemberCCVs for the member's assigned source with the lane (it moves a lane that follows the member on, and takes any other off its copy; the program refuses a sync for another source than the member's)",
+    // 2i-e: only a flagged lane passed without an entry that needs a new set while 8 are in use
+    // and whose own lane copy is stale (an entry kept or updated now keeps, drops or takes the ninth
+    // set instead: `merge_member`)
     MintCcvMapFull:
-      "the mint copy holds 8 distinct CCV sets and an entry kept must change set: sync that lane's own copy and take it off in the same transaction (lanesOff), take a newcomer off, or leave its record out; the SDK slices a member's chains so chains sharing a schedule go first. On a fenced group the lane-copy syncs wait for the open SECURITY session to end",
+      "a lane passed onto the mint copy has no entry, its schedule needs a new set while the copy holds 8 distinct sets, and its own lane copy is stale: sync that lane's own copy in the same transaction (it then moves off, working), or leave the lane out until the crank frees a set (syncPoolGroupMemberCCVs plans it last). On a fenced group the lane-copy sync waits for the open SECURITY session to end",
     MintCcvLaneRecordMissing:
       "a lane moves onto the mint copy only with its own chain record passed in the same instruction: pass the record of the lane's chain",
     MintCcvLaneCopyStale:
       "a lane leaves the mint copy only onto a current lane copy: run syncPoolGroupCCVs (or syncPoolGroupPolicyCCVs) for the lane first in the same transaction, with the lane's record",
     MintCcvBatchTooLarge:
       "the member sync would exhaust the instruction heap: split the batch (fewer members, or a member's lanes over two calls)",
+    // 2i-e (the mint CCV copy's ninth set)
+    MintCcvSetCapExceeded:
+      'the mint CCV copy would hold a tenth set: a program invariant the SDK never plans; report it with the transaction (program invariant), and retry with fewer records in the instruction',
+    MintCcvOwnerWalletReadOnly:
+      "the sync would drop a mint CCV entry (a stale chain with no room and no later heal) and the pool owner's wallet was passed read only: retry with that member's owner wallet writable, or leave out the records whose chains have stale entries on it",
     // 2i-d (incremental member remote tokens)
     MemberRemoteChainNotListed:
       "an update_member_remote_tokens removes a chain the member does not list (EVM InlineRecordNotFound): the list changed since the write was planned; re-plan it from the member's current list (setPoolGroupMemberRemoteTokens does)",

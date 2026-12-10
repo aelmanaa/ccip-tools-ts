@@ -14,8 +14,14 @@
  * `MINT_CCV_SECTION_MARKER`) and `btp/mint_ccv.rs` (`CcvCopy`, `MintCcvSection`, `mint_ccv_copy`).
  *
  * Rent: a sync that grows a mint's `State` is paid by the sync's payer (anyone: about 1 KB per
- * maximal set plus 9 B per chain entry, at most 9,112 B in one instruction); a section that shrinks
+ * maximal set plus 9 B per chain entry; one instruction grows an existing section by at most
+ * 10,072 B, 2i-e U-growth, and writes a first section of at most 9,112 B); a section that shrinks
  * refunds its rent to the pool owner's wallet (passed writable then), never to the payer.
+ *
+ * 2i-e (chainlink-ccip-solana `19508f7`, design 46): a section holds at most
+ * {@link MAX_MINT_CCV_SLOTS} (9) sets. The ninth is transient: it lets a set's chains move to their
+ * new schedule a slice at a time while the eight others are in use. New entries still need a set
+ * under {@link MAX_MINT_CCV_SETS} (8).
  *
  * @packageDocumentation
  */
@@ -38,8 +44,17 @@ export const MINT_CCV_SECTION_MARKER = Buffer.from([75, 129, 129, 227, 173, 71, 
 export const STATE_SECTION_HEADER_LEN = 8 + 32 + 4 + 2
 /** The markers a `State` may carry after its tail (any other: `InvalidStateLayout`). */
 const KNOWN_STATE_SECTION_MARKERS: readonly Buffer[] = [MINT_CCV_SECTION_MARKER]
-/** `MAX_MINT_CCV_SETS`: distinct schedules a section holds, the default included. @internal */
+/**
+ * `MAX_MINT_CCV_SETS`: distinct schedules (the default included) under which a new entry is
+ * admitted, and a stale entry moves while a set is visibly pending (`btp/mint_ccv.rs:36` at
+ * 19508f7). @internal
+ */
 export const MAX_MINT_CCV_SETS = 8
+/**
+ * `MAX_MINT_CCV_SLOTS` (2i-e R1, R1', R6): the most sets a section stores, the default included
+ * (`btp/mint_ccv.rs:39`; a tenth push is refused `MintCcvSetCapExceeded`). @internal
+ */
+export const MAX_MINT_CCV_SLOTS = 9
 /** `MINT_CCV_SECTION_V1`. */
 const MINT_CCV_SECTION_VERSION = 1
 /** The 64-byte group tail before the sections (`StateGroupTail::LEN`). */
@@ -179,8 +194,8 @@ const scheduleOf = (c: Types['CcvCopy']): MintCcvSchedule => ({
 })
 
 /**
- * `MintCcvSection::decode` (`btp/mint_ccv.rs:169` at `7915cf6`): the body as the program's writers
- * accept it (version 1, 1-8 sets, a default index inside them, chains sorted, unique and pointing at
+ * `MintCcvSection::decode` (`btp/mint_ccv.rs:174` at `19508f7`): the body as the program's writers
+ * accept it (version 1, 1-9 sets since 2i-e, a default index inside them, chains sorted, unique and pointing at
  * a set, no trailing byte). The transfer path's `MintCcvSectionView::parse` (`:639`) checks less (no
  * sort or per-entry set check), so on bytes no writer produces the SDK may report
  * `InvalidStateLayout` where a transfer still reads the section (review A n-3: fails closed, kept).
@@ -202,7 +217,7 @@ export function decodeMintCcvSection(body: Buffer): MintCcvSection | MintCcvFail
   if (
     s.version !== MINT_CCV_SECTION_VERSION ||
     s.sets.length < 1 ||
-    s.sets.length > MAX_MINT_CCV_SETS ||
+    s.sets.length > MAX_MINT_CCV_SLOTS ||
     s.defaultSet >= s.sets.length ||
     !sorted ||
     s.chains.some((c) => c.set >= s.sets.length) ||

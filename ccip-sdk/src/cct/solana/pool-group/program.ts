@@ -381,7 +381,14 @@ export async function hasParity2h(chain: SolanaChain, poolProgram: PublicKey): P
   return probeCache(chain)(chain, poolProgram.toBase58(), slot, 'parity2h')
 }
 
-/** The probe feature that proves each stage (a 2g program answers `roles`). */
+/**
+ * The probe feature that proves each stage (a 2g program answers `roles`). 2i-e (the mint CCV copy's
+ * ninth set, chainlink-ccip-solana 19508f7) adds no instruction and `type_version` is shared by
+ * every increment, so no probe tells it from 2i-d (review 46-B m-7, R1.3): a `2i-d` answer is
+ * planned with 2i-e rules (9aa10b7 was never deployed; Devnet goes from 2h to 2i in one upgrade),
+ * and the error names and event layout come from the vendored IDL, never an on-chain IDL account.
+ * A pre-2i-e writer shows only passively: its `MintCcvsSynced` lacks `entries_dropped`.
+ */
 const STAGE_FEATURE: Readonly<Record<PoolGroupProgramStage, PoolGroupFeature>> = {
   '2g': 'roles',
   '2h': 'parity2h',

@@ -162,7 +162,7 @@ describe('S11i: State sections and the CCV section', () => {
     assert.equal(readMintCcvSection(stateWith(), STD_LEN, GROUP.toBase58(), 0), null)
   })
 
-  it('the body: version 1, 1-8 sets, a default inside, chains sorted, no trailing byte', () => {
+  it('the body: version 1, 1-9 sets (2i-e), a default inside, chains sorted, no trailing byte', () => {
     const ok = decodeMintCcvSection(
       sectionBody({
         sets: [ccvSet([CCV]), ccvSet([])],
@@ -185,12 +185,18 @@ describe('S11i: State sections and the CCV section', () => {
       }),
       sectionBody({ chains: [[1n, 3]] }),
       Buffer.concat([sectionBody(), Buffer.from([0])]),
-      sectionBody({ sets: Array.from({ length: 9 }, () => ccvSet([])) }),
+      // 2i-e S-1: 9 sets read (the transient ninth), 10 do not (MAX_MINT_CCV_SLOTS)
+      sectionBody({ sets: Array.from({ length: 10 }, () => ccvSet([])) }),
     ]
     for (const body of bad) {
       const r = decodeMintCcvSection(body)
       assert.ok(isMintCcvFailure(r) && r.code === 'InvalidStateLayout')
     }
+    const nine = decodeMintCcvSection(
+      sectionBody({ sets: Array.from({ length: 9 }, () => ccvSet([])) }),
+    )
+    assert.ok(!isMintCcvFailure(nine))
+    assert.equal(nine.sets.length, 9)
   })
 
   it('served: chains[c] when present, else the default; another source is MintCcvCopyWrongSource', () => {
