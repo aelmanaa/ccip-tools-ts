@@ -7,6 +7,7 @@
 import { type Keypair, PublicKey } from '@solana/web3.js'
 
 import type { ChainGetter } from '../../../../chain.ts'
+import { networkInfo } from '../../../../networks.ts'
 import SELECTORS from '../../../../selectors.ts'
 import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
 import {
@@ -37,6 +38,15 @@ export function evmTestnetSelectors(n: number, exclude: bigint[]): bigint[] {
       (s) => s.family === 'EVM' && s.network_type === 'TESTNET' && !exclude.includes(s.selector),
     )
     .map((s) => s.selector)
+    // only selectors the SDK resolves (a remote address is parsed per chain family); the table
+    // holds unnamed EVM testnet entries `networkInfo` does not know (the 10th sorted one)
+    .filter((selector) => {
+      try {
+        return networkInfo(selector).family === 'EVM'
+      } catch {
+        return false
+      }
+    })
     .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   if (out.length < n) throw new Error(`only ${out.length} EVM testnet selectors`)
   return out.slice(0, n)
