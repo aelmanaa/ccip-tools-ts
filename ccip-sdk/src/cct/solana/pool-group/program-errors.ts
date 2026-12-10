@@ -193,7 +193,7 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
     // and whose own lane copy is stale (an entry kept or updated now keeps, drops or takes the ninth
     // set instead: `merge_member`)
     MintCcvMapFull:
-      "a lane passed onto the mint copy has no entry, its schedule needs a new set while the copy holds 8 distinct sets, and its own lane copy is stale: sync that lane's own copy in the same transaction (it then moves off, working), or leave the lane out until the crank frees a set (syncPoolGroupMemberCCVs plans it last). On a fenced group the lane-copy sync waits for the open SECURITY session to end",
+      "a lane passed onto the mint copy has no entry, its schedule needs a new set while the copy holds 8 distinct sets, and its own lane copy is stale: sync that lane's own copy in the same transaction (it then moves off, working), or leave the lane out until the crank frees a set (syncPoolGroupMemberCCVs plans it last). On a fenced group the lane-copy sync waits for the open SECURITY session to end. On a pool program older than 2i-e (no MintCcvsSynced.entries_dropped) an entry that must change set while 8 are in use is refused too: upgrade the program, or take the lane off onto its synced lane copy (lanesOff)",
     MintCcvLaneRecordMissing:
       "a lane moves onto the mint copy only with its own chain record passed in the same instruction: pass the record of the lane's chain",
     MintCcvLaneCopyStale:

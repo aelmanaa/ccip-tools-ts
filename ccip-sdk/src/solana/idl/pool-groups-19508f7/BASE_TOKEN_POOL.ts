@@ -6,7 +6,7 @@
  * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@19508f7 (branch
  * solana-groups-2i-e: 9aa10b7 + the mint CCV copy's ninth set, fix round 1),
  * contracts/target/idl/base_token_pool.json. Error codes and events are a superset of
- * `pool-groups-7b2843b` (2h) and `pool-groups-19508f7` (2i through 2i-d): 2i-e appends the field
+ * `pool-groups-7b2843b` (2h) and `pool-groups-9aa10b7` (2i through 2i-d): 2i-e appends the field
  * `entries_dropped` to the event `MintCcvsSynced` and the errors `MintCcvSetCapExceeded` (6216) and
  * `MintCcvOwnerWalletReadOnly` (6217); every earlier code keeps its name.
  *

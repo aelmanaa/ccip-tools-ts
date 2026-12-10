@@ -8,7 +8,7 @@
  * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@19508f7 (branch
  * solana-groups-2i-e: 9aa10b7 + the mint CCV copy's ninth set, fix round 1),
  * contracts/target/idl/burnmint_token_pool.json. Codes and encodings are those of
- * `pool-groups-19508f7`: 2i-e changes one doc line (`MintCcvSection.sets` holds at most
+ * `pool-groups-9aa10b7`: 2i-e changes one doc line (`MintCcvSection.sets` holds at most
  * `MAX_MINT_CCV_SLOTS`, 9), nothing else.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every

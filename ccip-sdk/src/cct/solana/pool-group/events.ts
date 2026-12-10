@@ -129,14 +129,34 @@ const MINT_CCVS_SYNCED_TAG = Buffer.from(eventDiscriminator('MintCcvsSynced'))
  * of a 9aa10b7 binary: 9aa10b7 was never deployed) decodes again with 4 zero bytes appended, an
  * empty `entries_dropped`, as the program's Go fixture does (`parseSyncedAnyVersion`).
  */
-function decodePre2iE(data: string): ReturnType<BorshEventCoder['decode']> {
+function decodePre2iE(
+  data: string,
+): Extract<PoolGroupEventBody, { name: 'MintCcvsSynced' }> | null {
   const bytes = Buffer.from(data, 'base64')
   if (!bytes.subarray(0, 8).equals(MINT_CCVS_SYNCED_TAG)) return null
+  let event
   try {
-    return eventCoder.decode(Buffer.concat([bytes, Buffer.alloc(4)]).toString('base64'))
+    event = eventCoder.decode(Buffer.concat([bytes, Buffer.alloc(4)]).toString('base64'))
   } catch {
     return null
   }
+  if (!event || !isPoolGroupEvent(event) || event.name !== 'MintCcvsSynced') return null
+  // review 48 n-3: only an event that ends exactly where `entries_dropped` would start
+  const d = event.data
+  const list = (xs: readonly unknown[]) => 4 + 8 * xs.length
+  const pre2iELength =
+    8 +
+    32 +
+    32 +
+    1 +
+    (d.policy ? 32 : 0) +
+    list(d.changedChains) +
+    1 +
+    2 +
+    list(d.lanesOnMintCopy) +
+    list(d.lanesOffMintCopy) +
+    list(d.lanesOverCapacity)
+  return pre2iELength === bytes.length && d.entriesDropped.length === 0 ? event : null
 }
 
 /** Whether a decoded event is one of the IDL's (narrows the coder's untyped result). */
@@ -169,7 +189,7 @@ export function decodePoolGroupEvents(
       event = null
     }
     const pre = event ? null : decodePre2iE(log.data)
-    if (pre && isPoolGroupEvent(pre)) out.push({ ...pre, index: log.index, pre2iE: true })
+    if (pre) out.push({ ...pre, index: log.index, pre2iE: true })
     else if (event && isPoolGroupEvent(event)) out.push({ ...event, index: log.index })
   }
   return out
