@@ -419,13 +419,24 @@ describe(
       )
       evidence('M-1 moved default', { laneCopySyncs: laneSyncs.length })
       assert.ok(laneSyncs.length >= 1, "chain 60's lane copies synced in the plan")
+      // recheck r1-n5: each member's chain-60 lane is placed (an entry on the old default's lists)
+      // or off the copy on its own lane copy, never flagged without an entry
       for (const m of [A, B, C]) {
         const l = await cct().getPoolGroupLane({
           poolProgramAddress: ref.poolProgramAddress,
           tokenAddress: m,
           remoteChainSelector: c60,
         })
-        evidence('M-1 chain 60 lane', { member: m, ccvFromMint: l.ccvFromMint })
+        const sec = await mintSection(local, m)
+        const entry = sec?.chains.find((c) => c.remoteChainSelector === c60)
+        evidence('M-1 chain 60 lane', { member: m, ccvFromMint: l.ccvFromMint, entry: !!entry })
+        if (l.ccvFromMint === true) {
+          assert.ok(entry, `${m}: chain 60 flagged without an entry`)
+          assert.ok(
+            sec?.sets[entry.set]?.current.outbound.includes(maxList(7)[1]!),
+            `${m}: chain 60 placed on the old default's lists`,
+          )
+        }
       }
       // chain 60 back on its set (later cases count on it), every lane back on the copy
       await cct().activatePoolGroupCCVsNow({

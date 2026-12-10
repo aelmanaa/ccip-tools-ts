@@ -494,12 +494,12 @@ describe('gate 2i: mint-level CCV copy (b3a)', { skip: !hasLocal2i(), timeout: 3
     assert.equal(full?.sets.length, 8)
     // c1 alone moves to a ninth set: c2 keeps the shared set. On 9aa10b7 the program refused this
     // (MintCcvMapFull). 2i-e: the SDK passes c1's record alone; at delay 0 nothing is pending, so
-    // R1' admits the ninth set and c1 moves onto it (the filtered plan judges no T4, so nothing is
-    // spilled)
+    // R1' admits the ninth set and c1 moves onto it (a filtered plan spills nothing)
+    const c1Verifier = Keypair.generate().publicKey.toBase58()
     await cct.activatePoolGroupCCVsNow({
       ...gg,
       remoteChainSelector: c1,
-      outbound: [DEFAULT, Keypair.generate().publicKey.toBase58()],
+      outbound: [DEFAULT, c1Verifier],
       inbound: [DEFAULT],
       wallet: wallet(owner),
     })
@@ -522,9 +522,12 @@ describe('gate 2i: mint-level CCV copy (b3a)', { skip: !hasLocal2i(), timeout: 3
     assert.deepEqual(moved.spilled, [])
     assert.deepEqual(moved.entriesDropped ?? [], [])
     assert.equal(ninth?.sets.length, 9, 'the transient ninth set')
+    // recheck r1-n4: c1's entry is on a set equal to its record (the new verifier, in force)
+    const c1Entry = ninth.chains.find((c) => c.remoteChainSelector === c1)
+    assert.ok(c1Entry, 'c1 keeps an entry')
     assert.ok(
-      ninth.chains.some((c) => c.remoteChainSelector === c1),
-      'c1 keeps an entry, on its record schedule',
+      ninth.sets[c1Entry.set]?.current.outbound.includes(c1Verifier),
+      'on its record schedule',
     )
     assert.equal((await cct.getPoolGroupLane(lane(X, c1))).ccvFromMint, true)
     // exit 1: leave c1's record out
