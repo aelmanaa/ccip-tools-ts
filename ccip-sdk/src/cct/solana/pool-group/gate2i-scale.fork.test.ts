@@ -32,7 +32,7 @@ import { Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 import '../../../index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import { type EvmRemoteMock, startEvmRemote } from './__tests__/evm-remote-mock.ts'
-import { DEFAULT, ccvGroup, chainNow, mintSection } from './__tests__/local-2i-ccv.ts'
+import { DEFAULT, ccvGroup, chainNow, laneRaw, mintSection } from './__tests__/local-2i-ccv.ts'
 import { type CuRow, landRecorded, poolInstructions } from './__tests__/local-2i-cu.ts'
 import { evmSelectors, runTableFollowUps, waitSlots } from './__tests__/local-2i-fenced.ts'
 import { cctOf, newPoolToken } from './__tests__/local-2i-group.ts'
@@ -435,6 +435,19 @@ describe(
           assert.ok(
             sec?.sets[entry.set]?.current.outbound.includes(maxList(7)[1]!),
             `${m}: chain 60 placed on the old default's lists`,
+          )
+        } else {
+          // recheck 2 r2-n1: off the copy, the member's own lane copy is current (a member whose
+          // lane-copy sync was lost to chunking would sit on a stale or empty copy)
+          assert.ok(l.ccvCopy, `${m}: chain 60 has a CCV copy`)
+          assert.equal(l.ccvCopy.source, 'lane-copy', `${m}: chain 60 reads its lane copy`)
+          assert.equal(l.ccvCopy.synced, true, `${m}: chain 60 lane copy synced`)
+          assert.equal(l.ccvCopy.failure, undefined, `${m}: chain 60 lane copy serves`)
+          const raw = await laneRaw(local, m, c60)
+          evidence('M-1 chain 60 lane copy', { member: m, outbound: raw.ccvs.outbound.length })
+          assert.ok(
+            raw.ccvs.outbound.includes(maxList(7)[1]!),
+            `${m}: chain 60 lane copy holds its record's lists`,
           )
         }
       }
