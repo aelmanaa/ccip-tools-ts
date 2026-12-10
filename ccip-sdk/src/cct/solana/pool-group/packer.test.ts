@@ -35,6 +35,7 @@ import {
   squadsExecuteOverhead,
   withPoolGroupDurableNonce,
 } from './packer.ts'
+import { POOL_GROUPS_PROGRAM_IDL } from './program.ts'
 import { poolGroupInstructionsHash, poolGroupTransactionsHash } from './snapshot.ts'
 import { toPoolGroupSquadsBatch, toPoolGroupSquadsTransaction } from './squads.ts'
 import type { PoolGroupUnsignedTx } from './write-types.ts'
@@ -430,6 +431,9 @@ describe('packPoolGroupTransactions', () => {
 })
 
 describe('executePoolGroupTransactions', () => {
+  const BATCH_TOO_LARGE = POOL_GROUPS_PROGRAM_IDL.errors.find(
+    (e) => e.name === 'MintCcvBatchTooLarge',
+  )!.code
   const signer = Keypair.generate()
   const wallet = {
     publicKey: signer.publicKey,
@@ -467,6 +471,11 @@ describe('executePoolGroupTransactions', () => {
     ) => 'ok' | 'lost-after-landing' | 'lost' | 'failed-on-chain' | 'confirm-lost' | 'late'
     /** Simulations refused, by token. */
     refuse?: string
+    /**
+     * Fix round 3: whether the `n`-th simulation of token `t` is refused `MintCcvBatchTooLarge`
+     * (too heavy on the state earlier transactions left).
+     */
+    heavy?: (t: string, n: number) => boolean
     /** Every status poll throws. */
     pollFails?: boolean
     /** Polls a `'late'` send takes to land. */
@@ -480,15 +489,20 @@ describe('executePoolGroupTransactions', () => {
     let height = 100
     const late = new Map<string, number>()
     let polls = 0
+    const sims = new Map<string, number>()
     const conn = {
       simulateTransaction: async (t: VersionedTransaction) => ({
         context: { slot: 1 },
         value: {
-          err:
-            net.refuse &&
-            Buffer.from(t.message.compiledInstructions.at(-1)!.data).toString() === net.refuse
+          err: (() => {
+            const token = Buffer.from(t.message.compiledInstructions.at(-1)!.data).toString()
+            const n = (sims.get(token) ?? 0) + 1
+            sims.set(token, n)
+            if (net.heavy?.(token, n)) return { InstructionError: [0, { Custom: BATCH_TOO_LARGE }] }
+            return net.refuse && token === net.refuse
               ? { InstructionError: [1, { Custom: 1 }] }
-              : null,
+              : null
+          })(),
           logs: [],
           unitsConsumed: 1,
           returnData: null,
@@ -619,6 +633,30 @@ describe('executePoolGroupTransactions', () => {
       return true
     })
     assert.deepEqual(c.sends, ['a', 'b'])
+  })
+
+  it('fix round 3 (fork F-1): a later transaction too heavy on the live state is never sent; the rest is planned again', async () => {
+    const { result, c, builds } = run({ send: () => 'ok', heavy: (t, n) => t === 'b' && n === 1 })
+    const r = await result
+    assert.equal(builds(), 2)
+    // b was refused before any send, then planned again from the state a left
+    assert.deepEqual(c.sends, ['a', 'b', 'c'])
+    assert.deepEqual(
+      r.transactions.map((t) => t.tokenAddresses[0]),
+      ['a', 'b', 'c'],
+    )
+    // too heavy as the first transaction of a fresh plan: thrown, nothing sent for it
+    const first = run({ send: () => 'ok', heavy: (t) => t === 'a' })
+    await assert.rejects(first.result, (e: unknown) => {
+      assert.ok(e instanceof CCTTxFailedError)
+      assert.match(e.message, /6214/)
+      return true
+    })
+    assert.deepEqual(first.c.sends, [])
+    // a later transaction that stays too heavy: re-planned up to the cap, never sent
+    const stuck = run({ send: () => 'ok', heavy: (t) => t === 'b' })
+    await assert.rejects(stuck.result)
+    assert.deepEqual(stuck.c.sends, ['a'])
   })
 
   it('a simulation refusal is thrown with what landed; signers are checked before the first send', async () => {

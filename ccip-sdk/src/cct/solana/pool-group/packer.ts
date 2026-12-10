@@ -891,6 +891,13 @@ export type ExecutePoolGroupInput<R extends PoolGroupUnsignedResult = PoolGroupU
   build: () => Promise<R>
   /** Rebuilds allowed after transactions that expired unlanded; defaults to 3. */
   maxRebuilds?: number
+  /**
+   * Re-plans allowed when a later transaction of a build is too heavy on the live state (its
+   * simulation right before the send refuses it: heap, compute or trace, e.g. a member CCV slice
+   * whose section the earlier slices grew); defaults to 32. The first transaction of a build is
+   * planned on that same state, so its refusal is thrown.
+   */
+  maxReplans?: number
   /** Poll interval while a signature's fate is unknown; defaults to 2 s (tests set 0). */
   pollMs?: number
   /** Longest poll of one signature, in ms; defaults to 150 s (the blockhash lifetime plus a margin). */
@@ -898,7 +905,11 @@ export type ExecutePoolGroupInput<R extends PoolGroupUnsignedResult = PoolGroupU
 }
 
 /** What became of one sent transaction. */
-type SendOutcome = { landed: true; hash: string } | { landed: false; reason: string }
+type SendOutcome =
+  | { landed: true; hash: string }
+  | { landed: false; reason: string }
+  /** Refused by its pre-send simulation as too heavy (heap, compute, trace): nothing was sent. */
+  | { landed: false; heavy: unknown }
 
 /**
  * Whether a signature landed, after a send or confirmation that failed in transport: polls
@@ -986,6 +997,9 @@ async function sendOne(
       allowV1: false,
     })
   } catch (err) {
+    // fix round 3 (fork F-1): too heavy on the live state (an earlier transaction of the write grew
+    // what this one reads): the runner may plan again from that state
+    if (isBatchTooHeavy(err)) return { landed: false, heavy: err }
     // refused before sending: nothing landed, the write fails as it would on chain
     throw createCCTSubmitError(operation, err, { ...context, ...poolGroupErrorContext(err) })
   }
@@ -1071,7 +1085,9 @@ function assertWalletSendable(
  * in transport, the runner polls that signature until it is found (landed: counted, or thrown if it
  * failed on chain) or its blockhash expires unlanded; only then does it re-read chain state through
  * `build` and send what is left. A transaction that may still land is never followed by a rebuild,
- * so no write is applied twice.
+ * so no write is applied twice. Each transaction is simulated on the live state right before its
+ * send; a later transaction of a build that is too heavy there (heap, compute, trace: an earlier
+ * transaction grew what it reads) is never sent, and the rest is planned again from that state.
  * @throws {@link CCTParamsInvalidError} if any transaction of a build needs a signer other than the
  *   wallet, or carries a durable nonce (checked before the first send of that build)
  * @throws {@link CCTTxFailedError} if a simulation refuses a transaction, a transaction failed on
@@ -1084,22 +1100,44 @@ function assertWalletSendable(
 export async function executePoolGroupTransactions<R extends PoolGroupUnsignedResult>(
   input: ExecutePoolGroupInput<R>,
 ): Promise<Omit<R, 'transactions' | 'noncesUsed'> & PoolGroupExecuteResult> {
-  const { operation, wallet, maxRebuilds = 3 } = input
+  const { operation, wallet, maxRebuilds = 3, maxReplans = 32 } = input
   const landed: PoolGroupExecuteResult['transactions'] = []
   const hashes = () => landed.map((t) => t.hash)
   let lastReason = ''
+  let replans = 0
   for (let round = 0; round <= maxRebuilds; round++) {
     const result = await input.build()
     assertWalletSendable(operation, wallet, result.transactions, hashes())
     let expired = false
-    for (const tx of result.transactions) {
+    let replan = false
+    for (const [i, tx] of result.transactions.entries()) {
       const outcome = await sendOne(input, tx, hashes())
+      if ('heavy' in outcome) {
+        // fix round 3 (fork F-1): never send a transaction the live state refuses; plan the rest
+        // again from that state (a re-plan sizes and simulates its first transaction on it)
+        if (i === 0 || replans >= maxReplans)
+          throw createCCTSubmitError(operation, outcome.heavy, {
+            committedHashes: hashes(),
+            ...poolGroupErrorContext(outcome.heavy),
+          })
+        replans++
+        input.chain.logger?.warn(
+          `${operation}: transaction ${i} is too heavy on the state its earlier transactions left; planning the rest again (${replans}/${maxReplans})`,
+        )
+        replan = true
+        break
+      }
       if (!outcome.landed) {
         lastReason = outcome.reason
         expired = true
         break
       }
       landed.push({ hash: outcome.hash, tokenAddresses: tx.tokenAddresses })
+    }
+    // a re-plan does not use up an expiry rebuild
+    if (replan) {
+      round--
+      continue
     }
     if (!expired) {
       const { transactions: _t, noncesUsed: _n, ...rest } = result
