@@ -843,8 +843,10 @@ export function pauseSlotPlan(
         {
           operation: 'releasePoolGroupLeftSlot',
           signers: [owner],
-          reason: `the token left ${holder}: its owner releases the slot (after the release delay, no lane linked there), then the PAUSER takes it alone`,
-          inputs: { tokenAddress: token, poolGroupAddress: holder },
+          reason: `the token left ${holder}: its owner releases the slot on that group (after the release delay, no lane linked there; the caller's expectedOwner does not apply), then the PAUSER takes it alone`,
+          // review r7 m-1: it runs on the group the token left, not the caller's
+          poolGroupAddress: holder,
+          inputs: { tokenAddress: token },
         },
         pause(
           [pauser, owner],

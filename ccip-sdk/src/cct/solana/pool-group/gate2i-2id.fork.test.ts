@@ -34,7 +34,7 @@ import { squadsArgs } from './__tests__/local-2i-squads.ts'
 import { type Local2i, hasLocal2i, startLocal2i, stopAll, wallet } from './__tests__/local-2i.ts'
 import { decodePoolGroupMember, poolGroupPdas } from './accounts.ts'
 import { inputOf } from './fixtures.test.helpers.ts'
-import type { PoolGroupWriteFollowUp } from './follow-ups.ts'
+import { type PoolGroupWriteFollowUp, poolGroupFollowUpParams } from './follow-ups.ts'
 import {
   decodedMemberUpdate,
   updateMemberRemoteTokensInstruction,
@@ -751,8 +751,9 @@ describe(
       assert.equal(u?.token.toString('hex'), word(u2).slice(2))
       // the resync follow-ups run as returned (round 7: their inputs are the op's params)
       for (const f of resyncs) {
-        assert.ok(f.inputs, 'a runnable resync follow-up')
-        await cct().materializePoolGroupLanes({ ...g3, ...f.inputs, wallet: wallet(owner) })
+        const params = poolGroupFollowUpParams(f, g3)
+        assert.ok(params, 'a runnable resync follow-up')
+        await cct().materializePoolGroupLanes({ ...params, wallet: wallet(owner) })
       }
       for (const s of served)
         assert.equal(

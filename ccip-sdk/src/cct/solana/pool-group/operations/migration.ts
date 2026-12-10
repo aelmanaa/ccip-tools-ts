@@ -697,6 +697,10 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
             remoteChainSelector: selector,
             tokenAddresses: lanes.map((l) => l.tokenAddress),
             acknowledgeFailClosedLanes: lanes,
+            // review r7 n-5: the caller's batch size, when not the default
+            ...(parsed.perTransaction !== MIGRATE_LANES_PER_TRANSACTION && {
+              lanesPerTransaction: parsed.perTransaction,
+            }),
           },
         }),
       }),

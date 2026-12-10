@@ -511,10 +511,8 @@ export async function rateLimitUnboundFindings(
     followUps: targets.map((t): PoolGroupFollowUp => ({
       operation: 'bindPoolGroupRateLimitDecimals',
       reason: `bind the RATE_LIMIT decimals of ${t.target} (RATE_LIMIT_UNBOUND)`,
-      inputs: {
-        poolGroupAddress: group.toBase58(),
-        ...(t.policyId !== null && { policyId: t.policyId }),
-      },
+      // review r7 m-1: the write's own group (the caller's ref)
+      inputs: { ...(t.policyId !== null && { policyId: t.policyId }) },
     })),
   }
 }

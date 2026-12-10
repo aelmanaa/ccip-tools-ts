@@ -364,11 +364,12 @@ function reBeginFollowUps(
       reason: why('the SECURITY default'),
       inputs: { ...scope, allow: source.security.allowDroppingDefaultCcvs },
     })
-  if (has(GROUP_SYNC_DIRTY_RESET))
+  // only a named policy's reset sets the RESET bit (review r7 n-4)
+  if (policyId !== null && has(GROUP_SYNC_DIRTY_RESET))
     out.push({
       operation: 'resetPoolGroupPolicySecurity',
       reason: `${why('the SECURITY reset')}. A new reset also cancels every CCV set scheduled on the policy since the abandon: schedule it again after`,
-      ...(policyId === null ? {} : { inputs: { policyId } }),
+      inputs: { policyId },
     })
   if (has(GROUP_SYNC_DIRTY_FACTORY))
     out.push({

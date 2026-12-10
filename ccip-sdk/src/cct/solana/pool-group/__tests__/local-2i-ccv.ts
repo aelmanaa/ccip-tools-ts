@@ -207,8 +207,11 @@ export async function runFollowUps(
   for (const f of followUps ?? []) {
     const op: unknown = Reflect.get(cct, f.operation)
     if (typeof op !== 'function') throw new Error(`follow-up ${f.operation} is not a facade op`)
+    // a follow-up on another group names it (review r7 m-1)
+    const on =
+      'poolGroupAddress' in f && f.poolGroupAddress ? { poolGroupAddress: f.poolGroupAddress } : {}
     await Reflect.apply(op, cct, [
-      { ...group, ...(f.inputs ?? {}), ...extra, wallet: wallet(owner) },
+      { ...group, ...on, ...(f.inputs ?? {}), ...extra, wallet: wallet(owner) },
     ])
     ran.push(f.operation)
   }

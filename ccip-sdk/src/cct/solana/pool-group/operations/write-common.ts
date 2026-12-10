@@ -35,7 +35,7 @@ import {
   uniqueKeys,
 } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
-import { ccvSyncFollowUp } from '../follow-ups.ts'
+import { ccvSyncFollowUp, lanesByChain } from '../follow-ups.ts'
 import { isUnread } from '../lane.ts'
 import { isMintCcvFailureCode } from '../mint-ccv.ts'
 import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
@@ -575,7 +575,7 @@ export function ccvSyncFollowUps(
   reason: string,
   policyId?: number,
 ): PoolGroupFollowUp[] {
-  const bySelector = new Map<bigint, string[]>()
+  const laneCopy: PoolGroupLaneKey[] = []
   // 2i b3a (review B M-1, FR3.3): lanes on the mint copy are repaired by one member sync of the
   // source, before `activates_at`; a lane-copy sync changes nothing for them
   const members = new Set<string>()
@@ -585,11 +585,7 @@ export function ccvSyncFollowUps(
     if (l.mintCopy && (ccv || isMintCcvFailureCode(l.code ?? ''))) {
       members.add(l.tokenAddress)
       selectors.add(l.remoteChainSelector)
-    } else if (ccv)
-      bySelector.set(l.remoteChainSelector, [
-        ...(bySelector.get(l.remoteChainSelector) ?? []),
-        l.tokenAddress,
-      ])
+    } else if (ccv) laneCopy.push(l)
   }
   const memberSync: PoolGroupFollowUp[] = members.size
     ? [
@@ -606,7 +602,7 @@ export function ccvSyncFollowUps(
     : []
   return [
     ...memberSync,
-    ...[...bySelector].map(([remoteChainSelector, tokenAddresses]) =>
+    ...lanesByChain(laneCopy).map(({ remoteChainSelector, tokenAddresses }) =>
       ccvSyncFollowUp(policyId, remoteChainSelector, reason, tokenAddresses),
     ),
   ]

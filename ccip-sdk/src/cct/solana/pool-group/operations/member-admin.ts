@@ -44,7 +44,7 @@ import {
   parseAllowedFinality,
   parseCCVConfig,
   parseTokenTransferFeeConfig,
-  readTokenPoolChainConfigV2Fresh,
+  readTokenPoolChainConfigV2,
 } from '../../token-pool/operations/chain-config-v2.ts'
 import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate-limit.ts'
 import { U64_MAX, parsePublicKey, validateBigInt, validateInteger } from '../../validate.ts'
@@ -1179,7 +1179,9 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
         idl = { securityPolicyEngine: { engine: nextEngine, skipDetach: r.skipDetach } }
       }
     } else {
-      const current = await readTokenPoolChainConfigV2Fresh(chain, ref.program, mint, selector)
+      const current = await readTokenPoolChainConfigV2(chain, ref.program, mint, selector, {
+        fresh: true,
+      })
       if (!current)
         throw new CCTParamsInvalidError(this.name, 'tokenAddress', `${where} has no ChainConfigV2`)
       const now = {

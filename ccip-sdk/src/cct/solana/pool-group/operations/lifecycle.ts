@@ -659,6 +659,8 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
             reason: `grants or chain(s) did not fit the first transaction and need the group it creates: once it has landed, run createPoolGroup again with the same poolGroupId, initialRoles and initialChains (a resume builds only what is missing)`,
             inputs: {
               poolGroupId: groupId.toBase58(),
+              // review r7 m-3: a vault creator with a separate fee payer resumes as itself
+              ...(!authority.equals(parsed.payer) && { authority: authority.toBase58() }),
               initialChains: deferredChains.length ? deferredChains : missing,
               ...(Object.keys(parsed.grants).length && {
                 initialRoles: Object.fromEntries(

@@ -10,10 +10,22 @@ import { Buffer } from 'buffer'
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { Keypair, PublicKey } from '@solana/web3.js'
+import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 
 import '../../../index.ts'
-import { HOLDER, base } from './__tests__/b1-fixtures.ts'
+import {
+  HOLDER,
+  OWNER,
+  POLICY3,
+  RECORD3,
+  SYSVAR_OWNER,
+  base,
+  chainOf,
+  groupAccounts,
+  policyData,
+  put,
+  recordData,
+} from './__tests__/b1-fixtures.ts'
 import {
   EVM,
   accountsWith,
@@ -25,12 +37,21 @@ import { type PoolGroupStateTail, poolGroupPdas } from './accounts.ts'
 import {
   GROUP,
   MINT,
+  NOW,
   PROGRAM,
   SEPOLIA,
   account,
+  bn,
   chainWith,
+  clockData,
   encodeType,
+  inputOf,
 } from './fixtures.test.helpers.ts'
+import {
+  type PoolGroupExternalStep,
+  type PoolGroupFollowUpCaller,
+  poolGroupFollowUpParams,
+} from './follow-ups.ts'
 import type { MemberSectionEntry } from './member-remote-tokens.ts'
 import { POOL_GROUP_BIND_OPERATIONS } from './operations/bind-members.ts'
 import { POOL_GROUP_BINDING_OPERATIONS } from './operations/binding.ts'
@@ -59,7 +80,7 @@ import { POOL_GROUP_SECURITY_OPERATIONS } from './operations/security.ts'
 import { POOL_GROUP_TOKEN_PAUSE_OPERATIONS, pauseSlotPlan } from './operations/token-pause.ts'
 import { ccvSyncFollowUps } from './operations/write-common.ts'
 import { runbookSteps } from './planners/upgrade-status.ts'
-import type { PoolGroupLane2iState } from './types.ts'
+import type { PoolGroupLane2iState, PoolGroupTokenPauseProposal } from './types.ts'
 import type { PoolGroupFollowUp } from './write-types.ts'
 
 /** Every pool-group write op, by name (what `follow-ups.ts` types). */
@@ -89,44 +110,68 @@ const OPS: Record<string, { generate(chain: never, params: never): Promise<unkno
 }
 
 const PAYER = Keypair.generate().publicKey
-/** The caller's part of a follow-up run: the group and the signer. */
-const REF = { poolProgramAddress: PROGRAM.toBase58(), poolGroupAddress: GROUP.toBase58() }
+/** The caller's part of a follow-up run: its group ref (each form) and live-check options. */
+const CALLERS: PoolGroupFollowUpCaller[] = [
+  { poolProgramAddress: PROGRAM.toBase58(), poolGroupAddress: GROUP.toBase58() },
+  { poolProgramAddress: PROGRAM.toBase58(), poolGroupId: Keypair.generate().publicKey.toBase58() },
+  {
+    poolProgramAddress: PROGRAM.toBase58(),
+    poolGroupAddress: GROUP.toBase58(),
+    expectedOwner: Keypair.generate().publicKey.toBase58(),
+    getChain: () => Promise.reject(new Error('no remote chain in this test')),
+    concurrency: 2,
+  },
+]
 
 /**
  * Runs `f` as returned on a chain with no accounts. The op validates its params (`prepare`) before
  * any chain read, so the follow-up's inputs are accepted when the op reaches the chain: whatever it
  * then refuses (no group, no lane) is state, not params.
  */
-async function runsAsReturned(f: { operation: string; inputs?: object }): Promise<void> {
+async function runsAsReturned(f: PoolGroupFollowUp | PoolGroupTokenPauseProposal): Promise<void> {
   const op = OPS[f.operation]
-  assert.ok(op, `${f.operation} is a pool-group write op`)
+  assert.ok(op && isWrite(f), `${f.operation} is a pool-group write op`)
   assert.ok(f.inputs, `${f.operation}: the follow-up carries its inputs`)
+  // review r7 m-1: every ref form the caller may hold, with its live-check options
+  for (const caller of CALLERS) {
+    const params: object | undefined = poolGroupFollowUpParams(f, caller)
+    assert.ok(params)
+    await reachesTheChain(f.operation, op, { ...params, payer: PAYER.toBase58() })
+  }
+}
+
+type WriteFollowUp = Exclude<PoolGroupFollowUp, { operation: PoolGroupExternalStep }>
+/** A follow-up of a write op (the external steps are not ops). */
+const isWrite = (
+  f: PoolGroupFollowUp | PoolGroupTokenPauseProposal,
+): f is WriteFollowUp | PoolGroupTokenPauseProposal => f.operation in OPS
+
+/** Whether `op` accepts `params` (its `prepare`): the op then reads the chain. */
+async function reachesTheChain(name: string, op: object, params: object): Promise<void> {
   const chain = chainWith(new Map(), { features: '2i-d' })
   let reads = 0
   const connection: object = chain.connection
-  for (const name of [
+  for (const method of [
     'getAccountInfo',
     'getMultipleAccountsInfo',
     'getMultipleAccountsInfoAndContext',
     'simulateTransaction',
   ]) {
-    const inner: unknown = Reflect.get(connection, name)
+    const inner: unknown = Reflect.get(connection, method)
     if (typeof inner !== 'function') continue
-    Reflect.set(connection, name, (...args: unknown[]) => {
+    Reflect.set(connection, method, (...args: unknown[]) => {
       reads++
       return Reflect.apply(inner, connection, args)
     })
   }
-  const params = { ...REF, ...f.inputs, payer: PAYER.toBase58() }
   const run = Promise.resolve().then(() =>
     Reflect.apply(Reflect.get(op, 'generate'), op, [chain, params]),
   )
-  const show = JSON.stringify(f.inputs, (_k, v: unknown) => (typeof v === 'bigint' ? `${v}` : v))
+  const show = JSON.stringify(params, (_k, v: unknown) =>
+    typeof v === 'bigint' ? `${v}` : typeof v === 'function' ? 'fn' : v,
+  )
   await assert.rejects(run, (e: unknown) => {
-    assert.ok(
-      reads > 0,
-      `${f.operation} refused its follow-up inputs ${show} before any read: ${String(e)}`,
-    )
+    assert.ok(reads > 0, `${name} refused ${show} before any read: ${String(e)}`)
     return true
   })
 }
@@ -198,11 +243,23 @@ describe('round 7: follow-ups run as returned', () => {
     )
     assert.deepEqual(r.staleLanes, [servedLane])
     const closes = (r.followUps ?? []).filter((f) => f.operation === 'closePoolGroupLanes')
+    // review r7 m-2: the close refuses a lane not confirmed drained, which only the caller can
+    // confirm: known inputs, never runnable-looking ones
     assert.deepEqual(
-      closes.map((f) => f.inputs),
-      [{ remoteChainSelector: SERVED, tokenAddresses: [MINT.toBase58()] }],
+      closes.map((f) => [f.inputs, 'knownInputs' in f ? f.knownInputs : undefined]),
+      [[undefined, { remoteChainSelector: SERVED, tokenAddresses: [MINT.toBase58()] }]],
     )
-    for (const f of closes) await runsAsReturned(f)
+    // with the caller's confirmations added, the op accepts the params
+    for (const f of closes) {
+      const known = 'knownInputs' in f ? f.knownInputs : undefined
+      assert.ok(known)
+      await reachesTheChain('closePoolGroupLanes', OPS.closePoolGroupLanes!, {
+        ...CALLERS[0],
+        ...known,
+        confirmInFlightDrained: [servedLane],
+        payer: PAYER.toBase58(),
+      })
+    }
   })
 
   it('the post-migration steps (grant, fee recipient, revokes)', async () => {
@@ -319,5 +376,125 @@ describe('round 7: follow-ups run as returned', () => {
       },
     }
     assert.equal(f.operation, 'setPoolGroupLanePause')
+  })
+})
+
+describe('round 7 fixes: follow-ups the review found unrunnable', () => {
+  const OTHER = EVM[3]!
+
+  it("review r7 M-1: a named policy's schedule replacing a pending set syncs the policy's chains only", async () => {
+    // a 2-chain group; policy 3 holds a record on Sepolia only, with a pending set to replace
+    const accounts = groupAccounts({
+      inline: [['SECURITY_ROLE', [HOLDER]]],
+      patch: (v) => Object.assign(v, { chainSelectors: [bn(SEPOLIA), bn(OTHER)] }),
+    })
+    put(
+      accounts,
+      POLICY3,
+      policyData(['security'], 0, 3, (v) => {
+        const security: unknown = Reflect.get(Object(Reflect.get(v, 'defaultPolicy')), 'security')
+        assert.ok(typeof security === 'object' && security)
+        Reflect.set(security, 'pending', {
+          outbound: [Keypair.generate().publicKey],
+          inbound: [],
+          epoch: bn(9n),
+          activatesAt: bn(NOW + 86_400n),
+        })
+      }),
+    )
+    put(accounts, RECORD3, recordData())
+    const r = await POOL_GROUP_SECURITY_OPERATIONS.schedulePoolGroupCCVs.generate(
+      chainOf(accounts, '2i-d'),
+      {
+        ...base(HOLDER),
+        policyId: 3,
+        outbound: ['default'],
+        inbound: ['default'],
+        activatesAt: NOW + 30n * 86_400n,
+      },
+    )
+    const syncs = (r.followUps ?? []).filter((f) => f.operation === 'syncPoolGroupPolicyCCVs')
+    assert.deepEqual(
+      syncs.map((f) => inputOf(f, 'remoteChainSelector')),
+      [SEPOLIA],
+    )
+    // and the op's plan takes it: no PolicyRecordMissing
+    for (const f of syncs) {
+      const params = poolGroupFollowUpParams(f, {
+        poolProgramAddress: PROGRAM.toBase58(),
+        poolGroupAddress: GROUP.toBase58(),
+      })
+      assert.ok(params)
+      await POOL_GROUP_SECURITY_OPERATIONS.syncPoolGroupPolicyCCVs
+        .generate(chainOf(accounts, '2i-d'), { ...params, payer: HOLDER.toBase58() })
+        .catch((e: unknown) => assert.doesNotMatch(String(e), /PolicyRecordMissing/))
+    }
+  })
+
+  it('review r7 m-1: a follow-up on the group a token left runs there, whatever the caller ref', () => {
+    const holder = Keypair.generate().publicKey.toBase58()
+    const tail: PoolGroupStateTail = {
+      layout: 'group64',
+      group: holder,
+      pausedOutbound: false,
+      pausedInbound: false,
+      member: false,
+      left: true,
+      memberIndex: 0,
+      linkedLaneCount: 0,
+      assignmentEpoch: 0,
+      leftAt: 0n,
+      suffixBytes: 0,
+    }
+    const release = pauseSlotPlan(GROUP, OWNER, OWNER, tail, MINT, []).proposals.find(
+      (p) => p.operation === 'releasePoolGroupLeftSlot',
+    )
+    assert.ok(release)
+    for (const caller of CALLERS) {
+      const params: object | undefined = poolGroupFollowUpParams(release, caller)
+      assert.ok(params)
+      assert.equal(Reflect.get(params, 'poolGroupAddress'), holder)
+      assert.equal(Reflect.get(params, 'poolGroupId'), undefined)
+      assert.equal(Reflect.get(params, 'expectedOwner'), undefined)
+    }
+  })
+
+  it("review r7 m-1: the caller's live-check options reach a follow-up", () => {
+    const params: object | undefined = poolGroupFollowUpParams(
+      {
+        operation: 'materializePoolGroupLanes',
+        reason: 'why',
+        inputs: { remoteChainSelector: SEPOLIA, tokenAddresses: [MINT.toBase58()] },
+      },
+      CALLERS[2]!,
+    )
+    assert.ok(params)
+    assert.equal(Reflect.get(params, 'getChain'), CALLERS[2]!.getChain)
+    assert.equal(Reflect.get(params, 'concurrency'), 2)
+    assert.equal(Reflect.get(params, 'expectedOwner'), CALLERS[2]!.expectedOwner)
+  })
+
+  it('review r7 m-3: the createPoolGroup resume keeps an authority other than the payer', async () => {
+    const authority = Keypair.generate().publicKey
+    const chains = Array.from({ length: 40 }, (_, i) => EVM[i]!)
+    const r = await POOL_GROUP_LIFECYCLE_OPERATIONS.createPoolGroup.generate(
+      chainOf(
+        new Map([[SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER }]]),
+        '2i-d',
+      ),
+      {
+        poolProgramAddress: PROGRAM.toBase58(),
+        poolGroupId: Keypair.generate().publicKey.toBase58(),
+        initialChains: chains,
+        initialRoles: { CONFIG_ROLE: [authority.toBase58()] },
+        rateLimitDecimals: 9,
+        authority: authority.toBase58(),
+        payer: PAYER.toBase58(),
+        budget: { computeUnitPrice: 0 },
+      },
+    )
+    const resume = r.followUps?.find((f) => f.operation === 'createPoolGroup')
+    assert.ok(resume, 'the chains did not fit one transaction')
+    assert.equal(inputOf(resume, 'authority'), authority.toBase58())
   })
 })

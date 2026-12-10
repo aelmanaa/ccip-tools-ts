@@ -299,7 +299,9 @@ export type TokenPoolChainConfigV2Fields = Pick<
 
 /**
  * Reads a 2.0 pool's `ChainConfigV2` for a lane: its allowed finality, fees and CCVs.
- * `onAccount` sees the raw account first (a pool-group lane's tail, read without another call).
+ * `onAccount` sees the raw account first (a pool-group lane's tail, read without another call);
+ * `fresh` reads it without `SolanaChain`'s 5-s `getAccountInfo` memo (a write that plans on the
+ * lane's current config: the pool-group writes, note 45 decision 2).
  * @returns The lane's config, or `undefined` if the lane has no `ChainConfigV2`: the pool then
  *   allows full finality only, charges no pool fees and requires no CCVs of its own on it.
  * @throws {@link CCTDataDecodeError} if the account exists but is not a `ChainConfigV2`.
@@ -309,35 +311,18 @@ export async function readTokenPoolChainConfigV2(
   poolProgram: PublicKey,
   mint: PublicKey,
   remoteChainSelector: bigint,
-  onAccount?: (data: Buffer) => void,
+  opts: ((data: Buffer) => void) | { onAccount?: (data: Buffer) => void; fresh?: boolean } = {},
 ): Promise<TokenPoolChainConfigV2Fields | undefined> {
+  const { onAccount, fresh } = typeof opts === 'function' ? { onAccount: opts, fresh: false } : opts
   const address = deriveTokenPoolChainConfigV2Pda(poolProgram, remoteChainSelector, mint)
   return tokenPoolChainConfigV2Fields(
     address,
-    await chain.connection.getAccountInfo(address),
+    fresh
+      ? await getAccountInfoFresh(chain.connection, address)
+      : await chain.connection.getAccountInfo(address),
     poolProgram,
     remoteChainSelector,
     onAccount,
-  )
-}
-
-/**
- * {@link readTokenPoolChainConfigV2} without `SolanaChain`'s 5-s `getAccountInfo` memo: for a
- * write that plans on the lane's current config (the pool-group writes, note 45 decision 2).
- * @internal
- */
-export async function readTokenPoolChainConfigV2Fresh(
-  chain: SolanaChain,
-  poolProgram: PublicKey,
-  mint: PublicKey,
-  remoteChainSelector: bigint,
-): Promise<TokenPoolChainConfigV2Fields | undefined> {
-  const address = deriveTokenPoolChainConfigV2Pda(poolProgram, remoteChainSelector, mint)
-  return tokenPoolChainConfigV2Fields(
-    address,
-    await getAccountInfoFresh(chain.connection, address),
-    poolProgram,
-    remoteChainSelector,
   )
 }
 

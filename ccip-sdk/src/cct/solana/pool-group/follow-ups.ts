@@ -1,6 +1,9 @@
 /**
  * The typed follow-up map (round 7, note 45 decision 3): a follow-up's `inputs` are the target op's
- * own params, so the follow-up runs as `ops[operation].generate(chain, { ...ref, payer, ...inputs })`.
+ * own params without the caller's (group ref, live-check options, signer, budget), so the follow-up
+ * runs as `ops[operation].generate(chain, { ...poolGroupFollowUpParams(f, caller), payer, budget })`
+ * ({@link poolGroupFollowUpParams} adds the caller's ref and live-check options, or the group the
+ * follow-up names).
  *
  * @packageDocumentation
  */
@@ -28,8 +31,8 @@ import type { POOL_GROUP_MEMBER_STATE_OPERATIONS } from './operations/router-rmn
 import type { POOL_GROUP_SECURITY_OPERATIONS } from './operations/security.ts'
 import type { POOL_GROUP_TOKEN_PAUSE_OPERATIONS } from './operations/token-pause.ts'
 import type { GenerateBindPoolGroupRateLimitDecimalsParams } from './planners/types.ts'
-import type { PoolGroupLaneKey } from './types.ts'
-import type { PoolGroupFollowUp } from './write-types.ts'
+import type { PoolGroupLaneKey, PoolGroupRef } from './types.ts'
+import type { PoolGroupFollowUp, PoolGroupLiveCheckOptions } from './write-types.ts'
 
 /** Every pool-group write op, by name. */
 export type PoolGroupWriteOperations = typeof POOL_GROUP_BIND_OPERATIONS &
@@ -71,23 +74,31 @@ export type PoolGroupFollowUpTargets = {
 /** The name of an op a follow-up can run. */
 export type PoolGroupFollowUpOperation = Extract<keyof PoolGroupFollowUpTargets, string>
 
-/** The signing form's params, the caller's alone (`payer` or `wallet`, the budget, a snapshot). */
-type SignerKey = 'payer' | 'budget' | 'expectedSnapshot'
-/** The group a follow-up runs on: the caller's ref, which a follow-up may name. */
-type RefKey = 'poolProgramAddress' | 'poolGroupAddress' | 'expectedOwner'
+/**
+ * The caller's params: the signing form's (`payer` or `wallet`, the budget, a snapshot), the group
+ * ref and the live-check options. A follow-up on another group names it in `poolGroupAddress`.
+ */
+type CallerKey =
+  | 'payer'
+  | 'budget'
+  | 'expectedSnapshot'
+  | 'poolProgramAddress'
+  | 'poolGroupAddress'
+  | 'expectedOwner'
+  | 'getChain'
+  | 'concurrency'
 
 /** `poolGroupId` names the group of a ref (the caller's); `createPoolGroup`'s own id is a param. */
 type GroupIdKey<P> = 'poolGroupAddress' extends keyof P ? 'poolGroupId' : never
 
 /**
- * A follow-up's `inputs` for op `K`: every param of the op but the signing form's and the group ref
- * (which it may name), so `{ ...ref, payer, ...inputs }` (or `wallet`) is the op's params.
+ * A follow-up's `inputs` for op `K`: every param of the op but the caller's ({@link
+ * poolGroupFollowUpParams} adds those).
  */
 export type PoolGroupFollowUpInputs<K extends PoolGroupFollowUpOperation> = Omit<
   PoolGroupFollowUpTargets[K],
-  SignerKey | RefKey | GroupIdKey<PoolGroupFollowUpTargets[K]>
-> &
-  Partial<Pick<PoolGroupFollowUpTargets[K], RefKey & keyof PoolGroupFollowUpTargets[K]>>
+  CallerKey | GroupIdKey<PoolGroupFollowUpTargets[K]>
+>
 
 /**
  * Steps a follow-up or a runbook names that are not pool-group write ops: reads, lookup tables
@@ -105,8 +116,8 @@ export type PoolGroupExternalStep =
   | 'resolveMemberLanes'
 
 /**
- * A follow-up to the pool-group write op `K`. `inputs` are runnable: `{ ...ref, payer, ...inputs }`
- * is the op's params. When the write cannot know all of them (a value only the caller chooses, named
+ * A follow-up to the pool-group write op `K`. `inputs` are runnable with the caller's part added by
+ * {@link poolGroupFollowUpParams}. When the write cannot know all of them (a value only the caller chooses, named
  * in `reason`), `knownInputs` carries the ones it knows instead, and `context` any data that is not a
  * param (e.g. the value a write left unstamped).
  */
@@ -115,8 +126,13 @@ export type PoolGroupWriteFollowUp<K extends PoolGroupFollowUpOperation> = {
   operation: K
   /** Why. */
   reason: string
-  /** Its params without the caller's: pass them back to the op as they are. */
+  /** Its params without the caller's: pass them back through {@link poolGroupFollowUpParams}. */
   inputs?: PoolGroupFollowUpInputs<K>
+  /**
+   * The group it runs on when that is not the caller's (e.g. the group a token left): the caller's
+   * ref and `expectedOwner` do not apply to it.
+   */
+  poolGroupAddress?: string
   /** The params known, when not all are: the caller adds the rest (`reason` names them). */
   knownInputs?: Partial<PoolGroupFollowUpInputs<K>>
   /** Data for the caller that is not a param of the op. */
@@ -168,3 +184,48 @@ export function lanesByChain(
  * @internal
  */
 export const followUp = (step: PoolGroupFollowUp): PoolGroupFollowUp => step
+
+/** The caller's part of a follow-up run: its group ref and live-check options. */
+export type PoolGroupFollowUpCaller = PoolGroupRef & PoolGroupLiveCheckOptions
+
+/**
+ * A follow-up's params, ready for its op with the signer and budget added
+ * (`{ ...poolGroupFollowUpParams(f, caller), payer }` or `wallet`): its `inputs`, the caller's pool
+ * program, the caller's group ref (`poolGroupAddress` or `poolGroupId`, with `expectedOwner`) or the
+ * group the follow-up names (without `expectedOwner`), and the caller's live-check options
+ * (`getChain`, `concurrency`: lanes a partition left out are re-checked with them). A follow-up that
+ * names its own group id (a `createPoolGroup` resume) keeps it, without the caller's group.
+ * @returns the params, or `undefined` for a follow-up without `inputs` (its `reason` says what is
+ *   missing; `knownInputs` holds what is known)
+ */
+export function poolGroupFollowUpParams<K extends PoolGroupFollowUpOperation>(
+  followUp: PoolGroupWriteFollowUp<K>,
+  caller: PoolGroupFollowUpCaller,
+): (PoolGroupFollowUpInputs<K> & PoolGroupFollowUpCaller) | undefined {
+  const { inputs } = followUp
+  if (!inputs) return undefined
+  // a `createPoolGroup` resume names the id of the group it creates
+  const ownId: unknown = Reflect.get(inputs, 'poolGroupId')
+  const group = followUp.poolGroupAddress
+    ? { poolGroupAddress: followUp.poolGroupAddress }
+    : typeof ownId === 'string'
+      ? { poolGroupId: ownId }
+      : caller.poolGroupAddress !== undefined
+        ? {
+            poolGroupAddress: caller.poolGroupAddress,
+            ...(caller.expectedOwner !== undefined && { expectedOwner: caller.expectedOwner }),
+          }
+        : {
+            poolGroupId: caller.poolGroupId,
+            ...(caller.expectedOwner !== undefined && { expectedOwner: caller.expectedOwner }),
+          }
+  return {
+    ...inputs,
+    ...(caller.poolProgramAddress !== undefined && {
+      poolProgramAddress: caller.poolProgramAddress,
+    }),
+    ...group,
+    ...(caller.getChain && { getChain: caller.getChain }),
+    ...(caller.concurrency !== undefined && { concurrency: caller.concurrency }),
+  }
+}

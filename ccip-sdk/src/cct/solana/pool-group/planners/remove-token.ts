@@ -42,7 +42,7 @@ import {
   deriveTokenPoolConfigPda,
   deriveTokenPoolFeeVaultPda,
 } from '../../programs/token-pool.ts'
-import { readTokenPoolChainConfigV2Fresh } from '../../token-pool/operations/chain-config-v2.ts'
+import { readTokenPoolChainConfigV2 } from '../../token-pool/operations/chain-config-v2.ts'
 import { EditChainConfigV2 } from '../../token-pool/operations/edit-chain-config-v2.ts'
 import { U64_MAX, parsePublicKey, validateBigInt } from '../../validate.ts'
 import { poolGroupPdas } from '../accounts.ts'
@@ -402,12 +402,9 @@ export async function readRemovalInputs(
         }),
       }
       if (!lane.driven && lane.ownFormat === 'long') {
-        const own = await readTokenPoolChainConfigV2Fresh(
-          ctx.chain,
-          ctx.ref.program,
-          mint,
-          selector,
-        )
+        const own = await readTokenPoolChainConfigV2(ctx.chain, ctx.ref.program, mint, selector, {
+          fresh: true,
+        })
         const need = lane.uid !== null ? longPoolDataBytes(32) : LONG_POOL_DATA_BYTES
         const fee = own?.tokenTransferFeeConfig
         if (!fee?.isEnabled || fee.destBytesOverhead < need)

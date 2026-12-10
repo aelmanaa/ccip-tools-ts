@@ -1593,8 +1593,9 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
       ...(lanesToClose.length ? [] : lanesByChain(staleLanes)).map((lanes): PoolGroupFollowUp => ({
         operation: 'closePoolGroupLanes',
         reason:
-          'the dropped lanes keep working until closed; anyone can close them, which strands inbound messages in flight: pause and drain first (confirmInFlightDrained)',
-        inputs: lanes,
+          'the dropped lanes keep working until closed; anyone can close them, which strands inbound messages in flight: pause and drain first, then add confirmInFlightDrained (each lane), which only the caller can give',
+        // review r7 m-2: the close refuses a lane not confirmed drained, so the inputs are partial
+        knownInputs: lanes,
       })),
     ]
     const signerRoles = {

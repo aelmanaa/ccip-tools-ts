@@ -171,6 +171,11 @@ export type ReadTarget = {
   /** The remaining accounts, in order. */
   metas: AccountMeta[]
   /**
+   * The chains the target reaches (one sync per chain record): the group's chains for the group
+   * default, the policy's own for a named policy's default, the one chain for a record.
+   */
+  chains: bigint[]
+  /**
    * 2i b2, a default on a fenced group: the Begin passes no record (above 48) and the pages follow
    * (`syncPoolGroupRecords`); `null` for the group's records, else the policy id.
    */
@@ -221,6 +226,7 @@ export async function readTarget(
         sections: group.defaultPolicy,
         inherits: false,
         metas: fenced.metas,
+        chains: group.chainSelectors.map(toBigInt),
         ...(fenced.paged && { pagedBegin: { policyId: null } }),
       }
     }
@@ -245,6 +251,7 @@ export async function readTarget(
           : record.policy,
       inherits,
       metas: [w(address)],
+      chains: [target.selector],
     }
   }
   const { group, now, address, policy } = await readPolicy(operation, chain, ref, target.policyId)
@@ -266,6 +273,7 @@ export async function readTarget(
       sections: policy.defaultPolicy,
       inherits: false,
       metas: [w(address), ...fenced.metas],
+      chains: policy.chainSelectors.map(toBigInt),
       ...(fenced.paged && { pagedBegin: { policyId: target.policyId } }),
     }
   }
@@ -294,6 +302,7 @@ export async function readTarget(
     metas: sync
       ? [w(recordAddress), groupSyncMeta(ref.program, ref.group, false)]
       : [w(recordAddress)],
+    chains: [target.selector],
     ...(owed && { pageFirst: { policyId: target.policyId, record: recordAddress } }),
   }
 }
@@ -366,9 +375,8 @@ function activateUnlistedFollowUps(
   t: ReadTarget,
   unlisted: string,
 ): PoolGroupFollowUp[] {
-  const selectors =
-    target.selector !== undefined ? [target.selector] : t.group.chainSelectors.map(toBigInt)
-  return selectors.map((remoteChainSelector) =>
+  // review r7 M-1: a named policy's default reaches only the policy's chains
+  return t.chains.map((remoteChainSelector) =>
     ccvSyncFollowUp(
       target.policyId,
       remoteChainSelector,
@@ -469,10 +477,7 @@ export class SchedulePoolGroupCCVs extends PoolGroupWriteOperation<
     // one sync per chain the target reaches (a sync takes one chain record)
     const replaced =
       pending && toBigInt(pending.activatesAt) > t.now
-        ? (target.selector !== undefined
-            ? [target.selector]
-            : t.group.chainSelectors.map(toBigInt)
-          ).map((remoteChainSelector) =>
+        ? t.chains.map((remoteChainSelector) =>
             ccvSyncFollowUp(
               target.policyId,
               remoteChainSelector,

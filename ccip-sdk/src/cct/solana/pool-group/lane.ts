@@ -455,8 +455,8 @@ export async function readPoolGroupLaneState(
   const token = poolGroupLaneTokenKeys(state)
   if (keys === null) {
     // an unlinked lane: only the mint's State (rule 1 of the membership rules reads its slot)
-    const [info] = await connection.getMultipleAccountsInfo([token.state])
-    return attachPoolGroupLaneToken(state, new Map([[token.state.toBase58(), info ?? null]]))
+    const info = await getAccountInfoFresh(connection, token.state)
+    return attachPoolGroupLaneToken(state, new Map([[token.state.toBase58(), info]]))
   }
   const addresses = [
     keys.gcpAddress,

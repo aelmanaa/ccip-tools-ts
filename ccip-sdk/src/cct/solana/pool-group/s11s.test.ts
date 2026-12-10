@@ -7,6 +7,7 @@
 
 import { Buffer } from 'buffer'
 import assert from 'node:assert/strict'
+import { readFileSync, readdirSync } from 'node:fs'
 import { describe, it } from 'node:test'
 
 import { Keypair, PublicKey } from '@solana/web3.js'
@@ -18,7 +19,7 @@ import {
   deriveTokenPoolProgramDataPda,
   readTokenPoolUpgradeAuthority,
 } from '../programs/token-pool.ts'
-import { readTokenPoolChainConfigV2Fresh } from '../token-pool/operations/chain-config-v2.ts'
+import { readTokenPoolChainConfigV2 } from '../token-pool/operations/chain-config-v2.ts'
 import { groupAccounts, put } from './__tests__/b1-fixtures.ts'
 import { MEMBER, memberData } from './__tests__/member-list-fixtures.ts'
 import { poolGroupPdas } from './accounts.ts'
@@ -92,9 +93,12 @@ describe('round 7: pool-group reads see a write made within the memo window', ()
   it("a lane's ChainConfigV2 read for a write: created right before, it is seen", async () => {
     const a = groupAccounts()
     const chain = chainWith(a, { features: '2i-d' })
-    assert.equal(await readTokenPoolChainConfigV2Fresh(chain, PROGRAM, MINT, SEPOLIA), undefined)
+    assert.equal(
+      await readTokenPoolChainConfigV2(chain, PROGRAM, MINT, SEPOLIA, { fresh: true }),
+      undefined,
+    )
     put(a, deriveTokenPoolChainConfigV2Pda(PROGRAM, SEPOLIA, MINT), chainConfigV2Data())
-    assert.ok(await readTokenPoolChainConfigV2Fresh(chain, PROGRAM, MINT, SEPOLIA))
+    assert.ok(await readTokenPoolChainConfigV2(chain, PROGRAM, MINT, SEPOLIA, { fresh: true }))
   })
 
   it('pin: the upgrade authority read is not memoized (its dataSlice config is part of the memo key)', async () => {
@@ -123,5 +127,48 @@ describe('round 7: pool-group reads see a write made within the memo window', ()
     put(a, STATE, stateData())
     assert.equal(await chain.connection.getAccountInfo(STATE), null)
     assert.ok((await chain.connection.getMultipleAccountsInfo([STATE]))[0])
+  })
+})
+
+describe('review r7 m-4: no pool-group source reads through the getAccountInfo memo', () => {
+  /**
+   * Core helpers pool-group code calls that still read through the memo, each safe (note 43,
+   * round 7 read audit): the mint's owner program (`resolveATA`), the mint authority check run
+   * after an entry point drops the memo (`readTokenMintAuthority`), the program data header whose
+   * `dataSlice` config is a new memo key per call (`readTokenPoolUpgradeAuthority`) and the
+   * Router's registry config (`getTokenAdminRegistryConfig`).
+   */
+  const CORE_MEMO_READERS = [
+    'resolveATA',
+    'readTokenMintAuthority',
+    'readTokenPoolUpgradeAuthority',
+    'getTokenAdminRegistryConfig',
+  ]
+
+  it('every non-test file reads single accounts with getAccountInfoFresh', () => {
+    const root = new URL('./', import.meta.url)
+    const files = readdirSync(root, { recursive: true, encoding: 'utf8' }).filter(
+      (f) =>
+        f.endsWith('.ts') &&
+        !f.endsWith('.test.ts') &&
+        !f.includes('test.helpers') &&
+        !f.split('/').includes('__tests__'),
+    )
+    assert.ok(files.length > 50, `${files.length} source files`)
+    const offenders = files.flatMap((f) =>
+      readFileSync(new URL(f, root), 'utf8')
+        .split('\n')
+        .flatMap((line, i) =>
+          /\.getAccountInfo\(|\.getAccountInfoAndContext\(|\.getParsedAccountInfo\(/.test(line) &&
+          !/^\s*(\*|\/\/)/.test(line)
+            ? [`${f}:${i + 1}: ${line.trim()}`]
+            : [],
+        ),
+    )
+    assert.deepEqual(offenders, [])
+    // the named core readers are the pool-group sources' only memoized reads: each is still
+    // called (a reader no longer called leaves the list)
+    const sources = files.map((f) => readFileSync(new URL(f, root), 'utf8')).join('\n')
+    for (const name of CORE_MEMO_READERS) assert.ok(sources.includes(`${name}(`), name)
   })
 })

@@ -54,7 +54,7 @@ import {
 } from '../accounts.ts'
 import { POLICY_TYPE_INDEX, toBigInt } from '../decode.ts'
 import { groupSyncMeta, groupSyncOpenSlot, groupSyncSecurityWritePending } from '../fence.ts'
-import { ccvSyncFollowUp } from '../follow-ups.ts'
+import { ccvSyncFollowUp, lanesByChain } from '../follow-ups.ts'
 import { isUnread } from '../lane.ts'
 import {
   type MintCcvSchedule,
@@ -1254,15 +1254,13 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
     for (const [source, lanes] of bySource) {
       const id = source === PublicKey.default.toBase58() ? null : sourceIds.get(source)
       if (id === undefined) continue
-      for (const remoteChainSelector of new Set(lanes.map((l) => l.remoteChainSelector)))
+      for (const { remoteChainSelector, tokenAddresses } of lanesByChain(lanes))
         followUps.push(
           ccvSyncFollowUp(
             id,
             remoteChainSelector,
             'these lanes stay on (or go back to) their own lane copy: keep it synced from their own SECURITY source, or they fail closed at the next activation (GroupCcvsNotSynced)',
-            lanes
-              .filter((l) => l.remoteChainSelector === remoteChainSelector)
-              .map((l) => l.tokenAddress),
+            tokenAddresses,
           ),
         )
     }
