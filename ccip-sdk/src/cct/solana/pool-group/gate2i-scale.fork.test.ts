@@ -597,9 +597,20 @@ describe(
         payer: owner.publicKey.toBase58(),
         budget: { lookupTableAddresses: tables },
       })
-      // 6217 by name: the same transactions with A's owner wallet read only
+      // 6217 by name: the same plan with A's owner wallet read only. Fix round 3 (fork F-2): the
+      // pool owner also paid, and a fee payer is always writable in the compiled message, so this
+      // plan is paid by a separate wallet
+      const feePayer = await local.funded(10)
+      const roPlan = await cct().generateUnsignedSyncPoolGroupMemberCCVs({
+        ...ref,
+        tokenAddresses: [A],
+        remoteChainSelectors: [c1],
+        spillToLaneCopies: false,
+        payer: feePayer.publicKey.toBase58(),
+        budget: { lookupTableAddresses: tables },
+      })
       const aState = deriveTokenPoolConfigPda(local.pool, new PublicKey(A))
-      const readOnly = plan.transactions.map((t) => ({
+      const readOnly = roPlan.transactions.map((t) => ({
         ...t,
         instructions: t.instructions.map((ix) => {
           const at = ix.keys.findIndex((k) => k.pubkey.equals(aState))
@@ -611,7 +622,7 @@ describe(
           })
         }),
       }))
-      const refused = await landRecorded(local, 'F-10 6217', readOnly, [owner]).then(
+      const refused = await landRecorded(local, 'F-10 6217', readOnly, [feePayer]).then(
         () => 'landed',
         (e: unknown) => errText(e),
       )

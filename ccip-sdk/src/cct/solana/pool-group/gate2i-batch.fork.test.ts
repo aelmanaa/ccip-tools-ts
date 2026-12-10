@@ -288,21 +288,37 @@ describe(
         const at = shared.ix.keys.findIndex((k) => k.pubkey.equals(stateOf(m)))
         assert.equal(shared.ix.keys[at + 1]!.isWritable, true, 'owner writable (S-7)')
       }
-      // 6217: the same transactions with C's owner wallet read only
-      const cState = stateOf(C!)
-      const readOnly = plan.transactions.map((t) => ({
+      // 6217: the same plan with the owner wallet read only. Fix round 3 (fork F-2): a fee payer is
+      // always writable in the compiled message, and B and C share one pool owner (an account is
+      // writable when any of its metas is), so the plan is paid by a separate wallet and every
+      // member's owner meta is read only
+      const feePayer = await local.funded(10)
+      const roPlan = await cct().generateUnsignedSyncPoolGroupMemberCCVs({
+        ...ref(),
+        tokenAddresses: [B!, C!],
+        remoteChainSelectors: [y],
+        spillToLaneCopies: false,
+        payer: feePayer.publicKey.toBase58(),
+      })
+      const states = [stateOf(B!), stateOf(C!)]
+      const readOnly = roPlan.transactions.map((t) => ({
         ...t,
         instructions: t.instructions.map((ix) => {
-          const at = ix.keys.findIndex((k) => k.pubkey.equals(cState))
-          if (at < 0 || !ix.programId.equals(local.pool)) return ix
+          if (!ix.programId.equals(local.pool)) return ix
+          const owners = new Set(
+            states
+              .map((st) => ix.keys.findIndex((k) => k.pubkey.equals(st)) + 1)
+              .filter((i) => i > 0),
+          )
+          if (!owners.size) return ix
           return new TransactionInstruction({
             programId: ix.programId,
             data: ix.data,
-            keys: ix.keys.map((k, i) => (i === at + 1 ? { ...k, isWritable: false } : k)),
+            keys: ix.keys.map((k, i) => (owners.has(i) ? { ...k, isWritable: false } : k)),
           })
         }),
       }))
-      const refused = await landRecorded(local, '6217', readOnly, [owner]).then(
+      const refused = await landRecorded(local, '6217', readOnly, [feePayer]).then(
         () => 'landed',
         (e: unknown) => (e instanceof Error ? e.message : String(e)),
       )
