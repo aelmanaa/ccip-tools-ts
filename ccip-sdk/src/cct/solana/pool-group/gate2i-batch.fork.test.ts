@@ -425,17 +425,21 @@ describe(
           .map((p) => membersIn(p.decoded?.data)),
       )
 
-    it('fix round 4 (recheck 3 H-1): later slices of several members near the heap limit share calls and land', async () => {
+    /** The largest record count of a slice in the group-source plan below (recheck 4 R4-6). */
+    let groupMaxRecords = 0
+
+    it('fix rounds 4-5 (recheck 3 H-1, recheck 4 R4-6): later slices of several members near the heap limit share calls and land', async () => {
       const all = [...sizes.keys()]
-      // every record on one of four maximal schedules, then a maximal pending set on each: every
-      // member's later slices land on sections their earlier slices grew
+      // every record on one of six maximal schedules (seven sets with the default), then a maximal
+      // pending set on each: the near-limit shape of the sweep (7 maximal sets, a few maximal
+      // records a slice), every member's later slices landing on sections their earlier ones grew
       const at = (await chainNow(local)) + 86_400n
       for (const [i, s] of chains.entries())
         await cct().activatePoolGroupCCVsNow({
           ...ref(),
           remoteChainSelector: s,
-          outbound: wide(i % 4),
-          inbound: wide(4 + (i % 4)),
+          outbound: wide(i % 6),
+          inbound: wide(6 + (i % 6)),
           confirmCCVChanges: lanesOn(s),
           wallet: wallet(owner),
         })
@@ -454,8 +458,9 @@ describe(
           getChain: evm.getChain,
           ...ref(),
           remoteChainSelector: s,
-          outbound: wide(8 + (i % 4)),
-          inbound: wide(12 + (i % 4)),
+          // distinct per set and from every list in force
+          outbound: wide(12 + ((i % 6) % 4)),
+          inbound: wide(((i % 6) + 1) % 6),
           activatesAt: at,
           wallet: wallet(owner),
         })
@@ -465,17 +470,60 @@ describe(
         payer: owner.publicKey.toBase58(),
       })
       const calls = membersPerCall(plan.transactions)
-      evidence('H-1 plan', { txs: plan.transactions.length, membersPerCall: calls })
+      groupMaxRecords = Math.max(
+        ...plan.transactions.flatMap((t) =>
+          poolInstructions(local, t)
+            .filter((p) => p.decoded?.name === 'syncMemberCcvs')
+            .map((p) => recordsIn(p.decoded?.data)),
+        ),
+      )
+      evidence('H-1 plan', {
+        txs: plan.transactions.length,
+        membersPerCall: calls,
+        groupMaxRecords,
+      })
+      assert.ok(
+        calls.some((n) => n >= 2),
+        'no call carries several members: the near-limit batch is not exercised',
+      )
       const rows = await landAll('H-1 pending everywhere', plan.transactions)
       assert.ok(
         rows.every((r) => typeof r.simulated === 'number'),
         'a planned transaction is refused',
       )
+      // recheck 4 R4-6: on the heap-log program build (POOL_GROUPS_2I_HEAPLOG, note 48 "Fix round
+      // 5"), each member's free heap at the merge check, per call: member 2's is the figure no
+      // measure had (the tail the SDK charges between members)
+      if (process.env.POOL_GROUPS_2I_HEAPLOG)
+        for (const r of rows) {
+          const got = await local.connection.getTransaction(r.signature, {
+            commitment: 'confirmed',
+            maxSupportedTransactionVersion: 0,
+          })
+          const h1 = (got?.meta?.logMessages ?? []).flatMap((l) => {
+            const m = /HEAPLOG H1-before-decode (\d+) old_len (\d+) sets (\d+) need (\d+)/.exec(l)
+            return m
+              ? [
+                  {
+                    free: Number(m[1]),
+                    oldLen: Number(m[2]),
+                    sets: Number(m[3]),
+                    need: Number(m[4]),
+                  },
+                ]
+              : []
+          })
+          if (h1.length >= 2)
+            evidence('H-1 heap-log, member 2 at the merge check', {
+              tx: r.tx,
+              members: h1.map((x) => ({ ...x, spare: x.free - x.need })),
+            })
+        }
       for (const m of all)
         assert.equal((await mintSection(local, m))?.chains.length, laneChains(m).length)
     })
 
-    it('fix round 4 (recheck 3 H-2): R3-2 on a named SECURITY policy (D, 37 chains): every slice lands', async () => {
+    it('fix rounds 4-5 (recheck 3 H-2, recheck 4 R4-6): R3-2 on a named SECURITY policy (D, 37 chains, the same 7-set shape): never more records a slice than the group source, every slice lands', async () => {
       const D = [...sizes.keys()][3]!
       const { policyId } = await cct().createPoolGroupPolicy({
         ...ref(),
@@ -493,8 +541,8 @@ describe(
           ...ref(),
           policyId,
           remoteChainSelector: s,
-          outbound: wide(i % 4),
-          inbound: wide(4 + (i % 4)),
+          outbound: wide(i % 6),
+          inbound: wide(6 + (i % 6)),
           wallet: wallet(owner),
         })
       }
@@ -534,8 +582,8 @@ describe(
           ...ref(),
           policyId,
           remoteChainSelector: s,
-          outbound: wide(8 + (i % 4)),
-          inbound: wide(12 + (i % 4)),
+          outbound: wide(12 + ((i % 6) % 4)),
+          inbound: wide(((i % 6) + 1) % 6),
           activatesAt: at,
           wallet: wallet(owner),
         })
@@ -562,6 +610,17 @@ describe(
             .map((p) => recordsIn(p.decoded?.data)),
         ),
       })
+      // recheck 4 R4-6: the Policy decode is charged: never more records a slice than the
+      // group-source plan of the same shape (at 37 entries both may sit at the 6-chain slice cap)
+      const namedMax = Math.max(
+        ...plan.transactions.flatMap((t) =>
+          poolInstructions(local, t)
+            .filter((p) => p.decoded?.name === 'syncMemberCcvs')
+            .map((p) => recordsIn(p.decoded?.data)),
+        ),
+      )
+      evidence('H-2 records per slice', { named: namedMax, group: groupMaxRecords })
+      if (groupMaxRecords) assert.ok(namedMax <= groupMaxRecords)
       const rows = await landAll('H-2 named R3-2', plan.transactions)
       assert.ok(
         rows.every((r) => typeof r.simulated === 'number'),
