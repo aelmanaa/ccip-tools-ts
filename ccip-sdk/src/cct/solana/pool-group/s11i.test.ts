@@ -71,10 +71,12 @@ import {
 } from './mint-ccv.ts'
 import { GetPoolGroupRequiredCCVs } from './operations/get-pool-group-required-ccvs.ts'
 import {
+  MEMBER_CCV_RECORD_USED_MAX,
   MEMBER_CCV_SLICE,
   POOL_GROUP_MEMBER_CCV_OPERATIONS,
   memberCcvHeapFits,
   memberCcvLocks,
+  memberCcvRecordHeap,
   memberSectionHeap,
   sectionMayShrink,
   syncMemberCcvsInstruction,
@@ -578,12 +580,31 @@ describe('S11i: sync_member_ccvs', () => {
     const max = (n: number) => ({ lanes: n, bodyLength: 10_870, entries: 256, sets: 8 })
     assert.ok(memberCcvHeapFits(1, [max(1)], 256))
     assert.ok(!memberCcvHeapFits(2, [max(2)], 256))
+    // fix round 3 (fork F-1), the 2i-e MaxSection measure: 8 maximal sets (10,866 B) and 256
+    // entries, records only: 4 maximal records land, 5 are refused at the merge check; 9 sets at
+    // 2 records land
+    const sec8 = { lanes: 0, bodyLength: 10_866, entries: 256, sets: 8 }
+    assert.ok(memberCcvHeapFits(4, [sec8], 256))
+    assert.ok(!memberCcvHeapFits(5, [sec8], 256))
+    assert.ok(memberCcvHeapFits(2, [{ ...sec8, bodyLength: 11_931, sets: 9 }], 256))
+    // a record's decode grows with its keys; a count is charged as maximal records
+    assert.equal(
+      memberCcvRecordHeap({
+        outbound: Array(8).fill(''),
+        inbound: Array(8).fill(''),
+        upcoming: { outbound: Array(8).fill(''), inbound: Array(8).fill('') },
+      }),
+      MEMBER_CCV_RECORD_USED_MAX,
+    )
+    assert.equal(memberCcvRecordHeap({ outbound: [''], inbound: [], upcoming: null }), 1_052)
     assert.deepEqual(
       memberSectionHeap({ lanes: 2, evict: 1, bodyLength: 1_000, entries: 10, sets: 2 }),
       [
         {
           need: 1_000 + 23 * 10 + 128 * 2 + 16 * 3 + 1_024,
-          used: 1_000 + 70 + 160 + 16 * 13 + 1_024,
+          // fix round 3: the fixed part as measured at the 2i-e MaxSection (+45 decode, +120
+          // merge) with margin, not MEMBER_HEAP
+          used: 1_000 + 70 + 160 + 16 * 13 + 256,
         },
         { need: 16 * 3 + 32 * 3 + 1_024, used: 16 * 3 + 32 * 3 },
       ],

@@ -38,6 +38,7 @@ import {
   type MSection,
   MAX_SLOTS,
   fold,
+  modelInstructionHeap,
   modelSectionLen,
   modelSyncMember,
 } from './__tests__/merge-2ie.ts'
@@ -96,12 +97,15 @@ const mOfStored = (s: StoredSet): MSched => ({
 /** A record (outbound `ccvs`, maybe a pending outbound list) as the model's schedule. */
 const mOfRecord = (
   ccvs: PublicKey[],
-  pending?: { outbound: PublicKey[]; activatesAt: bigint } | null,
+  pending?: { outbound: PublicKey[]; inbound?: PublicKey[]; activatesAt: bigint } | null,
+  inbound: PublicKey[] = [],
 ) =>
   fold(
     {
-      now: listsOf(ccvs),
-      pending: pending ? { lists: listsOf(pending.outbound), at: pending.activatesAt } : null,
+      now: listsOf(ccvs, inbound),
+      pending: pending
+        ? { lists: listsOf(pending.outbound, pending.inbound), at: pending.activatesAt }
+        : null,
     },
     NOW,
   )
@@ -180,6 +184,12 @@ function replay(
       })
       const requests = field(p, 'members')
       assert.ok(Array.isArray(requests))
+      // fix round 3 (fork F-1): the program's heap checks, members in order on one heap
+      const heap = modelInstructionHeap(passed.map(([, r]) => r))
+      if ('error' in heap) {
+        errors.push(`instruction: ${heap.error}`)
+        break
+      }
       const states = ix.keys.flatMap((k, at) => {
         const mint = stateOf.get(k.pubkey.toBase58())
         return mint ? [{ mint, at }] : []
@@ -200,6 +210,7 @@ function replay(
           lanes,
           evict: Array.isArray(evictRaw) ? evictRaw.map((c) => BigInt(String(c))) : [],
           ownerWritable: ix.keys[at + 1]!.isWritable,
+          heap,
         })
         if ('error' in out) {
           errors.push(`${mint}: ${out.error}`)
@@ -1523,5 +1534,55 @@ describe('review 48 fix round 2', () => {
       ownerWritable: true,
     })
     assert.ok(!('error' in writable))
+  })
+})
+
+// ─── fix round 3 (fork F-1) ───────────────────────────────────────────────────────────────────
+
+describe('fix round 3: the R3-2 shape at 256 entries lands slice by slice (fork F-1)', () => {
+  it('8 maximal sets, 256 entries, every record gains a maximal pending set: no slice is refused MintCcvBatchTooLarge on the state it lands on', async () => {
+    // the gate's shape: the default and 7 chain-specific sets of 8 + 8 keys; chain i on set
+    // i % 7 + 1; every record keeps its set in force and gains a pending 8 + 8 set at T
+    const chains = Array.from({ length: 256 }, (_, i) => BigInt(i + 1))
+    const keys = (seed: number) => Array.from({ length: 8 }, (_, j) => key(10 + ((seed + j) % 240)))
+    const out = (s: number) => keys(8 * s)
+    const inb = (s: number) => keys(8 * s + 4)
+    const setOf = (c: bigint) => Number(c % 7n) + 1
+    const sets = [
+      ccvSet([]),
+      ...Array.from({ length: 7 }, (_, i) => ccvSet(out(i + 1), inb(i + 1))),
+    ]
+    const entries: [bigint, number][] = chains.map((c) => [c, setOf(c)])
+    const pending = (c: bigint) => ({
+      outbound: out(9 + setOf(c)),
+      inbound: inb(9 + setOf(c)),
+      activatesAt: T,
+    })
+    const accounts = crank({
+      chains,
+      ccvs: (c) => out(setOf(c)),
+      inbound: (c) => inb(setOf(c)),
+      pending,
+      lanes: () => ({ flagged: true }),
+      sections: [section(sectionBody({ sets, chains: entries }))],
+    })
+    const r = await op.generate(chainOf(accounts, '2i-b3a'), params())
+    const slices = syncIxs(r).map((ix) => Number(field(paramsOf(ix), 'recordCount')))
+    console.log(
+      `R3-2 shape: ${r.transactions.length} txs, ${slices.length} slices: ${slices.join(',')}`,
+    )
+    assert.equal(
+      slices.reduce((a, b) => a + b, 0),
+      256,
+    )
+    const records = new Map(
+      chains.map((c) => [c, mOfRecord(out(setOf(c)), pending(c), inb(setOf(c)))]),
+    )
+    const members = new Map([[MINT.toBase58(), memberOf(sets, entries, () => true, chains)]])
+    const replayed = replay(r, chains, members, records, mOfRecord([]))
+    assert.deepEqual(replayed.errors, [])
+    const end = members.get(MINT.toBase58())!.section!
+    assert.equal(end.chains.size, 256)
+    assert.ok(end.sets.length <= MAX_MINT_CCV_SETS)
   })
 })

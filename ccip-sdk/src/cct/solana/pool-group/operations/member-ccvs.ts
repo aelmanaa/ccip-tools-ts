@@ -118,9 +118,44 @@ const meta = (pubkey: PublicKey, isWritable: boolean): AccountMeta => ({
 
 /** Heap free at the handler's start (FR2 measure: 27,008 B, minus ~330 B before the decodes). */
 const HEAP_FREE = 26_678
-/** `RECORD_HEAP`: the check's bound per record; a decode takes ~1,052 B. */
+/**
+ * Fix round 3 (fork F-1): what the 2i-e MaxSection measure found before the merge check that the
+ * model above did not: 24,392 B free with no record at a 256-chain fenced group, where the model
+ * gave 25,014 (`46-implementation-2i-e.md` §5). Charged on every group.
+ */
+const HEAP_MEASURED_SLACK = 622
+/** `RECORD_HEAP`: the check's bound per record; a small record's decode takes ~1,052 B. */
 const RECORD_HEAP = 1_152
 const RECORD_USED = 1_052
+/**
+ * Fix round 3 (fork F-1): a record's decode grows with its CCV keys: a maximal one (8 + 8 in force,
+ * 8 + 8 pending) took 1,274 B in the MaxSection measure (19,296 B left with 4 of them, 24,392 with
+ * none), about 250 B plus 32 B a key. The 1,052 B above was measured on small records.
+ */
+const RECORD_USED_PER_KEY = 32
+const RECORD_USED_FIXED = 250
+/** A maximal record's decode: what a record of unknown size is charged. */
+export const MEMBER_CCV_RECORD_USED_MAX = RECORD_USED_FIXED + RECORD_USED_PER_KEY * 32
+
+/**
+ * The heap a record's decode takes, from its CCV lists (in force and pending): at least the
+ * 1,052 B measured on small records. @internal
+ */
+export const memberCcvRecordHeap = (schedule: {
+  outbound: readonly unknown[]
+  inbound: readonly unknown[]
+  upcoming: { outbound: readonly unknown[]; inbound: readonly unknown[] } | null
+}): number =>
+  Math.max(
+    RECORD_USED,
+    RECORD_USED_FIXED +
+      RECORD_USED_PER_KEY *
+        (schedule.outbound.length +
+          schedule.inbound.length +
+          (schedule.upcoming
+            ? schedule.upcoming.outbound.length + schedule.upcoming.inbound.length
+            : 0)),
+  )
 /** `LANE_HEAP`: the check's bound per lane; a decode takes ~1,790 B. */
 const LANE_HEAP = 1_856
 const LANE_USED = 1_790
@@ -135,6 +170,12 @@ const MERGE_LANE_HEAP = 16
 /** What the old section's decode measured: ~7 B per entry and ~80 B per set over its body. */
 const DECODE_ENTRY_USED = 7
 const DECODE_SET_USED = 80
+/**
+ * Fix round 3: the fixed part the decode and merge spend, measured at the 2i-e MaxSection (+45 B
+ * decode, +120 B merge, `46-implementation-2i-e.md` §5), with 91 B of margin; the model charged
+ * `MEMBER_HEAP` (1,024 B) here, which held back a maximal record at 8-9 sets.
+ */
+const MERGE_FIXED_USED = 256
 /** `CHANGED_HEAP`, `LANE_LISTS_HEAP`, `CHANGED_RESERVE`: the changed list and the event. */
 const CHANGED_HEAP = 16
 const LANE_LISTS_HEAP = 32
@@ -192,7 +233,7 @@ export function memberSectionHeap(m: {
         DECODE_ENTRY_USED * m.entries +
         DECODE_SET_USED * m.sets +
         MERGE_LANE_HEAP * (m.entries + laneEntries) +
-        MEMBER_HEAP,
+        MERGE_FIXED_USED,
     },
     { need: lists + CHANGED_RESERVE, used: lists },
   ]
@@ -283,19 +324,25 @@ export type MemberCcvSyncRequest = {
  * The heap a chunk needs (`require_heap` at each step: records, then per member its lanes and
  * {@link memberSectionHeap}'s two checks), walked as the program spends it (a bump allocator: what
  * one member takes stays taken for the next).
+ * @param records - The records passed: each one's decode ({@link memberCcvRecordHeap}), or a count
+ *   (each charged as a maximal record).
  * @param members - Per member: lanes and evicted chains passed, its old section's body length,
  *   entries and sets (0 for none).
  * @internal
  */
 export function memberCcvHeapFits(
-  records: number,
+  records: number | readonly number[],
   members: readonly Parameters<typeof memberSectionHeap>[0][],
   groupChains = 0,
 ): boolean {
+  const used =
+    typeof records === 'number'
+      ? Array.from({ length: records }, () => MEMBER_CCV_RECORD_USED_MAX)
+      : records
   // the `Group` decode holds 8 B per chain selector past the 48 the measure had
-  let free = HEAP_FREE - 8 * Math.max(0, groupChains - 48)
-  if (RECORD_HEAP * records + HEAP_RESERVE > free) return false
-  free -= RECORD_USED * records
+  let free = HEAP_FREE - HEAP_MEASURED_SLACK - 8 * Math.max(0, groupChains - 48)
+  if (RECORD_HEAP * used.length + HEAP_RESERVE > free) return false
+  free -= used.reduce((a, b) => a + b, 0)
   for (const m of members) {
     if (LANE_HEAP * m.lanes + HEAP_RESERVE > free) return false
     free -= LANE_USED * m.lanes
@@ -497,6 +544,8 @@ export function memberSlices<
     evict?: boolean
     /** 2i-e: the slice may drop this chain's entry (R2; heap S-10). */
     drop?: boolean
+    /** Fix round 3: its record's decode ({@link memberCcvRecordHeap}); a maximal one when absent. */
+    recordHeap?: number
     /**
      * 2i-e S-4: the crank's unit (one stored set's class, one new set): a slice never mixes two
      * of them, so each opens at most one set.
@@ -519,7 +568,7 @@ export function memberSlices<
   let setSizes: ReadonlyMap<string, number> = storedSizes()
   const fits = (part: readonly W[]) =>
     memberCcvHeapFits(
-      part.filter((w) => w.record).length,
+      part.filter((w) => w.record).map((w) => w.recordHeap ?? MEMBER_CCV_RECORD_USED_MAX),
       [
         {
           ...projected,
@@ -1238,6 +1287,8 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         sched: CcvSchedule
         /** The set it adds to a section (review R3 projection). */
         setBytes: number
+        /** Fix round 3: its decode's heap. */
+        heap: number
       }
     >()
     candidates.forEach((c, i) => {
@@ -1256,6 +1307,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         schedule: scheduleKey(schedule),
         sched: schedule,
         setBytes: ccvSetBytes(schedule),
+        heap: memberCcvRecordHeap(schedule),
         owed:
           !!slot &&
           groupSyncSecurityWritePending(
@@ -1377,6 +1429,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         /** S-5: its own lane copy is synced first in the same transaction. */
         laneCopy?: boolean
         drop?: boolean
+        recordHeap?: number
         sliceKey?: string
       }
       let work: Work[] = []
@@ -1592,6 +1645,10 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
       for (const w of work) {
         const u = byChain.get(w.chain)
         if (u) w.drop = u.mayDrop
+        if (w.record) {
+          const heap = records.get(w.chain)?.heap
+          if (heap !== undefined) w.recordHeap = heap
+        }
         const step = stepOf(w)
         const target = records.get(w.chain)?.schedule
         if (!target || !absent(w) || !(u || step === 'new')) continue
@@ -1781,7 +1838,9 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
                   chunk.map((s) => s.request),
                 ) <= 64 &&
                 memberCcvHeapFits(
-                  chunkRecords(chunk).length,
+                  chunkRecords(chunk).map(
+                    (r) => records.get(r.chain)?.heap ?? MEMBER_CCV_RECORD_USED_MAX,
+                  ),
                   chunk.map((s) => {
                     const own = new Set([
                       ...s.request.lanes.map((l) => l.chain),

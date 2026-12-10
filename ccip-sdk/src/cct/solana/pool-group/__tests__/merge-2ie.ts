@@ -236,6 +236,54 @@ export type MRequest = {
   lanes: { chain: bigint; off: boolean }[]
   evict: bigint[]
   ownerWritable: boolean
+  /**
+   * Fix round 3 (fork F-1): the instruction's heap, shared by its members in order (a bump
+   * allocator): when given, the program's `require_heap` checks run against it
+   * ({@link modelInstructionHeap}).
+   */
+  heap?: { free: number }
+}
+
+/**
+ * The program's heap at 19508f7, from its own measurements (`46-implementation-2i-e.md` §5,
+ * `TestTokenPoolMintCcvs2iEMaxSection`, heap-log build): free bytes before the records of a
+ * 256-chain fenced group (24,392 at the merge check with no record and no lane); a maximal record
+ * (8 + 8 in force, 8 + 8 pending) takes 1,274 B (≈ 250 + 32 per key, at least the 1,052 measured
+ * on small records); a lane 1,790 B; the old section's decode its body + 7 B per entry + 80 B per
+ * set (+45); the merge 16 B per entry (+120). Checks (`mint_ccvs.rs:137, 298, 377, 410`): records
+ * `1,152·n + 3,072`, lanes `1,856·l + 3,072`, `merge_heap` = body + 23·entries + 128·sets +
+ * 16·lane entries + 1,024, then the changed list `16·(changed + dropped) + 32·lane entries + 1,024`.
+ */
+export const MODEL_HEAP_FREE = 24_392
+
+/** A record's heap: 250 + 32 B per key, at least 1,052 B. */
+export const modelRecordHeap = (r: MSched): number => {
+  const keys = (lists: string) =>
+    lists.split('|').reduce((n, l) => n + (l ? l.split(',').length : 0), 0)
+  return Math.max(1_052, 250 + 32 * (keys(r.now) + (r.pending ? keys(r.pending.lists) : 0)))
+}
+
+/**
+ * `sync_member_ccvs`'s record check and decodes: the heap left for the members, or the refusal.
+ */
+export function modelInstructionHeap(
+  records: readonly MSched[],
+  free = MODEL_HEAP_FREE,
+): { free: number } | { error: string } {
+  if (1_152 * records.length + 3_072 > free) return { error: 'MintCcvBatchTooLarge' }
+  return { free: free - records.reduce((n, r) => n + modelRecordHeap(r), 0) }
+}
+
+/** Chains whose entry was added, removed or now serves another schedule (`walk_changed`). */
+const changedCount = (next: MSection, old: MSection | null): number => {
+  const chains = new Set([...next.chains.keys(), ...(old?.chains.keys() ?? [])])
+  let n = 0
+  for (const c of chains) {
+    const a = next.chains.get(c)
+    const b = old?.chains.get(c)
+    if (a === undefined || b === undefined || !same(next.sets[a]!, old!.sets[b]!)) n++
+  }
+  return n
 }
 
 /**
@@ -292,10 +340,29 @@ export function modelSyncMember(
       lanesOn.push({ chain: l.chain, incumbent: st.flagged, current: st.current })
     else evict.push(l.chain)
   }
+  const heap = request.heap
+  const laneEntries = request.lanes.length + request.evict.length
+  if (heap) {
+    if (1_856 * request.lanes.length + 3_072 > heap.free) return { error: 'MintCcvBatchTooLarge' }
+    heap.free -= 1_790 * request.lanes.length
+    const oldLen = old ? (old.storedLen ?? modelSectionLen(old)) : 0
+    const entries = old?.chains.size ?? 0
+    const sets = old?.sets.length ?? 0
+    if (oldLen + 23 * entries + 128 * sets + 16 * laneEntries + 1_024 > heap.free)
+      return { error: 'MintCcvBatchTooLarge' }
+    heap.free -= old ? oldLen + 7 * entries + 80 * sets + 45 : 0
+  }
   const merged = modelMergeMember(old, def, records, lanesOn, evict)
   if ('error' in merged) return merged
   if (merged.dropped.length && !request.ownerWritable)
     return { error: 'MintCcvOwnerWalletReadOnly' }
+  if (heap) {
+    heap.free -= 16 * (merged.section.chains.size + laneEntries) + 120
+    const changed = changedCount(merged.section, old)
+    if (16 * (changed + merged.dropped.length) + 32 * laneEntries + 1_024 > heap.free)
+      return { error: 'MintCcvBatchTooLarge' }
+    heap.free -= 16 * changed + 32 * laneEntries
+  }
   if (
     old &&
     modelSectionLen(merged.section) < (old.storedLen ?? modelSectionLen(old)) &&

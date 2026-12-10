@@ -50,9 +50,10 @@ export const withPending = (
   set: StoredSet,
   outbound: PublicKey[],
   activatesAt: bigint,
+  inbound: PublicKey[] = [],
 ): StoredSet => ({
   ...set,
-  pending: { outbound, inbound: [], epoch: bn(2n), activatesAt: bn(activatesAt) },
+  pending: { outbound, inbound, epoch: bn(2n), activatesAt: bn(activatesAt) },
 })
 
 /** A `MintCcvSection` body: `sets` (the first the default), `chains` entries. */
@@ -137,8 +138,12 @@ export function crank(
   o: {
     chains?: bigint[]
     ccvs?: (c: bigint) => PublicKey[]
-    /** 2i-e: the record's outbound CCVs pending from `activatesAt`. */
-    pending?: (c: bigint) => { outbound: PublicKey[]; activatesAt: bigint } | null
+    /** 2i-e: the record's inbound CCVs in force. */
+    inbound?: (c: bigint) => PublicKey[]
+    /** 2i-e: the record's CCVs pending from `activatesAt`. */
+    pending?: (
+      c: bigint,
+    ) => { outbound: PublicKey[]; inbound?: PublicKey[]; activatesAt: bigint } | null
     lanes?: (c: bigint) => { flagged?: boolean; sources?: [number, number, number, number] } | null
     sections?: Buffer[]
     mints?: PublicKey[]
@@ -160,6 +165,7 @@ export function crank(
       groupChainData({
         selector: c,
         ccvs: o.ccvs ? o.ccvs(c) : [CCV],
+        ...(o.inbound && { inboundCcvs: o.inbound(c) }),
         ...(pending && { pendingCcvs: pending }),
       }),
     )
