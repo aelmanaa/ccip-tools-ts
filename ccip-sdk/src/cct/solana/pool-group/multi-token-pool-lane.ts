@@ -28,6 +28,7 @@ import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import {
   SIMULATION_PAYER,
   customInstructionErrorCode,
+  getAccountInfoFresh,
   simulateTransaction,
 } from '../../../solana/utils.ts'
 import { toLeArray } from '../../../utils.ts'
@@ -189,7 +190,7 @@ export async function readPoolState(
   mint: PublicKey,
 ): Promise<PoolState> {
   const address = deriveTokenPoolConfigPda(program, mint)
-  const account = await chain.connection.getAccountInfo(address)
+  const account = await getAccountInfoFresh(chain.connection, address)
   if (!account?.owner.equals(program))
     throw new CCTParamsInvalidError(
       operation,

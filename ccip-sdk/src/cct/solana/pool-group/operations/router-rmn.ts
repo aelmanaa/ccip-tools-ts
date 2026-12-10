@@ -24,7 +24,7 @@ import { type TransactionInstruction, PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { destChainStateV2Pda } from '../../../../solana/send-v2.ts'
-import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
+import { getAccountInfoFresh, getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import {
@@ -292,7 +292,7 @@ abstract class MemberStateAdminWrite<
     const mint = ix.keys[1]?.pubkey
     if (!mint) return undefined
     const address = poolGroupPdas.groupMember(ix.programId, mint)
-    const info = await chain.connection.getAccountInfo(address)
+    const info = await getAccountInfoFresh(chain.connection, address)
     if (!info?.owner.equals(ix.programId)) return undefined
     return new PublicKey(decodePoolGroupMember(info.data, address.toBase58()).poolGroupAddress)
   }

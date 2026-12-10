@@ -290,16 +290,17 @@ describe("S9c: rule 1 in core's send pre-flight view (poolGroupRemoteBuckets)", 
   it('without the State, it is read once (a foreign State: no rule)', async () => {
     let reads = 0
     const connection = {
-      getAccountInfo: async () => {
+      getMultipleAccountsInfo: async (keys: PublicKey[]) => {
         reads++
-        return info(slotState(GROUP, { member: true }))
+        return keys.map(() => info(slotState(GROUP, { member: true })))
       },
     } as unknown as Connection
     const r = await poolGroupRemoteBuckets(connection, PROGRAM, MINT, unlinked)
     assert.equal(reads, 1)
     assert.ok(r.get(SEPOLIA))
     const foreign = {
-      getAccountInfo: async () => info(slotState(GROUP, { member: true }), OTHER),
+      getMultipleAccountsInfo: async (keys: PublicKey[]) =>
+        keys.map(() => info(slotState(GROUP, { member: true }), OTHER)),
     } as unknown as Connection
     assert.equal((await poolGroupRemoteBuckets(foreign, PROGRAM, MINT, unlinked)).size, 0)
   })

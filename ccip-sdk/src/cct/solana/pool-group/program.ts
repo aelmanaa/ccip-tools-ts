@@ -26,6 +26,7 @@ import type { SolanaChain } from '../../../solana/index.ts'
 import {
   SIMULATION_PAYER,
   customInstructionErrorCode,
+  getAccountInfoFresh,
   getInstructionError,
   isSimulationFailure,
   simulateTransaction,
@@ -300,9 +301,13 @@ async function probe(
  * features. Reads only the program data header.
  */
 async function lastDeploySlot(chain: SolanaChain, poolProgram: PublicKey): Promise<bigint> {
-  const info = await chain.connection.getAccountInfo(deriveTokenPoolProgramDataPda(poolProgram), {
-    dataSlice: { offset: 0, length: PROGRAM_DATA_HEADER_LEN },
-  })
+  const info = await getAccountInfoFresh(
+    chain.connection,
+    deriveTokenPoolProgramDataPda(poolProgram),
+    {
+      dataSlice: { offset: 0, length: PROGRAM_DATA_HEADER_LEN },
+    },
+  )
   if (
     !info ||
     // a malformed answer (no data) is no program data either

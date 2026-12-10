@@ -17,7 +17,7 @@ import { BorshAccountsCoder } from '@coral-xyz/anchor'
 import { type AccountInfo, PublicKey, SystemProgram } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../solana/index.ts'
-import { getMultipleAccountsInfoPaged } from '../../../solana/utils.ts'
+import { getAccountInfoFresh, getMultipleAccountsInfoPaged } from '../../../solana/utils.ts'
 import type { MultiTokenPoolLaneFinding } from '../../multi-token-pool.ts'
 import { decodePoolGroupIdlAccount, poolGroupPdas } from './accounts.ts'
 import {
@@ -90,7 +90,7 @@ export async function externalBlocklistRefusal(
   info?: AccountInfo<Buffer> | null,
 ): Promise<string | null> {
   const c = decodeExternalBlocklist(
-    info === undefined ? await chain.connection.getAccountInfo(commitment) : info,
+    info === undefined ? await getAccountInfoFresh(chain.connection, commitment) : info,
     poolProgram,
   )
   if ('error' in c) return c.error

@@ -19,6 +19,7 @@ import {
 import type { BurnmintTokenPoolGroups } from '../../../../solana/idl/pool-groups-9aa10b7/BURN_MINT_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
+import { getAccountInfoFresh } from '../../../../solana/utils.ts'
 import { toLeArray } from '../../../../utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
@@ -233,7 +234,7 @@ export async function readPoolGroupProviderConfig(
   scope: PublicKey = PublicKey.default,
 ): Promise<PoolGroupProviderConfig | null> {
   const address = poolGroupPdas.providerConfig(program, group, scope)
-  const info = await chain.connection.getAccountInfo(address)
+  const info = await getAccountInfoFresh(chain.connection, address)
   if (!info || !info.owner.equals(program)) return null
   const c = poolGroupsCoder.types.decode<IdlTypes<BurnmintTokenPoolGroups>['ProviderConfig']>(
     'ProviderConfig',
@@ -413,7 +414,7 @@ export class SetPoolGroupProviders extends PoolGroupWriteOperation<
     // b1 (row 21): a named scope's policy must carry CONNECTION
     if (update.kind === 'remoteTokenSource' && update.policyId !== undefined) {
       const address = poolGroupPdas.policy(ref.program, ref.group, update.policyId)
-      const info = await chain.connection.getAccountInfo(address)
+      const info = await getAccountInfoFresh(chain.connection, address)
       if (!info)
         throw new CCTParamsInvalidError(
           this.name,

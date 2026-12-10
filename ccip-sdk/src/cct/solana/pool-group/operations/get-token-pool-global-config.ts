@@ -1,6 +1,7 @@
 import type { PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
+import { getAccountInfoFresh } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { deriveTokenPoolGlobalConfigPda } from '../../programs/token-pool.ts'
 import { SolanaQuery } from '../../query.ts'
@@ -23,7 +24,7 @@ export class GetTokenPoolGlobalConfig extends SolanaQuery<
   /** Decodes the `PoolConfig` PDA (`[b"config"]`). */
   protected async read(chain: SolanaChain, { program }: { program: PublicKey }) {
     const address = deriveTokenPoolGlobalConfigPda(program)
-    const account = await chain.connection.getAccountInfo(address)
+    const account = await getAccountInfoFresh(chain.connection, address)
     if (!account)
       throw new CCTParamsInvalidError(
         this.name,

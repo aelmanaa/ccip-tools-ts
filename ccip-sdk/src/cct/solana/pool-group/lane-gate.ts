@@ -21,6 +21,7 @@ import { type AccountMeta, PublicKey, TransactionInstruction } from '@solana/web
 import { CCIPError } from '../../../errors/index.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
+import { getAccountInfoFresh } from '../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { deriveTokenPoolChainConfigPda } from '../programs/token-pool.ts'
 import { decodePoolGroupLaneMarker } from './accounts.ts'
@@ -50,7 +51,7 @@ export async function markedLaneState(
   selector: bigint,
 ): Promise<PoolGroupLaneState | null> {
   const address = deriveTokenPoolChainConfigPda(program, selector, mint)
-  const info = await chain.connection.getAccountInfo(address)
+  const info = await getAccountInfoFresh(chain.connection, address)
   // a stub or a foreign account is no pool-group lane
   const owner: unknown = info?.owner
   if (!info || !(owner instanceof PublicKey) || !owner.equals(program)) return null

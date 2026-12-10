@@ -79,8 +79,12 @@ describe('S9e: simulateProviderSends', () => {
       : null
     const chain = {
       connection: {
-        getAccountInfo: (key: PublicKey) =>
-          Promise.resolve(key.equals(deriveTokenPoolGlobalConfigPda(PROGRAM)) ? config : null),
+        getMultipleAccountsInfo: (keys: PublicKey[]) =>
+          Promise.resolve(
+            keys.map((key) =>
+              key.equals(deriveTokenPoolGlobalConfigPda(PROGRAM)) ? config : null,
+            ),
+          ),
       },
       simulateLockOrBurn: (opts: {
         onRamp: string
@@ -174,7 +178,7 @@ describe('S9e: simulateProviderSends', () => {
   it('S9e review m2: a failed PoolConfig read is an error naming the failure, not "no Router"', async () => {
     const { chain, calls } = chainFor(ROUTER, () => ({ destPoolData: '0x' }))
     Object.assign(chain.connection, {
-      getAccountInfo: () => Promise.reject(new Error('429 Too Many Requests')),
+      getMultipleAccountsInfo: () => Promise.reject(new Error('429 Too Many Requests')),
     })
     const out = await simulateProviderSends(
       chain,

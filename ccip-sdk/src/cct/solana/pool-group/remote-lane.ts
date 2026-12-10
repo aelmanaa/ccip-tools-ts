@@ -27,7 +27,7 @@ import {
   type TokenPoolStateConfig,
   decodeTokenPoolStateConfig,
 } from '../../../solana/token-pool.ts'
-import { isSimulationFailure } from '../../../solana/utils.ts'
+import { getAccountInfoFresh, isSimulationFailure } from '../../../solana/utils.ts'
 import { toLeArray } from '../../../utils.ts'
 import type { MultiTokenPoolRemoteFact, PoolDataFormat } from '../../multi-token-pool.ts'
 import { decodeRemoteAddress } from '../../remote-address.ts'
@@ -280,7 +280,7 @@ async function discoverSourcePoolAddressLength(
       [Buffer.from('source_chain_state'), toLeArray(source, 8)],
       program,
     )
-    const account = await solana.connection.getAccountInfo(pda)
+    const account = await getAccountInfoFresh(solana.connection, pda)
     if (!account?.owner.equals(program)) continue
     const length = decodeLegacyAddressLength(account.data)
     if (length !== undefined) lengths.add(length)
@@ -488,7 +488,7 @@ async function readFromTrusted(
   const registryPool = registry.registryPool
   let pool: PoolState | Unread = trusted
   if (!registryPool.equals(trusted.address)) {
-    const account = await solana.connection.getAccountInfo(registryPool)
+    const account = await getAccountInfoFresh(solana.connection, registryPool)
     if (!account)
       return missing(`the registry names pool ${registryPool.toBase58()}, which does not exist`)
     pool = poolState(registryPool, account, `the registry pool ${registryPool.toBase58()}`)
@@ -528,7 +528,7 @@ async function readFromTrusted(
 async function readTrusted(solana: SolanaChain, value: string): Promise<PoolState | Unread> {
   const address = parseKey(value, 'the trusted remote pool')
   if (isUnread(address)) return address
-  const account = await solana.connection.getAccountInfo(address)
+  const account = await getAccountInfoFresh(solana.connection, address)
   if (!account) return missing(`the trusted remote pool ${value} does not exist`)
   return poolState(address, account, `the trusted remote pool ${value}`)
 }

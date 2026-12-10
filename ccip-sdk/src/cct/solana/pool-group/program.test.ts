@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 
-import { type Connection, type VersionedTransaction, Keypair } from '@solana/web3.js'
+import {
+  type Connection,
+  type PublicKey,
+  type VersionedTransaction,
+  Keypair,
+} from '@solana/web3.js'
 
 import { networkInfo } from '../../../networks.ts'
 import { sighash } from '../../../solana/coder.ts'
@@ -32,12 +37,15 @@ function chainAnswering(
 ) {
   const calls: Feature[] = []
   const connection = {
-    getAccountInfo: async () => {
-      const data = Buffer.alloc(45)
-      data.writeUInt32LE(opts.variant ?? 3, 0)
-      data.writeBigUInt64LE(slot.value, 4)
-      return { data, owner: Keypair.generate().publicKey, lamports: 1, executable: false }
-    },
+    getAccountInfo: async () => assert.fail('the program data header is read fresh'),
+    // the program data header: read without the getAccountInfo memo (round 7)
+    getMultipleAccountsInfo: async (keys: PublicKey[]) =>
+      keys.map(() => {
+        const data = Buffer.alloc(45)
+        data.writeUInt32LE(opts.variant ?? 3, 0)
+        data.writeBigUInt64LE(slot.value, 4)
+        return { data, owner: Keypair.generate().publicKey, lamports: 1, executable: false }
+      }),
     simulateTransaction: async (tx: VersionedTransaction) => {
       if (opts.transportError) throw opts.transportError
       const ixs = tx.message.compiledInstructions

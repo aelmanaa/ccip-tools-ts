@@ -16,6 +16,7 @@ import {
 import type { ChainGetter, LaneRecordType } from '../../../../chain.ts'
 import type { FinalityAllowed } from '../../../../extra-args.ts'
 import { ChainFamily } from '../../../../networks.ts'
+import { getAccountInfoFresh } from '../../../../solana/utils.ts'
 import { canonicalJson } from '../../../canonical.ts'
 import { type PlannedStepFields, stableChunks } from '../../../multi-token-pool-plan-engine.ts'
 import type {
@@ -115,7 +116,7 @@ export async function readPlanState(
     poolGroupAddress: ref.group.toBase58(),
     ...(ref.expectedOwner && { expectedOwner: ref.expectedOwner.toBase58() }),
   }
-  const groupInfo = await chain.connection.getAccountInfo(ref.group)
+  const groupInfo = await getAccountInfoFresh(chain.connection, ref.group)
   const poolInfos = mints.length
     ? await chain.connection.getMultipleAccountsInfo(
         mints.map((m) => deriveTokenPoolConfigPda(ref.program, new PublicKey(m))),
@@ -1053,7 +1054,7 @@ export async function tableHolds(
   addresses: readonly PublicKey[],
 ): Promise<boolean> {
   const key = new PublicKey(table)
-  const info = await ctx.chain.connection.getAccountInfo(key).catch(() => null)
+  const info = await getAccountInfoFresh(ctx.chain.connection, key).catch(() => null)
   return !!info && holdsAll(key, info.data, addresses)
 }
 

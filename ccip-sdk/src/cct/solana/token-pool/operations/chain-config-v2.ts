@@ -6,7 +6,7 @@
  * @packageDocumentation
  */
 
-import { PublicKey } from '@solana/web3.js'
+import { type AccountInfo, PublicKey } from '@solana/web3.js'
 import BN from 'bn.js'
 
 import type { TokenTransferFeeConfig } from '../../../../chain.ts'
@@ -16,6 +16,7 @@ import {
   decodeTokenPoolChainConfigV2,
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../../solana/token-pool.ts'
+import { getAccountInfoFresh } from '../../../../solana/utils.ts'
 import { CCTDataDecodeError, CCTParamsInvalidError } from '../../../errors.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
 import type { PoolProgramRef } from '../../programs/token-pool.ts'
@@ -311,7 +312,43 @@ export async function readTokenPoolChainConfigV2(
   onAccount?: (data: Buffer) => void,
 ): Promise<TokenPoolChainConfigV2Fields | undefined> {
   const address = deriveTokenPoolChainConfigV2Pda(poolProgram, remoteChainSelector, mint)
-  const account = await chain.connection.getAccountInfo(address)
+  return tokenPoolChainConfigV2Fields(
+    address,
+    await chain.connection.getAccountInfo(address),
+    poolProgram,
+    remoteChainSelector,
+    onAccount,
+  )
+}
+
+/**
+ * {@link readTokenPoolChainConfigV2} without `SolanaChain`'s 5-s `getAccountInfo` memo: for a
+ * write that plans on the lane's current config (the pool-group writes, note 45 decision 2).
+ * @internal
+ */
+export async function readTokenPoolChainConfigV2Fresh(
+  chain: SolanaChain,
+  poolProgram: PublicKey,
+  mint: PublicKey,
+  remoteChainSelector: bigint,
+): Promise<TokenPoolChainConfigV2Fields | undefined> {
+  const address = deriveTokenPoolChainConfigV2Pda(poolProgram, remoteChainSelector, mint)
+  return tokenPoolChainConfigV2Fields(
+    address,
+    await getAccountInfoFresh(chain.connection, address),
+    poolProgram,
+    remoteChainSelector,
+  )
+}
+
+/** Decodes a `ChainConfigV2` account read at `address` ({@link readTokenPoolChainConfigV2}). */
+function tokenPoolChainConfigV2Fields(
+  address: PublicKey,
+  account: AccountInfo<Buffer> | null,
+  poolProgram: PublicKey,
+  remoteChainSelector: bigint,
+  onAccount?: (data: Buffer) => void,
+): TokenPoolChainConfigV2Fields | undefined {
   // only the pool program can create its PDA; any other owner (e.g. lamports sent to the
   // address) is an uninitialized config, as the program's own `try_load` treats it
   if (!account || !account.owner.equals(poolProgram)) return undefined

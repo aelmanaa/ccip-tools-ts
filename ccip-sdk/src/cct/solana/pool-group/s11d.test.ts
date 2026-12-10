@@ -13,6 +13,7 @@ import { type VersionedTransaction, Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } fr
 
 import '../../../all-chains.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
+import { deriveTokenPoolProgramDataPda } from '../programs/token-pool.ts'
 import {
   LANE_DRIVEN_MARKER,
   LANE_LINKED_MARKER,
@@ -245,13 +246,16 @@ describe('S11d N6: a pause by an inline role needs no stage probe', () => {
   /** A 2i chain whose stage probe fails as a broken RPC (it reads the program data). */
   const probeFails = (accounts: Accounts) => {
     const chain = chainOf(accounts, '2i')
-    const read = chain.connection.getAccountInfo.bind(chain.connection)
+    const read = chain.connection.getMultipleAccountsInfo.bind(chain.connection)
     const reads: string[] = []
+    const programData = deriveTokenPoolProgramDataPda(PROGRAM)
+    // every account read (round 7: single reads bypass the getAccountInfo memo too); the probe's
+    // program data read fails
     Object.assign(chain.connection, {
-      getAccountInfo: async (k: PublicKey) => {
-        reads.push(k.toBase58())
-        if (!k.equals(GROUP)) throw new TypeError('fetch failed: 503')
-        return read(k)
+      getMultipleAccountsInfo: async (keys: PublicKey[]) => {
+        reads.push(...keys.map((k) => k.toBase58()))
+        if (keys.some((k) => k.equals(programData))) throw new TypeError('fetch failed: 503')
+        return read(keys)
       },
     })
     return { chain, reads }
@@ -268,7 +272,10 @@ describe('S11d N6: a pause by an inline role needs no stage probe', () => {
       }),
     )
     const result = await op.generate(chain, { ...base(HOLDER), paused: true })
-    assert.deepEqual(reads, [GROUP.toBase58()])
+    // no probe, no grant read
+    assert.ok(reads.includes(GROUP.toBase58()))
+    assert.ok(!reads.includes(deriveTokenPoolProgramDataPda(PROGRAM).toBase58()))
+    assert.ok(!reads.includes(grantKey.toBase58()))
     assert.ok(!programKeys(result).some((k) => k.pubkey.equals(grantKey)))
   })
 

@@ -11,6 +11,7 @@ import { BN } from '@coral-xyz/anchor'
 import { type TransactionInstruction, PublicKey, SystemProgram } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
+import { getAccountInfoFresh } from '../../../../solana/utils.ts'
 import { getAddressBytes } from '../../../../utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { parseRemoteAddress } from '../../../remote-address.ts'
@@ -221,7 +222,7 @@ export class SetPoolGroupPolicyRemotePoolEntry extends PoolGroupWriteOperation<
             selector,
           )
     const entry = poolGroupPdas.policyRemotePoolEntry(ref.program, record, address)
-    const entryInfo = await chain.connection.getAccountInfo(entry)
+    const entryInfo = await getAccountInfoFresh(chain.connection, entry)
     const exists = !!entryInfo
     if (exists === add)
       throw new CCTParamsInvalidError(

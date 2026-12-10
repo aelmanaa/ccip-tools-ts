@@ -266,8 +266,9 @@ describe('getPoolGroupLanes', () => {
       [0, 9, 10],
     )
     // the group (with the clock), the lanes' accounts, their records: three paged reads, one policy
-    // read, and (2h) one for every lane's mint State and FTF override
-    assert.ok(calls.multi <= 5, `${calls.multi} multi-account reads`)
+    // read, (2h) one for every lane's mint State and FTF override, and the program data header (the
+    // feature probes' cache key, read without the getAccountInfo memo since round 7)
+    assert.ok(calls.multi <= 6, `${calls.multi} multi-account reads`)
     // driven only: none
     const driven = await new GetPoolGroupLanes().query(chain, {
       ...p,

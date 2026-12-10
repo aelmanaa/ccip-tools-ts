@@ -34,7 +34,7 @@ import {
   deriveTokenPoolChainConfigOverridePda,
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../../solana/token-pool.ts'
-import { convertRateLimiter, resolveATA } from '../../../../solana/utils.ts'
+import { convertRateLimiter, getAccountInfoFresh, resolveATA } from '../../../../solana/utils.ts'
 import { encodeAddressToAny, getAddressBytes } from '../../../../utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { parseRemoteAddress, parseUniqueRemoteAddresses } from '../../../remote-address.ts'
@@ -44,7 +44,7 @@ import {
   parseAllowedFinality,
   parseCCVConfig,
   parseTokenTransferFeeConfig,
-  readTokenPoolChainConfigV2,
+  readTokenPoolChainConfigV2Fresh,
 } from '../../token-pool/operations/chain-config-v2.ts'
 import { parseRateLimitConfig } from '../../token-pool/operations/set-chain-rate-limit.ts'
 import { U64_MAX, parsePublicKey, validateBigInt, validateInteger } from '../../validate.ts'
@@ -136,7 +136,7 @@ export async function groupMemberWithdrawAccounts(
   mint: PublicKey,
 ): Promise<AccountMeta[]> {
   if (!(await isPoolGroupsProgram(chain, program))) return []
-  const info = await chain.connection.getAccountInfo(poolGroupPdas.groupMember(program, mint))
+  const info = await getAccountInfoFresh(chain.connection, poolGroupPdas.groupMember(program, mint))
   return memberWithdrawAccounts(operation, program, mint, info)
 }
 
@@ -267,7 +267,7 @@ export class WithdrawPoolGroupMemberFeeTokens extends PoolGroupWriteOperation<
       )
     const vault = deriveTokenPoolFeeVaultPda(ref.program, mint)
     const { ata: vaultAccount, tokenProgram } = await resolveATA(chain.connection, feeMint, vault)
-    const balance = tokenAccountAmount(await chain.connection.getAccountInfo(vaultAccount))
+    const balance = tokenAccountAmount(await getAccountInfoFresh(chain.connection, vaultAccount))
     if (balance === 0n || (parsed.amount !== undefined && parsed.amount > balance))
       throw new CCTParamsInvalidError(
         this.name,
@@ -1179,7 +1179,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
         idl = { securityPolicyEngine: { engine: nextEngine, skipDetach: r.skipDetach } }
       }
     } else {
-      const current = await readTokenPoolChainConfigV2(chain, ref.program, mint, selector)
+      const current = await readTokenPoolChainConfigV2Fresh(chain, ref.program, mint, selector)
       if (!current)
         throw new CCTParamsInvalidError(this.name, 'tokenAddress', `${where} has no ChainConfigV2`)
       const now = {

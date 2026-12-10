@@ -14,7 +14,7 @@ import { BorshAccountsCoder } from '@coral-xyz/anchor'
 import { type AccountInfo, PublicKey } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
-import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
+import { getAccountInfoFresh, getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneKey } from '../../../multi-token-pool.ts'
 import { decodeRemoteAddress } from '../../../remote-address.ts'
@@ -661,7 +661,7 @@ async function extendOf(
 ): Promise<PoolGroupParityStatus['extend']> {
   let info: AccountInfo<Buffer> | null
   try {
-    info = await chain.connection.getAccountInfo(deriveTokenPoolProgramDataPda(program))
+    info = await getAccountInfoFresh(chain.connection, deriveTokenPoolProgramDataPda(program))
   } catch {
     return null
   }

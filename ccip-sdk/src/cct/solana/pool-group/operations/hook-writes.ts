@@ -1606,10 +1606,9 @@ export class FlipPoolGroupEngineScope extends PoolGroupWriteOperation<
     const targets: Target[] = [{}, ...group.chainSelectors.map((s) => ({ selector: toBigInt(s) }))]
     // named policies: their defaults and chain records
     const policies = Array.from({ length: group.nextPolicyId }, (_, id) => id)
-    const infos = await Promise.all(
-      policies.map((id) =>
-        chain.connection.getAccountInfo(poolGroupPdas.policy(ref.program, ref.group, id)),
-      ),
+    const infos = await getMultipleAccountsInfoPaged(
+      chain.connection,
+      policies.map((id) => poolGroupPdas.policy(ref.program, ref.group, id)),
     )
     policies.forEach((id, i) => {
       const info = infos[i]

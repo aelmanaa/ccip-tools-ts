@@ -36,7 +36,7 @@ import {
 } from '@solana/web3.js'
 
 import type { SolanaChain } from '../../../../solana/index.ts'
-import { getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
+import { getAccountInfoFresh, getMultipleAccountsInfoPaged } from '../../../../solana/utils.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import type { MultiTokenPoolLaneFinding } from '../../../multi-token-pool.ts'
 import type { SolanaGenerateParams } from '../../operation.ts'
@@ -680,7 +680,7 @@ export async function poolProgramRouter(
   program: PublicKey,
 ): Promise<PublicKey | undefined> {
   const address = deriveTokenPoolGlobalConfigPda(program)
-  const info = await chain.connection.getAccountInfo(address)
+  const info = await getAccountInfoFresh(chain.connection, address)
   const router = info ? decodeOwned('poolConfig', info, address, program).router : undefined
   return router && !router.equals(PublicKey.default) ? router : undefined
 }

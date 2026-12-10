@@ -432,9 +432,11 @@ describe('S9d review minor 3: a given table must hold the addresses', () => {
   ])
   const keyOf = new Map([...tables.keys()].map((k) => [Keypair.generate().publicKey.toBase58(), k]))
   const connection = {
-    getAccountInfo: (key: PublicKey) =>
+    getMultipleAccountsInfo: (keys: PublicKey[]) =>
       Promise.resolve(
-        keyOf.has(key.toBase58()) ? { data: tables.get(keyOf.get(key.toBase58())!)! } : null,
+        keys.map((key) =>
+          keyOf.has(key.toBase58()) ? { data: tables.get(keyOf.get(key.toBase58())!)! } : null,
+        ),
       ),
     getProgramAccounts: () => Promise.resolve([]),
   }

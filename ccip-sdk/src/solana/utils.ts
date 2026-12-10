@@ -8,6 +8,7 @@ import {
   type AccountInfo,
   type AddressLookupTableAccount,
   type Connection,
+  type GetMultipleAccountsConfig,
   type Signer,
   type SimulateTransactionConfig,
   type SimulatedTransactionResponse,
@@ -1058,4 +1059,24 @@ export async function getMultipleAccountsInfoPaged(
   for (let i = 0; i < keys.length; i += 100)
     accounts.push(...(await connection.getMultipleAccountsInfo(keys.slice(i, i + 100))))
   return accounts
+}
+
+/**
+ * Reads one account through `getMultipleAccountsInfo`, which `SolanaChain` does not memoize:
+ * `SolanaChain` memoizes `connection.getAccountInfo` for 5 s on the shared connection, so a read
+ * right after a write would return the account as it was before it. Use this for state a write
+ * may just have changed (the pool-group reads, note 45 decision 2).
+ * @param connection - The Solana connection.
+ * @param address - The account to read.
+ * @param config - Commitment or `dataSlice`, as `getMultipleAccountsInfo` takes them.
+ * @returns The account, or null when it does not exist.
+ * @internal
+ */
+export async function getAccountInfoFresh(
+  connection: Pick<Connection, 'getMultipleAccountsInfo'>,
+  address: PublicKey,
+  config?: GetMultipleAccountsConfig,
+): Promise<AccountInfo<Buffer> | null> {
+  const [info] = await connection.getMultipleAccountsInfo([address], config)
+  return info ?? null
 }

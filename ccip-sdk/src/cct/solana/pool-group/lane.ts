@@ -37,7 +37,7 @@ import {
   deriveTokenPoolChainConfigOverridePda,
   deriveTokenPoolChainConfigV2Pda,
 } from '../../../solana/token-pool.ts'
-import { convertRateLimiter } from '../../../solana/utils.ts'
+import { convertRateLimiter, getAccountInfoFresh } from '../../../solana/utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
 import type { MultiTokenPoolLaneCheck, PoolDataFormat } from '../../multi-token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
@@ -970,7 +970,7 @@ async function memberSlotOf(
 ): Promise<PoolGroupStateSlot | null> {
   let bytes = data
   if (!bytes) {
-    const info = await connection.getAccountInfo(deriveTokenPoolConfigPda(program, mint))
+    const info = await getAccountInfoFresh(connection, deriveTokenPoolConfigPda(program, mint))
     if (!info?.owner.equals(program)) return null
     bytes = info.data
   }

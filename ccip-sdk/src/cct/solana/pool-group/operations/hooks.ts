@@ -6,6 +6,7 @@ import { getBytes, isHexString, sha256, toUtf8Bytes } from 'ethers'
 
 import { CCIPTransactionNotFoundError } from '../../../../errors/index.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
+import { getAccountInfoFresh } from '../../../../solana/utils.ts'
 import { CCTDataDecodeError, CCTParamsInvalidError } from '../../../errors.ts'
 import { SolanaQuery } from '../../query.ts'
 import { parsePublicKey } from '../../validate.ts'
@@ -53,7 +54,7 @@ export async function readHookList(
   address: PublicKey,
   param: string,
 ): Promise<PoolGroupHookList> {
-  const account = await chain.connection.getAccountInfo(address)
+  const account = await getAccountInfoFresh(chain.connection, address)
   if (!account)
     throw new CCTParamsInvalidError(operation, param, `no hook list at ${address.toBase58()}`)
   if (account.data.subarray(0, 8).equals(disc('Allowlist'))) {
@@ -104,7 +105,7 @@ export class GetPoolGroupHooks extends SolanaQuery<
     chain: SolanaChain,
     { program, record }: ProgramOnly & { record: PublicKey },
   ): Promise<GetPoolGroupHooksResult> {
-    const account = await chain.connection.getAccountInfo(record)
+    const account = await getAccountInfoFresh(chain.connection, record)
     if (!account)
       throw new CCTParamsInvalidError(this.name, 'record', `no account at ${record.toBase58()}`)
     const kind = RECORDS.find((name) => account.data.subarray(0, 8).equals(disc(name)))
@@ -367,7 +368,7 @@ export class HasPoolGroupListEntry extends SolanaQuery<
       kind === 'allowlist'
         ? poolGroupPdas.allowlistEntry(program, list, new PublicKey(address))
         : poolGroupPdas.blocklistEntry(program, list, blocklistKey(address))
-    const account = await chain.connection.getAccountInfo(entry)
+    const account = await getAccountInfoFresh(chain.connection, entry)
     return !!account?.owner.equals(program)
   }
 }
@@ -382,6 +383,9 @@ export async function readExternalBlocklist(
   program: PublicKey,
   commitment: PublicKey,
 ): Promise<{ program: string; list: string } | { program: null; list: null; error: string }> {
-  const c = decodeExternalBlocklist(await chain.connection.getAccountInfo(commitment), program)
+  const c = decodeExternalBlocklist(
+    await getAccountInfoFresh(chain.connection, commitment),
+    program,
+  )
   return 'error' in c ? { program: null, list: null, error: c.error } : c
 }

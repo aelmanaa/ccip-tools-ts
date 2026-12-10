@@ -16,6 +16,7 @@ import {
 import { CCIPWalletInvalidError } from '../../../errors/index.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { isWallet } from '../../../solana/types.ts'
+import { getAccountInfoFresh } from '../../../solana/utils.ts'
 import { canonicalHash } from '../../canonical.ts'
 import {
   type CCTStateChange,
@@ -995,7 +996,7 @@ async function inlinePauseSigner(
 ): Promise<'all' | 'some' | 'none'> {
   let group
   try {
-    const info = await chain.connection.getAccountInfo(ref.group)
+    const info = await getAccountInfoFresh(chain.connection, ref.group)
     if (!info) return 'none'
     group = decodeOwned('group', info, ref.group, ref.program)
   } catch {
