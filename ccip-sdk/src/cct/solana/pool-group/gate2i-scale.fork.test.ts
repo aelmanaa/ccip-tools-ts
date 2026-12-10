@@ -745,6 +745,31 @@ describe(
         'a lane was passed',
       )
       assert.ok(sec.sets.length <= 8)
+      // note 49: no wrong CCVs (each chain's entry holds its record's current and pending lists,
+      // pending at the scheduled time) and every lane still works (flagged, the mint copy serves)
+      const on = new Map<bigint, number>(sec.chains.map((c) => [c.remoteChainSelector, c.set]))
+      let wrong = 0
+      let failing = 0
+      for (const [i, s] of chains.entries()) {
+        const set: MintCcvSchedule | undefined = sec.sets[on.get(s) ?? -1]
+        const ok =
+          !!set?.current.outbound.includes(maxList(currentSet(i))[1]!) &&
+          !!set.current.inbound.includes(maxList(currentSet(i))[1]!) &&
+          !!set.pending?.outbound.includes(maxList(9 + baseSet(i))[1]!) &&
+          !!set.pending.inbound.includes(maxList(9 + baseSet(i))[1]!) &&
+          set.pending.activatesAt === pendingAt
+        if (!ok) wrong++
+        if (i === 0) continue
+        const l = await cct().getPoolGroupLane({
+          poolProgramAddress: ref.poolProgramAddress,
+          tokenAddress: A,
+          remoteChainSelector: s,
+        })
+        if (l.ccvFromMint !== true || !l.ccvCopy || l.ccvCopy.failure) failing++
+      }
+      evidence('R3-2 after', { wrongSchedules: wrong, failingLanes: failing })
+      assert.equal(wrong, 0, 'a chain sits on a set other than its record')
+      assert.equal(failing, 0, 'a lane does not serve from the mint copy')
     })
   },
 )
