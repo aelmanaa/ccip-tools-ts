@@ -157,7 +157,25 @@ export async function landRecorded(
   }
   const rows: CuRow[] = []
   for (const [i, t] of txs.entries()) {
-    const { signature, landed, logs } = await landOne(local, t, signers)
+    // fix round 3 (fork F-1): a refused landing names its transaction, with the rows before it
+    // already printed
+    let sent
+    try {
+      sent = await landOne(local, t, signers)
+    } catch (err) {
+      const s = sims[i]!
+      console.log(
+        `CU-REFUSED ${tag} tx ${i} of ${txs.length}: simulated ${s.error ? `refused ${s.error}` : s.units}, limit ${t.computeUnitLimit}: ${err instanceof Error ? err.message : String(err)}`.slice(
+          0,
+          1_200,
+        ),
+      )
+      throw new Error(
+        `${tag}: transaction ${i} of ${txs.length}: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      )
+    }
+    const { signature, landed, logs } = sent
     if (process.env.CU_DEBUG)
       console.log(
         `CU-DEBUG ${tag} tx ${i} ${signature.slice(0, 10)}: ${logs
@@ -177,9 +195,10 @@ export async function landRecorded(
       margin: t.computeUnitLimit - landed,
       signature,
     })
+    // each row as it lands, so a later refusal leaves them in the log
+    console.log(`CU ${JSON.stringify({ ...rows.at(-1), signature: undefined })}`)
     await afterEach?.(i, signature)
   }
-  for (const r of rows) console.log(`CU ${JSON.stringify({ ...r, signature: undefined })}`)
   return rows
 }
 

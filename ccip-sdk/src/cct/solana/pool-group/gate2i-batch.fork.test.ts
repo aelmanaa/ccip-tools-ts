@@ -43,8 +43,10 @@ import {
   pausedLanes,
 } from './__tests__/local-2i-ccv.ts'
 import { type CuRow, landRecorded, poolInstructions } from './__tests__/local-2i-cu.ts'
+import { waitSlots } from './__tests__/local-2i-fenced.ts'
 import { cctOf, newPoolToken } from './__tests__/local-2i-group.ts'
 import { type Local2i, hasLocal2i, startLocal2i, stopAll, wallet } from './__tests__/local-2i.ts'
+import { poolGroupRecordTableAddresses } from './accounts.ts'
 import type { MintCcvSchedule } from './mint-ccv.ts'
 import type { PoolGroupUnsignedTx } from './write-types.ts'
 
@@ -250,13 +252,32 @@ describe(
         wallet: wallet(owner),
       })
       for (const m of [B!, C!]) assert.equal((await mintSection(local, m))?.sets.length, 8)
-      // something visibly pending (R1' off): the group default gains a pending set
+      // something visibly pending (R1' off): the group default gains a pending set. Fix round 3:
+      // a default schedule over 37 records needs the group's record lookup table (the SDK refuses
+      // it by name without one), as the other fork cases build it
+      const { lookupTableAddress } = await cct().createLookupTable({
+        mode: 'createEmpty',
+        wallet: wallet(owner),
+      })
+      await waitSlots(local.connection)
+      await cct().appendToLookupTable({
+        lookupTableAddress,
+        additionalAddresses: poolGroupRecordTableAddresses(
+          local.pool,
+          new PublicKey(ref().poolGroupAddress),
+          chains,
+          [],
+        ).map(String),
+        wallet: wallet(owner),
+      })
+      await waitSlots(local.connection)
       await cct().schedulePoolGroupCCVs({
         getChain: evm.getChain,
         ...ref(),
         outbound: listOf(LATER),
         inbound: listOf(LATER),
         activatesAt: (await chainNow(local)) + 86_400n,
+        budget: { lookupTableAddresses: [lookupTableAddress] },
         wallet: wallet(owner),
       })
       // chain 6 (on NEW[0] with other chains) moves at once to a ninth schedule: its entry is
