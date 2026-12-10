@@ -27,9 +27,9 @@ import {
   resolveExistingPoolConfig,
   validateAuthorityMatchesWallet,
 } from '../../validate.ts'
+import { EXTEND_CHUNK_SIZE } from './append-to-lookup-table.ts'
 
 const MAX_ALT_ADDRESSES = 256
-const EXTEND_CHUNK_SIZE = 30
 
 type CreateLookupTableMode = 'createAndExtend' | 'createEmpty'
 

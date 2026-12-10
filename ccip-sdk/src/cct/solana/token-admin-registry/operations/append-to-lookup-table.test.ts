@@ -3,14 +3,22 @@ import { describe, it } from 'node:test'
 
 import { BorshAccountsCoder } from '@coral-xyz/anchor'
 import { TOKEN_PROGRAM_ID } from '@solana/spl-token'
-import { AddressLookupTableProgram, Keypair, PublicKey } from '@solana/web3.js'
+import {
+  AddressLookupTableProgram,
+  ComputeBudgetProgram,
+  Keypair,
+  PACKET_DATA_SIZE,
+  PublicKey,
+  TransactionMessage,
+  VersionedTransaction,
+} from '@solana/web3.js'
 
 import { ChainFamily } from '../../../../networks.ts'
 import type { SolanaChain } from '../../../../solana/index.ts'
 import { CCTParamsInvalidError } from '../../../errors.ts'
 import { deriveCcipLookupTableAddresses } from '../../programs/alt.ts'
 import { TOKEN_POOL_PROGRAMS } from '../../programs/token-pool.ts'
-import { AppendToLookupTable } from './append-to-lookup-table.ts'
+import { AppendToLookupTable, EXTEND_CHUNK_SIZE } from './append-to-lookup-table.ts'
 
 const TOKEN = Keypair.generate().publicKey.toBase58()
 const POOL_PROGRAM = Keypair.generate().publicKey.toBase58()
@@ -101,6 +109,28 @@ describe('AppendToLookupTable (cct/solana)', () => {
         unsigned.instructions[0]!.programId.toBase58(),
         AddressLookupTableProgram.programId.toBase58(),
       )
+    })
+
+    it('a full extend chunk fits a v0 transaction with a compute limit, a price and its own authority', () => {
+      // fork run (gate2i-batch): at 30 addresses the transaction with a limit was 1,252 B, over the
+      // packet, so it fell to v1, which a cluster without v1 refuses
+      const payer = Keypair.generate().publicKey
+      const ix = AddressLookupTableProgram.extendLookupTable({
+        payer,
+        authority: Keypair.generate().publicKey,
+        lookupTable: Keypair.generate().publicKey,
+        addresses: Array.from({ length: EXTEND_CHUNK_SIZE }, () => Keypair.generate().publicKey),
+      })
+      const message = new TransactionMessage({
+        payerKey: payer,
+        recentBlockhash: PublicKey.default.toBase58(),
+        instructions: [
+          ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 1 }),
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }),
+          ix,
+        ],
+      }).compileToV0Message()
+      assert.ok(new VersionedTransaction(message).serialize().length <= PACKET_DATA_SIZE)
     })
 
     it('chunks additional addresses into multiple extend instructions', async () => {

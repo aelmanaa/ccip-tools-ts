@@ -25,8 +25,15 @@ import {
 } from '../../validate.ts'
 
 const MAX_ALT_ADDRESSES = 256
-/** Addresses per `ExtendLookupTable` instruction (one per transaction). @internal */
-export const EXTEND_CHUNK_SIZE = 30
+/**
+ * Addresses per `ExtendLookupTable` instruction (one per transaction). A full chunk must fit a
+ * v0 transaction with a compute-unit limit and a price prepended (the simulation and the send add
+ * them) and an authority other than the payer (one more key and signature): 24 addresses take
+ * 1,200 of the 1,232 B. At 30 the transaction with a limit alone was 1,252 B, so it fell to v1,
+ * which a cluster without v1 refuses, and a single instruction cannot be split further (fork run,
+ * gate2i-batch 2i-e case). @internal
+ */
+export const EXTEND_CHUNK_SIZE = 24
 
 type AppendAdditionalAddressesParams = {
   additionalAddresses: string[]
