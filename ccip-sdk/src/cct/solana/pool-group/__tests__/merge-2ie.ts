@@ -1,0 +1,290 @@
+/**
+ * A test model of the 2i-e member writer, written from the program at
+ * `chainlink-ccip-solana@19508f7` (not from the SDK): `merge_member` (`base-token-pool/src/
+ * mint_ccv.rs:206-221`: 9aa10b7's merge and `settle_lane` first, the slow path R1-R6 only on their
+ * `MintCcvMapFull`), `stale` (:268), `works_later` (:278), `Work::fast` (:341), `Work::slow` (:400),
+ * `update` (:552), `Slots` (:604) and `Builder` (:641); then `sync_member`'s 6217 check and lane
+ * flags (`burnmint-token-pool/src/instructions/groups/mint_ccvs.rs:397-403, 432-459`).
+ *
+ * Schedules are compared by value: `now` (the lists in force, outbound and inbound, as one string)
+ * and the pending lists with their activation. Every schedule is folded at the sync's clock first.
+ */
+
+/** A CCV schedule: the lists in force and a pending set. */
+export type MSched = { now: string; pending: { lists: string; at: bigint } | null }
+/** A section: `sets[0]` is the default; entries chain → set index. */
+export type MSection = { sets: MSched[]; chains: Map<bigint, number> }
+/** A lane passed onto the copy. */
+export type MLaneOn = { chain: bigint; incumbent: boolean; current: boolean }
+
+export const MAX_SETS = 8
+export const MAX_SLOTS = 9
+
+/** `CcvCopy::folded`. */
+export const fold = (s: MSched, now: bigint): MSched =>
+  s.pending && now >= s.pending.at ? { now: s.pending.lists, pending: null } : s
+
+/** `same_schedule`. */
+const same = (a: MSched, b: MSched) =>
+  a.now === b.now &&
+  (a.pending === null
+    ? b.pending === null
+    : b.pending !== null && a.pending.lists === b.pending.lists && a.pending.at === b.pending.at)
+
+/** `stale`. */
+export const mStale = (set: MSched, record: MSched) => set.now !== record.now
+
+/** `works_later`. */
+export function mWorksLater(set: MSched, record: MSched): boolean {
+  const at = (s: MSched, t: bigint) => (s.pending && t >= s.pending.at ? s.pending.lists : s.now)
+  return [set.pending, record.pending].some((p) => !!p && at(set, p.at) === at(record, p.at))
+}
+
+class Refused extends Error {}
+
+/** What the writer did for one member, or the program error it refused with. */
+export type MMerged =
+  | {
+      section: MSection
+      over: bigint[]
+      dropped: bigint[]
+      slow: boolean
+    }
+  | { error: string }
+
+/** `merge_member`. */
+export function modelMergeMember(
+  old: MSection | null,
+  def: MSched,
+  passed: ReadonlyMap<bigint, MSched>,
+  lanesOn: readonly MLaneOn[],
+  evict: readonly bigint[],
+): MMerged {
+  const sorted = (m: ReadonlyMap<bigint, number>) => [...m].sort(([a], [b]) => (a < b ? -1 : 1))
+  const ordered = [...lanesOn].sort((x, y) =>
+    x.incumbent !== y.incumbent ? (x.incumbent ? -1 : 1) : x.chain < y.chain ? -1 : 1,
+  )
+  const builder = () => {
+    const sets: MSched[] = [def]
+    const chains = new Map<bigint, number>()
+    const find = (c: MSched): number | null | undefined => {
+      if (same(c, sets[0]!)) return null
+      const i = sets.findIndex((s) => same(s, c))
+      return i < 0 ? undefined : i
+    }
+    const push = (c: MSched) => {
+      if (sets.length >= MAX_SLOTS) throw new Refused('MintCcvSetCapExceeded')
+      sets.push(c)
+      return sets.length - 1
+    }
+    const insert = (chain: bigint, at: number | null) => {
+      if (at !== null) chains.set(chain, at)
+    }
+    return { sets, chains, find, push, insert }
+  }
+  try {
+    for (const l of lanesOn)
+      if (evict.includes(l.chain) || lanesOn.filter((x) => x.chain === l.chain).length > 1)
+        throw new Refused('InvalidInputs')
+    for (const l of lanesOn) if (!passed.has(l.chain)) throw new Refused('MintCcvLaneRecordMissing')
+    // fast: 9aa10b7's merge (cap 8)
+    const fast = (() => {
+      const b = builder()
+      const place = (c: MSched): number | null | undefined => {
+        const f = b.find(c)
+        if (f !== undefined) return f
+        return b.sets.length < MAX_SETS ? b.push(c) : undefined
+      }
+      const kept = new Map<number, number | null | undefined>()
+      for (const [chain, set] of old ? sorted(old.chains) : []) {
+        if (evict.includes(chain) || lanesOn.some((l) => l.chain === chain)) continue
+        const rec = passed.get(chain)
+        let placed: number | null | undefined
+        if (rec) placed = place(rec)
+        else {
+          if (!kept.has(set)) kept.set(set, place(old!.sets[set]!))
+          placed = kept.get(set)
+        }
+        if (placed === undefined) return null
+        b.insert(chain, placed)
+      }
+      const over: bigint[] = []
+      for (const l of ordered) {
+        const placed = place(passed.get(l.chain)!)
+        if (placed === undefined) over.push(l.chain)
+        else b.insert(l.chain, placed)
+      }
+      return { b, over }
+    })()
+    const refuses = (over: readonly bigint[]) =>
+      lanesOn.some((l) => l.incumbent && !l.current && over.includes(l.chain))
+    if (fast && !refuses(fast.over))
+      return {
+        section: { sets: fast.b.sets, chains: fast.b.chains },
+        over: fast.over,
+        dropped: [],
+        slow: false,
+      }
+    // slow path
+    const b = builder()
+    const slots: MSched[] = [def]
+    const slotsHas = (c: MSched) => slots.some((s) => same(s, c))
+    const slotsInsert = (c: MSched) => {
+      if (slotsHas(c)) return
+      if (slots.length >= MAX_SLOTS) throw new Refused('MintCcvSetCapExceeded')
+      slots.push(c)
+    }
+    const lane = (chain: bigint) => lanesOn.find((l) => l.chain === chain)
+    const places = (chain: bigint) =>
+      !!lane(chain) || (!evict.includes(chain) && !!old?.chains.has(chain))
+    let nothingPending = !def.pending && [...passed].every(([c, r]) => !r.pending || !places(c))
+    if (old) {
+      const reserved = new Set<number>()
+      const live = new Set<number>()
+      for (const [chain, set] of old.chains) {
+        if (evict.includes(chain)) continue
+        live.add(set)
+        const l = lane(chain)
+        const rec = passed.get(chain)
+        const keep =
+          l && !l.incumbent
+            ? false
+            : !rec
+              ? true
+              : (!mStale(old.sets[set]!, rec) || mWorksLater(old.sets[set]!, rec)) && !l?.current
+        if (keep) reserved.add(set)
+      }
+      old.sets.forEach((s, at) => {
+        if (reserved.has(at)) slotsInsert(s)
+        if (live.has(at) && s.pending) nothingPending = false
+      })
+    }
+    const placeIn = (c: MSched, cap: number): number | null | undefined => {
+      const f = b.find(c)
+      if (f !== undefined) return f
+      if (!slotsHas(c)) {
+        if (slots.length >= cap) return undefined
+        slotsInsert(c)
+      }
+      return b.push(c)
+    }
+    const placeReserved = (c: MSched): number | null => {
+      const f = b.find(c)
+      if (f !== undefined) return f
+      if (!slotsHas(c)) throw new Refused('MintCcvSetCapExceeded')
+      return b.push(c)
+    }
+    const update = (
+      set: MSched,
+      rec: MSched,
+      laneCurrent: boolean | null,
+    ): { placed: number | null } | 'dropped' | 'over' => {
+      const st = mStale(set, rec)
+      const placed = placeIn(rec, !st || nothingPending ? MAX_SLOTS : MAX_SETS)
+      if (placed !== undefined) return { placed }
+      if (laneCurrent === true) return 'over'
+      if (st && !mWorksLater(set, rec)) return 'dropped'
+      return { placed: placeReserved(set) }
+    }
+    const dropped: bigint[] = []
+    const over: bigint[] = []
+    const kept = new Map<number, number | null>()
+    for (const [chain, set] of old ? sorted(old.chains) : []) {
+      if (evict.includes(chain) || lane(chain)) continue
+      const rec = passed.get(chain)
+      if (!rec) {
+        if (!kept.has(set)) kept.set(set, placeReserved(old!.sets[set]!))
+        b.insert(chain, kept.get(set)!)
+        continue
+      }
+      const u = update(old!.sets[set]!, rec, null)
+      if (u === 'dropped') dropped.push(chain)
+      else if (u !== 'over') b.insert(chain, u.placed)
+    }
+    for (const l of ordered) {
+      const rec = passed.get(l.chain)!
+      const entry = l.incumbent ? old?.chains.get(l.chain) : undefined
+      const u =
+        entry !== undefined
+          ? update(old!.sets[entry]!, rec, l.current)
+          : (() => {
+              const placed = placeIn(rec, MAX_SETS)
+              return placed === undefined ? ('over' as const) : { placed }
+            })()
+      if (u === 'dropped') dropped.push(l.chain)
+      else if (u === 'over') over.push(l.chain)
+      else b.insert(l.chain, u.placed)
+    }
+    return { section: { sets: b.sets, chains: b.chains }, over, dropped, slow: true }
+  } catch (err) {
+    if (err instanceof Refused) return { error: err.message }
+    throw err
+  }
+}
+
+/** One member's request to {@link modelSyncMember}. */
+export type MRequest = {
+  /** Lanes passed, with whether they are asked off. */
+  lanes: { chain: bigint; off: boolean }[]
+  evict: bigint[]
+  ownerWritable: boolean
+}
+
+/** A member's lanes: flagged (`CCV_FROM_MINT`) and lane copy current, by chain. */
+export type MLanes = Map<bigint, { flagged: boolean; current: boolean }>
+
+/**
+ * `sync_member` for one member of the source (every passed lane serves the source): the merge,
+ * 6217, the lane flags and the event lists.
+ */
+export function modelSyncMember(
+  old: MSection | null,
+  def: MSched,
+  passed: ReadonlyMap<bigint, MSched>,
+  lanes: MLanes,
+  request: MRequest,
+):
+  | {
+      section: MSection
+      lanesOn: bigint[]
+      lanesOff: bigint[]
+      over: bigint[]
+      dropped: bigint[]
+      slow: boolean
+    }
+  | { error: string } {
+  const lanesOn: MLaneOn[] = []
+  const evict = [...request.evict]
+  for (const l of request.lanes) {
+    const state = lanes.get(l.chain) ?? { flagged: false, current: false }
+    if (l.off && state.flagged && !(passed.has(l.chain) && state.current))
+      return { error: 'MintCcvLaneCopyStale' }
+    if (l.off) evict.push(l.chain)
+    else lanesOn.push({ chain: l.chain, incumbent: state.flagged, current: state.current })
+  }
+  const merged = modelMergeMember(old, def, passed, lanesOn, evict)
+  if ('error' in merged) return merged
+  if (merged.dropped.length && !request.ownerWritable)
+    return { error: 'MintCcvOwnerWalletReadOnly' }
+  const on: bigint[] = []
+  const off: bigint[] = []
+  for (const l of request.lanes) {
+    const state = lanes.get(l.chain) ?? { flagged: false, current: false }
+    let isOn = !l.off
+    if (isOn && merged.over.includes(l.chain)) {
+      if (state.flagged && !state.current) return { error: 'MintCcvMapFull' }
+      isOn = false
+    }
+    if (!isOn) off.push(l.chain)
+    else if (!merged.dropped.includes(l.chain)) on.push(l.chain)
+    lanes.set(l.chain, { ...state, flagged: isOn })
+  }
+  return {
+    section: merged.section,
+    lanesOn: on,
+    lanesOff: off,
+    over: merged.over,
+    dropped: merged.dropped,
+    slow: merged.slow,
+  }
+}

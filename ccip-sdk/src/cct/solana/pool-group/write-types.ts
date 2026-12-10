@@ -3454,6 +3454,15 @@ export type SyncPoolGroupMemberCCVsParams = PoolGroupWriteParams & {
    * copy's sync in the same transaction (`MintCcvLaneCopyStale` otherwise).
    */
   lanesOff?: PoolGroupLaneKey[]
+  /**
+   * 2i-e (UD-e2): when a member's crank cannot finish before a pending CCV set activates (its copy
+   * holds 9 sets and no set frees: an overlapping notice, R-e1), or its chains need 9 distinct
+   * schedules (T4), the plan takes the lanes of one set (the side with fewer lanes) off the copy
+   * onto their own lane copies, synced in the same transaction, so they keep working. Default
+   * `true`. `false`: nothing is spilled, and the lanes that will fail at the activation are
+   * reported (`CCVS_FAIL_AT_ACTIVATION`); crank again after it.
+   */
+  spillToLaneCopies?: boolean
 }
 /** What `syncPoolGroupMemberCCVs` adds to its result. */
 export type SyncPoolGroupMemberCCVsResult = {
@@ -3469,6 +3478,17 @@ export type SyncPoolGroupMemberCCVsResult = {
   rentNote: string
   /** Signed path: lanes left on their lane copy over capacity (`lanes_over_capacity`). */
   lanesOverCapacity?: PoolGroupLaneKey[]
+  /**
+   * 2i-e: lanes the plan took off onto their own lane copies (`spillToLaneCopies`); a later member
+   * sync moves them back on once a set frees (N3-1).
+   */
+  spilled: PoolGroupLaneKey[]
+  /**
+   * Signed path, 2i-e: chains whose entry a sync dropped (`entries_dropped`: stale, no room, no
+   * later activation heals it). A flagged lane of one stays flagged, is served the default and
+   * fails closed until the next member sync re-adds it (the follow-up).
+   */
+  entriesDropped?: PoolGroupLaneKey[]
 }
 /** Unsigned params of `syncPoolGroupMemberCCVs`. */
 export type GenerateSyncPoolGroupMemberCCVsParams =

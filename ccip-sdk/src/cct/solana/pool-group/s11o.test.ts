@@ -73,7 +73,8 @@ describe('S11 round 4 (review R3)', () => {
         `${later.shape.bodyLength} < ${everyRefreshed}`,
       )
       assert.ok(later.shape.bodyLength >= ownRefreshed)
-      assert.equal(later.shape.sets, 8)
+      // 2i-e S-1: the slow path's transient ninth set
+      assert.equal(later.shape.sets, 9)
     }
   })
 
@@ -350,13 +351,13 @@ describe('review 43 m-4: Builder::place compares set 0 twice', () => {
     // place (mint_ccv.rs:523-536 @ 8047eab): 1 + (index + 1) calls; at the cap 9 per placement
     assert.equal(work.compares, [2, 3, 4, 5, 6, 7, 8].reduce((a, b) => a + b, 0) + 50 * 9)
     assert.ok(work.compares <= memberMergeCompares(0, 8, lanes.length))
-    // a foreign record placed again: up to 9 calls
-    assert.equal(foreignPlacementExtra(1), 9 * MEMBER_CCV_CU_PER_SET_COMPARE)
+    // a foreign record placed again: up to 10 calls at a 2i-e section's 9 sets (46-B S-1)
+    assert.equal(foreignPlacementExtra(1), 10 * MEMBER_CCV_CU_PER_SET_COMPARE)
   })
 })
 
-describe('review 43 m-5: the body bound counts the 8 sets that can coexist', () => {
-  it('at the cap, 8 stored small sets all swapped for 8 large ones: later slices are sized on 8 large sets, not 16', () => {
+describe('review 43 m-5: the body bound counts the sets that can coexist (9 since 2i-e)', () => {
+  it('at the cap, 8 stored small sets all swapped for 8 large ones: later slices are sized on the 9 largest sets seen, not 16', () => {
     const small = copyLen(1, 1)
     const large = copyLen(1, 1, [8, 8])
     const setOf = (c: bigint) => ((Number(c) - 1) % 7) + 1
@@ -380,9 +381,10 @@ describe('review 43 m-5: the body bound counts the 8 sets that can coexist', () 
       },
     )
     assert.ok(slices.length >= 2)
-    // SectionRef::encoded_len (mint_ccv.rs:273-281): at most 8 sets, so at most the 8 largest seen
+    // SectionRef::encoded_len (mint_ccv.rs:273-281): at most 9 sets at 2i-e (the transient
+    // ninth), so at most the 9 largest seen: the 8 large and one small
     for (const later of slices.slice(1))
-      assert.equal(later.shape.bodyLength, encodedLen(Array(8).fill(large), 14))
+      assert.equal(later.shape.bodyLength, encodedLen([...Array(8).fill(large), small], 14))
   })
 })
 

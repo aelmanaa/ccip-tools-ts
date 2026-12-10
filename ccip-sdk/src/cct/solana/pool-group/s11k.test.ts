@@ -412,12 +412,13 @@ describe('S11k: the member crank, behaviour', () => {
       entries: 40 + first.length,
       sets: 2 + newSets,
     })
-    // capped at 8 sets (MAX_MINT_CCV_SETS)
+    // capped at 9 sets (2i-e MAX_MINT_CCV_SLOTS: the transient ninth set)
     const many = memberSlices(work, { bodyLength: 2_000, entries: 40, sets: 7 }, 48, {
       of: (w) => ({ entry: false, set: { key: `s${w.chain}`, bytes: 300 } }),
       storedSets: [],
     })
-    assert.ok(many.every((x) => x.shape.sets <= 8))
+    assert.ok(many.every((x) => x.shape.sets <= 9))
+    assert.ok(many.some((x) => x.shape.sets === 9))
     // without growth the shape stays the stored one
     assert.ok(
       memberSlices(work, stored, 48).every((x) => x.shape === stored || x.shape.entries === 40),
@@ -628,11 +629,19 @@ describe('S11k: the member crank, behaviour', () => {
       ),
       params(),
     )
-    // slice 0 is sized on it; review G2-2: slice 0 overwrites it, so slice 1 is sized on the
-    // small section of this source (the default and slice 0's sets), at the fixed bound of 6
+    // slice 0 is sized on it; review G2-2: slice 0 overwrites it, so later slices are sized on
+    // the small section of this source. 2i-e S-4: every chain is a new entry with its own set, so
+    // once 7 sets may be in use each new set goes in a slice of its own
     const fs = sizesOf(foreign)
     assert.ok(fs[0]! < 6, `slices of ${fs.join(', ')}`)
-    assert.equal(fs[1], 6, `slices of ${fs.join(', ')}`)
+    assert.equal(
+      fs.reduce((a, b) => a + b, 0),
+      12,
+    )
+    assert.deepEqual(fs.slice(-5), [1, 1, 1, 1, 1], `slices of ${fs.join(', ')}`)
+    // the stored entries' records go alone (S-5): the first call passes records but no lane
+    const [ix0] = programIxs(r).filter((i) => nameOf(i) === 'syncMemberCcvs')
+    assert.equal(Number(field(paramsOf(ix0!), 'members', '0', 'laneCount')), 0)
   })
 
   it('gate 40 item 32, review R3/R4: a member appears once per instruction, its later slice after its first', async () => {

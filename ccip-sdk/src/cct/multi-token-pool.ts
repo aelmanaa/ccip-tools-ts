@@ -421,6 +421,10 @@ export type MultiTokenPoolLane = {
  *   mint decimals differ from the stored remote decimals: from 2i-c, empty pool data (a 1.5.0
  *   source pool) converts with the mint's decimals on a linked lane, and the threshold's equality
  *   rule then refuses it. A warning; data reporting the stored decimals is received.
+ * - `CCVS_FAIL_AT_ACTIVATION`: a Solana pool-group lane on the mint CCV copy (2i-e) whose set
+ *   cannot move to its record's new schedule before that schedule activates (the copy holds 9 sets
+ *   and no set frees, review 46 R-e1), and the caller opted out of spilling it onto its own lane
+ *   copy (`spillToLaneCopies: false`): it fails closed from the activation until a crank after it.
  * - `RATE_LIMIT_EVENT_MISSING`: a landed transfer on a lane linked to a 2i pool group carries no
  *   rate-limit event (`OutboundRateLimitConsumed` and the three others), which a 2i program always
  *   emits before it: an indexer cannot attribute it to its group.
@@ -500,6 +504,7 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'FENCE_RECOMMENDED',
   'FINALITY_INHERITED',
   'EMPTY_POOL_DATA_REFUSED',
+  'CCVS_FAIL_AT_ACTIVATION',
 ] as const
 
 /** One lane check code. */

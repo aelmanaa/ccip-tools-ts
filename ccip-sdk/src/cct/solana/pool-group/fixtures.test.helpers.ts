@@ -249,6 +249,8 @@ export type GroupChainOpts = {
   bitmap?: number[]
   policyPoolLegacy?: boolean
   ccvs?: PublicKey[]
+  /** SECURITY's outbound CCVs pending from `activatesAt` (2i-e fixtures). */
+  pendingCcvs?: { outbound: PublicKey[]; activatesAt: bigint }
   securityGeneration?: number
   group?: PublicKey
   selector?: bigint
@@ -359,6 +361,16 @@ export function groupChainData(opts: GroupChainOpts = {}): Buffer {
         rate: bn(opts.ftfInbound.rate),
       })
     policy.security.current.outbound = opts.ccvs ?? []
+    // 2i-e fixtures: an outbound CCV list pending from `activatesAt`
+    if (opts.pendingCcvs)
+      Object.assign(policy.security, {
+        pending: {
+          outbound: opts.pendingCcvs.outbound,
+          inbound: [],
+          epoch: bn(2n),
+          activatesAt: bn(opts.pendingCcvs.activatesAt),
+        },
+      })
     if (opts.hook)
       Object.assign(policy.security, {
         hook: {

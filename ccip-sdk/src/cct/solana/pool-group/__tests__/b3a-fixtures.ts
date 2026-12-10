@@ -137,6 +137,8 @@ export function crank(
   o: {
     chains?: bigint[]
     ccvs?: (c: bigint) => PublicKey[]
+    /** 2i-e: the record's outbound CCVs pending from `activatesAt`. */
+    pending?: (c: bigint) => { outbound: PublicKey[]; activatesAt: bigint } | null
     lanes?: (c: bigint) => { flagged?: boolean; sources?: [number, number, number, number] } | null
     sections?: Buffer[]
     mints?: PublicKey[]
@@ -150,12 +152,18 @@ export function crank(
       inline: [],
       patch: (v) => Object.assign(v, { chainSelectors: chains.map(bn) }),
     })
-  for (const c of chains)
+  for (const c of chains) {
+    const pending = o.pending?.(c)
     put(
       accounts,
       poolGroupPdas.groupChain(PROGRAM, GROUP, c),
-      groupChainData({ selector: c, ccvs: o.ccvs ? o.ccvs(c) : [CCV] }),
+      groupChainData({
+        selector: c,
+        ccvs: o.ccvs ? o.ccvs(c) : [CCV],
+        ...(pending && { pendingCcvs: pending }),
+      }),
     )
+  }
   for (const mint of o.mints ?? [MINT]) {
     put(
       accounts,
