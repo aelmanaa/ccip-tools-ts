@@ -13,7 +13,7 @@ import { BorshAccountsCoder } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
 import { sizedCoder } from '../../../solana/coder.ts'
-import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-9aa10b7/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as POOL_GROUPS_BURN_MINT_IDL } from '../../../solana/idl/pool-groups-19508f7/BURN_MINT_TOKEN_POOL.ts'
 import { parseSolanaLogs } from '../../../solana/utils.ts'
 import { CCTDataDecodeError } from '../../errors.ts'
 import {

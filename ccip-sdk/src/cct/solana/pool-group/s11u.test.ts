@@ -24,7 +24,7 @@ import { describe, it } from 'node:test'
 import { type PublicKey, type VersionedTransaction, Keypair } from '@solana/web3.js'
 
 import '../../../all-chains.ts'
-import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-9aa10b7/BASE_TOKEN_POOL.ts'
+import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-19508f7/BASE_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import { HOLDER, base, chainOf, key, nameOf, programIxs } from './__tests__/b1-fixtures.ts'

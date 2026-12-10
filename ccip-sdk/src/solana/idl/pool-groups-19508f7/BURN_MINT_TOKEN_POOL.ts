@@ -1,16 +1,15 @@
 /**
  * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2i groups
- * P-L, P-H, P-T, P-G, b1, b2, b3a, 2i-c and 2i-d merged: layouts and role grants, hooks and
+ * P-L, P-H, P-T, P-G, b1, b2, b3a, 2i-c, 2i-d and 2i-e merged: layouts and role grants, hooks and
  * providers, the transfer path and rate-limit events, governance and exits, lane modes on named
  * policies and member assignment, fenced groups with paged group-wide writes, the mint-level CCV
  * copy, incremental member remote tokens with in-place member access).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@9aa10b7 (branch
- * solana-groups-2i-d: 8047eab + `update_member_remote_tokens`, fix rounds 1 and 2),
- * contracts/target/idl/burnmint_token_pool.json. Codes and encodings are a superset of
- * `pool-groups-7b2843b` (2h) and of `pool-groups-224494d` (2i through 2i-c): one instruction and its
- * two types are added (`UpdateMemberRemoteTokensParams` ends `rent_receiver`, `uniform`), nothing
- * else changes.
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@19508f7 (branch
+ * solana-groups-2i-e: 9aa10b7 + the mint CCV copy's ninth set, fix round 1),
+ * contracts/target/idl/burnmint_token_pool.json. Codes and encodings are those of
+ * `pool-groups-19508f7`: 2i-e changes one doc line (`MintCcvSection.sets` holds at most
+ * `MAX_MINT_CCV_SLOTS`, 9), nothing else.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * instruction and account discriminator checked against the IDL's; regenerate rather than edit.
@@ -5081,7 +5080,7 @@ export type BurnmintTokenPoolGroups = {
           },
           {
             name: 'sets'
-            docs: ['Distinct schedules, at most [`MAX_MINT_CCV_SETS`].']
+            docs: ['Distinct schedules, at most [`MAX_MINT_CCV_SLOTS`].']
             type: { vec: { defined: 'CcvCopy' } }
           },
           {
@@ -11776,7 +11775,7 @@ export const IDL: BurnmintTokenPoolGroups = {
           },
           {
             name: 'sets',
-            docs: ['Distinct schedules, at most [`MAX_MINT_CCV_SETS`].'],
+            docs: ['Distinct schedules, at most [`MAX_MINT_CCV_SLOTS`].'],
             type: { vec: { defined: 'CcvCopy' } },
           },
           {

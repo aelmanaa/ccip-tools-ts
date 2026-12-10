@@ -25,7 +25,7 @@ import { Buffer } from 'buffer'
 import type { IdlTypes } from '@coral-xyz/anchor'
 import { PublicKey } from '@solana/web3.js'
 
-import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-9aa10b7/BURN_MINT_TOKEN_POOL.ts'
+import type { BurnmintTokenPoolGroups } from '../../../solana/idl/pool-groups-19508f7/BURN_MINT_TOKEN_POOL.ts'
 import { type PoolGroupLaneExt, LANE_FLAG_CCV_FROM_MINT, poolGroupsCoder } from './accounts.ts'
 import { decodeCCVs, toBigInt } from './decode.ts'
 import type { PoolGroupProgramErrorName } from './program-errors.ts'

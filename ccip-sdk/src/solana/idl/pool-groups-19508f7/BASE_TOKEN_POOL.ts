@@ -1,14 +1,14 @@
 /**
  * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2i groups P-L,
- * P-H, P-T, P-G, b1, b2, b3a, 2i-c and 2i-d merged): the shared types, events and errors of the
- * pool-groups burn-mint program. Has no instructions.
+ * P-H, P-T, P-G, b1, b2, b3a, 2i-c, 2i-d and 2i-e merged): the shared types, events and errors of
+ * the pool-groups burn-mint program. Has no instructions.
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@9aa10b7 (branch
- * solana-groups-2i-d: 8047eab + `update_member_remote_tokens`, fix rounds 1 and 2),
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@19508f7 (branch
+ * solana-groups-2i-e: 9aa10b7 + the mint CCV copy's ninth set, fix round 1),
  * contracts/target/idl/base_token_pool.json. Error codes and events are a superset of
- * `pool-groups-7b2843b` (2h) and `pool-groups-224494d` (2i through 2i-c): 2i-d appends the event
- * `GroupMemberRemoteTokensUpdated` (with `rent_receiver` before `uniform`) and the error
- * `MemberRemoteChainNotListed` (6215); every earlier code keeps its name.
+ * `pool-groups-7b2843b` (2h) and `pool-groups-19508f7` (2i through 2i-d): 2i-e appends the field
+ * `entries_dropped` to the event `MintCcvsSynced` and the errors `MintCcvSetCapExceeded` (6216) and
+ * `MintCcvOwnerWalletReadOnly` (6217); every earlier code keeps its name.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * event discriminator checked against the IDL's; regenerate rather than edit. Newtypes are inlined
@@ -1728,7 +1728,10 @@ export type BaseTokenPoolGroups = {
         },
         {
           name: 'lanesOnMintCopy'
-          docs: ['Lanes (by chain) now reading the mint copy (`CCV_FROM_MINT` set).']
+          docs: [
+            'Lanes (by chain) now reading the mint copy (`CCV_FROM_MINT` set), but for lanes whose entry',
+            'was dropped: those are listed only in `entries_dropped`.',
+          ]
           type: { vec: 'u64' }
           index: false
         },
@@ -1744,6 +1747,18 @@ export type BaseTokenPoolGroups = {
         {
           name: 'lanesOverCapacity'
           docs: ['Of those, the lanes whose chain did not fit the section (`MAX_MINT_CCV_SETS`).']
+          type: { vec: 'u64' }
+          index: false
+        },
+        {
+          name: 'entriesDropped'
+          docs: [
+            '2i-e (design 46 R2): chains whose entry was dropped because it did not fit, its set already',
+            'failed its record and no later activation heals it (pending sets visible at the sync only:',
+            'a change posted after it is not foreseen) (the lane, if flagged, stays flagged, is served the',
+            'default and fails closed by contents until it is re-added with its lane; a passed lane of',
+            'these is listed here only). Empty on every sync 9aa10b7 lands.',
+          ]
           type: { vec: 'u64' }
           index: false
         },
@@ -2940,6 +2955,16 @@ export type BaseTokenPoolGroups = {
       code: 6215
       name: 'MemberRemoteChainNotListed'
       msg: "A removed chain is not listed in the member's remote tokens"
+    },
+    {
+      code: 6216
+      name: 'MintCcvSetCapExceeded'
+      msg: 'The mint CCV copy would hold more than 9 sets'
+    },
+    {
+      code: 6217
+      name: 'MintCcvOwnerWalletReadOnly'
+      msg: "The pool owner's wallet must be writable when a sync drops a mint CCV entry"
     },
   ]
 }
@@ -4666,7 +4691,10 @@ export const IDL: BaseTokenPoolGroups = {
         },
         {
           name: 'lanesOnMintCopy',
-          docs: ['Lanes (by chain) now reading the mint copy (`CCV_FROM_MINT` set).'],
+          docs: [
+            'Lanes (by chain) now reading the mint copy (`CCV_FROM_MINT` set), but for lanes whose entry',
+            'was dropped: those are listed only in `entries_dropped`.',
+          ],
           type: { vec: 'u64' },
           index: false,
         },
@@ -4682,6 +4710,18 @@ export const IDL: BaseTokenPoolGroups = {
         {
           name: 'lanesOverCapacity',
           docs: ['Of those, the lanes whose chain did not fit the section (`MAX_MINT_CCV_SETS`).'],
+          type: { vec: 'u64' },
+          index: false,
+        },
+        {
+          name: 'entriesDropped',
+          docs: [
+            '2i-e (design 46 R2): chains whose entry was dropped because it did not fit, its set already',
+            'failed its record and no later activation heals it (pending sets visible at the sync only:',
+            'a change posted after it is not foreseen) (the lane, if flagged, stays flagged, is served the',
+            'default and fails closed by contents until it is re-added with its lane; a passed lane of',
+            'these is listed here only). Empty on every sync 9aa10b7 lands.',
+          ],
           type: { vec: 'u64' },
           index: false,
         },
@@ -5878,6 +5918,16 @@ export const IDL: BaseTokenPoolGroups = {
       code: 6215,
       name: 'MemberRemoteChainNotListed',
       msg: "A removed chain is not listed in the member's remote tokens",
+    },
+    {
+      code: 6216,
+      name: 'MintCcvSetCapExceeded',
+      msg: 'The mint CCV copy would hold more than 9 sets',
+    },
+    {
+      code: 6217,
+      name: 'MintCcvOwnerWalletReadOnly',
+      msg: "The pool owner's wallet must be writable when a sync drops a mint CCV entry",
     },
   ],
 }

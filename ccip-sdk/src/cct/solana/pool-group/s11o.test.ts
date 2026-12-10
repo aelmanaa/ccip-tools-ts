@@ -294,7 +294,7 @@ describe('review R3-5: a view refusal is named by the program that raised it', (
 
   it('truncated logs (no failed line, no program named) fall back to the pool naming', async () => {
     const { CCTLaneFailsClosedError } = await import('../../errors.ts')
-    const { IDL } = await import('../../../solana/idl/pool-groups-9aa10b7/BASE_TOKEN_POOL.ts')
+    const { IDL } = await import('../../../solana/idl/pool-groups-19508f7/BASE_TOKEN_POOL.ts')
     const pending = IDL.errors.find((x) => x.name === 'GroupSyncPending')!
     const e = await refused(await refusal(pending.code, ['Log truncated']))
     assert.ok(e instanceof CCTLaneFailsClosedError, e.constructor.name)
