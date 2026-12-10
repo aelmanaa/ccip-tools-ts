@@ -118,7 +118,8 @@ type Landed = {
 
 /**
  * Replays a plan's transactions through the writer model, one member request at a time, in order.
- * A lane whose own lane copy is synced in the same transaction is current from then on.
+ * A lane whose own lane copy is synced in the same transaction is current from then on. A refusal
+ * reverts its whole transaction (every member and lane as before it) and stops the replay.
  */
 function replay(
   result: {
@@ -148,8 +149,13 @@ function replay(
   const landed: Landed[] = []
   const errors: string[] = []
   let maxSets = 0
+  const snapshot = () =>
+    new Map([...members].map(([m, x]) => [m, { section: x.section, lanes: new Map(x.lanes) }]))
   for (const tx of result.transactions) {
+    const before = snapshot()
+    const landedBefore = landed.length
     for (const ix of tx.instructions.filter((i) => i.programId.equals(PROGRAM))) {
+      if (errors.length) break
       const name = nameOf(ix)
       if (name === 'syncGroupCcvs') {
         for (const k of ix.keys) {
@@ -166,11 +172,11 @@ function replay(
       }
       if (name !== 'syncMemberCcvs') continue
       const p = paramsOf(ix)
-      const passed = new Map<bigint, MSched>()
-      for (const k of ix.keys) {
+      // the records in instruction order (a chain passed twice reaches the model twice)
+      const passed: [bigint, MSched][] = ix.keys.flatMap((k) => {
         const c = recordOf.get(k.pubkey.toBase58())
-        if (c !== undefined) passed.set(c, records.get(c)!)
-      }
+        return c === undefined ? [] : [[c, records.get(c)!]]
+      })
       const requests = field(p, 'members')
       assert.ok(Array.isArray(requests))
       const states = ix.keys.flatMap((k, at) => {
@@ -179,6 +185,7 @@ function replay(
       })
       assert.equal(states.length, requests.length)
       states.forEach(({ mint, at }, i) => {
+        if (errors.length) return
         const req: unknown = requests[i]
         const laneCount = Number(field(req, 'laneCount'))
         const off = BigInt(String(field(req, 'lanesOff')))
@@ -209,6 +216,11 @@ function replay(
           slow: out.slow,
         })
       })
+    }
+    if (errors.length) {
+      for (const [m, x] of before) members.set(m, x)
+      landed.length = landedBefore
+      break
     }
   }
   return { landed, errors, maxSets }
@@ -847,10 +859,8 @@ describe('2i-e S-6, S-7: drops, the owner wallet (6217), re-adds and heal-later 
   it('by default the same stale chain, whose target would be a ninth schedule, goes to its lane copy (T4), no drop', async () => {
     for (const heal of [false, true]) {
       const s = full9({ heal })
-      const r = await op.generate(
-        chainOf(s.accounts, '2i-b3a'),
-        params(undefined, { remoteChainSelectors: [1n] }),
-      )
+      // the whole member (T4 is not judged on a filtered plan: review 48 m-2)
+      const r = await op.generate(chainOf(s.accounts, '2i-b3a'), params())
       assert.deepEqual(r.spilled, [{ tokenAddress: MINT.toBase58(), remoteChainSelector: 1n }])
       const out = replay(r, s.chains, s.members, s.records, mOfRecord([]))
       assert.deepEqual(out.errors, [])
@@ -1105,5 +1115,304 @@ describe('2i-e S-10: heap and CU at 9 sets', () => {
       slices.map((x) => x.part.map((w) => w.chain)),
       [[1n, 2n, 3n], [4n]],
     )
+  })
+})
+
+// ─── review 48 fix round 1 ────────────────────────────────────────────────────────────────────
+
+describe('review 48 fix round 1', () => {
+  it('M-1 (REV-1): after a default move at 8 sets, an N lane on the old default schedule goes with its lane copy; no MintCcvMapFull', async () => {
+    // stored set 0 = the old default K9, sets 1-7 = K1…K7 (chains 1-7); the default moved to none;
+    // chain 8's own record is K9 (not inheriting), its lane flagged, no entry
+    const chains = Array.from({ length: 8 }, (_, i) => BigInt(i + 1))
+    const sets = [ccvSet([K(9)]), ...Array.from({ length: 7 }, (_, i) => ccvSet([K(i + 1)]))]
+    const entries: [bigint, number][] = chains.slice(0, 7).map((c) => [c, Number(c)])
+    const ccvs = (c: bigint) => (c === 8n ? [K(9)] : [K(Number(c))])
+    const accounts = crank({
+      chains,
+      ccvs,
+      lanes: () => ({ flagged: true }),
+      sections: [section(sectionBody({ sets, chains: entries }))],
+    })
+    const r = await op.generate(chainOf(accounts, '2i-b3a'), params())
+    const names = programIxNames(r).flat()
+    assert.ok(
+      names.indexOf('syncGroupCcvs') >= 0 &&
+        names.indexOf('syncGroupCcvs') < names.lastIndexOf('syncMemberCcvs'),
+      JSON.stringify(names),
+    )
+    const records = new Map(chains.map((c) => [c, mOfRecord(ccvs(c))]))
+    const members = new Map([[MINT.toBase58(), memberOf(sets, entries, () => true, chains)]])
+    const out = replay(r, chains, members, records, mOfRecord([]))
+    assert.deepEqual(out.errors, [])
+    // the program holds neither the old default nor a set the crank empties
+    const sch = (o: string[]) => ({ outbound: o, inbound: [], upcoming: null })
+    const c = classifyMemberCcvUpdates({
+      sets: [sch(['old']), sch(['A']), sch(['B'])],
+      entries: new Map<bigint, number>([
+        [1n, 1],
+        [2n, 2],
+      ]),
+      defaultNow: sch([]),
+      records: new Map([
+        [1n, sch(['A'])],
+        [2n, sch(['X'])], // B's only entry is stale and moves: B is not kept
+        [3n, sch(['old'])],
+      ]),
+      updates: [1n, 2n],
+      lanesOn: [3n],
+      leaving: new Set(),
+    })
+    assert.ok(!c.holding.has(JSON.stringify(sch(['old']))))
+    assert.ok(c.holding.has(JSON.stringify(sch(['A']))))
+    assert.ok(!c.kept.has(JSON.stringify(sch(['B']))))
+  })
+
+  it('M-1: an update onto the old default schedule is not a free move', () => {
+    const sch = (o: string[]) => ({ outbound: o, inbound: [], upcoming: null })
+    const c = classifyMemberCcvUpdates({
+      sets: [sch(['old']), sch(['A'])],
+      entries: new Map<bigint, number>([[1n, 1]]),
+      defaultNow: sch([]),
+      records: new Map([[1n, sch(['old'])]]),
+      updates: [1n],
+      lanesOn: [],
+      leaving: new Set(),
+    })
+    assert.equal(c.updates[0]?.step, 'stale')
+  })
+
+  it('m-2 (REV-4): a notice that converges onto an existing set is not T4: no spill, no warning', async () => {
+    const chains = Array.from({ length: 8 }, (_, i) => BigInt(i + 1))
+    const sets = [ccvSet([]), ...Array.from({ length: 7 }, (_, i) => ccvSet([K(i + 1)]))]
+    const entries: [bigint, number][] = chains.map((c) => [c, c <= 2n ? 1 : Number(c) - 1])
+    const ccvs = (c: bigint) => (c <= 2n ? [K(1)] : [K(Number(c) - 1)])
+    const pending = (c: bigint) => (c === 1n ? { outbound: [K(2)], activatesAt: T } : null)
+    const accounts = crank({
+      chains,
+      ccvs,
+      pending,
+      lanes: () => ({ flagged: true }),
+      sections: [section(sectionBody({ sets, chains: entries }))],
+    })
+    const r = await op.generate(chainOf(accounts, '2i-b3a'), params())
+    assert.deepEqual(r.spilled, [])
+    assert.ok(!r.findings.some((f) => /9 distinct CCV schedules/.test(f.reason)))
+    assert.ok(!programIxNames(r).flat().includes('syncGroupCcvs'))
+  })
+
+  it('m-2: a filtered plan judges no T4 (no spill of a filtered chain)', async () => {
+    const s = full9({ heal: false })
+    const r = await op.generate(
+      chainOf(s.accounts, '2i-b3a'),
+      params(undefined, { remoteChainSelectors: [1n] }),
+    )
+    assert.deepEqual(r.spilled, [])
+    assert.ok(!r.findings.some((f) => /9 distinct CCV schedules/.test(f.reason)))
+  })
+
+  it("m-3: T4 with nothing spillable is reported; a stale entry's admitted target counts as live for R-e1", () => {
+    const sch = (o: string, up?: string) => ({
+      outbound: [o],
+      inbound: [],
+      upcoming: up ? { outbound: [up], inbound: [], activatesAt: T } : null,
+    })
+    const def = { outbound: [], inbound: [], upcoming: null }
+    const sets = [def, ...[1, 2, 3, 4, 5, 6, 7, 8].map((i) => sch(`S${i}`))]
+    const entries = new Map<bigint, number>([1, 2, 3, 4, 5, 6, 7, 8].map((i) => [BigInt(i), i]))
+    const t4 = {
+      sets,
+      entries,
+      defaultNow: def,
+      records: new Map([...entries].map(([c, set]) => [c, sets[set]!])),
+      updates: [...entries.keys()],
+      lanesOn: [],
+      leaving: new Set<bigint>(),
+    }
+    const none = memberCcvSpill({
+      ...t4,
+      classified: classifyMemberCcvUpdates(t4).updates,
+      spillable: new Set(),
+    })
+    assert.equal(none?.kind, 'T4')
+    assert.deepEqual(none.spill, [])
+    // R-e1: 8 stored (default + 7), a stale entry moves to a new set (R1 prime is off: the class
+    // has a notice; fewer than 8 stored is false, so it would wait: make the ninth open instead)
+    const s9 = [def, ...[1, 2, 3, 4, 5, 6, 7, 8].map((i) => sch(`R${i}`))]
+    const e9 = new Map<bigint, number>([
+      [1n, 1],
+      [2n, 2],
+      [3n, 3],
+      [4n, 4],
+      [5n, 5],
+      [6n, 6],
+      [7n, 7],
+      [9n, 8],
+      [10n, 8],
+    ])
+    const rec9 = new Map([
+      [1n, sch('R1', 'R1x')], // a class: working, target absent
+      [2n, sch('R2')],
+      [3n, sch('R3')],
+      [4n, sch('R4')],
+      [5n, sch('R5')],
+      [6n, sch('R6')],
+      [7n, sch('R7')],
+      [9n, sch('NEW')], // stale, the ninth is open: admitted onto NEW
+      [10n, sch('NEW')],
+    ])
+    const in9 = {
+      sets: s9,
+      entries: e9,
+      defaultNow: def,
+      records: rec9,
+      updates: [...e9.keys()],
+      lanesOn: [],
+      leaving: new Set<bigint>(),
+    }
+    const k9 = classifyMemberCcvUpdates(in9).updates
+    assert.equal(k9.find((u) => u.chain === 9n)?.step, 'stale')
+    const r = memberCcvSpill({ ...in9, classified: k9, spillable: new Set(e9.keys()) })
+    // live: default, R1 (class), R2…R7, NEW (the stale move's target) = 9: R-e1
+    assert.equal(r?.kind, 'R-e1')
+    assert.deepEqual(r.blocking, [1n])
+  })
+
+  it('m-4: the plan names the earliest pending activation it reads (the default included)', async () => {
+    const s = r32({ delay0: false })
+    const r = await op.generate(chainOf(s.accounts, '2i-b3a'), params())
+    assert.ok(
+      r.warnings.some((w) => w.includes(`before ${T}`)),
+      JSON.stringify(r.warnings),
+    )
+    const d0 = r32({ delay0: true })
+    const r0 = await op.generate(chainOf(d0.accounts, '2i-b3a'), params())
+    assert.ok(!r0.warnings.some((w) => /earliest pending activation/.test(w)))
+  })
+
+  it('m-5: the model refuses a shrink with the owner read only (6003), takes a non-serving lane off, refuses a record passed twice', () => {
+    const a = mOfRecord([K(1)])
+    const b = mOfRecord([K(2)])
+    const old: MSection = {
+      sets: [mOfRecord([]), a, b],
+      chains: new Map([
+        [1n, 1],
+        [2n, 2],
+      ]),
+    }
+    const lanes = (): MLanes =>
+      new Map([
+        [1n, { flagged: true, current: true }],
+        [2n, { flagged: true, current: false, serves: false }],
+      ])
+    // chain 1's record moves it onto the default: the section shrinks, no drop
+    const shrink = modelSyncMember(old, mOfRecord([]), [[1n, mOfRecord([])]], lanes(), {
+      lanes: [],
+      evict: [],
+      ownerWritable: false,
+    })
+    assert.deepEqual(shrink, { error: 'InvalidInputs' })
+    // a lane of another source passed: evicted and taken off, no record needed
+    const l = lanes()
+    const moved = modelSyncMember(old, mOfRecord([]), [], l, {
+      lanes: [{ chain: 2n, off: false }],
+      evict: [],
+      ownerWritable: true,
+    })
+    assert.ok(!('error' in moved))
+    assert.deepEqual(moved.lanesOff, [2n])
+    assert.equal(l.get(2n)?.flagged, false)
+    assert.equal(moved.section.chains.has(2n), false)
+    // a refused sync leaves the lanes as they were
+    const l2 = lanes()
+    const twice = modelSyncMember(
+      old,
+      mOfRecord([]),
+      [
+        [1n, a],
+        [1n, a],
+      ],
+      l2,
+      { lanes: [{ chain: 2n, off: false }], evict: [], ownerWritable: true },
+    )
+    assert.deepEqual(twice, { error: 'InvalidInputs' })
+    assert.equal(l2.get(2n)?.flagged, true)
+  })
+
+  it('m-6: after a default move, later slices of a 9-set, 256-entry member carry several records', () => {
+    // 42 fixed + 9 maximal sets (1,065 B) + 9 B × 256 entries
+    const shape = { bodyLength: 11_931, entries: 256, sets: 9, defaultMoves: true }
+    const work = Array.from({ length: 24 }, (_, i) => ({ record: true, chain: BigInt(i + 1) }))
+    const slices = memberSlices(work, shape, 48)
+    assert.equal(slices[0]!.shape.defaultMoves, true)
+    assert.ok(slices.slice(1).every((x) => !x.shape.defaultMoves))
+    assert.ok(slices.length < work.length, `${slices.length} slices for ${work.length} records`)
+    assert.ok(slices.slice(1).some((x) => x.part.length > 1))
+  })
+
+  it('n-3: an event cut inside the entries_dropped length is not taken for a pre-2i-e one', () => {
+    const tag = createHash('sha256').update('event:MintCcvsSynced').digest().subarray(0, 8)
+    const u64s = (xs: bigint[]) => {
+      const b = Buffer.alloc(4 + 8 * xs.length)
+      b.writeUInt32LE(xs.length, 0)
+      xs.forEach((x, i) => b.writeBigUInt64LE(x, 4 + 8 * i))
+      return b
+    }
+    const counts = Buffer.alloc(3)
+    counts.writeUInt8(2, 0)
+    counts.writeUInt16LE(1, 1)
+    const whole = Buffer.concat([
+      tag,
+      GROUP.toBuffer(),
+      MINT.toBuffer(),
+      Buffer.from([0]),
+      u64s([]),
+      counts,
+      u64s([]),
+      u64s([]),
+      u64s([]),
+      u64s([]),
+    ])
+    // two bytes of the length prefix: the strict decode fails, and 4 zero bytes would read an empty
+    // list with 2 bytes to spare; the pre-2i-e layout ends exactly where the prefix starts
+    const cut = whole.subarray(0, whole.length - 2)
+    const events = decodePoolGroupEvents(
+      {
+        logs: parseSolanaLogs([
+          `Program ${PROGRAM.toBase58()} invoke [1]`,
+          `Program data: ${cut.toString('base64')}`,
+          `Program ${PROGRAM.toBase58()} success`,
+        ]).map((l) => ({ ...l, transactionHash: '', blockNumber: 0, blockTimestamp: 0 })),
+      },
+      PROGRAM,
+    )
+    assert.equal(events.length, 0)
+  })
+
+  it('n-4: a stale entry moving onto a held set is no re-add follow-up', async () => {
+    // chain 1 on K1 (alone) moves at once to K2, which chain 2 holds: a free move
+    const chains = [1n, 2n]
+    const sets = [ccvSet([]), ccvSet([K(1)]), ccvSet([K(2)])]
+    const entries: [bigint, number][] = [
+      [1n, 1],
+      [2n, 2],
+    ]
+    const r = await op.generate(
+      chainOf(
+        crank({
+          chains,
+          ccvs: () => [K(2)],
+          lanes: () => ({ flagged: true }),
+          sections: [section(sectionBody({ sets, chains: entries }))],
+        }),
+        '2i-b3a',
+      ),
+      params(),
+    )
+    assert.ok(!r.followUps?.some((x) => x.operation === 'syncPoolGroupMemberCCVs'))
+  })
+
+  it('n-5: the 6211 text names a pre-2i-e program', () => {
+    assert.match(POOL_GROUP_PROGRAM_ERROR_RECOVERY.MintCcvMapFull ?? '', /older than 2i-e/)
   })
 })

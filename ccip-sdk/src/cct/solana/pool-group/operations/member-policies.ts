@@ -35,7 +35,7 @@ import {
   poolGroupRecordView,
   subsetBitSet,
 } from '../accounts.ts'
-import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, toBigInt } from '../decode.ts'
+import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, sameKeyList, toBigInt } from '../decode.ts'
 import { groupSyncDirtiesSecurity, groupSyncMeta, groupSyncOpenSlot } from '../fence.ts'
 import { followUp } from '../follow-ups.ts'
 import type { IdlPolicySections } from '../lane.ts'
@@ -159,14 +159,12 @@ export function ccvSchedulesEqual(
   a: ReturnType<typeof ccvScheduleAt>,
   b: ReturnType<typeof ccvScheduleAt>,
 ): boolean {
-  const same = (x: readonly string[], y: readonly string[]) =>
-    x.length === y.length && x.every((k, i) => k === y[i])
-  if (!same(a.outbound, b.outbound) || !same(a.inbound, b.inbound)) return false
+  if (!sameKeyList(a.outbound, b.outbound) || !sameKeyList(a.inbound, b.inbound)) return false
   if (!a.upcoming || !b.upcoming) return !a.upcoming && !b.upcoming
   return (
     a.upcoming.activatesAt === b.upcoming.activatesAt &&
-    same(a.upcoming.outbound, b.upcoming.outbound) &&
-    same(a.upcoming.inbound, b.upcoming.inbound)
+    sameKeyList(a.upcoming.outbound, b.upcoming.outbound) &&
+    sameKeyList(a.upcoming.inbound, b.upcoming.inbound)
   )
 }
 

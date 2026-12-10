@@ -70,6 +70,7 @@ import {
   decodeRateLimitConfig,
   decodeSections,
   deriveV1Inherits,
+  sameKeyList,
   typeBit,
 } from './decode.ts'
 import {
@@ -1052,8 +1053,6 @@ export async function poolGroupLaneConfig(
 /** `OVERRIDE_GROUP_RATE_LIMITED` (burnmint-token-pool `state.rs`): an override the group governs. */
 export const OVERRIDE_GROUP_RATE_LIMITED = 2
 
-const sameList = (a: readonly string[], b: readonly string[]) =>
-  a.length === b.length && a.every((v, i) => v === b[i])
 const keys = (ks: readonly PublicKey[]) => ks.map((k) => k.toBase58())
 /** A CCV copy as a schedule: the lists in force and a set still to come (lane or mint copy). */
 type CcvCopySchedule = {
@@ -1100,16 +1099,16 @@ function copySync(
       ? recordPending
       : security.current
   const synced =
-    sameList(inForce.outbound, keys(recordActive.outbound)) &&
-    sameList(inForce.inbound, keys(recordActive.inbound))
+    sameKeyList(inForce.outbound, keys(recordActive.outbound)) &&
+    sameKeyList(inForce.inbound, keys(recordActive.inbound))
   const upcoming =
     recordPending && now < BigInt(recordPending.activatesAt.toString()) ? recordPending : null
   const copied =
     upcoming &&
     copy.pending &&
     copy.pending.activatesAt === BigInt(upcoming.activatesAt.toString()) &&
-    sameList(copy.pending.outbound, keys(upcoming.outbound)) &&
-    sameList(copy.pending.inbound, keys(upcoming.inbound))
+    sameKeyList(copy.pending.outbound, keys(upcoming.outbound)) &&
+    sameKeyList(copy.pending.inbound, keys(upcoming.inbound))
   // the copy's own pending set, still to come, that the record no longer schedules
   const orphaned =
     copy.pending && now < copy.pending.activatesAt && !copied ? copy.pending.activatesAt : undefined

@@ -52,7 +52,7 @@ import {
   poolStateStdLen,
   readStateGroupTail,
 } from '../accounts.ts'
-import { POLICY_TYPE_INDEX, toBigInt } from '../decode.ts'
+import { POLICY_TYPE_INDEX, sameKeyList, toBigInt } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
 import { groupSyncMeta, groupSyncOpenSlot, groupSyncSecurityWritePending } from '../fence.ts'
 import { ccvSyncFollowUp, lanesByChain } from '../follow-ups.ts'
@@ -567,9 +567,15 @@ export function memberSlices<
       next,
     }
   }
+  // review 48 m-6: only slice 0 lands on a moved default (it writes the new one); every later slice
+  // finds the default in place, so its heap is not charged the default's collapse
+  const settledDefault = () => {
+    if (projected.defaultMoves) projected = { ...projected, defaultMoves: false }
+  }
   const close = (part: W[]) => {
     if (!grows) {
       out.push({ part, shape: projected })
+      settledDefault()
       return
     }
     const first = !out.length
@@ -588,6 +594,7 @@ export function memberSlices<
     }
     out.push({ ...slice, ...(shorter && { shorter }) })
     projected = next.shape
+    settledDefault()
     setSizes = next.sizes
   }
   let part: W[] = []
@@ -712,17 +719,13 @@ export function sectionMayShrink(
 /** A CCV schedule as the planner compares it (lists in force at `now`, the set to come). */
 type CcvSchedule = ReturnType<typeof ccvScheduleAt>
 
-/** Two key lists equal in order (Rust `Vec ==`). */
-const sameKeys = (a: readonly string[], b: readonly string[]): boolean =>
-  a.length === b.length && a.every((k, i) => k === b[i])
-
 /**
  * `stale` (`btp/mint_ccv.rs:268-270` at 19508f7): an entry's set gives other lists in force than its
  * record, outbound or inbound (both folded at the sync's clock), so its lane already fails.
  * @internal
  */
 export const ccvEntryStale = (set: CcvSchedule, record: CcvSchedule): boolean =>
-  !sameKeys(set.outbound, record.outbound) || !sameKeys(set.inbound, record.inbound)
+  !sameKeyList(set.outbound, record.outbound) || !sameKeyList(set.inbound, record.inbound)
 
 /**
  * `works_later` (rule H, `btp/mint_ccv.rs:278-291` at 19508f7): at the activation of the set's
@@ -738,7 +741,7 @@ export function ccvEntryWorksLater(set: CcvSchedule, record: CcvSchedule): boole
     if (!pending) return false
     const a = listsAt(set, pending.activatesAt)
     const b = listsAt(record, pending.activatesAt)
-    return sameKeys(a.outbound, b.outbound) && sameKeys(a.inbound, b.inbound)
+    return sameKeyList(a.outbound, b.outbound) && sameKeyList(a.inbound, b.inbound)
   })
 }
 
@@ -821,29 +824,53 @@ export function classifyMemberCcvUpdates(m: MemberCcvClassInput): {
   updates: MemberCcvUpdate[]
   nothingPending: boolean
   rank: (set: number) => number
+  /**
+   * Review 48 M-1: the schedules the program holds when the crank starts: the default and every
+   * stored set some live entry keeps (an entry without a passed record, one already on its record's
+   * schedule, a still-working one, a heal-later one: `merge_member` reserves exactly those). Never
+   * the old default after a default move, never a set whose entries all move or drop.
+   */
+  holding: ReadonlySet<string>
+  /** The schedules still held once the crank has moved every entry it can (for N lanes, last). */
+  kept: ReadonlySet<string>
 } {
   const nothingPending = memberNothingPending(m)
   const storedKeys = m.sets.map(scheduleKey)
   const defaultKey = scheduleKey(m.defaultNow)
-  const updates = m.updates.flatMap((chain): MemberCcvUpdate[] => {
-    const set = m.entries.get(chain)
-    const record = m.records.get(chain)
-    const stored = set === undefined ? undefined : m.sets[set]
-    if (set === undefined || !record || !stored) return []
-    const target = scheduleKey(record)
-    const stale = ccvEntryStale(stored, record)
-    const healLater = stale && ccvEntryWorksLater(stored, record)
-    const present = target === defaultKey || storedKeys.includes(target)
-    const mayTakeSet =
-      nothingPending || m.sets.length < MAX_MINT_CCV_SETS || m.sets.length >= MAX_MINT_CCV_SLOTS
-    const step: MemberCcvUpdate['step'] = present
+  const facts = new Map(
+    m.updates.flatMap((chain): [bigint, Omit<MemberCcvUpdate, 'chain' | 'step' | 'mayDrop'>][] => {
+      const set = m.entries.get(chain)
+      const record = m.records.get(chain)
+      const stored = set === undefined ? undefined : m.sets[set]
+      if (set === undefined || !record || !stored) return []
+      const stale = ccvEntryStale(stored, record)
+      const healLater = stale && ccvEntryWorksLater(stored, record)
+      return [[chain, { set, target: scheduleKey(record), stale, healLater }]]
+    }),
+  )
+  const holds = (whileWorking: boolean) => {
+    const keys = new Set([defaultKey])
+    for (const [chain, set] of m.entries) {
+      const own = storedKeys[set]
+      if (own === undefined || m.leaving.has(chain)) continue
+      const f = facts.get(chain)
+      if (!f || f.target === own || f.healLater || (whileWorking && !f.stale)) keys.add(own)
+    }
+    return keys
+  }
+  const holding = holds(true)
+  const kept = holds(false)
+  const mayTakeSet =
+    nothingPending || m.sets.length < MAX_MINT_CCV_SETS || m.sets.length >= MAX_MINT_CCV_SLOTS
+  const updates = [...facts].map(([chain, f]): MemberCcvUpdate => {
+    const step: MemberCcvUpdate['step'] = holding.has(f.target)
       ? 'free'
-      : !stale
+      : !f.stale
         ? 'class'
-        : !healLater && mayTakeSet
+        : !f.healLater && mayTakeSet
           ? 'stale'
           : 'remaining'
-    return [{ chain, set, step, target, stale, healLater, mayDrop: stale && !healLater }]
+    return { chain, ...f, step, mayDrop: f.stale && !f.healLater }
   })
   // a heal-later entry moves only once its target fits under 8: it does not doom its set
   const moving = new Map(
@@ -853,7 +880,7 @@ export function classifyMemberCcvUpdates(m: MemberCcvClassInput): {
     [...m.entries].every(([c, s]) => s !== set || m.leaving.has(c) || moving.get(c) === true)
       ? 0
       : 1
-  return { updates, nothingPending, rank }
+  return { updates, nothingPending, rank, holding, kept }
 }
 
 /** What {@link memberCcvSpill} decides (S-9, UD-e2). @internal */
@@ -888,10 +915,22 @@ export function memberCcvSpill(
   m: MemberCcvClassInput & {
     classified: readonly MemberCcvUpdate[]
     spillable: ReadonlySet<bigint>
+    /**
+     * Review 48 m-2: the plan passes only some of the member's entries (`remoteChainSelectors`):
+     * T4 is a whole-member property, so it is not judged.
+     */
+    partial?: boolean
   },
 ): MemberCcvSpill | null {
   const storedKeys = m.sets.map(scheduleKey)
   const defaultKey = scheduleKey(m.defaultNow)
+  // review 48 m-2: a schedule as it settles: the lists once its pending set has activated (two
+  // schedules that converge onto one set at their activation are one final set)
+  const settled = (x: CcvSchedule) => {
+    const lists = x.upcoming ?? x
+    return JSON.stringify([lists.outbound, lists.inbound])
+  }
+  const defaultFinal = settled(m.defaultNow)
   const update = new Map(m.classified.map((u) => [u.chain, u]))
   // per key, the chains on it once the plan has moved them
   const finalOn = new Map<string, bigint[]>()
@@ -903,11 +942,15 @@ export function memberCcvSpill(
     const u = update.get(chain)
     const own = storedKeys[set]!
     // a heal-later entry's own set turns into its record's schedule at the activation
-    const final = u && !u.healLater ? u.target : own
-    if (final !== defaultKey) add(finalOn, final, chain)
+    const record = u && m.records.get(chain)
+    const stored = m.sets[set]
+    const final = record ? settled(record) : stored ? settled(stored) : own
+    if (final !== defaultFinal) add(finalOn, final, chain)
     const stays = !u || u.step === 'class' || u.healLater || u.target === own
     if (stays) add(liveOn, own, chain)
-    else if (u.step === 'free' && u.target !== defaultKey) add(liveOn, u.target, chain)
+    // review 48 m-3: a stale entry admitted onto its target holds that set too
+    else if ((u.step === 'free' || u.step === 'stale') && u.target !== defaultKey)
+      add(liveOn, u.target, chain)
   }
   // a partly-changed pair: a stored set keeps chains while others of it move to a present set
   const pairs = new Set<string>()
@@ -919,11 +962,15 @@ export function memberCcvSpill(
       pairs.add(u.target)
     }
   }
-  const spillOf = (keys: Iterable<string>, on: ReadonlyMap<string, bigint[]>) => {
+  const spillOf = (
+    keys: Iterable<string>,
+    on: ReadonlyMap<string, bigint[]>,
+    skip: string = defaultKey,
+  ) => {
     let best: bigint[] | null = null
     for (const key of keys) {
       const chains = on.get(key) ?? []
-      if (key === defaultKey || !chains.length || !chains.every((c) => m.spillable.has(c))) continue
+      if (key === skip || !chains.length || !chains.every((c) => m.spillable.has(c))) continue
       if (!best || chains.length < best.length) best = chains
     }
     return best
@@ -947,10 +994,14 @@ export function memberCcvSpill(
       activatesAt: times.length ? times.reduce((a, b) => (b < a ? b : a)) : null,
     }
   }
-  if (new Set([defaultKey, ...finalOn.keys()]).size > MAX_MINT_CCV_SETS) {
-    const spill = spillOf(finalOn.keys(), finalOn)
-    if (spill) return { kind: 'T4', spill, blocking: [], activatesAt: null }
-  }
+  if (!m.partial && new Set([defaultFinal, ...finalOn.keys()]).size > MAX_MINT_CCV_SETS)
+    // review 48 m-3: reported even when no set can be spilled
+    return {
+      kind: 'T4',
+      spill: spillOf(finalOn.keys(), finalOn, defaultFinal) ?? [],
+      blocking: [],
+      activatesAt: null,
+    }
   return null
 }
 
@@ -964,12 +1015,6 @@ type ParsedMemberCcvs = ParsedGroupWrite & {
   /** 2i-e S-9 (UD-e2): spill a stalled member's set onto lane copies (default true). */
   spill: boolean
 }
-
-/**
- * 2i-e S-4: an activation of a pending set this close to the plan (in seconds) may land between the
- * plan and its slices, flipping `stale` and rule H: the plan warns to run the crank again after it.
- */
-const MEMBER_CCV_ACTIVATION_WINDOW = 600n
 
 /** One member slice: up to {@link MEMBER_CCV_SLICE} chains of one member, with its records. */
 type Slice = {
@@ -1293,9 +1338,14 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
     /** 2i-e S-9: lanes spilled onto their own lane copies; S-3/S-6: entries a slice may drop. */
     const spilled: PoolGroupLaneKey[] = []
     const mayDrop: PoolGroupLaneKey[] = []
-    /** Activations close enough to land inside the plan (S-4). */
-    const soon = new Set<bigint>()
+    /**
+     * 2i-e S-4, review 48 m-4: every pending activation the plan reads (the default, the records it
+     * passes, the stored sets of live entries). One that comes before the slices land (or before
+     * a proposal executes) flips `stale`, rule H and R1': the plan names the earliest.
+     */
+    const activations = new Set<bigint>()
     const defaultNow = ccvScheduleAt(sourceDefault, now)
+    if (defaultNow.upcoming) activations.add(defaultNow.upcoming.activatesAt)
     const defaultSet = { key: scheduleKey(defaultNow), bytes: ccvSetBytes(defaultNow) }
     const storedSetKey = (set: MintCcvSchedule) =>
       scheduleKey(mintScheduleAt(scheduleInKeySpelling(set), now))
@@ -1449,8 +1499,31 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         return { input, ...classifyMemberCcvUpdates(input) }
       }
       let classes = classify()
-      // S-9 (UD-e2): a stall before activation (R-e1) or a steady ninth set (T4)
-      const stall = memberCcvSpill({ ...classes.input, classified: classes.updates, spillable })
+      // S-9 (UD-e2): a stall before activation (R-e1) or a steady ninth set (T4); T4 is judged on
+      // the whole member only (review 48 m-2)
+      const partial = [...entrySets.keys()].some((c) => !laneChains[mi]!.includes(c))
+      const stallOf = () =>
+        memberCcvSpill({ ...classes.input, classified: classes.updates, spillable, partial })
+      const report = (stall: MemberCcvSpill | null, spilledAlready: boolean) => {
+        if (stall?.kind === 'R-e1')
+          for (const c of stall.blocking)
+            findings.push({
+              check: 'CCVS_FAIL_AT_ACTIVATION',
+              severity: 'warning',
+              tokenAddress: member.mint,
+              remoteChainSelector: c,
+              reason: `the mint copy holds 9 sets and no set frees before this chain's new schedule activates${stall.activatesAt === null ? '' : ` at ${stall.activatesAt}`} (an overlapping notice, R-e1): its lane fails closed from then until a crank after it moves it${parsed.spill ? (spilledAlready ? ' (still blocked after one set was spilled)' : ' (no set of this member can be spilled onto lane copies)') : '; leave spillToLaneCopies on (the default) to keep the lanes working on their own lane copies'}`,
+            })
+        else if (stall?.kind === 'T4')
+          findings.push({
+            check: 'CCVS_NOT_SYNCED',
+            severity: 'warning',
+            tokenAddress: member.mint,
+            remoteChainSelector: 0n,
+            reason: `the member's chains use 9 distinct CCV schedules: its mint copy settles at 9 sets, with no transient set for the next change (which then completes only after it activates); ${parsed.spill ? 'no set can be spilled (a chain of each set is not a flagged lane of this source with its record in this plan): consolidate the schedules' : 'leave spillToLaneCopies on (the default) to keep 8 on the copy and the smallest set on lane copies, or consolidate the schedules'}`,
+          })
+      }
+      const stall = stallOf()
       if (stall?.spill.length && parsed.spill) {
         const off = new Set(stall.spill)
         work = work.map((w) =>
@@ -1461,29 +1534,19 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         for (const c of stall.spill)
           spilled.push({ tokenAddress: member.mint, remoteChainSelector: c })
         classes = classify()
-      } else if (stall?.kind === 'R-e1')
-        for (const c of stall.blocking)
-          findings.push({
-            check: 'CCVS_FAIL_AT_ACTIVATION',
-            severity: 'warning',
-            tokenAddress: member.mint,
-            remoteChainSelector: c,
-            reason: `the mint copy holds 9 sets and no set frees before this chain's new schedule activates${stall.activatesAt === null ? '' : ` at ${stall.activatesAt}`} (an overlapping notice, R-e1): its lane fails closed from then until a crank after it moves it${parsed.spill ? ' (no set of this member can be spilled onto lane copies)' : '; leave spillToLaneCopies on (the default) to keep the lanes working on their own lane copies'}`,
-          })
-      else if (stall?.kind === 'T4')
-        findings.push({
-          check: 'CCVS_NOT_SYNCED',
-          severity: 'warning',
-          tokenAddress: member.mint,
-          remoteChainSelector: 0n,
-          reason:
-            "the member's chains use 9 distinct CCV schedules: its mint copy settles at 9 sets, with no transient set for the next change (which then completes only after it activates); leave spillToLaneCopies on (the default) to keep 8 on the copy and the smallest set on lane copies, or consolidate the schedules",
-        })
+        // review 48 m-3: one spill; a class still blocked after it is reported
+        const again = stallOf()
+        if (again?.kind === 'R-e1') report(again, true)
+      } else report(stall, false)
       const byChain = new Map(classes.updates.map((u) => [u.chain, u]))
-      const storedKeys = new Set(stored.map(scheduleKey))
+      // review 48 M-1: an update's target is present when the program holds it (not merely stored:
+      // the old default after a default move, or a set the crank empties, is a new set to it); an N
+      // lane lands last, so against the sets still held once the entries have moved
       const absent = (w: Work) => {
         const r = records.get(w.chain)
-        return !!r?.chainSpecific && !storedKeys.has(r.schedule)
+        if (!r?.chainSpecific) return false
+        const u = byChain.get(w.chain)
+        return u ? u.step !== 'free' : !classes.kept.has(r.schedule)
       }
       const steps: readonly string[] = MEMBER_CCV_STEPS
       const stepOf = (w: Work): MemberCcvStep =>
@@ -1531,14 +1594,18 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
         if (step === 'new' && w.flaggedNew && inUse >= MAX_MINT_CCV_SETS) w.laneCopy = true
         opened.add(target)
       }
+      // review 48 n-4: a drop is possible only for an entry the program cannot simply move
       for (const u of classes.updates)
-        if (u.mayDrop) mayDrop.push({ tokenAddress: member.mint, remoteChainSelector: u.chain })
-      for (const u of classes.updates)
-        for (const t of [
-          stored[u.set]?.upcoming?.activatesAt,
-          records.get(u.chain)?.sched.upcoming?.activatesAt,
-        ])
-          if (t !== undefined && t - now <= MEMBER_CCV_ACTIVATION_WINDOW) soon.add(t)
+        if (u.mayDrop && u.step !== 'free')
+          mayDrop.push({ tokenAddress: member.mint, remoteChainSelector: u.chain })
+      for (const w of work) {
+        const t = w.record ? records.get(w.chain)?.sched.upcoming?.activatesAt : undefined
+        if (t !== undefined) activations.add(t)
+      }
+      for (const [c, set] of entrySets) {
+        const t = classes.input.leaving.has(c) ? undefined : stored[set]?.upcoming?.activatesAt
+        if (t !== undefined) activations.add(t)
+      }
       // review A n-1, recheck R-M1, 2i-e S-7: the owner's wallet is writable whenever the section
       // may shrink or an entry may drop (6217)
       const memberShrinks = sectionMayShrink(
@@ -1607,7 +1674,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             const r = w.record ? records.get(w.chain) : undefined
             return r ? [{ chain: w.chain, address: r.address, owed: r.owed }] : []
           }),
-          section: { ...projected, defaultMoves: heapShape.defaultMoves },
+          section: { ...projected, defaultMoves: projected.defaultMoves ?? false },
           entryChains,
           laneCopySyncs: part
             .filter((w) => (w.lane?.off && w.record) || w.laneCopy)
@@ -1791,10 +1858,11 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             `the first member sync of ${firstSections.join(', ')} writes a State section: from then on the burnmint program cannot be rolled back below P-L's layout (FR.6); a 2i binary without b3a stays safe`,
           ]
         : []),
-      // 2i-e S-4: an activation between the plan and a slice flips which entries are stale
-      ...(soon.size
+      // 2i-e S-4, review 48 m-4: an activation between the plan and its landing (a proposal
+      // included) changes which entries are stale
+      ...(activations.size
         ? [
-            `a pending CCV set of this source activates at ${[...soon].sort((a, b) => (a < b ? -1 : 1)).join(', ')}, within ${MEMBER_CCV_ACTIVATION_WINDOW} s of the plan: run the member sync again after it`,
+            `the plan reads the CCV schedules before ${[...activations].reduce((a, b) => (b < a ? b : a))}, the earliest pending activation it depends on: land it (or execute the proposal) before then, or plan again after it`,
           ]
         : []),
     ]

@@ -52,14 +52,16 @@ export type MMerged =
     }
   | { error: string }
 
-/** `merge_member`. */
+/** `merge_member`. `records`: the passed records in instruction order (a chain twice: `InvalidInputs`). */
 export function modelMergeMember(
   old: MSection | null,
   def: MSched,
-  passed: ReadonlyMap<bigint, MSched>,
+  records: Iterable<readonly [bigint, MSched]>,
   lanesOn: readonly MLaneOn[],
   evict: readonly bigint[],
 ): MMerged {
+  const list = [...records]
+  const passed = new Map(list)
   const sorted = (m: ReadonlyMap<bigint, number>) => [...m].sort(([a], [b]) => (a < b ? -1 : 1))
   const ordered = [...lanesOn].sort((x, y) =>
     x.incumbent !== y.incumbent ? (x.incumbent ? -1 : 1) : x.chain < y.chain ? -1 : 1,
@@ -83,6 +85,8 @@ export function modelMergeMember(
     return { sets, chains, find, push, insert }
   }
   try {
+    // `Work::fast` first refuses a record passed twice
+    if (passed.size !== list.length) throw new Refused('InvalidInputs')
     for (const l of lanesOn)
       if (evict.includes(l.chain) || lanesOn.filter((x) => x.chain === l.chain).length > 1)
         throw new Refused('InvalidInputs')
@@ -230,17 +234,33 @@ export type MRequest = {
   ownerWritable: boolean
 }
 
-/** A member's lanes: flagged (`CCV_FROM_MINT`) and lane copy current, by chain. */
-export type MLanes = Map<bigint, { flagged: boolean; current: boolean }>
+/**
+ * A member's lanes: flagged (`CCV_FROM_MINT`), lane copy current, and whether the lane's SECURITY
+ * source is the synced one (`serves`, default true), by chain.
+ */
+export type MLanes = Map<bigint, { flagged: boolean; current: boolean; serves?: boolean }>
+
+/** `copy_len` of a schedule (lists as `outbound|inbound`, keys comma-separated). */
+const copyLen = (s: MSched): number => {
+  const keys = (lists: string) =>
+    lists.split('|').reduce((n, l) => n + 4 + 32 * (l ? l.split(',').length : 0), 0)
+  return keys(s.now) + 8 + 1 + (s.pending ? keys(s.pending.lists) + 16 : 0)
+}
+/** `SectionRef::encoded_len`: 42 fixed bytes, every set's `copy_len`, 9 B per entry. */
+export const modelSectionLen = (s: MSection): number =>
+  42 + s.sets.reduce((n, x) => n + copyLen(x), 0) + 9 * s.chains.size
 
 /**
- * `sync_member` for one member of the source (every passed lane serves the source): the merge,
- * 6217, the lane flags and the event lists.
+ * `sync_member` for one member of the source: the lanes (a lane serving another source, or asked
+ * off, is evicted; asked off while serving and flagged it needs its record and a current lane
+ * copy), the merge, 6217, the shrink rule (6003 `InvalidInputs`: the section shrinks and the owner's
+ * wallet is read only), then the lane flags and the event lists. `lanes` changes only when the
+ * sync lands (a refusal reverts the transaction).
  */
 export function modelSyncMember(
   old: MSection | null,
   def: MSched,
-  passed: ReadonlyMap<bigint, MSched>,
+  passed: Iterable<readonly [bigint, MSched]>,
   lanes: MLanes,
   request: MRequest,
 ):
@@ -253,32 +273,42 @@ export function modelSyncMember(
       slow: boolean
     }
   | { error: string } {
+  const records = [...passed]
+  const has = (chain: bigint) => records.some(([c]) => c === chain)
   const lanesOn: MLaneOn[] = []
   const evict = [...request.evict]
+  const state = (chain: bigint) =>
+    lanes.get(chain) ?? { flagged: false, current: false, serves: true }
   for (const l of request.lanes) {
-    const state = lanes.get(l.chain) ?? { flagged: false, current: false }
-    if (l.off && state.flagged && !(passed.has(l.chain) && state.current))
+    const st = state(l.chain)
+    const serves = st.serves ?? true
+    if (serves && l.off && st.flagged && !(has(l.chain) && st.current))
       return { error: 'MintCcvLaneCopyStale' }
-    if (l.off) evict.push(l.chain)
-    else lanesOn.push({ chain: l.chain, incumbent: state.flagged, current: state.current })
+    if (serves && !l.off)
+      lanesOn.push({ chain: l.chain, incumbent: st.flagged, current: st.current })
+    else evict.push(l.chain)
   }
-  const merged = modelMergeMember(old, def, passed, lanesOn, evict)
+  const merged = modelMergeMember(old, def, records, lanesOn, evict)
   if ('error' in merged) return merged
   if (merged.dropped.length && !request.ownerWritable)
     return { error: 'MintCcvOwnerWalletReadOnly' }
+  if (old && modelSectionLen(merged.section) < modelSectionLen(old) && !request.ownerWritable)
+    return { error: 'InvalidInputs' }
+  const next = new Map(lanes)
   const on: bigint[] = []
   const off: bigint[] = []
   for (const l of request.lanes) {
-    const state = lanes.get(l.chain) ?? { flagged: false, current: false }
-    let isOn = !l.off
+    const st = state(l.chain)
+    let isOn = (st.serves ?? true) && !l.off
     if (isOn && merged.over.includes(l.chain)) {
-      if (state.flagged && !state.current) return { error: 'MintCcvMapFull' }
+      if (st.flagged && !st.current) return { error: 'MintCcvMapFull' }
       isOn = false
     }
     if (!isOn) off.push(l.chain)
     else if (!merged.dropped.includes(l.chain)) on.push(l.chain)
-    lanes.set(l.chain, { ...state, flagged: isOn })
+    next.set(l.chain, { ...st, flagged: isOn })
   }
+  for (const [c, v] of next) lanes.set(c, v)
   return {
     section: merged.section,
     lanesOn: on,

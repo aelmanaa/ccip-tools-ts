@@ -268,6 +268,10 @@ export function decodeLaneMode(mode: Types['GroupLaneMode']): PoolGroupLaneMode 
 /** BN or number → bigint. @internal */
 export const toBigInt = (v: { toString(): string }): bigint => BigInt(v.toString())
 
+/** Two key lists equal in order (Rust `Vec ==`): the one CCV list comparison. @internal */
+export const sameKeyList = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((k, i) => k === b[i])
+
 /** `HOOK_FLAG_EXTERNAL_BLOCKLIST` (`btp/groups.rs:578`, 2i P-H a12): the hook's blocklist is an external list's commitment. @internal */
 export const HOOK_FLAG_EXTERNAL_BLOCKLIST = 1 << 0
 /** `HOOK_FLAG_EXTERNAL_ENTRIES`: entries mode. @internal */
