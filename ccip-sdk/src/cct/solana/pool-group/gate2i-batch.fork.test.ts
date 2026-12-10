@@ -66,6 +66,23 @@ const NEW = [key(60), key(61), key(62)]
 const EXTRA = [key(70), key(71), key(72), key(73), key(74)]
 const LATER = key(80)
 const listOf = (k: string) => [DEFAULT, k]
+/** The `sync_member_ccvs` params of a decoded instruction. */
+const paramsIn = (data: unknown): unknown =>
+  typeof data === 'object' && data && 'params' in data ? data.params : undefined
+/** How many member requests a decoded `sync_member_ccvs` carries. */
+const membersIn = (data: unknown): number => {
+  const params = paramsIn(data)
+  const members =
+    typeof params === 'object' && params && 'members' in params ? params.members : undefined
+  return Array.isArray(members) ? members.length : 0
+}
+/** How many records a decoded `sync_member_ccvs` passes. */
+const recordsIn = (data: unknown): number => {
+  const params = paramsIn(data)
+  return typeof params === 'object' && params && 'recordCount' in params
+    ? Number(params.recordCount)
+    : 0
+}
 /** The lane count of the `i`-th member request of a decoded `sync_member_ccvs`. */
 const lanesIn = (data: unknown, i: number): number => {
   const params = typeof data === 'object' && data && 'params' in data ? data.params : undefined
@@ -321,6 +338,14 @@ describe(
         spillToLaneCopies: false,
         payer: feePayer.publicKey.toBase58(),
       })
+      // recheck 3 R3.4: the read-only plan bundles no lane-copy sync (that instruction would carry
+      // the owner writable)
+      assert.ok(
+        roPlan.transactions.every((t) =>
+          poolInstructions(local, t).every((p) => p.decoded?.name !== 'syncGroupCcvs'),
+        ),
+        'a lane-copy sync in the read-only plan',
+      )
       const states = [stateOf(B!), stateOf(C!)]
       const readOnly = roPlan.transactions.map((t) => ({
         ...t,
@@ -378,6 +403,171 @@ describe(
         })
         assert.notEqual(lane.ccvFromMint, true)
       }
+    })
+
+    /** A maximal CCV list (the default and 7 verifiers), distinct per `n` (0-15). */
+    const wide = (n: number) => [
+      DEFAULT,
+      ...Array.from({ length: 7 }, (_, j) => key(100 + 8 * n + j)),
+    ]
+    /** Lands a plan, recording every transaction's CU (a refusal names its index). */
+    const landAll = async (tag: string, txs: PoolGroupUnsignedTx[]) => {
+      const rows = await landRecorded(local, tag, txs, [owner])
+      cu.push(...rows)
+      assert.ok(rows.every((r) => r.landed <= r.limit))
+      return rows
+    }
+    /** The members of each `syncMemberCcvs` of a plan, per call. */
+    const membersPerCall = (txs: PoolGroupUnsignedTx[]) =>
+      txs.flatMap((t) =>
+        poolInstructions(local, t)
+          .filter((p) => p.decoded?.name === 'syncMemberCcvs')
+          .map((p) => membersIn(p.decoded?.data)),
+      )
+
+    it('fix round 4 (recheck 3 H-1): later slices of several members near the heap limit share calls and land', async () => {
+      const all = [...sizes.keys()]
+      // every record on one of four maximal schedules, then a maximal pending set on each: every
+      // member's later slices land on sections their earlier slices grew
+      const at = (await chainNow(local)) + 86_400n
+      for (const [i, s] of chains.entries())
+        await cct().activatePoolGroupCCVsNow({
+          ...ref(),
+          remoteChainSelector: s,
+          outbound: wide(i % 4),
+          inbound: wide(4 + (i % 4)),
+          confirmCCVChanges: lanesOn(s),
+          wallet: wallet(owner),
+        })
+      await landAll(
+        'H-1 maximal sets',
+        (
+          await cct().generateUnsignedSyncPoolGroupMemberCCVs({
+            ...ref(),
+            tokenAddresses: all,
+            payer: owner.publicKey.toBase58(),
+          })
+        ).transactions,
+      )
+      for (const [i, s] of chains.entries())
+        await cct().schedulePoolGroupCCVs({
+          getChain: evm.getChain,
+          ...ref(),
+          remoteChainSelector: s,
+          outbound: wide(8 + (i % 4)),
+          inbound: wide(12 + (i % 4)),
+          activatesAt: at,
+          wallet: wallet(owner),
+        })
+      const plan = await cct().generateUnsignedSyncPoolGroupMemberCCVs({
+        ...ref(),
+        tokenAddresses: all,
+        payer: owner.publicKey.toBase58(),
+      })
+      const calls = membersPerCall(plan.transactions)
+      evidence('H-1 plan', { txs: plan.transactions.length, membersPerCall: calls })
+      const rows = await landAll('H-1 pending everywhere', plan.transactions)
+      assert.ok(
+        rows.every((r) => typeof r.simulated === 'number'),
+        'a planned transaction is refused',
+      )
+      for (const m of all)
+        assert.equal((await mintSection(local, m))?.chains.length, laneChains(m).length)
+    })
+
+    it('fix round 4 (recheck 3 H-2): R3-2 on a named SECURITY policy (D, 37 chains): every slice lands', async () => {
+      const D = [...sizes.keys()][3]!
+      const { policyId } = await cct().createPoolGroupPolicy({
+        ...ref(),
+        recordTypes: ['security'],
+        wallet: wallet(owner),
+      })
+      for (const [i, s] of chains.entries()) {
+        await cct().initPoolGroupPolicyChainRecord({
+          ...ref(),
+          policyId,
+          remoteChainSelector: s,
+          wallet: wallet(owner),
+        })
+        await cct().activatePoolGroupCCVsNow({
+          ...ref(),
+          policyId,
+          remoteChainSelector: s,
+          outbound: wide(i % 4),
+          inbound: wide(4 + (i % 4)),
+          wallet: wallet(owner),
+        })
+      }
+      // a maximal default on the policy (its Policy decode is what the heap model must charge)
+      await cct().activatePoolGroupCCVsNow({
+        ...ref(),
+        policyId,
+        outbound: wide(15),
+        inbound: wide(14),
+        wallet: wallet(owner),
+      })
+      await cct().assignPoolGroupMemberPolicies({
+        ...ref(),
+        policyType: 'security',
+        policyId,
+        tokenAddresses: [D],
+        resync: false,
+        confirmCCVChanges: laneChains(D).map((s) => ({ tokenAddress: D, remoteChainSelector: s })),
+        wallet: wallet(owner),
+      })
+      await landAll(
+        'H-2 first sync',
+        (
+          await cct().generateUnsignedSyncPoolGroupMemberCCVs({
+            ...ref(),
+            policyId,
+            tokenAddresses: [D],
+            payer: owner.publicKey.toBase58(),
+          })
+        ).transactions,
+      )
+      // every policy record and the default gain a maximal pending set (R3-2)
+      const at = (await chainNow(local)) + 86_400n
+      for (const [i, s] of chains.entries())
+        await cct().schedulePoolGroupCCVs({
+          getChain: evm.getChain,
+          ...ref(),
+          policyId,
+          remoteChainSelector: s,
+          outbound: wide(8 + (i % 4)),
+          inbound: wide(12 + (i % 4)),
+          activatesAt: at,
+          wallet: wallet(owner),
+        })
+      await cct().schedulePoolGroupCCVs({
+        getChain: evm.getChain,
+        ...ref(),
+        policyId,
+        outbound: wide(13),
+        inbound: wide(12),
+        activatesAt: at,
+        wallet: wallet(owner),
+      })
+      const plan = await cct().generateUnsignedSyncPoolGroupMemberCCVs({
+        ...ref(),
+        policyId,
+        tokenAddresses: [D],
+        payer: owner.publicKey.toBase58(),
+      })
+      evidence('H-2 plan', {
+        txs: plan.transactions.length,
+        records: plan.transactions.flatMap((t) =>
+          poolInstructions(local, t)
+            .filter((p) => p.decoded?.name === 'syncMemberCcvs')
+            .map((p) => recordsIn(p.decoded?.data)),
+        ),
+      })
+      const rows = await landAll('H-2 named R3-2', plan.transactions)
+      assert.ok(
+        rows.every((r) => typeof r.simulated === 'number'),
+        'a planned transaction is refused',
+      )
+      assert.equal((await mintSection(local, D))?.chains.length, laneChains(D).length)
     })
   },
 )

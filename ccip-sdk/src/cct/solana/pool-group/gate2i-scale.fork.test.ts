@@ -609,6 +609,14 @@ describe(
         payer: feePayer.publicKey.toBase58(),
         budget: { lookupTableAddresses: tables },
       })
+      // recheck 3 R3.4: the read-only plan bundles no lane-copy sync (that instruction would carry
+      // the owner writable)
+      assert.ok(
+        roPlan.transactions.every((t) =>
+          poolInstructions(local, t).every((p) => p.decoded?.name !== 'syncGroupCcvs'),
+        ),
+        'a lane-copy sync in the read-only plan',
+      )
       const aState = deriveTokenPoolConfigPda(local.pool, new PublicKey(A))
       const readOnly = roPlan.transactions.map((t) => ({
         ...t,
