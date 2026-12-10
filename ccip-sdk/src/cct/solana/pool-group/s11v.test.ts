@@ -1763,3 +1763,39 @@ describe('fix round 4: the heap of multi-member and named-source instructions (r
       assert.ok(r.warnings.some((w) => /generate the rest again/.test(w)))
   })
 })
+
+// ─── fork run F-1/F-2 follow-up (gate2i-scale run alone) ─────────────────────────────────────
+
+describe('fork follow-up: a member sync with no first sync behind it', () => {
+  it('passes every lane with its record (N) and cannot drop: a read-only owner plan lands (no 6217)', async () => {
+    // A's lanes unflagged and no section, as the fork setup leaves A before item 43's first sync
+    const chains = Array.from({ length: 8 }, (_, i) => BigInt(i + 1))
+    const ccvs = (c: bigint) => [K(Number(c))]
+    const accounts = crank({ chains, ccvs, lanes: () => ({ flagged: false }) })
+    const r = await op.generate(
+      chainOf(accounts, '2i-b3a'),
+      params(undefined, { remoteChainSelectors: [1n], spillToLaneCopies: false }),
+    )
+    const [ix] = syncIxs(r)
+    // the lane goes with its record: a first sync, not a records-only refresh
+    assert.equal(Number(field(paramsOf(ix!), 'members', '0', 'laneCount')), 1)
+    const records = new Map(chains.map((c) => [c, mOfRecord(ccvs(c))]))
+    const members = new Map([[MINT.toBase58(), memberOf(null, [], () => false, chains)]])
+    // the same plan with the owner's wallet read only: no entry exists, so nothing can drop
+    const readOnly = {
+      transactions: r.transactions.map((t) => ({
+        instructions: t.instructions.map((i) => ({
+          programId: i.programId,
+          data: i.data,
+          keys: i.keys.map((k) => (k.pubkey.equals(POOL_OWNER) ? { ...k, isWritable: false } : k)),
+        })),
+      })),
+    }
+    const out = replay(readOnly, chains, members, records, mOfRecord([]))
+    assert.deepEqual(out.errors, [])
+    assert.deepEqual(
+      out.landed.flatMap((l) => l.dropped),
+      [],
+    )
+  })
+})

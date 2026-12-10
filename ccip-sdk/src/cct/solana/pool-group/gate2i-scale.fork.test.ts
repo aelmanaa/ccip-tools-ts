@@ -126,6 +126,16 @@ describe(
       cu.push(...rows)
       return { plan, rows, shape }
     }
+    /**
+     * Fork-run F-1/F-2 follow-up: A's 256 lanes on the mint copy with an entry each, as item 43's
+     * first sync leaves them. A case run alone (a name filter) has no such sync behind it: its
+     * plan would be A's first sync (every lane passed with its record) and no entry could drop.
+     */
+    const ensureOnCopy = async (tag: string) => {
+      const sec = await mintSection(local, A)
+      if (!sec || sec.chains.length < CHAINS) await sync(`${tag}: A's first sync`, [A])
+      assert.equal((await mintSection(local, A))?.chains.length, CHAINS, `${tag}: A on the copy`)
+    }
     const confirmAll = (s: bigint) =>
       [A, B, C].map((tokenAddress) => ({ tokenAddress, remoteChainSelector: s }))
 
@@ -519,6 +529,7 @@ describe(
     })
 
     it('2i-e R3-2 delay 0 (E2-0 shape): every set moves at once to a new schedule; the crank needs records only, no drop, and ends at 8 sets', async () => {
+      await ensureOnCopy('R3-2 delay 0')
       // nothing pending anywhere (R1' on): each set's chains move to a schedule no set holds
       for (const [i, s] of chains.entries())
         await cct().activatePoolGroupCCVsNow({
@@ -565,6 +576,7 @@ describe(
     })
 
     it('F-10 (fenced, mid-session, 2i-e): during an open SECURITY session a chain moved to a ninth schedule lands: a read-only owner is refused 6217; opted out of the spill its stale entry is dropped; the next plan re-adds it onto its lane copy', async () => {
+      await ensureOnCopy('F-10')
       // a SECURITY Begin on the 256-record group: the session stays open (not cranked); the
       // default's pending set switches R1' off
       await cct().schedulePoolGroupCCVs({
@@ -589,6 +601,14 @@ describe(
         wallet: wallet(owner),
       })
       // c1's entry is stale, never heals, and the 8 sets are all in use: the sync drops it (R2)
+      // fork-run F-2 follow-up: 6217 needs a drop, which needs c1's entry (and the 8 sets)
+      const before6217 = await mintSection(local, A)
+      assert.ok(before6217, 'A has a section')
+      assert.ok(
+        before6217.chains.some((c) => c.remoteChainSelector === c1),
+        'c1 has an entry that can drop',
+      )
+      assert.equal(before6217.sets.length, 8)
       const plan = await cct().generateUnsignedSyncPoolGroupMemberCCVs({
         ...ref,
         tokenAddresses: [A],
@@ -710,6 +730,7 @@ describe(
       assert.equal(after3.ccvFromMint, true)
     })
     it('R3-2 and scenario 8: every set gains a pending set (a timelocked SECURITY change on every record), the crank lands with no 6214; a lone heavy later slice is retried one chain at a time', async () => {
+      await ensureOnCopy('R3-2')
       const now = await chainNow(local)
       pendingAt = now + 86_400n
       // each set's chains get one pending set (keyed by the set they are on): 8 sets, each with
