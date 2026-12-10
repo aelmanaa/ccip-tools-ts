@@ -27,8 +27,16 @@ import '../../../all-chains.ts'
 import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-19508f7/BASE_TOKEN_POOL.ts'
 import type { SolanaChain } from '../../../solana/index.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
-import { HOLDER, base, chainOf, key, nameOf, programIxs } from './__tests__/b1-fixtures.ts'
-import { ccvSet, crank, paramsOf, section, sectionBody, v2Of } from './__tests__/b3a-fixtures.ts'
+import { HOLDER, base, chainOf, key, nameOf, programIxs, put } from './__tests__/b1-fixtures.ts'
+import {
+  ccvSet,
+  crank,
+  flaggedLane,
+  paramsOf,
+  section,
+  sectionBody,
+  v2Of,
+} from './__tests__/b3a-fixtures.ts'
 import {
   MEMBER,
   accountsWith,
@@ -192,8 +200,11 @@ describe('round 7, G2-2 gap 2: several 19-37-entry members per sync_member_ccvs'
   const NAMES = ['A', 'B', 'C', 'D']
 
   /**
-   * A (31 lane chains), B (25), C (19) and D (37), lanes unflagged (each moves on with its record);
-   * D already holds a section with every one of its chains on OLD, a set no record has any more.
+   * A (31 lane chains), B (25), C (19) and D (37). A, B and C's lanes are unflagged (each moves on
+   * with its record); D already holds a section with every one of its chains on OLD, a set no
+   * record has any more, and its lanes are on the copy, so its entries are refreshed by their
+   * records alone (2i-e S-5). Recheck 5 R5-1: records-only slices leave room to share a call
+   * under the round 4-5 heap charges (a 6-lane first slice beside another member no longer does).
    */
   function members() {
     const mints = [MINT, MINT2, MINT3, MINT4]
@@ -207,6 +218,7 @@ describe('round 7, G2-2 gap 2: several 19-37-entry members per sync_member_ccvs'
     })
     for (const m of mints)
       for (const c of all.slice(sizes.get(m.toBase58())!)) accounts.delete(v2Of(c, m).toBase58())
+    for (const c of all) put(accounts, v2Of(c, MINT4), flaggedLane({ mint: MINT4 }))
     const state = deriveTokenPoolConfigPda(PROGRAM, MINT4).toBase58()
     const prior = accounts.get(state)!
     accounts.set(state, {
@@ -263,17 +275,23 @@ describe('round 7, G2-2 gap 2: several 19-37-entry members per sync_member_ccvs'
     const passedBy = new Map<string, Set<bigint>>()
     const out: { call: number; later: string; refreshed: string; chains: bigint[] }[] = []
     plan.forEach((c, i) => {
+      // what a member's request passes: its lanes, or for a records-only member (D) the call's
+      // records no other member's lane takes
+      const own = (m: (typeof c.members)[number]) =>
+        m.lanes.length
+          ? m.lanes
+          : c.records.filter((r) => !c.members.some((o) => o !== m && o.lanes.includes(r)))
       for (const later of c.members.filter((m) => seen.has(m.mint)))
         for (const other of c.members.filter((m) => m.mint !== later.mint)) {
           // D's entries still on OLD: the chains its own earlier and current requests did not pass
           if (other.mint !== MINT4.toBase58()) continue
-          const done = new Set([...(passedBy.get(other.mint) ?? []), ...other.lanes])
+          const done = new Set([...(passedBy.get(other.mint) ?? []), ...own(other)])
           const chains = later.lanes.filter((l) => !done.has(l))
           if (chains.length) out.push({ call: i, later: later.name, refreshed: other.name, chains })
         }
       for (const m of c.members) {
         seen.add(m.mint)
-        passedBy.set(m.mint, new Set([...(passedBy.get(m.mint) ?? []), ...m.lanes]))
+        passedBy.set(m.mint, new Set([...(passedBy.get(m.mint) ?? []), ...own(m)]))
       }
     })
     return out
@@ -284,13 +302,9 @@ describe('round 7, G2-2 gap 2: several 19-37-entry members per sync_member_ccvs'
     const r = await sync.generate(chainOf(accounts, '2i-b3a'), params(mints))
     const plan = calls(r, mints, all)
     const shared = plan.filter((c) => c.members.length >= 2)
-    // fix rounds 4-5 (recheck 3 H-1, H-5; recheck 4 R4-1 … R4-3): each lane is charged 1,856 B and
-    // each member after the first its tail, its request and a 128 B margin. Here every pair is a
-    // member's last slice and the next member's 6-lane first slice, which leaves member 2's lane
-    // check under ~300 B: the planner no longer batches them (3 shared calls before round 4, 2 in
-    // round 4). The shared-call rules below hold whenever a call is shared (s11v covers the
-    // two-member wallet rule, gate2i-batch the landing)
-    console.log(`${shared.length} calls with several members of ${plan.length}`)
+    // recheck 5 R5-1: D's records-only slices share calls under the round 4-5 heap charges (a 6-lane
+    // first slice beside another member no longer fits)
+    assert.ok(shared.length >= 1, `${shared.length} calls with several members of ${plan.length}`)
     // one request per member per call; every lane once, in slices of at most 6 chains
     for (const c of plan) {
       assert.equal(new Set(c.members.map((m) => m.mint)).size, c.members.length)
@@ -302,11 +316,19 @@ describe('round 7, G2-2 gap 2: several 19-37-entry members per sync_member_ccvs'
       const lanes = plan.flatMap((c) =>
         c.members.filter((x) => x.mint === m.toBase58()).flatMap((x) => x.lanes),
       )
-      assert.deepEqual([...lanes].sort(byChain), chainsTo(sizes.get(m.toBase58())!))
+      // D's lanes are on the copy already: its entries go by their records alone (S-5)
+      assert.deepEqual(
+        [...lanes].sort(byChain),
+        m.equals(MINT4) ? [] : chainsTo(sizes.get(m.toBase58())!),
+      )
     }
     // G2-2 gap 2: C's later slice (its last chain) shares a call with D's first slice; C's record
     // reaches D's stored entry, still on OLD, which D's own request does not pass
     const hits = crossRefresh(plan)
+    assert.ok(
+      hits.length > 0,
+      JSON.stringify(plan.map((c) => c.members.map((m) => `${m.name}:${m.lanes.join('.')}`))),
+    )
     for (const h of hits) {
       const d = plan[h.call]!.members.find((m) => m.mint === MINT4.toBase58())!
       // a shrink-or-move of D's section: its wallet is writable (recheck R2-m1)
@@ -329,6 +351,7 @@ describe('round 7, G2-2 gap 2: several 19-37-entry members per sync_member_ccvs'
       chains: new Map(all.map((c) => [c, 1])),
     })
     const hits = crossRefresh(plan)
+    assert.ok(hits.length > 0)
     plan.forEach((call, i) => {
       const passed = new Map(call.records.map((c) => [c, setOf(c)]))
       for (const m of call.members) {
