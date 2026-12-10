@@ -48,6 +48,7 @@ import {
   decodePoolGroupChainConfigV2,
   decodePoolGroupMember,
   poolGroupPdas,
+  poolGroupsCoder,
   poolStateAllowListLen,
   poolStateStdLen,
   readStateGroupTail,
@@ -156,9 +157,13 @@ export const memberCcvRecordHeap = (schedule: {
             ? schedule.upcoming.outbound.length + schedule.upcoming.inbound.length
             : 0)),
   )
-/** `LANE_HEAP`: the check's bound per lane; a decode takes ~1,790 B. */
+/**
+ * `LANE_HEAP`: the check's bound per lane. Fix round 4 (recheck 3 H-5): a lane is charged the bound
+ * (1,856 B), not the 2i-b3a decode measure (1,790 B): no 2i-e lane with a maximal pending lane copy
+ * was measured.
+ */
 const LANE_HEAP = 1_856
-const LANE_USED = 1_790
+const LANE_USED = LANE_HEAP
 /** `MEMBER_HEAP`. */
 const MEMBER_HEAP = 1_024
 /** `HEAP_RESERVE`: kept free after the record and lane checks. */
@@ -180,6 +185,89 @@ const MERGE_FIXED_USED = 256
 const CHANGED_HEAP = 16
 const LANE_LISTS_HEAP = 32
 const CHANGED_RESERVE = 1_024
+
+/**
+ * Fix round 4 (recheck 3 H-1): what a member leaves on the bump heap after its changed-list check,
+ * before the next member's merge check, from the allocations of `sync_member` and the handler
+ * (`bmg/mint_ccvs.rs` at 19508f7):
+ * - the section header `Vec::with_capacity(46)` (:429), aligned: {@link TAIL_HEADER};
+ * - the resize CPI when the section grows (`resize_program_account`, `btp/helpers.rs:169`:
+ *   `system_program::transfer` builds an `Instruction` with 2 `AccountMeta` and 12 B of data and
+ *   the 2 `AccountInfo`s it passes): {@link TAIL_RESIZE};
+ * - the event: `EventRun::reserve` (`groups/mod.rs:63`) allocates a buffer of the event's length
+ *   when it outgrows the 256 B of the first, and `emit`'s `invoke_signed` copies the instruction
+ *   (one meta, {@link TAIL_EMIT_META}, and the data, the event's length);
+ * - the next member's `StateSections::parse` (`btp/groups.rs:2994`): a `Vec::new()` pushed once,
+ *   capacity 4 × 64 B ({@link TAIL_NEXT_PARSE}).
+ * Checked against the MaxSection measure: the refresh member leaves 256 B over the model's
+ * changed lists (header 64 + the copy's meta 64 + a 136 B event = 264, no resize), slice A 370 B
+ * (+ the resize 192 = 456). The measure holds member 1's own pre-merge allocations in its 24,392 B baseline; the
+ * next member's are the parse above, and its lanes' (charged per lane).
+ */
+const TAIL_HEADER = 64
+const TAIL_RESIZE = 192
+const TAIL_EMIT_META = 64
+const TAIL_NEXT_PARSE = 256
+/**
+ * `MintCcvsSynced`'s fixed bytes as emitted (`synced_event_len`, `mint_ccvs.rs:167-180`): tag and
+ * discriminator 16, group and mint 64, the policy option 33 (with a named source), five list
+ * prefixes 20, `set_count` 1, `chain_entries` 2; then 8 B per listed chain.
+ */
+const EVENT_FIXED = 16 + 64 + 33 + 20 + 1 + 2
+/** The event buffer the handler starts with (`EventRun::new`, `Vec::with_capacity(256)`). */
+const EVENT_BUFFER = 256
+
+/**
+ * Fix round 4 (recheck 3 H-2): a named source's heap on top of the group's: `load_policy_source`
+ * (`bmg/mint_ccvs.rs:185-208` at 19508f7) deserializes the whole `Policy` (`state.rs:1423`: its
+ * `chain_selectors`, 8 B a chain, and every vector of its `default_policy` sections, bounded by
+ * their encoded bytes) and `CcvCopy::of` copies the default's SECURITY lists (32 B a key). Each
+ * vector allocation is charged 8 B of alignment ({@link POLICY_VEC_SLACK}). @internal
+ */
+export function memberCcvPolicyHeap(
+  policy: Pick<
+    Awaited<ReturnType<typeof readPolicy>>['policy'],
+    'chainSelectors' | 'defaultPolicy'
+  >,
+): number {
+  const sections = poolGroupsCoder.types.encode('PolicySections', policy.defaultPolicy).length
+  const schedule = ccvScheduleAt(policy.defaultPolicy.security, 0n)
+  return (
+    8 * policy.chainSelectors.length +
+    sections +
+    32 *
+      (schedule.outbound.length +
+        schedule.inbound.length +
+        (schedule.upcoming
+          ? schedule.upcoming.outbound.length + schedule.upcoming.inbound.length
+          : 0)) +
+    POLICY_VEC_SLACK
+  )
+}
+/** Alignment of the `Policy` decode's vectors (about 20 of them, 8 B each, rounded up). */
+const POLICY_VEC_SLACK = 256
+
+/**
+ * Fix round 4 (recheck 3 H-1): the bytes a member leaves after its changed-list check (see
+ * {@link TAIL_HEADER}): header, resize CPI, the event's copy, a grown event buffer, the next
+ * member's section parse. @internal
+ */
+export function memberCcvTail(m: {
+  changed: number
+  laneEntries: number
+  dropped: number
+}): number {
+  // the event lists: changed, lanes on, lanes off, over capacity (≤ lanes), dropped
+  const event = EVENT_FIXED + 8 * (m.changed + 3 * m.laneEntries + m.dropped)
+  return (
+    TAIL_HEADER +
+    TAIL_RESIZE +
+    TAIL_EMIT_META +
+    event +
+    (event > EVENT_BUFFER ? event : 0) +
+    TAIL_NEXT_PARSE
+  )
+}
 
 /**
  * The heap checks the program makes for one member after its lanes (`sync_member_ccvs` at
@@ -214,6 +302,12 @@ export function memberSectionHeap(m: {
    * changed chains (`bmg/mint_ccvs.rs:405-415` at 19508f7, review A F-5: deliberately conservative).
    */
   dropped?: number
+  /**
+   * Fix round 4 (recheck 3 H-1): the records of the whole instruction. At 8 or more sets the merge
+   * may take the slow path, whose `dropped` vector is sized by them (`Vec::with_capacity(passed.
+   * len())`, `btp/mint_ccv.rs:723`): 8 B each.
+   */
+  instructionRecords?: number
 }): { need: number; used: number }[] {
   const laneEntries = m.lanes + (m.evict ?? 0)
   const changed =
@@ -225,6 +319,9 @@ export function memberSectionHeap(m: {
     MERGE_LANE_HEAP * laneEntries +
     MEMBER_HEAP
   const lists = CHANGED_HEAP * changed + LANE_LISTS_HEAP * laneEntries
+  const slow = m.sets >= MAX_MINT_CCV_SETS ? 8 * (m.instructionRecords ?? 0) : 0
+  // recheck 3 H-5: the fast path's `over` (`Vec::new()`, pushed) doubles and leaks
+  const over = m.lanes ? 32 + 16 * m.lanes : 0
   return [
     {
       need: merge,
@@ -233,9 +330,13 @@ export function memberSectionHeap(m: {
         DECODE_ENTRY_USED * m.entries +
         DECODE_SET_USED * m.sets +
         MERGE_LANE_HEAP * (m.entries + laneEntries) +
-        MERGE_FIXED_USED,
+        MERGE_FIXED_USED +
+        slow +
+        over,
     },
     { need: lists + CHANGED_RESERVE, used: lists },
+    // recheck 3 H-1: what the member leaves before the next one (no check of its own)
+    { need: 0, used: memberCcvTail({ changed, laneEntries, dropped: m.dropped ?? 0 }) },
   ]
 }
 
@@ -334,19 +435,21 @@ export function memberCcvHeapFits(
   records: number | readonly number[],
   members: readonly Parameters<typeof memberSectionHeap>[0][],
   groupChains = 0,
+  sourceHeap = 0,
 ): boolean {
   const used =
     typeof records === 'number'
       ? Array.from({ length: records }, () => MEMBER_CCV_RECORD_USED_MAX)
       : records
-  // the `Group` decode holds 8 B per chain selector past the 48 the measure had
-  let free = HEAP_FREE - HEAP_MEASURED_SLACK - 8 * Math.max(0, groupChains - 48)
+  // the `Group` decode holds 8 B per chain selector past the 48 the measure had; a named source
+  // decodes its `Policy` on top (recheck 3 H-2, {@link memberCcvPolicyHeap})
+  let free = HEAP_FREE - HEAP_MEASURED_SLACK - 8 * Math.max(0, groupChains - 48) - sourceHeap
   if (RECORD_HEAP * used.length + HEAP_RESERVE > free) return false
   free -= used.reduce((a, b) => a + b, 0)
   for (const m of members) {
     if (LANE_HEAP * m.lanes + HEAP_RESERVE > free) return false
     free -= LANE_USED * m.lanes
-    for (const stage of memberSectionHeap(m)) {
+    for (const stage of memberSectionHeap({ ...m, instructionRecords: used.length })) {
       if (stage.need > free) return false
       free -= stage.used
     }
@@ -557,6 +660,8 @@ export function memberSlices<
   shape: SectionShape,
   groupChains: number,
   grows?: MemberSliceGrowth<W>,
+  /** Fix round 4 (recheck 3 H-2): a named source's `Policy` decode ({@link memberCcvPolicyHeap}). */
+  sourceHeap = 0,
 ): {
   part: W[]
   shape: SectionShape
@@ -578,6 +683,7 @@ export function memberSlices<
         },
       ],
       groupChains,
+      sourceHeap,
     )
   type Out = { part: W[]; shape: SectionShape; computeExtra?: number }
   const out: (Out & { shorter?: Out[] })[] = []
@@ -1256,12 +1362,15 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
     let sourceKey = PublicKey.default
     let chains = group.chainSelectors.map(toBigInt)
     let sourceDefault = group.defaultPolicy.security
+    /** Recheck 3 H-2: a named source's `Policy` decode, on top of the group's. */
+    let sourceHeap = 0
     if (policyId !== null) {
       const p = await readPolicy(this.name, chain, ref, policyId)
       requireCarried(this.name, p.policy, 'security', policyId)
       sourceKey = p.address
       chains = p.policy.chainSelectors.map(toBigInt)
       sourceDefault = p.policy.defaultPolicy.security
+      sourceHeap = memberCcvPolicyHeap(p.policy)
     }
     const recordOf = (c: bigint) =>
       policyId === null
@@ -1748,7 +1857,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             .map((w) => ({ chain: w.chain, mint, owner: pool.state.owner })),
         }
       }
-      for (const s of memberSlices(work, heapShape, groupChains, grows)) {
+      for (const s of memberSlices(work, heapShape, groupChains, grows, sourceHeap)) {
         // review 43 m-5: the one-chain slices first (each grows `grown` as it lands), then the
         // slice itself from the same start
         const start = new Set(grown)
@@ -1857,6 +1966,9 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
                     }
                   }),
                   groupChains,
+                  // recheck 3 H-1/H-4: every member is charged its tail (memberCcvTail) before the
+                  // next, so members share an instruction only with that room left
+                  sourceHeap,
                 )),
             // gate 40 round 2 (item 43), review G2-1, R3-1: a later slice was simulated on the
             // stored section; the CU its landing adds is summed over the chunk's members (each
@@ -1925,6 +2037,12 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
       ...(firstSections.length
         ? [
             `the first member sync of ${firstSections.join(', ')} writes a State section: from then on the burnmint program cannot be rolled back below P-L's layout (FR.6); a 2i binary without b3a stays safe`,
+          ]
+        : []),
+      // recheck 3 H-4: an unsigned plan is not re-planned at send time
+      ...(items.length > 1
+        ? [
+            'sent outside the SDK (unsigned, Squads): if a later transaction is refused MintCcvBatchTooLarge (6214), generate the rest again; the member sync plans from the chain state, so it resumes where the landed transactions left off',
           ]
         : []),
       // 2i-e S-4, review 48 m-4: an activation between the plan and its landing (a proposal

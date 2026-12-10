@@ -604,9 +604,14 @@ describe('S11i: sync_member_ccvs', () => {
           need: 1_000 + 23 * 10 + 128 * 2 + 16 * 3 + 1_024,
           // fix round 3: the fixed part as measured at the 2i-e MaxSection (+45 decode, +120
           // merge) with margin, not MEMBER_HEAP
-          used: 1_000 + 70 + 160 + 16 * 13 + 256,
+          // fix round 4 (recheck 3 H-5): the fast path's `over` list, 32 + 16 B a lane
+          used: 1_000 + 70 + 160 + 16 * 13 + 256 + 32 + 16 * 2,
         },
         { need: 16 * 3 + 32 * 3 + 1_024, used: 16 * 3 + 32 * 3 },
+        // fix round 4 (recheck 3 H-1): the member's tail: header 64, resize 192, the emit's meta
+        // 64, the event (136 + 8 B a listed chain: 3 changed, 3 lane entries in three lists), the
+        // next member's parse 256
+        { need: 0, used: 64 + 192 + 64 + 136 + 8 * (3 + 9) + 256 },
       ],
     )
     assert.equal(MEMBER_CCV_SLICE, 6)

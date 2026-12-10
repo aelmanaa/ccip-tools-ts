@@ -20,7 +20,15 @@ import '../../../index.ts'
 import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-19508f7/BASE_TOKEN_POOL.ts'
 import { parseSolanaLogs } from '../../../solana/utils.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
-import { HOLDER, POOL_OWNER, base, chainOf, key, nameOf } from './__tests__/b1-fixtures.ts'
+import {
+  HOLDER,
+  POOL_OWNER,
+  base,
+  chainOf,
+  key,
+  nameOf,
+  policyData,
+} from './__tests__/b1-fixtures.ts'
 import {
   type StoredSet,
   ccvSet,
@@ -42,9 +50,13 @@ import {
   modelSectionLen,
   modelSyncMember,
 } from './__tests__/merge-2ie.ts'
-import { decodePoolGroupChainConfigV2, poolGroupPdas } from './accounts.ts'
+import {
+  decodePoolGroupChainConfigV2,
+  decodePoolGroupIdlAccount,
+  poolGroupPdas,
+} from './accounts.ts'
 import { decodePoolGroupEvents } from './events.ts'
-import { GROUP, MINT, NOW, PROGRAM } from './fixtures.test.helpers.ts'
+import { GROUP, MINT, NOW, PROGRAM, bn } from './fixtures.test.helpers.ts'
 import {
   MAX_MINT_CCV_SETS,
   MAX_MINT_CCV_SLOTS,
@@ -60,7 +72,9 @@ import {
   chunkRequests,
   classifyMemberCcvUpdates,
   foreignPlacementExtra,
+  memberCcvHeapFits,
   memberCcvOutcomes,
+  memberCcvPolicyHeap,
   memberCcvSpill,
   memberMergeCompares,
   memberNothingPending,
@@ -319,7 +333,8 @@ describe('2i-e S-1: the copy at 9 sets', () => {
       ),
       params(),
     )
-    assert.deepEqual(r.warnings, [])
+    // no first-section warning (the unsigned-plan note of round 4 may be there)
+    assert.ok(!r.warnings.some((w) => /first member sync/.test(w)), JSON.stringify(r.warnings))
     // the chains use 9 distinct schedules (T4): one set of one lane goes to its lane copy (asked
     // off, its lane-copy sync first); every other entry is refreshed by its record alone (S-5)
     assert.equal(r.spilled.length, 1)
@@ -1584,5 +1599,151 @@ describe('fix round 3: the R3-2 shape at 256 entries lands slice by slice (fork 
     const end = members.get(MINT.toBase58())!.section!
     assert.equal(end.chains.size, 256)
     assert.ok(end.sets.length <= MAX_MINT_CCV_SETS)
+  })
+})
+
+// ─── fix round 4 (review 48 recheck 3) ────────────────────────────────────────────────────────
+
+describe('fix round 4: the heap of multi-member and named-source instructions (recheck 3)', () => {
+  /** A maximal schedule (8 + 8 keys in force, 8 + 8 pending), distinct per `tag`. */
+  const maxSched = (tag: string): MSched => {
+    const keys = (k: string) => Array.from({ length: 8 }, (_, j) => `${tag}${k}${j}`).join(',')
+    return {
+      now: `${keys('o')}|${keys('i')}`,
+      pending: { lists: `${keys('p')}|${keys('q')}`, at: T },
+    }
+  }
+  /** A member with `sets` maximal sets (set 0 the default) and `entries` chains over the others. */
+  const memberSection = (entries: number, sets: number, tag: string): MSection => ({
+    sets: Array.from({ length: sets }, (_, i) => maxSched(`${tag}${i}`)),
+    chains: new Map(
+      Array.from({ length: entries }, (_, i): [bigint, number] => [
+        BigInt(i + 1),
+        1 + (i % (sets - 1)),
+      ]),
+    ),
+  })
+  const shapeOf = (m: MSection) => ({
+    lanes: 0,
+    bodyLength: modelSectionLen(m),
+    entries: m.chains.size,
+    sets: m.sets.length,
+  })
+  /**
+   * The program's heap through the writer model: two members refreshed by `records` of their own
+   * chains in one instruction (a records-only refresh: nothing changes).
+   */
+  const twoMembers = (entries: number, sets: number, records: number, sourceHeap = 0) => {
+    // the same schedules on both members (one source), each its own section
+    const a = memberSection(entries, sets, 's')
+    const b = memberSection(entries, sets, 's')
+    const passed: [bigint, MSched][] = Array.from({ length: records }, (_, i) => {
+      const c = BigInt(i + 1)
+      return [c, a.sets[a.chains.get(c) ?? 0]!]
+    })
+    const heap = modelInstructionHeap(
+      passed.map(([, r]) => r),
+      undefined,
+      sourceHeap,
+    )
+    if ('error' in heap) return heap.error
+    for (const m of [a, b]) {
+      const out = modelSyncMember(m, a.sets[0]!, passed, new Map(), {
+        lanes: [],
+        evict: [],
+        ownerWritable: true,
+        heap,
+      })
+      if ('error' in out) return out.error
+    }
+    return 'ok'
+  }
+
+  it('H-1: two members of 136 entries on 5 maximal sets with 2 maximal records are not batched (the program refuses member 2)', () => {
+    assert.equal(twoMembers(136, 5, 2), 'MintCcvBatchTooLarge')
+    const m = shapeOf(memberSection(136, 5, 's'))
+    // admitted with a few bytes to spare before round 4 (no tail between members)
+    assert.equal(memberCcvHeapFits(2, [m, m], 256), false)
+    assert.equal(memberCcvHeapFits(2, [m], 256), true)
+  })
+
+  it('H-1: no two-member shape at 256 chains is admitted that the program would refuse (sweep)', () => {
+    let admitted = 0
+    let checked = 0
+    for (let entries = 0; entries <= 256; entries += 8)
+      for (let sets = 1; sets <= 9; sets++) {
+        if (sets === 1 && entries > 0) continue
+        for (let records = 0; records <= 6; records++) {
+          checked++
+          const m = shapeOf(memberSection(entries, sets, 's'))
+          if (!memberCcvHeapFits(Math.min(records, Math.max(entries, records)), [m, m], 256))
+            continue
+          admitted++
+          assert.equal(
+            twoMembers(entries, sets, Math.min(records, entries)),
+            'ok',
+            `${entries} entries, ${sets} sets, ${records} records`,
+          )
+        }
+      }
+    console.log(`H-1 sweep: ${admitted} of ${checked} two-member shapes admitted, all landing`)
+    assert.ok(admitted > 0)
+  })
+
+  it('H-2: a named source charges its Policy decode; the R3-2 shape on a 256-chain policy with a maximal default', () => {
+    const k = (n: number) => Array.from({ length: 8 }, (_, j) => key(20 + n * 8 + j))
+    const policy = decodePoolGroupIdlAccount(
+      'policy',
+      policyData(['security'], 0, 3, (v) => {
+        Object.assign(v, {
+          chainSelectors: Array.from({ length: 256 }, (_, i) => bn(BigInt(i + 1))),
+        })
+        const security = (v.defaultPolicy as { security: Record<string, unknown> }).security
+        Object.assign(security, {
+          current: { outbound: k(0), inbound: k(1), epoch: bn(1n) },
+          pending: { outbound: k(2), inbound: k(3), epoch: bn(2n), activatesAt: bn(T) },
+        })
+      }),
+      'policy 3',
+    )
+    const sourceHeap = memberCcvPolicyHeap(policy)
+    // 8 B a chain, the sections' bytes, the default's 32 keys copied
+    assert.ok(sourceHeap >= 8 * 256 + 32 * 32, `${sourceHeap}`)
+    // R3-2 at 8 maximal sets × 256 entries: 4 maximal records for the group's records, fewer for
+    // the policy, and the model lands what the SDK admits and refuses one more
+    const m = shapeOf(memberSection(256, 8, 's'))
+    assert.equal(memberCcvHeapFits(4, [m], 256), true)
+    const fit = [0, 1, 2, 3, 4].filter((r) => memberCcvHeapFits(r, [m], 256, sourceHeap))
+    const most = Math.max(...fit)
+    assert.ok(most < 4, `${most} records with the Policy decode`)
+    const one = (records: number) => {
+      const sec = memberSection(256, 8, 's')
+      const passed: [bigint, MSched][] = Array.from({ length: records }, (_, i) => [
+        BigInt(i + 1),
+        sec.sets[sec.chains.get(BigInt(i + 1))!]!,
+      ])
+      const heap = modelInstructionHeap(
+        passed.map(([, r]) => r),
+        undefined,
+        sourceHeap,
+      )
+      if ('error' in heap) return heap.error
+      const out = modelSyncMember(sec, sec.sets[0]!, passed, new Map(), {
+        lanes: [],
+        evict: [],
+        ownerWritable: true,
+        heap,
+      })
+      return 'error' in out ? out.error : 'ok'
+    }
+    assert.equal(one(most), 'ok')
+    assert.equal(one(4), 'MintCcvBatchTooLarge')
+  })
+
+  it('H-4: a plan of several transactions says how to resume an unsigned run', async () => {
+    const s = r32({ delay0: true })
+    const r = await op.generate(chainOf(s.accounts, '2i-b3a'), params())
+    if (r.transactions.length > 1)
+      assert.ok(r.warnings.some((w) => /generate the rest again/.test(w)))
   })
 })

@@ -241,8 +241,14 @@ export type MRequest = {
    * allocator): when given, the program's `require_heap` checks run against it
    * ({@link modelInstructionHeap}).
    */
-  heap?: { free: number }
+  heap?: ModelHeap
 }
+
+/**
+ * One instruction's heap: what is left, and the event buffer's capacity (`EventRun::new` starts
+ * with 256 B, `reserve` replaces it by a larger one, leaking the old).
+ */
+export type ModelHeap = { free: number; eventCap: number }
 
 /**
  * The program's heap at 19508f7, from its own measurements (`46-implementation-2i-e.md` §5,
@@ -269,9 +275,12 @@ export const modelRecordHeap = (r: MSched): number => {
 export function modelInstructionHeap(
   records: readonly MSched[],
   free = MODEL_HEAP_FREE,
-): { free: number } | { error: string } {
-  if (1_152 * records.length + 3_072 > free) return { error: 'MintCcvBatchTooLarge' }
-  return { free: free - records.reduce((n, r) => n + modelRecordHeap(r), 0) }
+  /** Fix round 4 (recheck 3 H-3): a named source's `Policy` decode, on top of the group's. */
+  sourceHeap = 0,
+): ModelHeap | { error: string } {
+  const start = free - sourceHeap
+  if (1_152 * records.length + 3_072 > start) return { error: 'MintCcvBatchTooLarge' }
+  return { free: start - records.reduce((n, r) => n + modelRecordHeap(r), 0), eventCap: 256 }
 }
 
 /** Chains whose entry was added, removed or now serves another schedule (`walk_changed`). */
@@ -357,11 +366,15 @@ export function modelSyncMember(
   if (merged.dropped.length && !request.ownerWritable)
     return { error: 'MintCcvOwnerWalletReadOnly' }
   if (heap) {
-    heap.free -= 16 * (merged.section.chains.size + laneEntries) + 120
+    // recheck 3 H-3: `Work::new` sizes the builder's entries by the old entries plus the lanes
+    // (`btp/mint_ccv.rs:907`), 16 B each; the slow path's `dropped` by the records passed
+    heap.free -= 16 * ((old?.chains.size ?? 0) + lanesOn.length) + 120
+    if (merged.slow) heap.free -= 8 * records.length
     const changed = changedCount(merged.section, old)
     if (16 * (changed + merged.dropped.length) + 32 * laneEntries + 1_024 > heap.free)
       return { error: 'MintCcvBatchTooLarge' }
-    heap.free -= 16 * changed + 32 * laneEntries
+    // the changed list (8 B each) and the two lane lists (8 B a lane each)
+    heap.free -= 8 * changed + 16 * request.lanes.length
   }
   if (
     old &&
@@ -382,6 +395,35 @@ export function modelSyncMember(
     if (!isOn) off.push(l.chain)
     else if (!merged.dropped.includes(l.chain)) on.push(l.chain)
     next.set(l.chain, { ...st, flagged: isOn })
+  }
+  if (heap) {
+    // recheck 3 H-1/H-3, from `sync_member` and the handler (`bmg/mint_ccvs.rs` at 19508f7): the
+    // section header (`Vec::with_capacity(46)`, :429); a resize's transfer CPI when the length
+    // changes (2 metas, 12 B data, 2 account infos); the event (`synced_event_len` :167), a larger
+    // buffer when it outgrows the last (`EventRun::reserve`), and `invoke_signed`'s copy of the
+    // instruction (one meta and the data); the next member's `StateSections::parse` (a pushed
+    // `Vec` of capacity 4 × 64 B)
+    const event =
+      16 +
+      64 +
+      1 +
+      4 * 5 +
+      1 +
+      2 +
+      8 *
+        (changedCount(merged.section, old) +
+          on.length +
+          off.length +
+          merged.over.length +
+          merged.dropped.length)
+    heap.free -= 46
+    if (!old || modelSectionLen(merged.section) !== (old.storedLen ?? modelSectionLen(old)))
+      heap.free -= 68 + 12 + 2 * 48
+    if (event > heap.eventCap) {
+      heap.free -= event
+      heap.eventCap = event
+    }
+    heap.free -= 34 + event + 256
   }
   for (const [c, v] of next) lanes.set(c, v)
   return {

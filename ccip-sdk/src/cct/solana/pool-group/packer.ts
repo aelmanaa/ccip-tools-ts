@@ -895,7 +895,9 @@ export type ExecutePoolGroupInput<R extends PoolGroupUnsignedResult = PoolGroupU
    * Re-plans allowed when a later transaction of a build is too heavy on the live state (its
    * simulation right before the send refuses it: heap, compute or trace, e.g. a member CCV slice
    * whose section the earlier slices grew); defaults to 32. The first transaction of a build is
-   * planned on that same state, so its refusal is thrown.
+   * planned on that same state, so its refusal is thrown. The cap bounds re-plans, not the work:
+   * when it runs out the error lists `committedHashes`, and running the op again resumes from the
+   * chain state (recheck 3 H-4).
    */
   maxReplans?: number
   /** Poll interval while a signature's fate is unknown; defaults to 2 s (tests set 0). */

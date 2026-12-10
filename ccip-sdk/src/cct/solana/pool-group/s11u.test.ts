@@ -284,7 +284,10 @@ describe('round 7, G2-2 gap 2: several 19-37-entry members per sync_member_ccvs'
     const r = await sync.generate(chainOf(accounts, '2i-b3a'), params(mints))
     const plan = calls(r, mints, all)
     const shared = plan.filter((c) => c.members.length >= 2)
-    assert.ok(shared.length >= 3, `${shared.length} calls with several members of ${plan.length}`)
+    // fix round 4 (recheck 3 H-1, H-5): each lane is charged 1,856 B and each member its tail
+    // before the next, so two calls batch members here (three before), one of them the shared
+    // later slice below
+    assert.ok(shared.length >= 2, `${shared.length} calls with several members of ${plan.length}`)
     // one request per member per call; every lane once, in slices of at most 6 chains
     for (const c of plan) {
       assert.equal(new Set(c.members.map((m) => m.mint)).size, c.members.length)
