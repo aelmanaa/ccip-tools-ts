@@ -12,8 +12,12 @@
 
 /** A CCV schedule: the lists in force and a pending set. */
 export type MSched = { now: string; pending: { lists: string; at: bigint } | null }
-/** A section: `sets[0]` is the default; entries chain → set index. */
-export type MSection = { sets: MSched[]; chains: Map<bigint, number> }
+/**
+ * A section: `sets[0]` is the default; entries chain → set index. `storedLen`: the body's bytes as
+ * stored (its sets unfolded: a pending set that has activated still counts until rewritten), when it
+ * differs from the folded `sets`' encoding (recheck r1-n3).
+ */
+export type MSection = { sets: MSched[]; chains: Map<bigint, number>; storedLen?: number }
 /** A lane passed onto the copy. */
 export type MLaneOn = { chain: bigint; incumbent: boolean; current: boolean }
 
@@ -292,7 +296,11 @@ export function modelSyncMember(
   if ('error' in merged) return merged
   if (merged.dropped.length && !request.ownerWritable)
     return { error: 'MintCcvOwnerWalletReadOnly' }
-  if (old && modelSectionLen(merged.section) < modelSectionLen(old) && !request.ownerWritable)
+  if (
+    old &&
+    modelSectionLen(merged.section) < (old.storedLen ?? modelSectionLen(old)) &&
+    !request.ownerWritable
+  )
     return { error: 'InvalidInputs' }
   const next = new Map(lanes)
   const on: bigint[] = []

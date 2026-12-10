@@ -569,6 +569,11 @@ export function memberSlices<
   }
   // review 48 m-6: only slice 0 lands on a moved default (it writes the new one); every later slice
   // finds the default in place, so its heap is not charged the default's collapse
+  // (recheck r1-n2: the packer still simulates a later slice on the stored section, where the default
+  // still moves, so a chunk the program refuses there by name, MintCcvBatchTooLarge, is split as
+  // before; running slice 0 first in that simulation would fold its compute into every later
+  // slice's limit. The model's gain shows where the stored-state collapse fits; the landing, which
+  // reads the default in place, is never heavier than modelled)
   const settledDefault = () => {
     if (projected.defaultMoves) projected = { ...projected, defaultMoves: false }
   }
@@ -848,13 +853,17 @@ export function classifyMemberCcvUpdates(m: MemberCcvClassInput): {
       return [[chain, { set, target: scheduleKey(record), stale, healLater }]]
     }),
   )
-  const holds = (whileWorking: boolean) => {
+  // recheck r1-m1: a lane passed onto the copy keeps no set (the program never reserves a
+  // newcomer's old entry, and an incumbent's goes with its lane); after the crank a heal-later entry
+  // may have moved too (onto a held target, or once its target fits), so `kept` counts it gone
+  const placedByLane = new Set(m.lanesOn)
+  const holds = (now: boolean) => {
     const keys = new Set([defaultKey])
     for (const [chain, set] of m.entries) {
       const own = storedKeys[set]
-      if (own === undefined || m.leaving.has(chain)) continue
+      if (own === undefined || m.leaving.has(chain) || placedByLane.has(chain)) continue
       const f = facts.get(chain)
-      if (!f || f.target === own || f.healLater || (whileWorking && !f.stale)) keys.add(own)
+      if (!f || f.target === own || (now && (f.healLater || !f.stale))) keys.add(own)
     }
     return keys
   }
@@ -916,8 +925,8 @@ export function memberCcvSpill(
     classified: readonly MemberCcvUpdate[]
     spillable: ReadonlySet<bigint>
     /**
-     * Review 48 m-2: the plan passes only some of the member's entries (`remoteChainSelectors`):
-     * T4 is a whole-member property, so it is not judged.
+     * Review 48 m-2, recheck r1-n1: the plan passes only some of the member's entries
+     * (`remoteChainSelectors`): T4 is a whole-member property, so it is reported without a spill.
      */
     partial?: boolean
   },
@@ -994,11 +1003,12 @@ export function memberCcvSpill(
       activatesAt: times.length ? times.reduce((a, b) => (b < a ? b : a)) : null,
     }
   }
-  if (!m.partial && new Set([defaultFinal, ...finalOn.keys()]).size > MAX_MINT_CCV_SETS)
-    // review 48 m-3: reported even when no set can be spilled
+  if (new Set([defaultFinal, ...finalOn.keys()]).size > MAX_MINT_CCV_SETS)
+    // review 48 m-3: reported even when no set can be spilled; recheck r1-n1: a filtered plan
+    // warns but spills nothing (its entries outside the filter keep their stored schedules)
     return {
       kind: 'T4',
-      spill: spillOf(finalOn.keys(), finalOn, defaultFinal) ?? [],
+      spill: m.partial ? [] : (spillOf(finalOn.keys(), finalOn, defaultFinal) ?? []),
       blocking: [],
       activatesAt: null,
     }
@@ -1520,7 +1530,7 @@ export class SyncPoolGroupMemberCCVs extends PoolGroupWriteOperation<
             severity: 'warning',
             tokenAddress: member.mint,
             remoteChainSelector: 0n,
-            reason: `the member's chains use 9 distinct CCV schedules: its mint copy settles at 9 sets, with no transient set for the next change (which then completes only after it activates); ${parsed.spill ? 'no set can be spilled (a chain of each set is not a flagged lane of this source with its record in this plan): consolidate the schedules' : 'leave spillToLaneCopies on (the default) to keep 8 on the copy and the smallest set on lane copies, or consolidate the schedules'}`,
+            reason: `the member's chains use 9 distinct CCV schedules: its mint copy settles at 9 sets, with no transient set for the next change (which then completes only after it activates); ${partial ? 'this plan is filtered (remoteChainSelectors), so nothing is spilled: run the member sync unfiltered to keep 8 on the copy' : parsed.spill ? 'no set can be spilled (a chain of each set is not a flagged lane of this source with its record in this plan): consolidate the schedules' : 'leave spillToLaneCopies on (the default) to keep 8 on the copy and the smallest set on lane copies, or consolidate the schedules'}`,
           })
       }
       const stall = stallOf()

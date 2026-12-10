@@ -38,6 +38,7 @@ import {
   type MSection,
   MAX_SLOTS,
   fold,
+  modelSectionLen,
   modelSyncMember,
 } from './__tests__/merge-2ie.ts'
 import { decodePoolGroupChainConfigV2, poolGroupPdas } from './accounts.ts'
@@ -236,7 +237,12 @@ const memberOf = (
   chains: readonly bigint[],
 ): Member => ({
   section: sets
-    ? { sets: sets.map((s) => fold(mOfStored(s), NOW)), chains: new Map(entries) }
+    ? {
+        sets: sets.map((s) => fold(mOfStored(s), NOW)),
+        chains: new Map(entries),
+        // recheck r1-n3: the stored bytes, before folding
+        storedLen: modelSectionLen({ sets: sets.map(mOfStored), chains: new Map(entries) }),
+      }
     : null,
   lanes: new Map(chains.map((c) => [c, { flagged: lanes(c), current: false }])),
 })
@@ -1201,14 +1207,17 @@ describe('review 48 fix round 1', () => {
     assert.ok(!programIxNames(r).flat().includes('syncGroupCcvs'))
   })
 
-  it('m-2: a filtered plan judges no T4 (no spill of a filtered chain)', async () => {
+  it('m-2, recheck r1-n1: a filtered plan spills no filtered chain but still warns T4', async () => {
     const s = full9({ heal: false })
     const r = await op.generate(
       chainOf(s.accounts, '2i-b3a'),
       params(undefined, { remoteChainSelectors: [1n] }),
     )
     assert.deepEqual(r.spilled, [])
-    assert.ok(!r.findings.some((f) => /9 distinct CCV schedules/.test(f.reason)))
+    const t4 = r.findings.filter((f) => /9 distinct CCV schedules/.test(f.reason))
+    assert.equal(t4.length, 1)
+    assert.match(t4[0]!.reason, /run the member sync unfiltered/)
+    assert.ok(!programIxNames(r).flat().includes('syncGroupCcvs'))
   })
 
   it("m-3: T4 with nothing spillable is reported; a stale entry's admitted target counts as live for R-e1", () => {
@@ -1414,5 +1423,105 @@ describe('review 48 fix round 1', () => {
 
   it('n-5: the 6211 text names a pre-2i-e program', () => {
     assert.match(POOL_GROUP_PROGRAM_ERROR_RECOVERY.MintCcvMapFull ?? '', /older than 2i-e/)
+  })
+})
+
+// ─── review 48 recheck 1 (fix round 2) ────────────────────────────────────────────────────────
+
+describe('review 48 fix round 2', () => {
+  it('r1-m1 (REV-5): a heal-later entry empties its set; an N lane on that schedule goes with its lane copy, replay lands', async () => {
+    // 9 stored sets: the default, S1 = {K1, K30 pending}, K2…K7, K8' = {K8, K30 pending}; chain 1 on
+    // S1 with record {K8, K30 pending}: stale, heals at T, target K8' held (free); chain 9 flagged
+    // with no entry, its record equal to S1
+    const chains = Array.from({ length: 9 }, (_, i) => BigInt(i + 1))
+    const S1 = withPending(ccvSet([K(1)]), [K(30)], T)
+    const K8p = withPending(ccvSet([K(8)]), [K(30)], T)
+    const sets = [ccvSet([]), S1, ...Array.from({ length: 6 }, (_, i) => ccvSet([K(i + 2)])), K8p]
+    const entries: [bigint, number][] = [
+      [1n, 1],
+      ...Array.from({ length: 7 }, (_, i): [bigint, number] => [BigInt(i + 2), i + 2]),
+    ]
+    const ccvs = (c: bigint) => (c === 1n || c === 8n ? [K(8)] : c === 9n ? [K(1)] : [K(Number(c))])
+    const pending = (c: bigint) =>
+      c === 1n || c === 8n || c === 9n ? { outbound: [K(30)], activatesAt: T } : null
+    const accounts = crank({
+      chains,
+      ccvs,
+      pending,
+      lanes: () => ({ flagged: true }),
+      sections: [section(sectionBody({ sets, chains: entries }))],
+    })
+    const r = await op.generate(
+      chainOf(accounts, '2i-b3a'),
+      params(undefined, { spillToLaneCopies: false }),
+    )
+    const names = programIxNames(r).flat()
+    assert.ok(
+      names.indexOf('syncGroupCcvs') >= 0 &&
+        names.indexOf('syncGroupCcvs') < names.lastIndexOf('syncMemberCcvs'),
+      JSON.stringify(names),
+    )
+    const records = new Map(chains.map((c) => [c, mOfRecord(ccvs(c), pending(c))]))
+    const members = new Map([[MINT.toBase58(), memberOf(sets, entries, () => true, chains)]])
+    const out = replay(r, chains, members, records, mOfRecord([]))
+    assert.deepEqual(out.errors, [])
+  })
+
+  it('r1-m1: a lane passed onto the copy keeps no set; a heal-later set is not kept after the crank', () => {
+    const sch = (o: string, up?: string) => ({
+      outbound: [o],
+      inbound: [],
+      upcoming: up ? { outbound: [up], inbound: [], activatesAt: T } : null,
+    })
+    const def = { outbound: [], inbound: [], upcoming: null }
+    const c = classifyMemberCcvUpdates({
+      sets: [def, sch('A'), sch('H', 'X'), sch('R')],
+      entries: new Map<bigint, number>([
+        [1n, 1],
+        [2n, 2],
+        [3n, 3],
+      ]),
+      defaultNow: def,
+      records: new Map([
+        [1n, sch('A')],
+        [2n, sch('X')], // stale, heals at T: held now, not kept after the crank
+        [3n, sch('Z')], // a re-flagged lane with an entry (newcomer): its old set is not reserved
+      ]),
+      updates: [1n, 2n],
+      lanesOn: [3n],
+      leaving: new Set(),
+    })
+    // the planner's schedule key (bigints as strings)
+    const k = (o: string, up?: string) =>
+      JSON.stringify(sch(o, up), (_, v: unknown) => (typeof v === 'bigint' ? v.toString() : v))
+    assert.ok(c.holding.has(k('A')) && c.kept.has(k('A')))
+    assert.ok(c.holding.has(k('H', 'X')) && !c.kept.has(k('H', 'X')))
+    assert.ok(!c.holding.has(k('R')) && !c.kept.has(k('R')))
+  })
+
+  it('r1-n3: the model checks the shrink rule against the stored bytes (a pending set activated before the plan)', () => {
+    // chain 1's set held K2 pending from NOW - 1: folded at NOW it is shorter than stored
+    const stored = withPending(ccvSet([K(1)]), [K(2)], NOW - 1n)
+    const m = memberOf([ccvSet([]), stored], [[1n, 1]], () => true, [1n])
+    assert.ok(m.section && m.section.storedLen! > modelSectionLen(m.section))
+    // a refresh that changes nothing in force still re-encodes the set without its pending part
+    const refreshed = modelSyncMember(
+      m.section,
+      mOfRecord([]),
+      [[1n, mOfRecord([K(2)])]],
+      m.lanes,
+      {
+        lanes: [],
+        evict: [],
+        ownerWritable: false,
+      },
+    )
+    assert.deepEqual(refreshed, { error: 'InvalidInputs' })
+    const writable = modelSyncMember(m.section, mOfRecord([]), [[1n, mOfRecord([K(2)])]], m.lanes, {
+      lanes: [],
+      evict: [],
+      ownerWritable: true,
+    })
+    assert.ok(!('error' in writable))
   })
 })
