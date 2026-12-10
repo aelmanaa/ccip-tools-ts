@@ -406,7 +406,7 @@ describe('gate 2i: mint-level CCV copy (b3a)', { skip: !hasLocal2i(), timeout: 3
     }
   })
 
-  it('33 (over capacity) and F-10 (MintCcvMapFull, unfenced): 8 distinct chain sets fill the map; the newcomer stays on its lane copy; an incumbent changing set is refused by name; two exits land', async () => {
+  it('33 (over capacity) and F-10 (unfenced, 2i-e): 8 distinct chain sets fill the map; the newcomer stays on its lane copy; an incumbent changing set lands on the transient ninth set (records only); the exits land', async () => {
     const cct = cctOf(local)
     const chains = g.extraChains
     // X: a new member with lanes on the eight extra chains only
@@ -492,8 +492,10 @@ describe('gate 2i: mint-level CCV copy (b3a)', { skip: !hasLocal2i(), timeout: 3
       full?.chains.map((c) => `${c.remoteChainSelector}:${c.set}`).join(','),
     )
     assert.equal(full?.sets.length, 8)
-    // c1 alone moves to a ninth set: c2 keeps the shared set, so c1 does not fit, and its own lane
-    // copy is not current: the program refuses (MintCcvMapFull)
+    // c1 alone moves to a ninth set: c2 keeps the shared set. On 9aa10b7 the program refused this
+    // (MintCcvMapFull). 2i-e: the SDK passes c1's record alone; at delay 0 nothing is pending, so
+    // R1' admits the ninth set and c1 moves onto it (the filtered plan judges no T4, so nothing is
+    // spilled)
     await cct.activatePoolGroupCCVsNow({
       ...gg,
       remoteChainSelector: c1,
@@ -501,19 +503,30 @@ describe('gate 2i: mint-level CCV copy (b3a)', { skip: !hasLocal2i(), timeout: 3
       inbound: [DEFAULT],
       wallet: wallet(owner),
     })
-    const err = await cct
-      .syncPoolGroupMemberCCVs({
-        ...gg,
-        tokenAddresses: [X],
-        remoteChainSelectors: [c1],
-        wallet: wallet(owner),
-      })
-      .then(
-        () => 'landed',
-        (e: unknown) => errText(e),
-      )
-    console.log('F-10 refusal', err.slice(0, 400))
-    assert.match(err, /MintCcvMapFull/, 'refused by name')
+    const moved = await cct.syncPoolGroupMemberCCVs({
+      ...gg,
+      tokenAddresses: [X],
+      remoteChainSelectors: [c1],
+      wallet: wallet(owner),
+    })
+    const ninth = await mintSection(local, X)
+    console.log(
+      'F-10 (2i-e) c1 moved',
+      'sets',
+      ninth?.sets.length,
+      'dropped',
+      (moved.entriesDropped ?? []).map((l) => String(l.remoteChainSelector)),
+      'spilled',
+      moved.spilled.map((l) => String(l.remoteChainSelector)),
+    )
+    assert.deepEqual(moved.spilled, [])
+    assert.deepEqual(moved.entriesDropped ?? [], [])
+    assert.equal(ninth?.sets.length, 9, 'the transient ninth set')
+    assert.ok(
+      ninth.chains.some((c) => c.remoteChainSelector === c1),
+      'c1 keeps an entry, on its record schedule',
+    )
+    assert.equal((await cct.getPoolGroupLane(lane(X, c1))).ccvFromMint, true)
     // exit 1: leave c1's record out
     await cct.syncPoolGroupMemberCCVs({
       ...gg,

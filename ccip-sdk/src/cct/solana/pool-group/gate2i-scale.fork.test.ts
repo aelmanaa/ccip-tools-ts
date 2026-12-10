@@ -379,7 +379,23 @@ describe(
         assert.equal((await mintSection(local, m))?.chains.length, entriesOf(m))
     })
 
-    it('moved-default sync: the group default changes; A, B, C synced', async () => {
+    it('moved-default sync: the group default changes; A, B, C synced (review 48 M-1: a chain on the old default schedule goes with its lane copy)', async () => {
+      // review 48 M-1: chain 60's own record takes the current default's lists (not inheriting):
+      // its entries collapse into the default; once the default moves, its flagged lanes have no
+      // entry and need the old default's schedule, which the program no longer holds (8 sets in
+      // use): the plan must bundle their lane-copy syncs, or the whole call is refused MintCcvMapFull
+      const c60 = chains[60]!
+      await cct().activatePoolGroupCCVsNow({
+        getChain: evm.getChain,
+        ...ref,
+        remoteChainSelector: c60,
+        outbound: maxList(7),
+        inbound: maxList(7),
+        confirmCCVChanges: confirmAll(c60),
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
+      await sync('M-1 chain 60 onto the default', [A, B, C])
       await cct().activatePoolGroupCCVsNow({
         ...ref,
         outbound: maxList(8),
@@ -392,8 +408,42 @@ describe(
         budget: { lookupTableAddresses: tables },
         wallet: wallet(owner),
       })
-      const { rows } = await sync('moved default', [A, B, C])
+      const { rows, plan } = await sync('moved default', [A, B, C])
       assert.ok(rows.every((r) => r.landed <= r.limit))
+      assert.ok(
+        rows.every((r) => typeof r.simulated === 'number'),
+        'a planned transaction is refused (M-1: MintCcvMapFull)',
+      )
+      const laneSyncs = plan.transactions.flatMap((t) =>
+        poolInstructions(local, t).filter((p) => p.decoded?.name === 'syncGroupCcvs'),
+      )
+      evidence('M-1 moved default', { laneCopySyncs: laneSyncs.length })
+      assert.ok(laneSyncs.length >= 1, "chain 60's lane copies synced in the plan")
+      for (const m of [A, B, C]) {
+        const l = await cct().getPoolGroupLane({
+          poolProgramAddress: ref.poolProgramAddress,
+          tokenAddress: m,
+          remoteChainSelector: c60,
+        })
+        evidence('M-1 chain 60 lane', { member: m, ccvFromMint: l.ccvFromMint })
+      }
+      // chain 60 back on its set (later cases count on it), every lane back on the copy
+      await cct().activatePoolGroupCCVsNow({
+        getChain: evm.getChain,
+        ...ref,
+        remoteChainSelector: c60,
+        outbound: maxList(currentSet(60)),
+        inbound: maxList(currentSet(60)),
+        confirmCCVChanges: confirmAll(c60),
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
+      await sync('M-1 chain 60 back', [A, B, C])
+      for (const m of [A, B, C])
+        assert.ok(
+          (await mintSection(local, m))?.chains.some((c) => c.remoteChainSelector === c60),
+          'chain 60 back on its set',
+        )
     })
 
     it('F-14: a crank on the MaxSection member lands (one chain refreshed, then the whole member)', async () => {
