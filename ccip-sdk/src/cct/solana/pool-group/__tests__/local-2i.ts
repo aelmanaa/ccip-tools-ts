@@ -71,14 +71,18 @@ export const POOL_GROUPS_2I_SHA256 =
   process.env.POOL_GROUPS_2I_SHA256 ??
   '0c174e01a6da6d43a9662914f095f025f5121c8d325276f4f64d3bd9e03afdaf'
 /**
- * The same sources with `short-governance-delays` (test only). Still the 9aa10b7 build: no 2i-e
- * short-delays build exists yet (its suite, `gate2i-exit`, exercises exits, not the mint copy).
+ * The same sources with `short-governance-delays` (test only). Default: the 9aa10b7 build (its
+ * suite, `gate2i-exit`, exercises exits, not the mint copy). A gate replaces it through
+ * `POOL_GROUPS_2I_SHORT_SO` with its sha256 in `POOL_GROUPS_2I_SHORT_SHA256`.
  */
-export const POOL_GROUPS_2I_SHORT_SO = join(
-  homedir(),
-  'projects/docs-cct-foundry-notes/solana-groups/runs/2i-d-gate/artifacts/burnmint_token_pool-9aa10b7-short-delays.so',
-)
+export const POOL_GROUPS_2I_SHORT_SO =
+  process.env.POOL_GROUPS_2I_SHORT_SO ??
+  join(
+    homedir(),
+    'projects/docs-cct-foundry-notes/solana-groups/runs/2i-d-gate/artifacts/burnmint_token_pool-9aa10b7-short-delays.so',
+  )
 export const POOL_GROUPS_2I_SHORT_SHA256 =
+  process.env.POOL_GROUPS_2I_SHORT_SHA256 ??
   'e1abaded543d578e06187281e95e8d4bc6b7497774d600110dc1787c98a2ebd5'
 
 /** The 64-lock limit of every public cluster: the validator would otherwise allow 128. */
