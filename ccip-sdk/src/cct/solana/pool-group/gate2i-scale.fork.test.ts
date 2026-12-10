@@ -86,7 +86,11 @@ describe(
     const cu: CuRow[] = []
     const cct = () => cctOf(local)
     /** The chain-specific set chain `i` is on: i % 7, chains 1-40 moved one on, chain 50 on 3. */
-    const currentSet = (i: number) => (i === 50 ? 3 : i >= 1 && i <= 40 ? (i + 1) % 7 : i % 7)
+    const currentSet = (i: number) =>
+      i === 50 && moved50 ? 3 : i >= 1 && i <= 40 && moved40 ? (i + 1) % 7 : i % 7
+    /** Whether the G2-1 change (chains 1-40) and F-14's (chain 50) ran (a filtered run skips them). */
+    let moved40 = false
+    let moved50 = false
     /** A lists Sepolia too (256 entries); B and C list the other 255 chains. */
     const entriesOf = (m: string) => (m === A ? CHAINS : CHAINS - 1)
     /** R3-2's activation time (every record's pending set). */
@@ -350,6 +354,7 @@ describe(
           confirmCCVChanges: confirmAll(s),
           wallet: wallet(owner),
         })
+      moved40 = true
       const { shape, rows } = await sync('3-member later slices', [A, B, C])
       const multi = shape.flat().filter((ix) => ix.length >= 2).length
       evidence('G2-1 3-member', { instructionsWithSeveralMembers: multi, txs: rows.length })
@@ -377,6 +382,7 @@ describe(
 
     it('F-14: a crank on the MaxSection member lands (one chain refreshed, then the whole member)', async () => {
       const c = chains[50]!
+      moved50 = true
       await cct().activatePoolGroupCCVsNow({
         ...ref,
         remoteChainSelector: c,
@@ -396,52 +402,6 @@ describe(
       })
       assert.equal(sec!.chains.length, CHAINS)
       assert.equal(sec!.sets.length, 8)
-    })
-
-    it('R3-2 and scenario 8: every set gains a pending set (a timelocked SECURITY change on every record), the crank lands with no 6214; a lone heavy later slice is retried one chain at a time', async () => {
-      const now = await chainNow(local)
-      pendingAt = now + 86_400n
-      // each set's chains get one pending set (keyed by the set they are on): 8 sets, each with
-      // a pending one, never a ninth pair
-      for (const [i, s] of chains.entries())
-        await cct().schedulePoolGroupCCVs({
-          getChain: evm.getChain,
-          ...ref,
-          remoteChainSelector: s,
-          outbound: maxList(9 + currentSet(i)),
-          inbound: maxList(9 + currentSet(i)),
-          activatesAt: pendingAt,
-          wallet: wallet(owner),
-        })
-      await cct().schedulePoolGroupCCVs({
-        getChain: evm.getChain,
-        ...ref,
-        outbound: maxList(16),
-        inbound: maxList(16),
-        activatesAt: pendingAt,
-        budget: { lookupTableAddresses: tables },
-        wallet: wallet(owner),
-      })
-      await cct()
-        .syncPoolGroupRecords({
-          ...ref,
-          budget: { lookupTableAddresses: tables },
-          wallet: wallet(owner),
-        })
-        .catch(() => undefined)
-      const { rows, shape } = await sync('R3-2 pending everywhere', [A])
-      const lone = shape.filter(
-        (t) => t.length === 1 && t[0]!.length === 1 && t[0]![0] === 1,
-      ).length
-      const sec = await mintSection(local, A)
-      evidence('R3-2 / 8', {
-        txs: rows.length,
-        oneChainSlices: lone,
-        sets: sec?.sets.length,
-        entries: sec?.chains.length,
-      })
-      assert.ok(rows.every((r) => r.landed <= r.limit))
-      assert.equal(sec?.chains.length, CHAINS)
     })
 
     it('Squads nit: a Squads-executed member crank with later slices near the bound: split, executes', async () => {
@@ -523,8 +483,8 @@ describe(
         tokenAddress: A,
         remoteChainSelector: c1,
       })
-      // exit 3: c1's record back on the schedule its set-mates hold (a pair the map holds); c1
-      // back on the copy
+      // exit 3: c1's record back on the set its set-mates hold (a set the map holds); c1 back on
+      // the copy
       await cct().activatePoolGroupCCVsNow({
         getChain: evm.getChain,
         ...ref,
@@ -532,16 +492,6 @@ describe(
         outbound: maxList(currentSet(20)),
         inbound: maxList(currentSet(20)),
         confirmCCVChanges: confirmAll(c1),
-        budget: { lookupTableAddresses: tables },
-        wallet: wallet(owner),
-      })
-      await cct().schedulePoolGroupCCVs({
-        getChain: evm.getChain,
-        ...ref,
-        remoteChainSelector: c1,
-        outbound: maxList(9 + currentSet(20)),
-        inbound: maxList(9 + currentSet(20)),
-        activatesAt: pendingAt,
         budget: { lookupTableAddresses: tables },
         wallet: wallet(owner),
       })
@@ -577,6 +527,51 @@ describe(
       assert.match(err, /MintCcvMapFull/)
       assert.notEqual(lane1.ccvFromMint, true)
       assert.equal(after3.ccvFromMint, true)
+    })
+    it('R3-2 and scenario 8: every set gains a pending set (a timelocked SECURITY change on every record), the crank lands with no 6214; a lone heavy later slice is retried one chain at a time', async () => {
+      const now = await chainNow(local)
+      pendingAt = now + 86_400n
+      // each set's chains get one pending set (keyed by the set they are on): 8 sets, each with
+      // a pending one, never a ninth pair
+      for (const [i, s] of chains.entries())
+        await cct().schedulePoolGroupCCVs({
+          getChain: evm.getChain,
+          ...ref,
+          remoteChainSelector: s,
+          outbound: maxList(9 + currentSet(i)),
+          inbound: maxList(9 + currentSet(i)),
+          activatesAt: pendingAt,
+          wallet: wallet(owner),
+        })
+      await cct().schedulePoolGroupCCVs({
+        getChain: evm.getChain,
+        ...ref,
+        outbound: maxList(16),
+        inbound: maxList(16),
+        activatesAt: pendingAt,
+        budget: { lookupTableAddresses: tables },
+        wallet: wallet(owner),
+      })
+      await cct()
+        .syncPoolGroupRecords({
+          ...ref,
+          budget: { lookupTableAddresses: tables },
+          wallet: wallet(owner),
+        })
+        .catch(() => undefined)
+      const { rows, shape } = await sync('R3-2 pending everywhere', [A])
+      const lone = shape.filter(
+        (t) => t.length === 1 && t[0]!.length === 1 && t[0]![0] === 1,
+      ).length
+      const sec = await mintSection(local, A)
+      evidence('R3-2 / 8', {
+        txs: rows.length,
+        oneChainSlices: lone,
+        sets: sec?.sets.length,
+        entries: sec?.chains.length,
+      })
+      assert.ok(rows.every((r) => r.landed <= r.limit))
+      assert.equal(sec?.chains.length, CHAINS)
     })
   },
 )
