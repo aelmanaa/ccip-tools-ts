@@ -133,7 +133,7 @@ describe(
         steps: state.steps.map((s) => s.operation),
       })
       assert.equal(on2i.parity.rateLimitDecimals, null, 'unbound after both upgrades')
-      assert.equal(state.programStage, '2i-b3a')
+      assert.equal(state.programStage, '2i-d')
     })
 
     it('fenced and grown to 256 chains with the SDK record-table follow-ups', async () => {

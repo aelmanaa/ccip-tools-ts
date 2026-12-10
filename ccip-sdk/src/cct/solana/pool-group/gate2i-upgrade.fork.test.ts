@@ -169,9 +169,9 @@ describe(
       await stopAll(evm, local)
     })
 
-    it('getPoolGroup2iState: stage 2i-b3a, 2h-shaped group, runbook steps in order', async () => {
+    it('getPoolGroup2iState: stage 2i-d, 2h-shaped group, runbook steps in order', async () => {
       const s = await cctOf(local).getPoolGroup2iState({ ...g.group, lanes: lanes() })
-      assert.equal(s.programStage, '2i-b3a')
+      assert.equal(s.programStage, '2i-d')
       assert.equal(s.groupShape, '2h')
       assert.equal(s.lanes.length, MEMBERS)
       assert.ok(

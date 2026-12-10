@@ -43,6 +43,8 @@ export type LocalRulesExt = {
   blocked?: Uint8Array[]
   listAnswerOverride?: Uint8Array | null
   postFeeCap?: bigint
+  /** `get_remote_token`'s return data, as is (note 45, provider source). */
+  remoteTokenAnswer?: Uint8Array | null
 }
 
 const settingsArg = (s: LocalRulesSettings) => ({
@@ -82,7 +84,7 @@ export function localSetExtIx(admin: PublicKey, rules: PublicKey, ext: LocalRule
     data: coder.instruction.encode('setExt', {
       ext: {
         scopedLatch: ext.scopedLatch ?? false,
-        remoteTokenAnswer: null,
+        remoteTokenAnswer: ext.remoteTokenAnswer ? Buffer.from(ext.remoteTokenAnswer) : null,
         uidAnswer: null,
         blocked: (ext.blocked ?? []).map((b) => Buffer.from(b)),
         listAnswerOverride: ext.listAnswerOverride ? Buffer.from(ext.listAnswerOverride) : null,

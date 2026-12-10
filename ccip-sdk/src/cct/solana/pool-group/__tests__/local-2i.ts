@@ -6,7 +6,8 @@
  * lookup tables, one EVM lane on Sepolia) preloaded as accounts. Nothing reads a remote cluster.
  *
  * Inputs, all outside the repository (`POOL_GROUPS_2I_GATE_DIR`, default
- * `~/projects/docs-cct-foundry-notes/solana-groups/runs/40-sdk-fork-gate`):
+ * `~/projects/docs-cct-foundry-notes/solana-groups/runs/45-sdk-final-fork`; round 1-2 used
+ * `runs/40-sdk-fork-gate` with programs at 8047eab):
  * - `snapshot/env.json` and `snapshot/accounts/*.json`: the environment, exported by the program
  *   repo's Go test env (`TestEnv.WithTrafficConfig`), lookup tables made active from slot 0;
  * - `programs/*.so`: the CCIP programs built at the pool program's commit;
@@ -51,24 +52,24 @@ import { SIMULATION_PAYER } from '../../../../solana/utils.ts'
 
 export const GATE_DIR =
   process.env.POOL_GROUPS_2I_GATE_DIR ??
-  join(homedir(), 'projects/docs-cct-foundry-notes/solana-groups/runs/40-sdk-fork-gate')
+  join(homedir(), 'projects/docs-cct-foundry-notes/solana-groups/runs/45-sdk-final-fork')
 
-/** The final 2i pool program (`7915cf6` = `8047eab` sources), sBPFv1, local program id. */
+/** The final 2i-d pool program (`9aa10b7`, the 2i-d release gate's v1 build), local program id. */
 export const POOL_GROUPS_2I_SO =
   process.env.POOL_GROUPS_2I_SO ??
   join(
     homedir(),
-    'projects/docs-cct-foundry-notes/solana-groups/runs/2i-final-gate/artifacts/burnmint_token_pool-7915cf6-v1.so',
+    'projects/docs-cct-foundry-notes/solana-groups/runs/2i-d-gate/artifacts/burnmint_token_pool-9aa10b7-v1.so',
   )
 export const POOL_GROUPS_2I_SHA256 =
-  '7becc86f73a2d7fa85198ac1ab993b0bcb173deaa5ff7edc9227022c39d71ad9'
+  'a82f15d50dbaf1615ab1673c68fe50fff73895e64b637b027923910675a314d1'
 /** The same sources with `short-governance-delays` (test only). */
 export const POOL_GROUPS_2I_SHORT_SO = join(
   homedir(),
-  'projects/docs-cct-foundry-notes/solana-groups/runs/2i-final-gate/artifacts/burnmint_token_pool-7915cf6-short-delays.so',
+  'projects/docs-cct-foundry-notes/solana-groups/runs/2i-d-gate/artifacts/burnmint_token_pool-9aa10b7-short-delays.so',
 )
 export const POOL_GROUPS_2I_SHORT_SHA256 =
-  'e369ac49a0d8ad79ac9101a845c59a8e677c388cc334dddc868c0050371c53be'
+  'e1abaded543d578e06187281e95e8d4bc6b7497774d600110dc1787c98a2ebd5'
 
 /** The 64-lock limit of every public cluster: the validator would otherwise allow 128. */
 const INCREASE_TX_ACCOUNT_LOCK_LIMIT = '9LZdXeKGeBV6hRLdxS1rHbHoEUsKqesCC2ZAPTPKJAbK'

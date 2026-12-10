@@ -150,9 +150,10 @@ export async function pausedLanes(
 
 /** The mint's CCV section (the first one after its `State` tail), or `null`. */
 export async function mintSection(local: Local2i, mint: string): Promise<MintCcvSection | null> {
-  const info = await local.connection.getAccountInfo(
+  // not `getAccountInfo`: SolanaChain memoizes it for 5 s on the shared connection (note 45)
+  const [info] = await local.connection.getMultipleAccountsInfo([
     deriveTokenPoolConfigPda(local.pool, new PublicKey(mint)),
-  )
+  ])
   if (!info) throw new Error('no State')
   const at = info.data.indexOf(MINT_CCV_SECTION_MARKER)
   if (at < 0) return null
@@ -168,9 +169,10 @@ export async function mintSection(local: Local2i, mint: string): Promise<MintCcv
 
 /** Length of the mint's pool `State`. */
 export async function stateLength(local: Local2i, mint: string): Promise<number> {
-  const info = await local.connection.getAccountInfo(
+  // not `getAccountInfo`: SolanaChain memoizes it for 5 s on the shared connection (note 45)
+  const [info] = await local.connection.getMultipleAccountsInfo([
     deriveTokenPoolConfigPda(local.pool, new PublicKey(mint)),
-  )
+  ])
   return info?.data.length ?? 0
 }
 
@@ -218,7 +220,7 @@ export async function laneRaw(local: Local2i, mint: string, selector: bigint) {
   const { deriveTokenPoolChainConfigV2Pda } = await import('../../../../solana/token-pool.ts')
   const { decodePoolGroupChainConfigV2 } = await import('../accounts.ts')
   const address = deriveTokenPoolChainConfigV2Pda(local.pool, selector, new PublicKey(mint))
-  const info = await local.connection.getAccountInfo(address)
+  const info = (await local.connection.getMultipleAccountsInfo([address]))[0]
   if (!info) throw new Error('no lane')
   return decodePoolGroupChainConfigV2(info.data, address.toBase58())
 }

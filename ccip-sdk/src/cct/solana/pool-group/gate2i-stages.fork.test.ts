@@ -120,12 +120,13 @@ describe(
       })
     })
 
-    it('item 22: 224494d → 2i-b3a; the final 7915cf6 → 2i-b3a', async () => {
+    it('item 22: 224494d → 2i-b3a; the final 9aa10b7 → 2i-d', async () => {
       await local.upgradePool(STAGE_SO('224494d'))
       assert.ok((await features()).includes('parity2iB3a'))
       await local.upgradePool(POOL_GROUPS_2I_SO)
       const f = await features()
       assert.ok(f.includes('parity2iB3a'), String(f))
+      assert.ok(f.includes('parity2iD'), String(f))
       // the b3a builder passes the stage gate now (no member to sync: nothing to build)
       const built = await cctOf(local).generateUnsignedSyncPoolGroupMemberCCVs({
         ...group,
