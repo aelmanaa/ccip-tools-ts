@@ -806,7 +806,7 @@ describe('SolanaTokenManager (cct/solana)', () => {
 })
 
 describe('cct/solana entry point', () => {
-  it('exposes only the manager, the pool taxonomy, the shared tuples, the planner step tuples, the Squads converters and the durable-nonce helper at runtime', () => {
+  it('exposes only the manager, the pool taxonomy, the shared tuples, the planner step tuples, the Squads converters, the durable-nonce helper and the follow-up params helper at runtime', () => {
     assert.deepEqual(Object.keys(cctSolana).sort(), [
       'DEFAULT_WRITABLE_INDEXES',
       'MULTI_TOKEN_POOL_LANE_CHECKS',
@@ -827,6 +827,7 @@ describe('cct/solana entry point', () => {
       'deriveTokenPoolSignerPda',
       'isSolanaTokenPoolType',
       'parseMultiTokenPoolSnapshot',
+      'poolGroupFollowUpParams',
       'resolveTokenPoolProgram',
       'serializeMultiTokenPoolSnapshot',
       'toPoolGroupSquadsBatch',
