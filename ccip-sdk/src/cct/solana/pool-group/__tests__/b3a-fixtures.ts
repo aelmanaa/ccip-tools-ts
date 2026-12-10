@@ -3,12 +3,26 @@
  * with sections, a lane flagged `CCV_FROM_MINT` (or not).
  */
 
+import { Buffer } from 'buffer'
+
 import { PublicKey } from '@solana/web3.js'
 
-import { poolGroupsCoder } from '../accounts.ts'
-import { CCV, GROUP, MINT, bn, chainConfigV2Data } from '../fixtures.test.helpers.ts'
+import { deriveTokenPoolChainConfigV2Pda } from '../../../../solana/token-pool.ts'
+import { deriveTokenPoolConfigPda } from '../../programs/token-pool.ts'
+import { poolGroupPdas, poolGroupsCoder } from '../accounts.ts'
+import {
+  type Accounts,
+  CCV,
+  GROUP,
+  MINT,
+  PROGRAM,
+  bn,
+  chainConfigV2Data,
+  groupChainData,
+} from '../fixtures.test.helpers.ts'
 import { MINT_CCV_SECTION_MARKER, STATE_SECTION_HEADER_LEN } from '../mint-ccv.ts'
-import { boundState } from './b1-fixtures.ts'
+import { field } from '../operations/write-common.ts'
+import { boundState, groupAccounts, memberData, put } from './b1-fixtures.ts'
 
 /** A stored set: the lists in force and, optionally, a pending set. */
 export type StoredSet = {
@@ -101,3 +115,66 @@ export function flaggedLane(
   if (o.flagged ?? true) v2.writeUInt8(v2.readUInt8(at) | (1 << 1), at)
   return v2
 }
+
+/** A lane's `ChainConfigV2` PDA. */
+export const v2Of = (c: bigint, mint = MINT) => deriveTokenPoolChainConfigV2Pda(PROGRAM, c, mint)
+
+/** `data` with every occurrence of `MINT`'s bytes replaced by `mint`'s. */
+export function withMint(data: Buffer, mint: PublicKey): Buffer {
+  const out = Buffer.from(data)
+  const from = MINT.toBuffer()
+  for (let at = out.indexOf(from); at >= 0; at = out.indexOf(from, at + 32))
+    mint.toBuffer().copy(out, at)
+  return out
+}
+
+/**
+ * A group whose chains carry records with `ccvs[c]` (default: `[CCV]`; the group default has none,
+ * so a record with CCVs is chain-specific), member `mint` assigned the group's records, its `State`
+ * with `sections`, and a lane per chain (`flagged`, `sources`).
+ */
+export function crank(
+  o: {
+    chains?: bigint[]
+    ccvs?: (c: bigint) => PublicKey[]
+    lanes?: (c: bigint) => { flagged?: boolean; sources?: [number, number, number, number] } | null
+    sections?: Buffer[]
+    mints?: PublicKey[]
+    accounts?: Accounts
+  } = {},
+): Accounts {
+  const chains = o.chains ?? [1n]
+  const accounts =
+    o.accounts ??
+    groupAccounts({
+      inline: [],
+      patch: (v) => Object.assign(v, { chainSelectors: chains.map(bn) }),
+    })
+  for (const c of chains)
+    put(
+      accounts,
+      poolGroupPdas.groupChain(PROGRAM, GROUP, c),
+      groupChainData({ selector: c, ccvs: o.ccvs ? o.ccvs(c) : [CCV] }),
+    )
+  for (const mint of o.mints ?? [MINT]) {
+    put(
+      accounts,
+      poolGroupPdas.groupMember(PROGRAM, mint),
+      withMint(memberData({ refs: [0, 0, 0, 0, 0, 0], laneCount: 0 }), mint),
+    )
+    put(
+      accounts,
+      deriveTokenPoolConfigPda(PROGRAM, mint),
+      Buffer.concat([withMint(boundState(1), mint), ...(o.sections ?? [])]),
+    )
+    for (const c of chains) {
+      const l = o.lanes ? o.lanes(c) : { flagged: false }
+      if (l) put(accounts, v2Of(c, mint), flaggedLane({ ...l, mint }))
+    }
+  }
+  return accounts
+}
+
+/** The decoded `sync_member_ccvs` params of an instruction. */
+export const paramsOf = (ix: { data: Buffer }) =>
+  field(poolGroupsCoder.instruction.decode(ix.data)!.data, 'params')
