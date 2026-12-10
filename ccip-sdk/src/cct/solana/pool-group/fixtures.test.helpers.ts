@@ -592,3 +592,7 @@ export function poolGroupSectionsFixture(): IdlPolicySections {
   Object.assign(v.rateLimit.outbound, { enabled: true, capacity: bn(100), rate: bn(1) })
   return v
 }
+
+/** A follow-up's `inputs` field by name (the inputs are typed per op; tests read them generically). */
+export const inputOf = (f: { inputs?: object } | undefined, key: string): unknown =>
+  f?.inputs ? Reflect.get(f.inputs, key) : undefined

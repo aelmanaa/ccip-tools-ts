@@ -9265,6 +9265,14 @@ export {
   POOL_GROUP_RATE_LIMIT_BINDING_STEPS,
 } from './pool-group/planners/types.ts'
 export type * from './pool-group/write-types.ts'
+export type {
+  PoolGroupExternalStep,
+  PoolGroupFollowUpInputs,
+  PoolGroupFollowUpOperation,
+  PoolGroupFollowUpTargets,
+  PoolGroupWriteFollowUp,
+  PoolGroupWriteOperationName,
+} from './pool-group/follow-ups.ts'
 export { withPoolGroupDurableNonce } from './pool-group/packer.ts'
 export { toPoolGroupSquadsBatch, toPoolGroupSquadsTransaction } from './pool-group/squads.ts'
 export { POOL_GROUP_FEATURES, POOL_GROUP_POLICY_CLASSES } from './pool-group/types.ts'

@@ -37,6 +37,7 @@ import {
 } from '../accounts.ts'
 import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, toBigInt } from '../decode.ts'
 import { groupSyncDirtiesSecurity, groupSyncMeta, groupSyncOpenSlot } from '../fence.ts'
+import { followUp } from '../follow-ups.ts'
 import type { IdlPolicySections } from '../lane.ts'
 import {
   createPoolGroupProgram,
@@ -611,10 +612,10 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
         'assign.records': records.map((r) => r.toBase58()),
       },
       ...((groupBits.length || mintCopyMoved || deferred.length) && {
-        followUps: () => [
+        followUps: (): PoolGroupFollowUp[] => [
           ...(deferred.length
             ? [
-                {
+                followUp({
                   operation: 'resyncPoolGroupMemberLanes',
                   reason:
                     "resync: false left the members' lanes on their old assignment (stale: every transfer fails LaneAssignmentStale): resync them (permissionless) before the other follow-ups",
@@ -622,10 +623,10 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
                     tokenAddresses: [...new Set(deferred.map((l) => l.mint.toBase58()))],
                     remoteChainSelectors: [...new Set(deferred.map((l) => l.selector))],
                   },
-                },
+                }),
               ]
             : []),
-          ...groupBits.map(({ selector, mints }) => ({
+          ...groupBits.map(({ selector, mints }): PoolGroupFollowUp => ({
             operation: 'setPoolGroupChainLanes',
             reason: `the members back on the group's records are still listed in the group's subset for chain ${selector} from before: their lanes there are admitted as listed; remove them if that is not wanted (FR2.3)`,
             inputs: { remoteChainSelector: selector, removeTokens: mints },
@@ -635,14 +636,14 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
           // the resynced lanes back on with their records and takes the others off
           ...(mintCopyMoved
             ? [
-                {
+                followUp({
                   operation: 'syncPoolGroupMemberCCVs',
                   reason: `a SECURITY move takes the members' lanes off the mint-level CCV copy: sync the members for their new source (permissionless${deferred.length ? ', after the lane resync above: it serves only lanes that follow the new source' : ''}) so the lanes read it again; lanes it leaves on their own copy need syncPoolGroupCCVs`,
                   inputs: {
                     ...(policyId !== null && { policyId }),
                     tokenAddresses: members.map((m) => m.mint),
                   },
-                },
+                }),
               ]
             : []),
         ],
@@ -1103,33 +1104,25 @@ export class GetPoolGroupUnresyncableExitPlan extends SolanaQuery<
     const lanes = unresyncable.map((u) => u.lane)
     const owner = pool!.state.owner.toBase58()
     const policies = member!.policyIds.filter((id): id is number => id !== null)
-    const steps: PoolGroupFollowUp[] = [
-      ...(lanes.length
-        ? [
-            {
-              operation: 'setPoolGroupMemberRemoteTokens',
-              reason: `the token owner ${owner} signs: it drops the chains of the lanes no resync can fix and closes them (a close the token owner signs is not refused as stale). A close needs each lane paused outbound (setPoolGroupLanePause first) or its remote side confirmed stopped sending (confirmRemoteOutboundStopped, listed here: confirm it only once true), and its inbound messages in flight drained (confirmInFlightDrained)`,
-              inputs: {
-                payer: owner,
-                removeChains: lanes,
-                confirmDroppedLanes: lanes,
-                closeDroppedLanes: true,
-                confirmInFlightDrained: lanes,
-                confirmRemoteOutboundStopped: lanes,
-              },
-            },
-          ]
-        : []),
-      ...(leave
-        ? [
-            {
-              operation: 'closePoolGroupMembers',
-              reason: `the token owner leaves; the leave passes every Policy the member is assigned (${policies.length ? policies.join(', ') : 'none'}), as the SDK builds it. Any other driven lane must be closed first (or use removeMultiTokenPoolToken, which orders the pauses, drains, closes and the leave)`,
-              inputs: { payer: owner, tokenAddresses: [mint.toBase58()] },
-            },
-          ]
-        : []),
-    ]
+    const drop: PoolGroupFollowUp = {
+      operation: 'setPoolGroupMemberRemoteTokens',
+      reason: `the token owner ${owner} signs: it drops the chains of the lanes no resync can fix and closes them (a close the token owner signs is not refused as stale). A close needs each lane paused outbound (setPoolGroupLanePause first) or its remote side confirmed stopped sending (confirmRemoteOutboundStopped, listed here: confirm it only once true), and its inbound messages in flight drained (confirmInFlightDrained)`,
+      context: { signer: owner },
+      inputs: {
+        removeChains: lanes,
+        confirmDroppedLanes: lanes,
+        closeDroppedLanes: true,
+        confirmInFlightDrained: lanes,
+        confirmRemoteOutboundStopped: lanes,
+      },
+    }
+    const close: PoolGroupFollowUp = {
+      operation: 'closePoolGroupMembers',
+      reason: `the token owner leaves; the leave passes every Policy the member is assigned (${policies.length ? policies.join(', ') : 'none'}), as the SDK builds it. Any other driven lane must be closed first (or use removeMultiTokenPoolToken, which orders the pauses, drains, closes and the leave)`,
+      context: { signer: owner },
+      inputs: { tokenAddresses: [mint.toBase58()] },
+    }
+    const steps: PoolGroupFollowUp[] = [...(lanes.length ? [drop] : []), ...(leave ? [close] : [])]
     return {
       tokenOwner: owner,
       unresyncable: unresyncable.map((u) => ({ ...u.lane, reason: u.reason })),

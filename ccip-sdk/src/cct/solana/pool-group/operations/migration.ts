@@ -40,6 +40,7 @@ import {
 } from '../accounts.ts'
 import { POOL_GROUP_POLICY_TYPES, decodeParity, toBigInt } from '../decode.ts'
 import { flagWriterMetas, isFencedGroup } from '../fence.ts'
+import { lanesByChain } from '../follow-ups.ts'
 import {
   type IdlPolicySections,
   type PoolGroupLaneState,
@@ -689,14 +690,15 @@ export class MigratePoolGroupLanes extends PoolGroupWriteOperation<
       },
       judgeEach: true,
       ...(!acknowledged && {
-        partition: {
-          operation: this.name,
-          inputs: (lanes) => ({
+        partition: (lanes, reason): PoolGroupFollowUp => ({
+          operation: 'migratePoolGroupLanes',
+          reason,
+          inputs: {
             remoteChainSelector: selector,
             tokenAddresses: lanes.map((l) => l.tokenAddress),
             acknowledgeFailClosedLanes: lanes,
-          }),
-        },
+          },
+        }),
       }),
       findings,
       expected,
@@ -1178,20 +1180,13 @@ export class StampPoolGroupLaneRateLimits extends PoolGroupWriteOperation<
       expected,
       expectedEvents: out.length ? ['LaneRateLimitStamped'] : [],
       extra: { lanes: out, notMigrated },
-      followUps: () => [
-        ...(notMigrated.length
-          ? [
-              {
-                operation: 'migratePoolGroupLanes',
-                reason:
-                  'these linked lanes are at revision 0: the crank refuses them (LaneNotMigrated); migrate them, then stamp',
-                inputs: {
-                  remoteChainSelector: selector,
-                  tokenAddresses: notMigrated.map((l) => l.tokenAddress),
-                },
-              },
-            ]
-          : []),
+      followUps: (): PoolGroupFollowUp[] => [
+        ...lanesByChain(notMigrated).map((inputs): PoolGroupFollowUp => ({
+          operation: 'migratePoolGroupLanes',
+          reason:
+            'these linked lanes are at revision 0: the crank refuses them (LaneNotMigrated); migrate them, then stamp',
+          inputs,
+        })),
         ...laneTable,
       ],
     }
@@ -1784,7 +1779,7 @@ export function parityMigrationFollowUps(group: {
         "the group's RATE_LIMIT records are unbound, which freezes onboarding (links, joins, materializations) until bound: bind them once the records are migrated (uniform targets right away; mixed ones after the lanes)",
     },
     // per chain, before the lanes: the G1 repair and the refill (review S8d minor 10)
-    ...group.chainSelectors.flatMap((remoteChainSelector) => [
+    ...group.chainSelectors.flatMap((remoteChainSelector): PoolGroupFollowUp[] => [
       {
         operation: 'initPoolGroupLaneFtfBuckets',
         reason: `give the lanes toward ${remoteChainSelector} with RATE_LIMIT from a record their group-governed FTF override before migrating them (permissionless): a lane migrated without it refuses faster-than-finality transfers (FtfRateLimitBucketMissing)`,
@@ -1792,8 +1787,8 @@ export function parityMigrationFollowUps(group: {
       },
       {
         operation: 'resetPoolGroupLaneBuckets',
-        reason: `refill the repaired lanes toward ${remoteChainSelector} (the new FTF buckets start empty): the lanes initPoolGroupLaneFtfBuckets lists, by RATE_LIMIT source`,
-        inputs: { remoteChainSelector, policyId: 'bySource' },
+        reason: `refill the repaired lanes toward ${remoteChainSelector} (the new FTF buckets start empty): the lanes initPoolGroupLaneFtfBuckets lists (tokenAddresses), by RATE_LIMIT source`,
+        knownInputs: { remoteChainSelector, policyId: 'bySource' },
       },
       {
         operation: 'migratePoolGroupLanes',

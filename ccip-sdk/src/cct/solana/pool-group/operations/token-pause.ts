@@ -60,6 +60,7 @@ import type {
   GetPoolGroupTokenPausePlanParams,
   GetPoolGroupTokenPausePlanResult,
   PoolGroupLaneKey,
+  PoolGroupTokenPauseProposal,
 } from '../types.ts'
 import {
   type PoolGroupWritePlan,
@@ -764,20 +765,20 @@ export function pauseSlotPlan(
   const token = mint.toBase58()
   const owner = tokenOwner.toBase58()
   const pauser = `PAUSER_ROLE of ${group.toBase58()} (or its owner ${groupOwner.toBase58()})`
-  const pause = (signers: string[], reason: string) => ({
-    operation: 'setPoolGroupTokenPause' as const,
+  const pause = (signers: string[], reason: string): PoolGroupTokenPauseProposal => ({
+    operation: 'setPoolGroupTokenPause',
     signers,
     reason,
-    inputs: { tokenAddress: token, pausedOutbound: true, pausedInbound: true },
+    inputs: { tokenAddresses: [token], pausedOutbound: true, pausedInbound: true },
   })
-  const lanePauses = selectors.length
+  const lanePauses: PoolGroupTokenPauseProposal[] = selectors.length
     ? [
         {
-          operation: 'setPoolGroupLanePause' as const,
+          operation: 'setPoolGroupLanePause',
           signers: [pauser],
           reason: "the token's lanes linked to this group pause without the slot (P-G a5)",
           inputs: {
-            tokenAddresses: [token],
+            tokenAddress: token,
             remoteChainSelectors: [...selectors],
             pausedOutbound: true,
             pausedInbound: true,
@@ -785,12 +786,13 @@ export function pauseSlotPlan(
         },
       ]
     : []
-  const join = {
-    operation: 'joinPoolGroup' as const,
+  // the join needs the member's remote tokens (poolGroupMembers), which only its owner knows
+  const join = (reason: string): PoolGroupTokenPauseProposal => ({
+    operation: 'joinPoolGroup',
     signers: [owner],
-    reason: 'the token joins this group, whose bound membership takes the slot',
-    inputs: { tokenAddress: token },
-  }
+    reason: `${reason} (joinPoolGroup with poolGroupMembers: this token and its remote tokens)`,
+    context: { tokenAddress: token },
+  })
   if (tail.layout !== 'group64')
     return {
       slot: 'free',
@@ -805,22 +807,19 @@ export function pauseSlotPlan(
       tokenOwner: owner,
       proposals: [pause([pauser], 'the slot was released: the PAUSER takes it alone')],
     }
+  const bind: PoolGroupTokenPauseProposal = {
+    operation: 'bindPoolGroupMembers',
+    signers: [pauser],
+    reason: "an unbound member: binding it keeps the slot this group's for good",
+    inputs: { tokenAddresses: [token] },
+  }
   if (holder === group.toBase58())
     return {
       slot: 'own',
       tokenOwner: owner,
       proposals: [
         pause([pauser], 'this group holds the slot'),
-        ...(tail.member || tail.left
-          ? []
-          : [
-              {
-                operation: 'bindPoolGroupMembers' as const,
-                signers: [pauser],
-                reason: "an unbound member: binding it keeps the slot this group's for good",
-                inputs: { tokenAddresses: [token] },
-              },
-            ]),
+        ...(tail.member || tail.left ? [] : [bind]),
       ],
     }
   if (tail.member)
@@ -830,10 +829,9 @@ export function pauseSlotPlan(
       tokenOwner: owner,
       proposals: [
         ...lanePauses,
-        {
-          ...join,
-          reason: `the token is a bound member of ${holder} (MintIsMemberOfOtherGroup): it leaves that group first, then joins this one`,
-        },
+        join(
+          `the token is a bound member of ${holder} (MintIsMemberOfOtherGroup): it leaves that group first, then joins this one`,
+        ),
       ],
     }
   if (tail.left)
@@ -843,7 +841,7 @@ export function pauseSlotPlan(
       tokenOwner: owner,
       proposals: [
         {
-          operation: 'releasePoolGroupLeftSlot' as const,
+          operation: 'releasePoolGroupLeftSlot',
           signers: [owner],
           reason: `the token left ${holder}: its owner releases the slot (after the release delay, no lane linked there), then the PAUSER takes it alone`,
           inputs: { tokenAddress: token, poolGroupAddress: holder },
@@ -866,7 +864,7 @@ export function pauseSlotPlan(
           `${holder} holds the slot paused (TokenPauseHeldByOtherGroup): the token owner co-signs`,
         ),
         ...lanePauses,
-        join,
+        join('the token joins this group, whose bound membership takes the slot'),
       ],
     }
   return {

@@ -22,6 +22,7 @@ import {
 } from '../accounts.ts'
 import { POOL_GROUP_POLICY_TYPES, toBigInt } from '../decode.ts'
 import { isFencedGroup } from '../fence.ts'
+import { lanesByChain } from '../follow-ups.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import { laneOnMintCopy } from '../mint-ccv.ts'
 import {
@@ -247,20 +248,14 @@ export function runbookSteps(
   opts: { memberSync?: boolean } = {},
 ): PoolGroupFollowUp[] {
   const byChain = (
-    operation: string,
+    operation:
+      | 'initPoolGroupLaneFtfBuckets'
+      | 'migratePoolGroupLanes'
+      | 'stampPoolGroupLaneRateLimits',
     reason: string,
     of: readonly PoolGroupLane2iState[],
   ): PoolGroupFollowUp[] =>
-    [...new Set(of.map((l) => l.remoteChainSelector))].map((remoteChainSelector) => ({
-      operation,
-      reason,
-      inputs: {
-        remoteChainSelector,
-        tokenAddresses: of
-          .filter((l) => l.remoteChainSelector === remoteChainSelector)
-          .map((l) => l.tokenAddress),
-      },
-    }))
+    lanesByChain(of).map((inputs): PoolGroupFollowUp => ({ operation, reason, inputs }))
   const oldRecords = records.filter((r) => r.version < 2).map((r) => r.remoteChainSelector)
   // one follow-up in the op's own params (`group`, `policyIds`), recheck N5
   const migrate: PoolGroupFollowUp[] =

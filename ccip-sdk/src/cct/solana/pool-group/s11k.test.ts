@@ -46,6 +46,7 @@ import {
   bn,
   chainWith,
   groupChainData,
+  inputOf,
 } from './fixtures.test.helpers.ts'
 import { decodeMintCcvSection, isMintCcvFailure } from './mint-ccv.ts'
 import { GetPoolGroupChains, POOL_GROUP_FENCE_OPERATIONS } from './operations/group-sync.ts'
@@ -1024,7 +1025,7 @@ describe('S11k: phase 3 fix round, b2 others', () => {
     )
     // gate 40 round 2 (F-7): the table with room only; no new table
     assert.deepEqual(
-      out.map((f) => [f.operation, f.inputs?.lookupTable]),
+      out.map((f) => [f.operation, inputOf(f, 'lookupTable')]),
       [['extendLookupTable', room.toBase58()]],
     )
   })
@@ -1059,7 +1060,7 @@ describe('S11k: phase 3 fix round, b2 others', () => {
       GROUP.toBase58(),
     )
     assert.deepEqual(
-      out.map((f) => [f.operation, f.inputs?.lookupTable]),
+      out.map((f) => [f.operation, inputOf(f, 'lookupTable')]),
       [['extendLookupTable', recordTable.toBase58()]],
     )
     // a group with no chain yet: its group-only table is its record table (gate 40 item 28)
@@ -1072,7 +1073,7 @@ describe('S11k: phase 3 fix round, b2 others', () => {
       GROUP.toBase58(),
     )
     assert.deepEqual(
-      first.map((f) => [f.operation, f.inputs?.lookupTable]),
+      first.map((f) => [f.operation, inputOf(f, 'lookupTable')]),
       [['extendLookupTable', joinTable.toBase58()]],
     )
   })
@@ -1104,7 +1105,7 @@ describe('S11k: phase 3 fix round, b2 others', () => {
     assert.deepEqual(
       (await ask([records[256]!], [records[258]!])).map((f) => [
         f.operation,
-        f.inputs?.lookupTable,
+        inputOf(f, 'lookupTable'),
       ]),
       [['extendLookupTable', b.toBase58()]],
     )

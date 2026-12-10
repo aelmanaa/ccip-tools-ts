@@ -652,13 +652,22 @@ export class CreatePoolGroup extends PoolGroupWriteOperation<
       expected,
       extra,
       ...((deferredChains.length || deferredGrants) && {
-        followUps: () => [
+        // runnable as returned: the same id, roles and chains (a resume builds only what is missing)
+        followUps: (): PoolGroupFollowUp[] => [
           {
             operation: 'createPoolGroup',
             reason: `grants or chain(s) did not fit the first transaction and need the group it creates: once it has landed, run createPoolGroup again with the same poolGroupId, initialRoles and initialChains (a resume builds only what is missing)`,
             inputs: {
               poolGroupId: groupId.toBase58(),
               initialChains: deferredChains.length ? deferredChains : missing,
+              ...(Object.keys(parsed.grants).length && {
+                initialRoles: Object.fromEntries(
+                  Object.entries(parsed.grants).map(([role, holders]) => [
+                    role,
+                    holders.map((h) => h.toBase58()),
+                  ]),
+                ),
+              }),
             },
           },
         ],
@@ -1079,13 +1088,8 @@ export function postMigrationFollowUps(
         'only a FEE_COLLECTOR_ROLE holder sets the fee recipient (N1), and the migration grants nobody that role',
       inputs: { role: 'FEE_COLLECTOR_ROLE', account: collector },
     },
-    {
-      operation: 'setPoolGroupFeeRecipient',
-      reason:
-        'join_group refuses a group with no fee recipient (GroupFeeRecipientRequired), and leaving members sweep their in-token fees to it: set it as the FEE_COLLECTOR_ROLE holder',
-      inputs: { authority: collector, feeRecipient: collector },
-    },
-    ...MIGRATION_ONLY_GRANTS.flatMap(([key, role, sliver]) => {
+    feeRecipientFollowUp(collector, collector),
+    ...MIGRATION_ONLY_GRANTS.flatMap(([key, role, sliver]): PoolGroupFollowUp[] => {
       const holder = legacy[key]
       return holder
         ? [
@@ -1099,6 +1103,14 @@ export function postMigrationFollowUps(
     }),
   ]
 }
+
+/** The `setPoolGroupFeeRecipient` step the FEE_COLLECTOR_ROLE holder `collector` runs. */
+const feeRecipientFollowUp = (collector: string, feeRecipient: string): PoolGroupFollowUp => ({
+  operation: 'setPoolGroupFeeRecipient',
+  reason:
+    'join_group refuses a group with no fee recipient (GroupFeeRecipientRequired), and leaving members sweep their in-token fees to it: set it as the FEE_COLLECTOR_ROLE holder',
+  inputs: { authority: collector, feeRecipient },
+})
 
 type ParsedFeeRecipient = ParsedGroupWrite & { feeRecipient: PublicKey }
 
@@ -1548,25 +1560,22 @@ export class AcceptPoolGroupOwnership extends PoolGroupWriteOperation<
     const kept = POOL_GROUP_ROLES.flatMap((role) =>
       roles[role].filter((h) => h !== authority.toBase58()).map((account) => ({ role, account })),
     )
+    const settingsCheck = (table: string): PoolGroupFollowUp => ({
+      operation: 'setPoolGroupSettings',
+      reason: `the hook lookup table ${table} was set by the previous team: check its contents, or replace it with hookLookupTable`,
+    })
     const followUps = (): PoolGroupFollowUp[] => [
-      ...kept.map(({ role, account }) => ({
+      ...kept.map(({ role, account }): PoolGroupFollowUp => ({
         operation: 'revokePoolGroupRole',
         reason: `accepting keeps every role (D3): ${account} still holds ${role}; revoke it if the new team does not want it`,
         inputs: { role, account },
       })),
-      ...ownerLists.map((list) => ({
+      ...ownerLists.map((list): PoolGroupFollowUp => ({
         operation: 'transferPoolGroupListAdmin',
         reason: `the hook list ${list} is administered by the previous owner ${previousOwner}, who must hand it over (acceptPoolGroupListAdmin by the new admin)`,
-        inputs: { list },
+        inputs: { list, proposedAdmin: authority.toBase58() },
       })),
-      ...(hookTable
-        ? [
-            {
-              operation: 'setPoolGroupSettings',
-              reason: `the hook lookup table ${hookTable} was set by the previous team: check its contents, or replace it with hookLookupTable`,
-            },
-          ]
-        : []),
+      ...(hookTable ? [settingsCheck(hookTable)] : []),
     ]
     return {
       group: ref.group,
@@ -1864,7 +1873,7 @@ export async function runPoolGroupMigrationRunbook(
         ).transactions,
       )
       ran.push('setPoolGroupFeeRecipient')
-    } else followUps.push({ ...all[1]!, inputs: { authority: collector, feeRecipient: recipient } })
+    } else followUps.push(feeRecipientFollowUp(collector, recipient))
   }
   return { transactions, ran, followUps: [...followUps, ...all.slice(2)] }
 }

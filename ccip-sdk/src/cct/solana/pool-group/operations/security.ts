@@ -35,6 +35,7 @@ import {
   groupSyncSecurityWritePending,
   isFencedGroup,
 } from '../fence.ts'
+import { ccvSyncFollowUp } from '../follow-ups.ts'
 import { type IdlPolicySections, classBit, isUnread, laneCcvSync } from '../lane.ts'
 import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
@@ -367,14 +368,13 @@ function activateUnlistedFollowUps(
 ): PoolGroupFollowUp[] {
   const selectors =
     target.selector !== undefined ? [target.selector] : t.group.chainSelectors.map(toBigInt)
-  return selectors.map((remoteChainSelector) => ({
-    operation: target.policyId === undefined ? 'syncPoolGroupCCVs' : 'syncPoolGroupPolicyCCVs',
-    reason: `the lanes were not listed (${unlisted}): every lane on the target fails closed until synced`,
-    inputs: {
-      ...(target.policyId !== undefined && { policyId: target.policyId }),
+  return selectors.map((remoteChainSelector) =>
+    ccvSyncFollowUp(
+      target.policyId,
       remoteChainSelector,
-    },
-  }))
+      `the lanes were not listed (${unlisted}): every lane on the target fails closed until synced`,
+    ),
+  )
 }
 
 /** The kept values of a SECURITY write. @internal */
@@ -466,19 +466,19 @@ export class SchedulePoolGroupCCVs extends PoolGroupWriteOperation<
       .remainingAccounts(t.metas)
       .instruction()
     const pending = t.sections.security.pending
+    // one sync per chain the target reaches (a sync takes one chain record)
     const replaced =
       pending && toBigInt(pending.activatesAt) > t.now
-        ? [
-            {
-              operation:
-                target.policyId === undefined ? 'syncPoolGroupCCVs' : 'syncPoolGroupPolicyCCVs',
-              reason: `the schedule replaces the pending set of epoch ${toBigInt(pending.epoch)} (activating at ${toBigInt(pending.activatesAt)}): lanes that copied it must re-sync`,
-              inputs: {
-                ...(target.policyId !== undefined && { policyId: target.policyId }),
-                ...(target.selector !== undefined && { remoteChainSelector: target.selector }),
-              },
-            },
-          ]
+        ? (target.selector !== undefined
+            ? [target.selector]
+            : t.group.chainSelectors.map(toBigInt)
+          ).map((remoteChainSelector) =>
+            ccvSyncFollowUp(
+              target.policyId,
+              remoteChainSelector,
+              `the schedule replaces the pending set of epoch ${toBigInt(pending.epoch)} (activating at ${toBigInt(pending.activatesAt)}): lanes that copied it must re-sync`,
+            ),
+          )
         : []
     return {
       group: ref.group,
@@ -988,14 +988,13 @@ abstract class SyncCCVs<P extends SyncPoolGroupCCVsParams> extends PoolGroupWrit
       extra: {},
       findings,
       // each lane syncs alone: one the lane check refuses is left out, the others are built (M5)
-      partition: {
-        operation: this.name,
-        inputs: (left) => ({
-          remoteChainSelector: selector,
-          ...(parsed.policyId !== undefined && { policyId: parsed.policyId }),
-          tokenAddresses: left.map((l) => l.tokenAddress),
-        }),
-      },
+      partition: (left, reason) =>
+        ccvSyncFollowUp(
+          parsed.policyId,
+          selector,
+          reason,
+          left.map((l) => l.tokenAddress),
+        ),
     }
   }
 

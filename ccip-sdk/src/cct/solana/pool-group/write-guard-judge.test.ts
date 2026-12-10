@@ -40,6 +40,7 @@ import {
   policyChainData,
 } from './fixtures.test.helpers.ts'
 import { judgePoolGroupWrite } from './write-guard.ts'
+import type { PoolGroupFollowUp } from './write-types.ts'
 
 /** A lane check that answers `findings` after the write and `before` without a post-state. */
 function checker(
@@ -704,12 +705,14 @@ describe('PoolGroupWriteOperation partition (S4 review M5)', () => {
           judge: { checkLane: failing.checkLane },
           expected: {},
           extra: {},
-          partition: {
-            operation: 'crank',
-            inputs: (left: { tokenAddress: string }[]) => ({
+          partition: (left: { tokenAddress: string }[], reason: string): PoolGroupFollowUp => ({
+            operation: 'materializePoolGroupLanes',
+            reason,
+            inputs: {
+              remoteChainSelector: SEPOLIA,
               tokenAddresses: left.map((l) => l.tokenAddress),
-            }),
-          },
+            },
+          }),
         })
       }
       protected fromInstructions(): Parsed {

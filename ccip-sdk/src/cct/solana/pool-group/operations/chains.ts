@@ -192,7 +192,7 @@ export class AddPoolGroupChain extends PoolGroupWriteOperation<
       {
         operation: 'setPoolGroupChainPolicy',
         reason: `the new chain record has no remote pools and full finality (Connection and RemotePool have no default): write recordType 'remotePool' (pools in 'long') and, if needed, 'connection' for chain ${selector}; a long record needs an enabled fee with destBytesOverhead >= 192 (224 when a member lane has a factory UID) first, or the RemotePool write is refused (LongPoolDataNeedsDestBytesOverhead)`,
-        inputs: { remoteChainSelector: selector },
+        knownInputs: { remoteChainSelector: selector },
       },
       ...tableFollowUps,
     ]

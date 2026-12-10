@@ -343,15 +343,18 @@ function reBeginFollowUps(
   for (const type of ['fee', 'destOverhead'] as const)
     if (has(typeBit(type)))
       out.push({
-        operation: policyId === null ? 'setPoolGroupDefault' : 'setPoolGroupPolicyDefault',
         reason: why(`the ${type} default`),
-        inputs: { ...scope, recordType: type, value: sectionValue(source, type, undefined) },
+        context: { recordType: type, value: sectionValue(source, type, undefined) },
+        ...(policyId === null
+          ? { operation: 'setPoolGroupDefault' }
+          : { operation: 'setPoolGroupPolicyDefault', knownInputs: { policyId } }),
       })
   if (has(typeBit('rateLimit')))
     out.push({
       operation: 'setPoolGroupPolicyRateLimitBucket',
       reason: why('the RATE_LIMIT default (each bucket)'),
-      inputs: { ...scope, value: sectionValue(source, 'rateLimit', undefined) },
+      knownInputs: scope,
+      context: { value: sectionValue(source, 'rateLimit', undefined) },
     })
   // review B m-6: SECURITY re-Begins at once with the same allow-dropping value (no notice, no
   // change), not with a schedule that would wait out the notice
@@ -365,13 +368,12 @@ function reBeginFollowUps(
     out.push({
       operation: 'resetPoolGroupPolicySecurity',
       reason: `${why('the SECURITY reset')}. A new reset also cancels every CCV set scheduled on the policy since the abandon: schedule it again after`,
-      inputs: scope,
+      ...(policyId === null ? {} : { inputs: { policyId } }),
     })
   if (has(GROUP_SYNC_DIRTY_FACTORY))
     out.push({
       operation: 'setPoolGroupProviders',
       reason: why('the UID factory (set the same factory again)'),
-      inputs: {},
     })
   return out
 }

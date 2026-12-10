@@ -508,7 +508,7 @@ export async function rateLimitUnboundFindings(
       recordType: 'rateLimit' as const,
       reason: `RATE_LIMIT_UNBOUND: ${t.target} carry RATE_LIMIT without a decimals binding while ${t.lanes} lane(s) reference ${t.policyId === null ? 'them' : 'it'}: links, lane creations, joins, materializations and assignments drawing RATE_LIMIT from ${t.policyId === null ? 'them' : 'it'} are refused until bound, and after the cutover the lanes drawing RATE_LIMIT from ${t.policyId === null ? 'them' : 'it'} fail closed (RateLimitDecimalsUnbound); bind with bindPoolGroupRateLimitDecimals`,
     })),
-    followUps: targets.map((t) => ({
+    followUps: targets.map((t): PoolGroupFollowUp => ({
       operation: 'bindPoolGroupRateLimitDecimals',
       reason: `bind the RATE_LIMIT decimals of ${t.target} (RATE_LIMIT_UNBOUND)`,
       inputs: {

@@ -191,7 +191,7 @@ export type PoolGroupWritePlan<X extends object> = {
    * reported (a warning finding and a follow-up) instead of refusing every lane; the plan honours
    * `excludedLanes`.
    */
-  partition?: { operation: string; inputs: (lanes: PoolGroupLaneKey[]) => Record<string, unknown> }
+  partition?: (lanes: PoolGroupLaneKey[], reason: string) => PoolGroupFollowUp
   /** Findings the plan itself makes (lanes it cannot read and leaves out). */
   findings?: MultiTokenPoolLaneFinding[]
   /**
@@ -660,11 +660,10 @@ export abstract class PoolGroupWriteOperation<
       followUps:
         leftOut.length && plan.partition
           ? [
-              {
-                operation: plan.partition.operation,
-                reason: `${leftOut.length} lane(s) were left out because the lane check refused them: fix the findings, then run it again for them`,
-                inputs: plan.partition.inputs(leftOut),
-              },
+              plan.partition(
+                leftOut,
+                `${leftOut.length} lane(s) were left out because the lane check refused them: fix the findings, then run it again for them`,
+              ),
             ]
           : [],
     }

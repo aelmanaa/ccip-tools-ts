@@ -18,6 +18,7 @@ import type {
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import type { PoolGroupEvent } from './events.ts'
 import type { PoolGroupSync } from './fence.ts'
+import type { PoolGroupWriteFollowUp } from './follow-ups.ts'
 import type { PoolGroupFollowUp } from './write-types.ts'
 /**
  * Pool-group features a pool program may have, probed per instruction: `groups` (pool groups and
@@ -1309,23 +1310,32 @@ export type GetPoolGroupTokenPausePlanResult = {
   holder?: string
   /** The token's pool owner (the co-signer). */
   tokenOwner: string
-  /** The ways forward, best first. */
-  proposals: {
-    /** The op to run. */
-    operation:
+  /**
+   * The ways forward, best first: each a follow-up of its op (`inputs` are the op's params when the
+   * plan knows them all) with who signs.
+   */
+  proposals: PoolGroupTokenPauseProposal[]
+}
+
+/** One way forward of a token pause plan: a follow-up of its op and who signs. */
+export type PoolGroupTokenPauseProposal = {
+  [
+    K in
       | 'setPoolGroupTokenPause'
       | 'setPoolGroupLanePause'
       | 'joinPoolGroup'
       | 'bindPoolGroupMembers'
       | 'releasePoolGroupLeftSlot'
+  ]: PoolGroupWriteFollowUp<K> & {
     /** Who signs. */
     signers: string[]
-    /** Why. */
-    reason: string
-    /** Inputs for the op. */
-    inputs: Record<string, unknown>
-  }[]
-}
+  }
+}[
+  | 'setPoolGroupTokenPause'
+  | 'setPoolGroupLanePause'
+  | 'joinPoolGroup'
+  | 'bindPoolGroupMembers'
+  | 'releasePoolGroupLeftSlot']
 
 /** Params of `getPoolGroupUnresyncableExitPlan` (2i b1). */
 export type GetPoolGroupUnresyncableExitPlanParams = PoolGroupRef & {

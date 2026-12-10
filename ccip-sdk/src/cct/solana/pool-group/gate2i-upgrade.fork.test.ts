@@ -180,7 +180,7 @@ describe(
       )
       const ops = s.steps.map((st) => st.operation)
       console.log('2i state steps:', JSON.stringify(ops))
-      const at = (op: string) => ops.indexOf(op)
+      const at = (op: string) => ops.findIndex((o) => o === op)
       if (at('migratePoolGroupRecords') >= 0 && at('stampPoolGroupLaneRateLimits') >= 0)
         assert.ok(at('migratePoolGroupRecords') < at('stampPoolGroupLaneRateLimits'))
       assert.ok(at('stampPoolGroupLaneRateLimits') >= 0, 'the stamp crank is a step')

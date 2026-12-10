@@ -150,8 +150,13 @@ describe('review M-2: lanes classified by the program resolution (member_wants)'
         },
       ],
     })
+    // round 7: the follow-up is the op's own params (one chain, its mints)
     const resync = r.followUps?.find((f) => f.operation === 'materializePoolGroupLanes')
-    assert.deepEqual(resync?.inputs, { lanes: [servedLane], resync: true })
+    assert.deepEqual(resync?.inputs, {
+      remoteChainSelector: servedLane.remoteChainSelector,
+      tokenAddresses: [servedLane.tokenAddress],
+      resync: true,
+    })
   })
 })
 

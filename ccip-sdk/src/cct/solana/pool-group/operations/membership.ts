@@ -47,6 +47,7 @@ import {
 import { POLICY_TYPE_INDEX, decodeParity, decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
 import { MAX_EXIT_NOTICES, readExitNotices, requirePausedExit } from '../exits.ts'
+import { followUp, lanesByChain } from '../follow-ups.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import {
   type MemberRemoteTokensUpdate,
@@ -697,21 +698,21 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       ],
       expectedEvents: ['GroupMemberJoined'],
       ...((rule4.length || deferred.length) && {
-        followUps: () => [
+        followUps: (): PoolGroupFollowUp[] => [
           ...(rule4.length
             ? [
-                {
+                followUp({
                   operation: 'bindPoolGroupMembers',
                   reason: `${rule4.length} hand-linked lane(s) of the joining mints in this group fail closed until counted (MemberLaneNotCounted): bind the members after the join`,
                   inputs: {
                     tokenAddresses: [...new Set(rule4.map((st) => st.key.tokenAddress))],
                   },
-                },
+                }),
               ]
             : []),
           ...(deferred.length
             ? [
-                {
+                followUp({
                   operation: 'setPoolGroupMemberRemoteTokens',
                   reason: `${deferred.length} member list(s) did not fit join_group whole: the join lists the chains that fit, and the rest stay unlisted (no lane) until this follow-up lands. Adding chains is not the pool owner's (owner_transition_ok): a CONNECTION_ROLE, CONFIG_ROLE or TOKEN_MANAGER_ROLE holder signs it (update_member_remote_tokens chunks)`,
                   signerRoles: MEMBER_LIST_WRITERS,
@@ -722,7 +723,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
                     })),
                     acknowledgeLiveAdmission: admitted.filter((l) => deferredLane.has(laneId(l))),
                   },
-                },
+                }),
               ]
             : []),
         ],
@@ -1582,26 +1583,19 @@ export class SetPoolGroupMemberRemoteTokens extends PoolGroupWriteOperation<
     )
     const staleLanes = dropped.map((d) => d.key)
     const lanesToClose = toClose.map((d) => d.key)
+    // one follow-up per chain: each op takes one chain and its mints (note 45 decision 3)
     const followUps: PoolGroupFollowUp[] = [
-      ...(repointed.length
-        ? [
-            {
-              operation: 'materializePoolGroupLanes',
-              reason: `${repointed.length} driven lane(s) keep their old remote token until re-synced, which the program applies only while the chain's driven lanes are paused: pause them, then materialize with resync`,
-              inputs: { lanes: repointed, resync: true },
-            },
-          ]
-        : []),
-      ...(staleLanes.length && !lanesToClose.length
-        ? [
-            {
-              operation: 'closePoolGroupLanes',
-              reason:
-                'the dropped lanes keep working until closed; anyone can close them, which strands inbound messages in flight: pause and drain first',
-              inputs: { lanes: staleLanes },
-            },
-          ]
-        : []),
+      ...lanesByChain(repointed).map((lanes): PoolGroupFollowUp => ({
+        operation: 'materializePoolGroupLanes',
+        reason: `${lanes.tokenAddresses.length} driven lane(s) on chain ${lanes.remoteChainSelector} keep their old remote token until re-synced, which the program applies only while the chain's driven lanes are paused: pause them, then materialize with resync`,
+        inputs: { ...lanes, resync: true },
+      })),
+      ...(lanesToClose.length ? [] : lanesByChain(staleLanes)).map((lanes): PoolGroupFollowUp => ({
+        operation: 'closePoolGroupLanes',
+        reason:
+          'the dropped lanes keep working until closed; anyone can close them, which strands inbound messages in flight: pause and drain first (confirmInFlightDrained)',
+        inputs: lanes,
+      })),
     ]
     const signerRoles = {
       [authority.toBase58()]:

@@ -42,6 +42,7 @@ import {
   PoolGroupWriteOperation,
 } from '../write-operation.ts'
 import type {
+  PoolGroupFollowUp,
   PoolGroupGuardOptions,
   ProvePoolGroupLaneUidParams,
   SetPoolGroupProvidersParams,
@@ -451,14 +452,14 @@ export class SetPoolGroupProviders extends PoolGroupWriteOperation<
         'group.providerFlags': group.ext.providerFlags,
       },
       extra: {},
-      followUps: () =>
+      // one proof per lane (tokenAddress, remoteChainSelector), which the write does not list
+      followUps: (): PoolGroupFollowUp[] =>
         update.kind === 'uidFactory' && update.factory
           ? [
               {
                 operation: 'provePoolGroupLaneUid',
                 reason:
-                  'while a factory is set, a linked lane whose UID is not proved at the new generation fails closed on send and receive (UidNotVerified): prove each lane (permissionless)',
-                inputs: {},
+                  'while a factory is set, a linked lane whose UID is not proved at the new generation fails closed on send and receive (UidNotVerified): prove each lane (permissionless; tokenAddress and remoteChainSelector per lane)',
               },
             ]
           : [],

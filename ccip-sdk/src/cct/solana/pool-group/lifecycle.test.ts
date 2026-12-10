@@ -10,6 +10,7 @@ import { describe, it } from 'node:test'
 import { BN } from '@coral-xyz/anchor'
 import { Keypair, PublicKey } from '@solana/web3.js'
 
+import { inputOf } from './fixtures.test.helpers.ts'
 import { postMigrationFollowUps } from './operations/lifecycle.ts'
 import { decodeAdminRules, migratedRoles, schedulePassed } from './roles.ts'
 
@@ -47,7 +48,7 @@ describe('migration mapping (12 §4)', () => {
     const policy = key()
     const ops = postMigrationFollowUps(owner, { policyAdmin: policy, connectionAdmin: null }, null)
     assert.deepEqual(
-      ops.map((f) => [f.operation, f.inputs?.role ?? null]),
+      ops.map((f) => [f.operation, inputOf(f, 'role') ?? null]),
       [
         ['grantPoolGroupRole', 'FEE_COLLECTOR_ROLE'],
         ['setPoolGroupFeeRecipient', null],
@@ -55,7 +56,7 @@ describe('migration mapping (12 §4)', () => {
         ['revokePoolGroupRole', 'PAUSER_ROLE'],
       ],
     )
-    assert.equal(ops[0]!.inputs?.account, owner)
+    assert.equal(inputOf(ops[0], 'account'), owner)
     assert.deepEqual(ops[1]!.inputs, { authority: owner, feeRecipient: owner })
   })
 })

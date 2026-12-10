@@ -43,6 +43,7 @@ import { CCTParamsInvalidError, CCTStateChangedError } from '../../errors.ts'
 import { SolanaTokenManager } from '../index.ts'
 import { forkTo2h, has2hBinary } from './__tests__/fork-2h.ts'
 import { poolGroupsCoder } from './accounts.ts'
+import { inputOf } from './fixtures.test.helpers.ts'
 
 const PROGRAM = '22P6h4QV5wswBX63KCncFGctC9dyVRMjykBBDdhwXjg7'
 const LINKED_GROUP = 'BDiSFAren1qkqK5BjT3JpFNbbTbawoC6YxVghrAwDGbt'
@@ -543,7 +544,7 @@ describe(
       ])
       // only the optional D1 revokes remain (the policy admin's TOKEN_MANAGER_ROLE and PAUSER_ROLE)
       assert.deepEqual(
-        r.followUps.map((f) => [f.operation, f.inputs?.role]),
+        r.followUps.map((f) => [f.operation, inputOf(f, 'role')]),
         [
           ['revokePoolGroupRole', 'TOKEN_MANAGER_ROLE'],
           ['revokePoolGroupRole', 'PAUSER_ROLE'],

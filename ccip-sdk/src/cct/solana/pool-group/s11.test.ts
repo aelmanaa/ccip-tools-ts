@@ -46,7 +46,7 @@ import {
   exitNoticeStatus,
   requirePausedExit,
 } from './exits.ts'
-import { GROUP, PROGRAM, SEPOLIA, chainWith } from './fixtures.test.helpers.ts'
+import { GROUP, PROGRAM, SEPOLIA, chainWith, inputOf } from './fixtures.test.helpers.ts'
 import { groupExitInstruction } from './operations/group-exit.ts'
 import {
   engineDetached,
@@ -882,8 +882,8 @@ describe('S11: governance and policy rules (P-G, P-H, P-T)', () => {
     assert.deepEqual(
       steps.map((s) => [
         s.operation,
-        (s.inputs?.tokenAddresses as string[] | undefined)?.length ?? 0,
-        s.inputs?.remoteChainSelector ?? s.inputs?.group,
+        (inputOf(s, 'tokenAddresses') as string[] | undefined)?.length ?? 0,
+        inputOf(s, 'remoteChainSelector') ?? inputOf(s, 'group'),
       ]),
       [
         ['migratePoolGroupRecords', 0, true],

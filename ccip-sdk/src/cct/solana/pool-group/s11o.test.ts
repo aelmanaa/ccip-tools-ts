@@ -14,7 +14,7 @@ import '../../../all-chains.ts'
 import { HOLDER, base, chainOf, groupAccounts, memberData } from './__tests__/b1-fixtures.ts'
 import { type ModelSection, type ModelSet, modelCost, modelMerge } from './__tests__/merge-cost.ts'
 import { POOL_GROUP_REGISTRY_DISCRIMINATOR, poolGroupPdas } from './accounts.ts'
-import { GROUP, MINT, PROGRAM } from './fixtures.test.helpers.ts'
+import { GROUP, MINT, PROGRAM, inputOf } from './fixtures.test.helpers.ts'
 import { POOL_GROUP_FEE_TOKEN_OPERATIONS } from './operations/fee-tokens.ts'
 import {
   MEMBER_CCV_CU_PER_SET_COMPARE,
@@ -332,7 +332,7 @@ describe('review R3-7: the record table is the one holding the most chain record
       GROUP.toBase58(),
     )
     assert.deepEqual(
-      out.map((f) => [f.operation, f.inputs?.lookupTable]),
+      out.map((f) => [f.operation, inputOf(f, 'lookupTable')]),
       [['extendLookupTable', recordTable.toBase58()]],
     )
   })

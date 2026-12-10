@@ -35,6 +35,7 @@ import {
   uniqueKeys,
 } from '../accounts.ts'
 import { toBigInt } from '../decode.ts'
+import { ccvSyncFollowUp } from '../follow-ups.ts'
 import { isUnread } from '../lane.ts'
 import { isMintCcvFailureCode } from '../mint-ccv.ts'
 import { type PoolGroupPackItem, oneTransactionChecks } from '../packer.ts'
@@ -590,29 +591,24 @@ export function ccvSyncFollowUps(
         l.tokenAddress,
       ])
   }
-  return [
-    ...(members.size
-      ? [
-          {
-            operation: 'syncPoolGroupMemberCCVs',
-            reason: `${reason} (these lanes read the mint-level copy: sync their members for the source, permissionless; it also re-flags lanes taken off)`,
-            inputs: {
-              ...(policyId !== undefined && { policyId }),
-              tokenAddresses: [...members],
-              remoteChainSelectors: [...selectors],
-            },
+  const memberSync: PoolGroupFollowUp[] = members.size
+    ? [
+        {
+          operation: 'syncPoolGroupMemberCCVs',
+          reason: `${reason} (these lanes read the mint-level copy: sync their members for the source, permissionless; it also re-flags lanes taken off)`,
+          inputs: {
+            ...(policyId !== undefined && { policyId }),
+            tokenAddresses: [...members],
+            remoteChainSelectors: [...selectors],
           },
-        ]
-      : []),
-    ...[...bySelector].map(([remoteChainSelector, tokenAddresses]) => ({
-      operation: policyId === undefined ? 'syncPoolGroupCCVs' : 'syncPoolGroupPolicyCCVs',
-      reason,
-      inputs: {
-        ...(policyId !== undefined && { policyId }),
-        remoteChainSelector,
-        tokenAddresses,
-      },
-    })),
+        },
+      ]
+    : []
+  return [
+    ...memberSync,
+    ...[...bySelector].map(([remoteChainSelector, tokenAddresses]) =>
+      ccvSyncFollowUp(policyId, remoteChainSelector, reason, tokenAddresses),
+    ),
   ]
 }
 

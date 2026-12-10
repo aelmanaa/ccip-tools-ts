@@ -33,6 +33,8 @@ import {
 import { squadsArgs } from './__tests__/local-2i-squads.ts'
 import { type Local2i, hasLocal2i, startLocal2i, stopAll, wallet } from './__tests__/local-2i.ts'
 import { decodePoolGroupMember, poolGroupPdas } from './accounts.ts'
+import { inputOf } from './fixtures.test.helpers.ts'
+import type { PoolGroupWriteFollowUp } from './follow-ups.ts'
 import {
   decodedMemberUpdate,
   updateMemberRemoteTokensInstruction,
@@ -731,12 +733,15 @@ describe(
       assert.ok(plan.transactions.length >= 2)
       assert.equal(kinds.flat().filter((k) => k === 'set').length, 1)
       assert.equal(kinds.flat().filter((k) => k === 'clear').length, 0)
-      const resync = plan.followUps?.find((f) => f.operation === 'materializePoolGroupLanes')
-      assert.ok(resync, '3f: the resync follow-up')
-      const resyncLanes = ((resync.inputs?.lanes ?? []) as PoolGroupLaneKey[]).map((x) =>
-        String(x.remoteChainSelector),
+      // one runnable resync follow-up per chain (round 7, note 45 decision 3)
+      const resyncs = (plan.followUps ?? []).filter(
+        (f): f is PoolGroupWriteFollowUp<'materializePoolGroupLanes'> =>
+          f.operation === 'materializePoolGroupLanes',
       )
+      assert.ok(resyncs.length, '3f: the resync follow-ups')
+      const resyncLanes = resyncs.map((f) => String(inputOf(f, 'remoteChainSelector')))
       assert.deepEqual(resyncLanes.sort(), served.map(String).sort())
+      for (const f of resyncs) assert.equal(inputOf(f, 'resync'), true)
       cu.push(
         ...(await landRecorded(local, '3a', plan.transactions, [owner], async () => {
           assert.ok(await uniformOf(U2), 'the uniform present between chunks (served lanes kept)')
@@ -744,15 +749,11 @@ describe(
       )
       const u = await uniformOf(U2)
       assert.equal(u?.token.toString('hex'), word(u2).slice(2))
-      // the resync follow-up, per chain (its inputs name lanes; the op takes a chain and mints)
-      for (const s of served)
-        await cct().materializePoolGroupLanes({
-          ...g3,
-          remoteChainSelector: s,
-          tokenAddresses: [U2],
-          resync: true,
-          wallet: wallet(owner),
-        })
+      // the resync follow-ups run as returned (round 7: their inputs are the op's params)
+      for (const f of resyncs) {
+        assert.ok(f.inputs, 'a runnable resync follow-up')
+        await cct().materializePoolGroupLanes({ ...g3, ...f.inputs, wallet: wallet(owner) })
+      }
       for (const s of served)
         assert.equal(
           (await remoteTokenOf(U2, s))?.toLowerCase(),

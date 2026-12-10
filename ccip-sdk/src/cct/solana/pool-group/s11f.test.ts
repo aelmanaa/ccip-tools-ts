@@ -43,6 +43,7 @@ import {
   account,
   bn,
   encodeType,
+  inputOf,
   stateData,
 } from './fixtures.test.helpers.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from './operations/driven-lanes.ts'
@@ -152,7 +153,7 @@ describe('S11f: a CONNECTION move back to the group offers to clear the group-su
       },
     )
     assert.deepEqual(
-      result.followUps?.map((f) => [f.operation, f.inputs?.removeTokens]),
+      result.followUps?.map((f) => [f.operation, inputOf(f, 'removeTokens')]),
       [['setPoolGroupChainLanes', [MINT.toBase58()]]],
     )
   })
@@ -204,7 +205,7 @@ describe('S11f: getPoolGroupUnresyncableExitPlan', () => {
     )
     assert.deepEqual(plan.assignedPolicyIds, [3])
     assert.deepEqual(
-      plan.steps.map((s) => [s.operation, s.inputs?.closeDroppedLanes ?? null]),
+      plan.steps.map((s) => [s.operation, inputOf(s, 'closeDroppedLanes') ?? null]),
       [
         ['setPoolGroupMemberRemoteTokens', true],
         ['closePoolGroupMembers', null],

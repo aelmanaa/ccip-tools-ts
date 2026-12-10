@@ -1201,13 +1201,16 @@ export class MaterializePoolGroupLanes extends PoolGroupWriteOperation<
       expected,
       extra: {},
       findings,
-      partition: {
-        operation: this.name,
-        inputs: (left) => ({
+      // the same write for the lanes left out, with its own options (note 45 decision 3)
+      partition: (left, reason) => ({
+        operation: 'materializePoolGroupLanes',
+        reason,
+        inputs: {
           remoteChainSelector: selector,
           tokenAddresses: left.map((l) => l.tokenAddress),
-        }),
-      },
+          ...(parsed.resync && { resync: true }),
+        },
+      }),
     }
   }
 
@@ -1593,12 +1596,26 @@ export class ClosePoolGroupLanes extends PoolGroupWriteOperation<
       extra,
       // review m3: what landed, from the events (a role path on any lane)
       outcomes: (events) => closeLanesOutcome(events, ref.group),
-      partition: {
-        operation: this.name,
-        inputs: (left) => ({
-          remoteChainSelector: selector,
-          tokenAddresses: left.map((l) => l.tokenAddress),
-        }),
+      // the same write for the lanes left out, with its confirmations (note 45 decision 3)
+      partition: (left, reason) => {
+        const isLeft = (l: PoolGroupLaneKey) =>
+          left.some(
+            (k) =>
+              k.tokenAddress === l.tokenAddress && k.remoteChainSelector === l.remoteChainSelector,
+          )
+        const drained = parsed.confirmInFlightDrained.filter(isLeft)
+        const stopped = parsed.confirmRemoteOutboundStopped.filter(isLeft)
+        return {
+          operation: 'closePoolGroupLanes',
+          reason,
+          inputs: {
+            remoteChainSelector: selector,
+            tokenAddresses: left.map((l) => l.tokenAddress),
+            ...(drained.length && { confirmInFlightDrained: drained }),
+            ...(stopped.length && { confirmRemoteOutboundStopped: stopped }),
+            ...(parsed.asGroupRole && { asGroupRole: true }),
+          },
+        }
       },
     }
   }

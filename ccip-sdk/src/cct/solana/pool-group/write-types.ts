@@ -25,6 +25,11 @@ import type { SolanaDurableNonce } from '../serialize.ts'
 import type { TokenPoolCCVConfig } from '../token-pool/operations/chain-config-v2.ts'
 import type { PoolGroupEvent } from './events.ts'
 import type {
+  PoolGroupExternalStep,
+  PoolGroupFollowUpOperation,
+  PoolGroupWriteFollowUp,
+} from './follow-ups.ts'
+import type {
   PoolGroupLaneKey,
   PoolGroupLaneMode,
   PoolGroupMemberRemoteToken,
@@ -160,14 +165,25 @@ export type PoolGroupUnsignedTx = UnsignedSolanaTx & {
   durableNonce?: SolanaDurableNonce
 }
 
-/** A write that must follow another one. */
-export type PoolGroupFollowUp = {
-  /** The op to run. */
-  operation: string
-  /** Why. */
-  reason: string
-  /** Its inputs, when known. */
-  inputs?: Record<string, unknown>
+/**
+ * A write that must follow another one. For a pool-group write op, `inputs` are that op's params
+ * without the caller's (signer, group, batch options): `{ ...ref, payer, ...inputs }` runs it
+ * (typed per op, {@link PoolGroupWriteFollowUp}). Other steps (reads, lookup tables, actions outside
+ * the SDK) carry what they need.
+ */
+export type PoolGroupFollowUp = (
+  | { [K in PoolGroupFollowUpOperation]: PoolGroupWriteFollowUp<K> }[PoolGroupFollowUpOperation]
+  | {
+      /** The step to take. */
+      operation: PoolGroupExternalStep
+      /** Why. */
+      reason: string
+      /** What the step needs, when known. */
+      inputs?: Record<string, unknown>
+      /** Data for the caller. */
+      context?: Record<string, unknown>
+    }
+) & {
   /** The pool group roles its signer must hold one of, when the write's own signer may not. */
   signerRoles?: PoolGroupRole[]
 }

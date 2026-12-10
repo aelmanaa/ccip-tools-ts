@@ -233,7 +233,11 @@ describe('S8d review minors without a test until S8f', () => {
     const other = 16015286601757825753n
     const ops = parityMigrationFollowUps({ chainSelectors: [SEPOLIA, other] }).map((f) => [
       f.operation,
-      Reflect.get(Object(f.inputs), 'remoteChainSelector'),
+      // round 7: the reset's lanes are the caller's, so its chain is in knownInputs
+      Reflect.get(
+        Object(f.inputs ?? ('knownInputs' in f ? f.knownInputs : undefined)),
+        'remoteChainSelector',
+      ),
     ])
     const at = (op: string, chain: bigint) => ops.findIndex(([o, c]) => o === op && c === chain)
     for (const chain of [SEPOLIA, other]) {

@@ -72,6 +72,7 @@ import {
   chainConfigV2Data,
   chainWith,
   groupChainData,
+  inputOf,
   lane,
 } from './fixtures.test.helpers.ts'
 import { laneSendFootprint } from './lane-hooks.ts'
@@ -407,7 +408,7 @@ describe('S11h: setPoolGroupFence', () => {
     assert.ok(r.warnings.some((w) => /64 account locks breaks now, not at enable/.test(w)))
     assert.ok(r.warnings.some((w) => /inbound execution window/.test(w)))
     assert.ok(r.warnings.some((w) => /lookup table/.test(w)))
-    assert.equal(r.followUps?.[0]?.inputs?.action, 'enable')
+    assert.equal(inputOf(r.followUps?.[0], 'action'), 'enable')
     put(accounts, SYNC, syncData())
     await assert.rejects(
       op.generate(chainOf(accounts, '2i-b2'), { ...base(OWNER), action: 'createSync' }),
@@ -479,7 +480,7 @@ describe('S11h: setPoolGroupFence', () => {
       ['setPoolGroupPolicyRateLimitBucket', 'resetPoolGroupPolicySecurity'],
     )
     assert.match(r.followUps[1]?.reason ?? '', /cancels every CCV set scheduled/)
-    assert.ok(r.followUps[0]?.inputs?.value !== undefined)
+    assert.ok(r.followUps[0]?.context?.value !== undefined)
     await assert.rejects(
       op.generate(chainOf(accounts, '2i-b2'), { ...base(OWNER), action: 'abandonSession' }),
       /no session of the group's records is open/,
