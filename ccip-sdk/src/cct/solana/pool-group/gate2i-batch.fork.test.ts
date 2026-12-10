@@ -546,12 +546,32 @@ describe(
           wallet: wallet(owner),
         })
       }
+      // fork run (r5-batch): a write over every record of the policy needs a lookup table with the
+      // policy and its 37 records (the SDK refuses it by name without one)
+      const { lookupTableAddress: policyTable } = await cct().createLookupTable({
+        mode: 'createEmpty',
+        wallet: wallet(owner),
+      })
+      await waitSlots(local.connection)
+      await cct().appendToLookupTable({
+        lookupTableAddress: policyTable,
+        additionalAddresses: poolGroupRecordTableAddresses(
+          local.pool,
+          new PublicKey(ref().poolGroupAddress),
+          [],
+          [{ policyId, selectors: chains }],
+        ).map(String),
+        wallet: wallet(owner),
+      })
+      await waitSlots(local.connection)
+      const budget = { lookupTableAddresses: [policyTable] }
       // a maximal default on the policy (its Policy decode is what the heap model must charge)
       await cct().activatePoolGroupCCVsNow({
         ...ref(),
         policyId,
         outbound: wide(15),
         inbound: wide(14),
+        budget,
         wallet: wallet(owner),
       })
       await cct().assignPoolGroupMemberPolicies({
@@ -560,6 +580,7 @@ describe(
         policyId,
         tokenAddresses: [D],
         resync: false,
+        budget,
         confirmCCVChanges: laneChains(D).map((s) => ({ tokenAddress: D, remoteChainSelector: s })),
         wallet: wallet(owner),
       })
@@ -594,6 +615,7 @@ describe(
         outbound: wide(13),
         inbound: wide(12),
         activatesAt: at,
+        budget,
         wallet: wallet(owner),
       })
       const plan = await cct().generateUnsignedSyncPoolGroupMemberCCVs({
