@@ -557,8 +557,16 @@ describe('S11i: sync_member_ccvs', () => {
 
   it('batch rules: ~18 one-set members, 2 T6-size members, not 3; at 256 entries never 12 records and lanes', () => {
     const small = { lanes: 0, bodyLength: 90, entries: 0, sets: 1 }
+    // fix rounds 4-5 (recheck 3 H-1, recheck 4 R4-1 … R4-3): each member after the first is
+    // charged its tail, its request and a 128 B margin: 17 one-set members, not 18
     assert.ok(
       memberCcvHeapFits(
+        1,
+        Array.from({ length: 17 }, () => small),
+      ),
+    )
+    assert.ok(
+      !memberCcvHeapFits(
         1,
         Array.from({ length: 18 }, () => small),
       ),
@@ -610,8 +618,8 @@ describe('S11i: sync_member_ccvs', () => {
         { need: 16 * 3 + 32 * 3 + 1_024, used: 16 * 3 + 32 * 3 },
         // fix round 4 (recheck 3 H-1): the member's tail: header 64, resize 192, the emit's meta
         // 64, the event (136 + 8 B a listed chain: 3 changed, 3 lane entries in three lists), the
-        // next member's parse 256
-        { need: 0, used: 64 + 192 + 64 + 136 + 8 * (3 + 9) + 256 },
+        // next member's parse 288 (4 × 72 B, recheck 4 R4-1)
+        { need: 0, used: 64 + 192 + 64 + 136 + 8 * (3 + 9) + 288 },
       ],
     )
     assert.equal(MEMBER_CCV_SLICE, 6)

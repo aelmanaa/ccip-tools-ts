@@ -198,7 +198,8 @@ const CHANGED_RESERVE = 1_024
  *   when it outgrows the 256 B of the first, and `emit`'s `invoke_signed` copies the instruction
  *   (one meta, {@link TAIL_EMIT_META}, and the data, the event's length);
  * - the next member's `StateSections::parse` (`btp/groups.rs:2994`): a `Vec::new()` pushed once,
- *   capacity 4 × 64 B ({@link TAIL_NEXT_PARSE}).
+ *   capacity 4 × the 72-B `StateSection` (`groups.rs:2972`: marker 8, group 32, index 4, `at` 8,
+ *   body slice 16, aligned) ({@link TAIL_NEXT_PARSE}; recheck 4 R4-1).
  * Checked against the MaxSection measure: the refresh member leaves 256 B over the model's
  * changed lists (header 64 + the copy's meta 64 + a 136 B event = 264, no resize), slice A 370 B
  * (+ the resize 192 = 456). The measure holds member 1's own pre-merge allocations in its 24,392 B baseline; the
@@ -207,7 +208,7 @@ const CHANGED_RESERVE = 1_024
 const TAIL_HEADER = 64
 const TAIL_RESIZE = 192
 const TAIL_EMIT_META = 64
-const TAIL_NEXT_PARSE = 256
+const TAIL_NEXT_PARSE = 288
 /**
  * `MintCcvsSynced`'s fixed bytes as emitted (`synced_event_len`, `mint_ccvs.rs:167-180`): tag and
  * discriminator 16, group and mint 64, the policy option 33 (with a named source), five list
@@ -216,6 +217,18 @@ const TAIL_NEXT_PARSE = 256
 const EVENT_FIXED = 16 + 64 + 33 + 20 + 1 + 2
 /** The event buffer the handler starts with (`EventRun::new`, `Vec::with_capacity(256)`). */
 const EVENT_BUFFER = 256
+/**
+ * Recheck 4 R4-1: the instruction's params decode (`SyncMemberCcvsParams.members`, a
+ * `Vec<MemberCcvSync>`, `bmg/mint_ccvs.rs:54-62`) holds one 40-B request per member (`lane_count`
+ * u8, `lanes_off` u64, the `evict_chains` vector, aligned) and 8 B per evicted chain; the measured
+ * baseline holds one member with no eviction.
+ */
+const MEMBER_REQUEST_HEAP = 40
+/**
+ * Recheck 4 R4-3: kept free per member after the first, for what no measure of a second member
+ * confirms (the tail is a trace, its items rounded).
+ */
+const MEMBER_HEAP_MARGIN = 128
 
 /**
  * Fix round 4 (recheck 3 H-2): a named source's heap on top of the group's: `load_policy_source`
@@ -232,9 +245,13 @@ export function memberCcvPolicyHeap(
 ): number {
   const sections = poolGroupsCoder.types.encode('PolicySections', policy.defaultPolicy).length
   const schedule = ccvScheduleAt(policy.defaultPolicy.security, 0n)
+  // recheck 4 R4-4: a remote pool decodes to 32 B in its vector plus its address bytes, encoded as
+  // 4 + length + 1: 27 B more than its encoding, each
+  const pools = policy.defaultPolicy.connection.remotePools.length
   return (
     8 * policy.chainSelectors.length +
     sections +
+    27 * pools +
     32 *
       (schedule.outbound.length +
         schedule.inbound.length +
@@ -303,9 +320,9 @@ export function memberSectionHeap(m: {
    */
   dropped?: number
   /**
-   * Fix round 4 (recheck 3 H-1): the records of the whole instruction. At 8 or more sets the merge
-   * may take the slow path, whose `dropped` vector is sized by them (`Vec::with_capacity(passed.
-   * len())`, `btp/mint_ccv.rs:723`): 8 B each.
+   * Fix round 4 (recheck 3 H-1): the records of the whole instruction. When the merge takes the
+   * slow path, its `dropped` vector is sized by them (`Vec::with_capacity(passed.len())`,
+   * `btp/mint_ccv.rs:723`): 8 B each, charged always (recheck 4 R4-2).
    */
   instructionRecords?: number
 }): { need: number; used: number }[] {
@@ -319,7 +336,9 @@ export function memberSectionHeap(m: {
     MERGE_LANE_HEAP * laneEntries +
     MEMBER_HEAP
   const lists = CHANGED_HEAP * changed + LANE_LISTS_HEAP * laneEntries
-  const slow = m.sets >= MAX_MINT_CCV_SETS ? 8 * (m.instructionRecords ?? 0) : 0
+  // recheck 4 R4-2: another member's records in the same call can send this member's merge to the
+  // slow path at any set count: its `dropped` vector is always charged
+  const slow = 8 * (m.instructionRecords ?? 0)
   // recheck 3 H-5: the fast path's `over` (`Vec::new()`, pushed) doubles and leaks
   const over = m.lanes ? 32 + 16 * m.lanes : 0
   return [
@@ -444,6 +463,12 @@ export function memberCcvHeapFits(
   // the `Group` decode holds 8 B per chain selector past the 48 the measure had; a named source
   // decodes its `Policy` on top (recheck 3 H-2, {@link memberCcvPolicyHeap})
   let free = HEAP_FREE - HEAP_MEASURED_SLACK - 8 * Math.max(0, groupChains - 48) - sourceHeap
+  // recheck 4 R4-1, R4-3: the params' requests past the first member's, every evicted chain, and a
+  // margin per member after the first
+  const extra = Math.max(0, members.length - 1)
+  free -=
+    (MEMBER_REQUEST_HEAP + MEMBER_HEAP_MARGIN) * extra +
+    8 * members.reduce((n, m) => n + (m.evict ?? 0), 0)
   if (RECORD_HEAP * used.length + HEAP_RESERVE > free) return false
   free -= used.reduce((a, b) => a + b, 0)
   for (const m of members) {

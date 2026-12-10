@@ -248,7 +248,18 @@ export type MRequest = {
  * One instruction's heap: what is left, and the event buffer's capacity (`EventRun::new` starts
  * with 256 B, `reserve` replaces it by a larger one, leaking the old).
  */
-export type ModelHeap = { free: number; eventCap: number }
+export type ModelHeap = {
+  free: number
+  eventCap: number
+  /** The least room any check left (its free bytes less its need), for sweeps. */
+  minSpare: number
+}
+
+/** `require_heap`: refuses by name, else records the room the check left. */
+const requireHeap = (heap: ModelHeap, need: number): boolean => {
+  heap.minSpare = Math.min(heap.minSpare, heap.free - need)
+  return need <= heap.free
+}
 
 /**
  * The program's heap at 19508f7, from its own measurements (`46-implementation-2i-e.md` §5,
@@ -277,10 +288,21 @@ export function modelInstructionHeap(
   free = MODEL_HEAP_FREE,
   /** Fix round 4 (recheck 3 H-3): a named source's `Policy` decode, on top of the group's. */
   sourceHeap = 0,
+  /**
+   * Recheck 4 R4-1: the member requests of the params (`Vec<MemberCcvSync>`, 40 B each with its
+   * `evict_chains` vector, 8 B a chain); the measured baseline holds one with no eviction.
+   */
+  members: readonly { evict: number }[] = [],
 ): ModelHeap | { error: string } {
-  const start = free - sourceHeap
-  if (1_152 * records.length + 3_072 > start) return { error: 'MintCcvBatchTooLarge' }
-  return { free: start - records.reduce((n, r) => n + modelRecordHeap(r), 0), eventCap: 256 }
+  const start =
+    free -
+    sourceHeap -
+    40 * Math.max(0, members.length - 1) -
+    8 * members.reduce((n, m) => n + m.evict, 0)
+  const heap: ModelHeap = { free: start, eventCap: 256, minSpare: Number.POSITIVE_INFINITY }
+  if (!requireHeap(heap, 1_152 * records.length + 3_072)) return { error: 'MintCcvBatchTooLarge' }
+  heap.free -= records.reduce((n, r) => n + modelRecordHeap(r), 0)
+  return heap
 }
 
 /** Chains whose entry was added, removed or now serves another schedule (`walk_changed`). */
@@ -352,12 +374,13 @@ export function modelSyncMember(
   const heap = request.heap
   const laneEntries = request.lanes.length + request.evict.length
   if (heap) {
-    if (1_856 * request.lanes.length + 3_072 > heap.free) return { error: 'MintCcvBatchTooLarge' }
+    if (!requireHeap(heap, 1_856 * request.lanes.length + 3_072))
+      return { error: 'MintCcvBatchTooLarge' }
     heap.free -= 1_790 * request.lanes.length
     const oldLen = old ? (old.storedLen ?? modelSectionLen(old)) : 0
     const entries = old?.chains.size ?? 0
     const sets = old?.sets.length ?? 0
-    if (oldLen + 23 * entries + 128 * sets + 16 * laneEntries + 1_024 > heap.free)
+    if (!requireHeap(heap, oldLen + 23 * entries + 128 * sets + 16 * laneEntries + 1_024))
       return { error: 'MintCcvBatchTooLarge' }
     heap.free -= old ? oldLen + 7 * entries + 80 * sets + 45 : 0
   }
@@ -371,7 +394,7 @@ export function modelSyncMember(
     heap.free -= 16 * ((old?.chains.size ?? 0) + lanesOn.length) + 120
     if (merged.slow) heap.free -= 8 * records.length
     const changed = changedCount(merged.section, old)
-    if (16 * (changed + merged.dropped.length) + 32 * laneEntries + 1_024 > heap.free)
+    if (!requireHeap(heap, 16 * (changed + merged.dropped.length) + 32 * laneEntries + 1_024))
       return { error: 'MintCcvBatchTooLarge' }
     // the changed list (8 B each) and the two lane lists (8 B a lane each)
     heap.free -= 8 * changed + 16 * request.lanes.length
@@ -402,7 +425,7 @@ export function modelSyncMember(
     // changes (2 metas, 12 B data, 2 account infos); the event (`synced_event_len` :167), a larger
     // buffer when it outgrows the last (`EventRun::reserve`), and `invoke_signed`'s copy of the
     // instruction (one meta and the data); the next member's `StateSections::parse` (a pushed
-    // `Vec` of capacity 4 × 64 B)
+    // `Vec` of capacity 4 × the 72-B `StateSection`: recheck 4 R4-1)
     const event =
       16 +
       64 +
@@ -423,7 +446,7 @@ export function modelSyncMember(
       heap.free -= event
       heap.eventCap = event
     }
-    heap.free -= 34 + event + 256
+    heap.free -= 34 + event + 288
   }
   for (const [c, v] of next) lanes.set(c, v)
   return {

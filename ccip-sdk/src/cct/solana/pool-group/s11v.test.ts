@@ -198,8 +198,17 @@ function replay(
       })
       const requests = field(p, 'members')
       assert.ok(Array.isArray(requests))
-      // fix round 3 (fork F-1): the program's heap checks, members in order on one heap
-      const heap = modelInstructionHeap(passed.map(([, r]) => r))
+      // fix round 3 (fork F-1): the program's heap checks, members in order on one heap; recheck 4
+      // R4-1: the params hold every member's request and evicted chains
+      const heap = modelInstructionHeap(
+        passed.map(([, r]) => r),
+        undefined,
+        0,
+        requests.map((req: unknown) => {
+          const evict = field(req, 'evictChains')
+          return { evict: Array.isArray(evict) ? evict.length : 0 }
+        }),
+      )
       if ('error' in heap) {
         errors.push(`instruction: ${heap.error}`)
         break
@@ -1645,6 +1654,7 @@ describe('fix round 4: the heap of multi-member and named-source instructions (r
       passed.map(([, r]) => r),
       undefined,
       sourceHeap,
+      [{ evict: 0 }, { evict: 0 }],
     )
     if ('error' in heap) return heap.error
     for (const m of [a, b]) {
@@ -1656,8 +1666,11 @@ describe('fix round 4: the heap of multi-member and named-source instructions (r
       })
       if ('error' in out) return out.error
     }
+    lastSpare = heap.minSpare
     return 'ok'
   }
+  /** The least room the last landing `twoMembers` left at any check. */
+  let lastSpare = Number.POSITIVE_INFINITY
 
   it('H-1: two members of 136 entries on 5 maximal sets with 2 maximal records are not batched (the program refuses member 2)', () => {
     assert.equal(twoMembers(136, 5, 2), 'MintCcvBatchTooLarge')
@@ -1670,6 +1683,7 @@ describe('fix round 4: the heap of multi-member and named-source instructions (r
   it('H-1: no two-member shape at 256 chains is admitted that the program would refuse (sweep)', () => {
     let admitted = 0
     let checked = 0
+    let least = { spare: Number.POSITIVE_INFINITY, shape: '' }
     for (let entries = 0; entries <= 256; entries += 8)
       for (let sets = 1; sets <= 9; sets++) {
         if (sets === 1 && entries > 0) continue
@@ -1679,15 +1693,17 @@ describe('fix round 4: the heap of multi-member and named-source instructions (r
           if (!memberCcvHeapFits(Math.min(records, Math.max(entries, records)), [m, m], 256))
             continue
           admitted++
-          assert.equal(
-            twoMembers(entries, sets, Math.min(records, entries)),
-            'ok',
-            `${entries} entries, ${sets} sets, ${records} records`,
-          )
+          const shape = `${entries} entries, ${sets} sets, ${records} records`
+          assert.equal(twoMembers(entries, sets, Math.min(records, entries)), 'ok', shape)
+          if (lastSpare < least.spare) least = { spare: lastSpare, shape }
         }
       }
-    console.log(`H-1 sweep: ${admitted} of ${checked} two-member shapes admitted, all landing`)
+    console.log(
+      `H-1 sweep: ${admitted} of ${checked} two-member shapes admitted, all landing; least room at a check ${least.spare} B (${least.shape})`,
+    )
     assert.ok(admitted > 0)
+    // recheck 4 R4-3: every admitted shape keeps at least the per-member margin
+    assert.ok(least.spare >= 128, `${least.spare} B`)
   })
 
   it('H-2: a named source charges its Policy decode; the R3-2 shape on a 256-chain policy with a maximal default', () => {
