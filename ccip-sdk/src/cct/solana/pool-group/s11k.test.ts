@@ -658,7 +658,10 @@ describe('S11k: the member crank, behaviour', () => {
         crank({
           chains,
           mints: [MINT, MINT2, MINT3],
-          ccvs: (c) => [key(900 + Number(c))],
+          // 2i-f (60c84d3): 5 record schedules, not 7. With 32 B a member for the deferred refunds,
+          // member 2's 6-lane first slice beside member 1's later slice (7 sets) was 56 B short
+          // at the lane check (8 B to spare before 2i-f)
+          ccvs: (c) => [key(900 + (Number(c) % 5))],
           lanes: () => ({ flagged: true }),
           sections: [
             section(sectionBody({ sets, chains: chains.slice(0, 3).map((c, i) => [c, i + 1]) })),
