@@ -480,3 +480,148 @@ describe('review 57 (round 3): a later token-pause direction is sized after the 
     assert.ok(txs[1]! >= IN_AFTER)
   })
 })
+
+describe('round 4c: the later token-pause direction under the real Squads budget takes the 10k-a-mint bound', () => {
+  const op3 = POOL_GROUP_TOKEN_PAUSE_OPERATIONS.setPoolGroupTokenPause
+  const VAULT = Keypair.generate().publicKey
+  /** CU of a `set_token_pause` per mint, whatever ran before (the bound is what this test shows). */
+  const PER_MINT = 3_000
+
+  /** `n` members of GROUP, outbound paused by the group's slot. */
+  function members(n: number): Accounts {
+    const a: Accounts = new Map()
+    a.set(GROUP.toBase58(), {
+      data: account(
+        'Group',
+        encodeType('Group', (v) => {
+          Object.assign(v, {
+            version: 3,
+            owner: OWNER,
+            maxBpsFee: 1000,
+            chainSelectors: [bn(SEPOLIA)],
+            nextPolicyId: 8,
+            roles: roleTable({
+              ...Object.fromEntries(POOL_GROUP_ROLES.map((r) => [r, [] as PublicKey[]])),
+              PAUSER_ROLE: [VAULT],
+              UNPAUSER_ROLE: [VAULT],
+            }),
+          })
+        }),
+      ),
+      owner: PROGRAM,
+    })
+    a.set(SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER })
+    for (let i = 0; i < n; i++) {
+      const mint = Keypair.generate().publicKey
+      const tail = Buffer.alloc(64)
+      STATE_GROUP_PAUSE_MARKER.copy(tail, 0)
+      GROUP.toBuffer().copy(tail, 8)
+      tail[40] = 1 // outbound paused
+      tail[42] = 1 // bound member
+      tail.writeUInt32LE(i, 44)
+      put(a, deriveTokenPoolConfigPda(PROGRAM, mint), Buffer.concat([stateData(mint), tail]))
+      put(
+        a,
+        poolGroupPdas.groupMember(PROGRAM, mint),
+        Buffer.concat([
+          disc('GroupMember'),
+          Buffer.from([1, 255]),
+          GROUP.toBuffer(),
+          mint.toBuffer(),
+          u32(i),
+          u32(0),
+          OWNER.toBuffer(),
+          u32(0),
+          u32(0),
+        ]),
+      )
+    }
+    return a
+  }
+
+  it('8 members, no table, squads-v4: outbound and inbound in two vault transactions; the inbound limit carries 8 × 10k', async () => {
+    const a = members(8)
+    const chain = chainWith(a, {
+      features: '2i-b1',
+      getProgramAccounts: async () => [],
+      simulate: async (tx: VersionedTransaction, config?: unknown) => {
+        // the write guard reads post-state accounts: the state as it is
+        const read: unknown = Reflect.get(
+          Object(Reflect.get(Object(config), 'accounts')),
+          'addresses',
+        )
+        if (Array.isArray(read))
+          return {
+            context: { slot: 101 },
+            value: {
+              err: null,
+              logs: [],
+              accounts: read.map((k: unknown) => {
+                const data = typeof k === 'string' ? a.get(k)?.data : undefined
+                return data
+                  ? {
+                      data: [data.toString('base64'), 'base64'],
+                      owner: PROGRAM.toBase58(),
+                      lamports: 1,
+                    }
+                  : null
+              }),
+            },
+          }
+        let units = 0
+        const logs: string[] = []
+        for (const ix of tx.message.compiledInstructions) {
+          const program = tx.message.staticAccountKeys[ix.programIdIndex]!
+          logs.push(`Program ${program.toBase58()} invoke [1]`)
+          if (program.equals(PROGRAM)) {
+            // after the 6 fixed accounts: (State, proof) per mint
+            const cu = PER_MINT * ((ix.accountKeyIndexes.length - 6) / 2)
+            units += cu
+            logs.push(`Program ${program.toBase58()} consumed ${cu} of 1400000 compute units`)
+          }
+          logs.push(`Program ${program.toBase58()} success`)
+        }
+        return {
+          context: { slot: 0 },
+          value: { err: null, logs, unitsConsumed: units, returnData: null },
+        }
+      },
+    })
+    Object.assign(chain.connection, { getSlot: async () => 100 })
+    const r = await op3.generate(chain, {
+      poolProgramAddress: PROGRAM.toBase58(),
+      poolGroupAddress: GROUP.toBase58(),
+      payer: VAULT.toBase58(),
+      budget: { computeUnitPrice: 0, executor: 'squads-v4' },
+      tokenAddresses: mintsOf(a),
+      pausedOutbound: false,
+      pausedInbound: true,
+    })
+    const txs = r.transactions.map((t) => ({
+      dirs: t.instructions
+        .filter((ix) => ix.programId.equals(PROGRAM))
+        .map((ix) =>
+          JSON.stringify(poolGroupsCoder.instruction.decode(ix.data)?.data).includes('outbound')
+            ? 'out'
+            : 'in',
+        ),
+      limit: t.computeUnitLimit,
+    }))
+    assert.deepEqual(
+      txs.map((t) => t.dirs),
+      [['out'], ['in']],
+    )
+    // the same instruction shape and CU both ways: the inbound limit is the outbound one plus
+    // the alone path's bound, 8 × TOKEN_PAUSE_AFTER_CU_PER_MINT
+    assert.equal(txs[1]!.limit - txs[0]!.limit, 8 * TOKEN_PAUSE_AFTER_CU_PER_MINT)
+  })
+})
+
+/** The mints of the members `members()` put in `a` (from their `GroupMember` accounts). */
+function mintsOf(a: Accounts): string[] {
+  return [...a.values()].flatMap(({ data }) =>
+    data.subarray(0, 8).equals(disc('GroupMember'))
+      ? [new PublicKey(data.subarray(8 + 2 + 32, 8 + 2 + 64)).toBase58()]
+      : [],
+  )
+}

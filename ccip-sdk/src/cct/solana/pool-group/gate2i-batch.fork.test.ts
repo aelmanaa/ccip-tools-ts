@@ -27,7 +27,7 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
-import { type Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
+import { Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import '../../../index.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
@@ -43,15 +43,24 @@ import {
   mintSection,
   pausedLanes,
 } from './__tests__/local-2i-ccv.ts'
-import { type CuRow, landRecorded, poolInstructions } from './__tests__/local-2i-cu.ts'
+import {
+  type CuRow,
+  landRecorded,
+  poolInstructions,
+  simulateAtMax,
+} from './__tests__/local-2i-cu.ts'
 import { waitSlots } from './__tests__/local-2i-fenced.ts'
 import { cctOf, newPoolToken } from './__tests__/local-2i-group.ts'
+import { squadsArgs } from './__tests__/local-2i-squads.ts'
 import { type Local2i, hasLocal2i, startLocal2i, stopAll, wallet } from './__tests__/local-2i.ts'
 import { poolGroupPdas, poolGroupRecordTableAddresses } from './accounts.ts'
 import { type MintCcvSchedule, MINT_CCV_SECTION_MARKER } from './mint-ccv.ts'
 import { memberCcvHeapSpare, memberCcvRecordHeap } from './operations/member-ccvs.ts'
 import { RESYNC_SOURCE_MOVE_CU_PER_LANE } from './operations/member-policies.ts'
 import { TOKEN_PAUSE_AFTER_CU_PER_MINT } from './operations/token-pause.ts'
+import { SQUADS_V4_PROGRAM_ID } from './squads-v4-idl.test.helpers.ts'
+import { SquadsHarness, squadsPdas } from './squads.test.helpers.ts'
+import { toPoolGroupSquadsBatch } from './squads.ts'
 import type { PoolGroupUnsignedTx } from './write-types.ts'
 
 const evidence = (item: string, ...what: unknown[]) =>
@@ -107,6 +116,9 @@ describe(
     let chains: bigint[] = []
     const sizes = new Map<string, number>()
     const cu: CuRow[] = []
+    let squads: SquadsHarness
+    let m1: Keypair
+    let m2: Keypair
     const cct = () => cctOf(local)
     const ref = () => g.group
     /** Every member's lane chains: A lists all 37, B, C and D the first 31, 25 and 19 extra chains. */
@@ -131,9 +143,24 @@ describe(
     }
 
     before(async () => {
-      local = await startLocal2i({ rpcPort: 19_800 })
+      // round 4c: Squads v4 is loaded (as gate2i-2id) for the N-2 token-pause variant under a vault
+      local = await startLocal2i({
+        rpcPort: 19_800,
+        extraArgs: (work) =>
+          squadsArgs(
+            work,
+            SQUADS_V4_PROGRAM_ID,
+            squadsPdas.programConfig().toBase58(),
+            Keypair.generate().publicKey.toBase58(),
+          ),
+      })
       evm = await startEvmRemote()
       owner = await local.funded(1_000)
+      m1 = await local.funded(50)
+      m2 = await local.funded(50)
+      squads = new SquadsHarness(local.connection)
+      await squads.create(m1, Keypair.generate(), [m1.publicKey, m2.publicKey], 2)
+      await local.fund(squads.vault, 200)
       const extra = evmTestnetSelectors(36, [local.evm])
       // A: joined on the EVM lane (open) and the 36 extra chains (paused lanes)
       g = await ccvGroup(local, evm, { members: 1, owner, extraChains: extra })
@@ -999,7 +1026,7 @@ describe(
       }
     })
 
-    it('recheck 1 N-2: the alone-path bounds on chain: resyncs too large to simulate with their assignment (20k a lane), a later token-pause direction too large to simulate with the earlier one (10k a mint)', async () => {
+    it('recheck 1 N-2: the alone-path bounds on chain: resyncs too large to simulate with their assignment (20k a lane); a later token-pause direction sized after the earlier one (signed), and under a Squads vault too large to share a vault message with it (10k a mint)', async () => {
       // needs the H-2 policy (named) and the heap-cliff case's 9 linked mints: run the whole file
       assert.ok(
         named && linkedFresh.length === 9,
@@ -1086,73 +1113,166 @@ describe(
       )
       assert.ok(alone.length > 0, 'no resync took the alone path')
 
-      // (2) 20 mints with no lane (a clear then makes nothing live): their token pause goes to
-      // outbound only, then to outbound clear and inbound paused (two directions, both changing).
-      // Each later-direction chunk is filled to the packet alone; with the earlier direction's
-      // instructions on its mints it does not fit, so it is sized alone with
-      // TOKEN_PAUSE_AFTER_CU_PER_MINT
-      const bare: string[] = []
-      for (let i = 0; i < 20; i++) bare.push(await newPoolToken(local, owner, 9))
-      await joinMembers(local, owner, g.group, bare, [], [])
-      await cct().setPoolGroupTokenPause({
-        ...ref(),
-        tokenAddresses: bare,
-        pausedOutbound: true,
-        pausedInbound: false,
-        wallet: wallet(owner),
-      })
-      const pause = await cct().generateUnsignedSetPoolGroupTokenPause({
-        ...ref(),
-        tokenAddresses: bare,
-        pausedOutbound: false,
-        pausedInbound: true,
-        payer: owner.publicKey.toBase58(),
-      })
-      const states = bare.map((m) => deriveTokenPoolConfigPda(local.pool, new PublicKey(m)))
-      const pauseRows = await landRecorded(local, 'N-2 token pause', pause.transactions, [owner])
-      cu.push(...pauseRows)
+      // (2) the later token-pause direction (round 4c, the coordinator's decision on r4-batch). A
+      // two-direction pause always clears one flag, so the write guard judges it as one
+      // transaction: the whole write must fit one, with a lookup table. Its later direction then
+      // always fits one transaction with the earlier one, and is sized after it (combined path,
+      // `simulateAfterFits`): (a) below. Only under Squads is the packer's vault-message budget
+      // smaller than that transaction, so a later-direction chunk too large to share it takes the
+      // alone path with TOKEN_PAUSE_AFTER_CU_PER_MINT: (b) below
+      /** `n` joined mints with no lane (a clear makes nothing live), outbound paused, and (`withTable`) a table of their accounts. */
+      const pausedBare = async (n: number, withTable: boolean) => {
+        const mints: string[] = []
+        for (let i = 0; i < n; i++) mints.push(await newPoolToken(local, owner, 9))
+        await joinMembers(local, owner, g.group, mints, [], [])
+        await cct().setPoolGroupTokenPause({
+          ...ref(),
+          tokenAddresses: mints,
+          pausedOutbound: true,
+          pausedInbound: false,
+          wallet: wallet(owner),
+        })
+        if (!withTable) return { mints, table: undefined }
+        const { lookupTableAddress } = await cct().createLookupTable({
+          mode: 'createEmpty',
+          wallet: wallet(owner),
+        })
+        await waitSlots(local.connection)
+        await cct().appendToLookupTable({
+          lookupTableAddress,
+          additionalAddresses: mints.flatMap((m) => [
+            deriveTokenPoolConfigPda(local.pool, new PublicKey(m)).toBase58(),
+            poolGroupPdas.groupMember(local.pool, new PublicKey(m)).toBase58(),
+          ]),
+          wallet: wallet(owner),
+        })
+        await waitSlots(local.connection)
+        return { mints, table: lookupTableAddress }
+      }
       /** The mints of a transaction's `set_token_pause` instructions in direction `d`. */
-      const mintsIn = (t: PoolGroupUnsignedTx, d: 'outbound' | 'inbound') =>
+      const mintsIn = (t: PoolGroupUnsignedTx, d: 'outbound' | 'inbound', mints: string[]) =>
         poolInstructions(local, t)
           .filter(
             (p) =>
               p.decoded?.name === 'setTokenPause' && JSON.stringify(p.decoded.data).includes(d),
           )
           .reduce(
-            (n, { ix }) => n + states.filter((k) => ix.keys.some((m) => m.pubkey.equals(k))).length,
+            (n, { ix }) =>
+              n +
+              mints.filter((m) =>
+                ix.keys.some((k) =>
+                  k.pubkey.equals(deriveTokenPoolConfigPda(local.pool, new PublicKey(m))),
+                ),
+              ).length,
             0,
           )
-      const directions = pause.transactions.map((t, i) => ({
-        tx: i,
-        outbound: mintsIn(t, 'outbound'),
-        inbound: mintsIn(t, 'inbound'),
-        row: pauseRows[i]!,
-      }))
-      evidence(
-        'N-2 token pause rows',
-        directions.map(({ row, ...d }) => ({
-          ...d,
-          simulated: row.simulated,
-          limit: row.limit,
-          extra: row.extra,
-          landed: row.landed,
-        })),
-      )
-      assert.ok(pauseRows.every((r) => r.landed <= r.limit))
-      const later = directions.filter(
-        (d) =>
-          d.inbound > 0 &&
-          d.outbound === 0 &&
-          (d.row.extra ?? 0) >= TOKEN_PAUSE_AFTER_CU_PER_MINT * d.inbound - EXTRA_SLACK,
-      )
-      assert.ok(later.length > 0, 'no later-direction transaction took the alone path')
-      for (const m of bare) {
-        const [info] = await local.connection.getMultipleAccountsInfo([
-          deriveTokenPoolConfigPda(local.pool, new PublicKey(m)),
-        ])
-        const tail = info!.data.subarray(info!.data.length - 64)
-        assert.deepEqual([tail[40], tail[41]], [0, 1], `${m}: outbound clear, inbound paused`)
+      const flagsEnd = async (mints: string[]) => {
+        for (const m of mints) {
+          const [info] = await local.connection.getMultipleAccountsInfo([
+            deriveTokenPoolConfigPda(local.pool, new PublicKey(m)),
+          ])
+          const tail = info!.data.subarray(info!.data.length - 64)
+          assert.deepEqual([tail[40], tail[41]], [0, 1], `${m}: outbound clear, inbound paused`)
+        }
       }
+
+      // (a) signed, with the table: outbound clear and inbound paused; the inbound direction is
+      // sized after the outbound one (in its transaction, or after it), never with the bound
+      const a = await pausedBare(20, true)
+      const planA = await cct().generateUnsignedSetPoolGroupTokenPause({
+        ...ref(),
+        tokenAddresses: a.mints,
+        pausedOutbound: false,
+        pausedInbound: true,
+        budget: { lookupTableAddresses: [a.table!] },
+        payer: owner.publicKey.toBase58(),
+      })
+      const rowsA = await landRecorded(local, 'N-2 pause (a)', planA.transactions, [owner])
+      cu.push(...rowsA)
+      const shapeA = planA.transactions.map((t, i) => ({
+        tx: i,
+        outbound: mintsIn(t, 'outbound', a.mints),
+        inbound: mintsIn(t, 'inbound', a.mints),
+        simulated: rowsA[i]!.simulated,
+        limit: rowsA[i]!.limit,
+        // 1.1 × the CU the planner read as the transaction's own
+        own: Math.floor(rowsA[i]!.limit / 1.1),
+        extra: rowsA[i]!.extra,
+        landed: rowsA[i]!.landed,
+      }))
+      evidence('N-2 token pause rows (a)', shapeA)
+      assert.ok(rowsA.every((r) => r.landed <= r.limit))
+      assert.equal(
+        shapeA.reduce((n, r) => n + r.inbound, 0),
+        a.mints.length,
+      )
+      // combined path: no inbound transaction carries the alone path's bound
+      for (const r of shapeA.filter((x) => x.inbound > 0))
+        assert.ok(
+          (r.extra ?? 0) < TOKEN_PAUSE_AFTER_CU_PER_MINT * r.inbound - EXTRA_SLACK,
+          `tx ${r.tx} took the alone path: ${JSON.stringify(r)}`,
+        )
+      await flagsEnd(a.mints)
+
+      // (b) the same write proposed by a Squads vault (PAUSER_ROLE and UNPAUSER_ROLE, to clear), 8
+      // member mints and no table (the planner with the real Squads budget, `s11y`): the outbound
+      // and inbound writes of 8 mints do not share one vault message, so the inbound one is sized
+      // alone with 10k a mint; each batch transaction lands under the SDK's limit
+      for (const role of ['PAUSER_ROLE', 'UNPAUSER_ROLE'] as const)
+        await cct().grantPoolGroupRole({
+          ...ref(),
+          role,
+          account: squads.vault.toBase58(),
+          wallet: wallet(owner),
+        })
+      const b = await pausedBare(8, false)
+      const vault = squads.vault.toBase58()
+      const planB = await cct().generateUnsignedSetPoolGroupTokenPause({
+        ...ref(),
+        tokenAddresses: b.mints,
+        pausedOutbound: false,
+        pausedInbound: true,
+        budget: { executor: 'squads-v4' },
+        payer: vault,
+      })
+      // the harness's own simulation of each inner transaction, on the state before any lands
+      const simsB: Awaited<ReturnType<typeof simulateAtMax>>[] = []
+      for (const t of planB.transactions) simsB.push(await simulateAtMax(local, t, squads.vault))
+      const batch = toPoolGroupSquadsBatch({
+        ready: [{ id: 'pause', transactions: planB.transactions }],
+        vault,
+        snapshots: { pause: planB.snapshot! },
+      })
+      const from = squads.executeCU.length
+      for (const bt of batch.batches) {
+        const index = await squads.proposeBatch(m1, bt.transactions)
+        await squads.approve(index, m1, m2)
+        await squads.executeBatch(m1, index, bt.transactions)
+      }
+      const executed = squads.executeCU.slice(from)
+      const shapeB = planB.transactions.map((t, i) => ({
+        tx: i,
+        outbound: mintsIn(t, 'outbound', b.mints),
+        inbound: mintsIn(t, 'inbound', b.mints),
+        simulated: simsB[i]!.units,
+        limit: t.computeUnitLimit,
+        extra: t.computeUnitLimit - Math.ceil(1.1 * simsB[i]!.units),
+        landed: executed[i]?.consumed,
+      }))
+      evidence('N-2 token pause rows (b, squads-v4)', shapeB)
+      assert.equal(executed.length, planB.transactions.length)
+      assert.ok(
+        executed.every((e) => e.consumed <= e.limit),
+        JSON.stringify(executed),
+      )
+      const aloneB = shapeB.filter(
+        (r) =>
+          r.inbound > 0 &&
+          r.outbound === 0 &&
+          r.extra >= TOKEN_PAUSE_AFTER_CU_PER_MINT * r.inbound - EXTRA_SLACK,
+      )
+      assert.ok(aloneB.length > 0, 'no later-direction vault transaction took the alone path')
+      await flagsEnd(b.mints)
     })
   },
 )
