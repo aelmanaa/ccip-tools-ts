@@ -247,8 +247,10 @@ export async function laneBatchItems<L extends { mint: PublicKey; metas: Account
     tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
     describe: (l) => `the lane of ${l.mint.toBase58()}`,
     // a lane's fee vault is created in the same transaction, first: fitted with it (the size
-    // overran at 10 fresh mints on the fork), and its simulation needs it in place
-    simulate: prelude.size === 0,
+    // overran at 10 fresh mints on the fork) and simulated with it (an item's simulation runs its
+    // prelude first, `fittedItems` `itemOf`). Review 53-B B-9: sized by bytes alone, `link_lanes`
+    // and `init_group_lanes` on fresh mints with 8 + 8 group lists packed 7-9 lanes, which the
+    // program aborts out of memory (6 land, note 52 heap table); simulated, such a chunk is split
     ...(prelude.size && {
       preludeOf: (chunk: L[]) =>
         chunk.flatMap((l) => {
