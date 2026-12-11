@@ -410,6 +410,17 @@ describe(
       DEFAULT,
       ...Array.from({ length: 7 }, (_, j) => key(100 + 8 * n + j)),
     ]
+    /**
+     * A record's pending list in the near-limit cases (2i-f fix round, note 54): the default and 3
+     * verifiers, distinct per `n`. Chosen from the heap model. The packer shares a call only at a
+     * member boundary (one member's last slice beside the next one's first). With maximal pending
+     * lists (8 + 8) every boundary carries 7 or more maximal records beside a grown 9-set section,
+     * and the 2i-f fork run planned no shared call (`membersPerCall` all 1); the unit replica
+     * (`s11w.test.ts`) admits one boundary with about 150 B to spare. With 4 + 4 the replica admits
+     * two, and the 2i-f fork run shared A's last slice with B's first (7 records, 2,480 B to spare
+     * by the model), over the same 7 maximal sets in force.
+     */
+    const pendingList = (n: number) => wide(n).slice(0, 4)
     /** Lands a plan, recording every transaction's CU (a refusal names its index). */
     const landAll = async (tag: string, txs: PoolGroupUnsignedTx[]) => {
       const rows = await landRecorded(local, tag, txs, [owner])
@@ -459,8 +470,8 @@ describe(
           ...ref(),
           remoteChainSelector: s,
           // distinct per set and from every list in force
-          outbound: wide(12 + ((i % 6) % 4)),
-          inbound: wide(((i % 6) + 1) % 6),
+          outbound: pendingList(12 + ((i % 6) % 4)),
+          inbound: pendingList(((i % 6) + 1) % 6),
           activatesAt: at,
           wallet: wallet(owner),
         })
@@ -482,6 +493,17 @@ describe(
         membersPerCall: calls,
         groupMaxRecords,
       })
+      // each shared call: its members and records (the model's room for them is in note 54)
+      const shared = plan.transactions.flatMap((t, tx) =>
+        poolInstructions(local, t)
+          .filter((p) => p.decoded?.name === 'syncMemberCcvs' && membersIn(p.decoded.data) >= 2)
+          .map((p) => ({
+            tx,
+            members: membersIn(p.decoded?.data),
+            records: recordsIn(p.decoded?.data),
+          })),
+      )
+      evidence('H-1 shared calls', shared)
       assert.ok(
         calls.some((n) => n >= 2),
         'no call carries several members: the near-limit batch is not exercised',
@@ -579,7 +601,9 @@ describe(
         policyType: 'security',
         policyId,
         tokenAddresses: [D],
-        resync: false,
+        // 2i-f fork run: with `resync: false` D's lanes kept the group as their SECURITY source,
+        // so the first named sync took every lane off the copy (its source moved) and D's section
+        // ended with no entry; resynced, the lanes serve the policy and go onto the copy
         budget,
         confirmCCVChanges: laneChains(D).map((s) => ({ tokenAddress: D, remoteChainSelector: s })),
         wallet: wallet(owner),
@@ -595,7 +619,16 @@ describe(
           })
         ).transactions,
       )
-      // every policy record and the default gain a maximal pending set (R3-2)
+      // 2i-f fork run: the first named sync puts every lane of D on the copy, from the policy
+      const first = await mintSection(local, D)
+      evidence('H-2 first sync section', {
+        source: first?.source,
+        sets: first?.sets.length,
+        entries: first?.chains.length,
+      })
+      assert.equal(first?.chains.length, laneChains(D).length)
+      // every policy record gains a pending set (the near-limit lists of the group case) and the
+      // default a maximal one (R3-2)
       const at = (await chainNow(local)) + 86_400n
       for (const [i, s] of chains.entries())
         await cct().schedulePoolGroupCCVs({
@@ -603,8 +636,8 @@ describe(
           ...ref(),
           policyId,
           remoteChainSelector: s,
-          outbound: wide(12 + ((i % 6) % 4)),
-          inbound: wide(((i % 6) + 1) % 6),
+          outbound: pendingList(12 + ((i % 6) % 4)),
+          inbound: pendingList(((i % 6) + 1) % 6),
           activatesAt: at,
           wallet: wallet(owner),
         })
