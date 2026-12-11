@@ -705,7 +705,7 @@ describe(
       assert.equal((await mintSection(local, D))?.chains.length, laneChains(D).length)
     })
 
-    it('B-9 (review 53-B recheck 1): 9 fresh lanes link with 8 + 8 group lists in 2 or more transactions, split below the heap cliff, no out-of-memory abort', async () => {
+    it('B-9 (review 53-B recheck 1): 9 fresh lanes link with 8 + 8 group lists in 2 or more calls, split below the heap cliff, no out-of-memory abort', async () => {
       // B-9's own path (a member without its fee vault, created in the lanes' transaction) cannot be
       // built on 2i-f: the join requires the vault (`members.rs:387`) and the SDK's join creates it
       // first (s11x covers that path). This case proves the heap cliff on chain: with a lookup
@@ -836,7 +836,14 @@ describe(
         tableAddresses: named.length,
         withoutTable: first.transactions.length,
       })
-      assert.ok(plan.transactions.length >= 2, `${plan.transactions.length} transactions`)
+      // the heap is the instruction's: 9 lanes go over several `link_lanes` calls (fork run r2e:
+      // 3, 2 and 4 after 9 and 5 aborted out of memory in simulation), which may share a
+      // transaction
+      assert.ok(lanesPerCall.length >= 2, `${lanesPerCall.length} link_lanes calls`)
+      assert.ok(
+        lanesPerCall.every((n) => n <= 6),
+        `${JSON.stringify(lanesPerCall)}`,
+      )
       assert.equal(
         lanesPerCall.reduce((a, b) => a + b, 0),
         9,
