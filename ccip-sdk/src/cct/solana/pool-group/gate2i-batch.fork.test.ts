@@ -30,6 +30,7 @@ import { after, before, describe, it } from 'node:test'
 import { type Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import '../../../index.ts'
+import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import { type EvmRemoteMock, startEvmRemote } from './__tests__/evm-remote-mock.ts'
 import {
@@ -49,6 +50,8 @@ import { type Local2i, hasLocal2i, startLocal2i, stopAll, wallet } from './__tes
 import { poolGroupPdas, poolGroupRecordTableAddresses } from './accounts.ts'
 import { type MintCcvSchedule, MINT_CCV_SECTION_MARKER } from './mint-ccv.ts'
 import { memberCcvHeapSpare, memberCcvRecordHeap } from './operations/member-ccvs.ts'
+import { RESYNC_SOURCE_MOVE_CU_PER_LANE } from './operations/member-policies.ts'
+import { TOKEN_PAUSE_AFTER_CU_PER_MINT } from './operations/token-pause.ts'
 import type { PoolGroupUnsignedTx } from './write-types.ts'
 
 const evidence = (item: string, ...what: unknown[]) =>
@@ -418,8 +421,9 @@ describe(
      * lists (8 + 8) every boundary carries 7 or more maximal records beside a grown 9-set section,
      * and the 2i-f fork run planned no shared call (`membersPerCall` all 1); the unit replica
      * (`s11w.test.ts`) admits one boundary with about 150 B to spare. With 4 + 4 the replica admits
-     * two, and the 2i-f fork run shared A's last slice with B's first (7 records, 2,480 B to spare
-     * by the model), over the same 7 maximal sets in force.
+     * two. The fork runs share A's last slice with B's first (7 records) over the same 7 maximal
+     * sets in force: 3,465 B to spare by the model on the sections as they stood at landing (round
+     * 3, e92b2cc; the planner's projection had given 2,480 B with 32-B refund entries).
      */
     const pendingList = (n: number) => wide(n).slice(0, 4)
     /** Lands a plan, recording every transaction's CU (a refusal names its index). */
@@ -441,6 +445,8 @@ describe(
     let groupMaxRecords = 0
     /** The H-2 SECURITY policy and the table of its records (review 57 m-4 reuses them). */
     let named: { policyId: number; budget: { lookupTableAddresses: string[] } } | undefined
+    /** The 9 mints the link_lanes heap-cliff case links (SECURITY from the group); N-2 moves them. */
+    let linkedFresh: string[] = []
 
     it('fix rounds 4-5 (recheck 3 H-1, recheck 4 R4-6, review 57 m-3): a later slice shares a call with another member over 7 maximal sets (4 + 4 pending) and lands, within 4 KB of the modelled heap at landing', async () => {
       const all = [...sizes.keys()]
@@ -590,7 +596,7 @@ describe(
       )
       evidence('H-1 modelled spare at landing', spares)
       // the model admitted each shared call on the state it lands on, and it used most of the
-      // modelled heap there (fork runs at 4 + 4: about 2.5 KB of ~26 KB to spare)
+      // modelled heap there (fork run r3 on e92b2cc, 4 + 4: 3,465 B of ~26 KB to spare)
       assert.ok(spares.length > 0)
       for (const x of spares) assert.ok(x.spare >= 0 && x.spare < 4_000, JSON.stringify(x))
       // recheck 4 R4-6: on the heap-log program build (POOL_GROUPS_2I_HEAPLOG, note 48 "Fix round
@@ -783,6 +789,7 @@ describe(
       // the plan must split by simulation and every call land.
       const off = { enabled: false as const }
       const fresh: string[] = []
+      linkedFresh = fresh
       const remotes: Awaited<ReturnType<typeof evm.addLane>>[] = []
       for (let i = 0; i < 9; i++) {
         const { tokenAddress } = await cct().deployToken({
@@ -929,7 +936,12 @@ describe(
       // C (25 lanes on the group's copy) moves to the H-2 policy without its lane resync: its lanes
       // keep the group as their SECURITY source (`mint_ccvs.rs:322,331`; `member-ccvs.ts` !serves)
       const C = [...sizes.keys()][2]!
-      assert.ok(named, 'the H-2 case ran first')
+      // recheck 1 N-5: this case reuses the H-2 case's policy and record table; run the whole file
+      // (a filtered run that skips H-2 fails here, by name, not on a defect)
+      assert.ok(
+        named,
+        'needs the H-2 case (fix rounds 4-5, recheck 3 H-2) run first in this file: it reuses its named SECURITY policy',
+      )
       const before = await mintSection(local, C)
       assert.equal(before?.chains.length, laneChains(C).length)
       await cct().assignPoolGroupMemberPolicies({
@@ -984,6 +996,139 @@ describe(
           remoteChainSelector: s,
         })
         assert.notEqual(lane.ccvFromMint, true, `${s}: still on the mint copy`)
+      }
+    })
+
+    it('recheck 1 N-2: the alone-path bounds on chain: resyncs too large to simulate with their assignment (20k a lane), a later token-pause direction too large to simulate with the earlier one (10k a mint)', async () => {
+      // needs the H-2 policy (named) and the heap-cliff case's 9 linked mints: run the whole file
+      assert.ok(
+        named && linkedFresh.length === 9,
+        'needs the H-2 and link_lanes heap-cliff cases run first',
+      )
+      /** Per transaction: the lanes (or mints) of its pool instructions named `name`. */
+      const countIn = (t: PoolGroupUnsignedTx, name: string, keys: PublicKey[]) =>
+        poolInstructions(local, t)
+          .filter((p) => p.decoded?.name === name)
+          .reduce(
+            (n, { ix }) => n + keys.filter((k) => ix.keys.some((m) => m.pubkey.equals(k))).length,
+            0,
+          )
+
+      // (1) the 9 mints' SECURITY moves to the H-2 policy, with their lane resync (the default): the
+      // assignment of 9 members leaves the full resync chunks no room in one simulated transaction
+      // with it, so they are sized alone with RESYNC_SOURCE_MOVE_CU_PER_LANE
+      const assign = await cct().generateUnsignedAssignPoolGroupMemberPolicies({
+        ...ref(),
+        policyType: 'security',
+        policyId: named.policyId,
+        tokenAddresses: linkedFresh,
+        budget: named.budget,
+        confirmCCVChanges: linkedFresh.map((tokenAddress) => ({
+          tokenAddress,
+          remoteChainSelector: local.evm,
+        })),
+        payer: owner.publicKey.toBase58(),
+      })
+      const v2s = linkedFresh.map((m) =>
+        deriveTokenPoolChainConfigV2Pda(local.pool, local.evm, new PublicKey(m)),
+      )
+      const assignRows = await landRecorded(local, 'N-2 assign', assign.transactions, [owner])
+      cu.push(...assignRows)
+      const resyncs = assign.transactions.map((t, i) => ({
+        tx: i,
+        assigns: poolInstructions(local, t).some((p) => p.decoded?.name === 'assignMemberPolicies'),
+        lanes: countIn(t, 'assignLanePolicies', v2s),
+        row: assignRows[i]!,
+      }))
+      evidence(
+        'N-2 resync rows',
+        resyncs.map(({ tx, assigns, lanes, row }) => ({
+          tx,
+          assigns,
+          lanes,
+          simulated: row.simulated,
+          limit: row.limit,
+          extra: row.extra,
+          landed: row.landed,
+        })),
+      )
+      assert.ok(assignRows.every((r) => r.landed <= r.limit))
+      // at least one resync transaction sent alone took the bound: its limit carries 20k a lane over
+      // 1.1 × its simulation before the assignment (`extra`, the harness's measure)
+      const alone = resyncs.filter(
+        (r) =>
+          !r.assigns &&
+          r.lanes > 0 &&
+          (r.row.extra ?? 0) >= RESYNC_SOURCE_MOVE_CU_PER_LANE * r.lanes,
+      )
+      assert.ok(alone.length > 0, 'no resync took the alone path')
+
+      // (2) 20 mints with no lane (a clear then makes nothing live): their token pause goes to
+      // outbound only, then to outbound clear and inbound paused (two directions, both changing).
+      // Each later-direction chunk is filled to the packet alone; with the earlier direction's
+      // instructions on its mints it does not fit, so it is sized alone with
+      // TOKEN_PAUSE_AFTER_CU_PER_MINT
+      const bare: string[] = []
+      for (let i = 0; i < 20; i++) bare.push(await newPoolToken(local, owner, 9))
+      await joinMembers(local, owner, g.group, bare, [], [])
+      await cct().setPoolGroupTokenPause({
+        ...ref(),
+        tokenAddresses: bare,
+        pausedOutbound: true,
+        pausedInbound: false,
+        wallet: wallet(owner),
+      })
+      const pause = await cct().generateUnsignedSetPoolGroupTokenPause({
+        ...ref(),
+        tokenAddresses: bare,
+        pausedOutbound: false,
+        pausedInbound: true,
+        payer: owner.publicKey.toBase58(),
+      })
+      const states = bare.map((m) => deriveTokenPoolConfigPda(local.pool, new PublicKey(m)))
+      const pauseRows = await landRecorded(local, 'N-2 token pause', pause.transactions, [owner])
+      cu.push(...pauseRows)
+      /** The mints of a transaction's `set_token_pause` instructions in direction `d`. */
+      const mintsIn = (t: PoolGroupUnsignedTx, d: 'outbound' | 'inbound') =>
+        poolInstructions(local, t)
+          .filter(
+            (p) =>
+              p.decoded?.name === 'setTokenPause' && JSON.stringify(p.decoded.data).includes(d),
+          )
+          .reduce(
+            (n, { ix }) => n + states.filter((k) => ix.keys.some((m) => m.pubkey.equals(k))).length,
+            0,
+          )
+      const directions = pause.transactions.map((t, i) => ({
+        tx: i,
+        outbound: mintsIn(t, 'outbound'),
+        inbound: mintsIn(t, 'inbound'),
+        row: pauseRows[i]!,
+      }))
+      evidence(
+        'N-2 token pause rows',
+        directions.map(({ row, ...d }) => ({
+          ...d,
+          simulated: row.simulated,
+          limit: row.limit,
+          extra: row.extra,
+          landed: row.landed,
+        })),
+      )
+      assert.ok(pauseRows.every((r) => r.landed <= r.limit))
+      const later = directions.filter(
+        (d) =>
+          d.inbound > 0 &&
+          d.outbound === 0 &&
+          (d.row.extra ?? 0) >= TOKEN_PAUSE_AFTER_CU_PER_MINT * d.inbound,
+      )
+      assert.ok(later.length > 0, 'no later-direction transaction took the alone path')
+      for (const m of bare) {
+        const [info] = await local.connection.getMultipleAccountsInfo([
+          deriveTokenPoolConfigPda(local.pool, new PublicKey(m)),
+        ])
+        const tail = info!.data.subarray(info!.data.length - 64)
+        assert.deepEqual([tail[40], tail[41]], [0, 1], `${m}: outbound clear, inbound paused`)
       }
     })
   },
