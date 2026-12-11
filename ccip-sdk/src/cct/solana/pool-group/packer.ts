@@ -24,6 +24,7 @@ import {
 } from '@solana/web3.js'
 import bs58 from 'bs58'
 
+import { CCIPTransactionTooLargeError } from '../../../errors/index.ts'
 import { ChainFamily } from '../../../networks.ts'
 import {
   SET_COMPUTE_UNIT_LIMIT_TAG,
@@ -599,7 +600,11 @@ async function sizeBySimulation(
     // review 57 m-1: the items' own CU, without what their `simulateAfter` spent
     unitsConsumed = ownUnits(result, instructions, items)
   } catch (err) {
-    if (!isBatchTooHeavy(err)) throw err
+    // recheck 1 N-3: the instructions an earlier transaction lands first (a split prelude) are
+    // simulated, not sent, so `misfit` does not count them; when they tip the simulated
+    // transaction over the packet or the 64 locks, the chunk is halved like a heavy one
+    const overflow = isSimulationOverflow(err) && hasUnsentSimulateAfter(items)
+    if (!isBatchTooHeavy(err) && !overflow) throw err
     // review 57 (round 3): an item and its `simulateAfter` out of compute together: the item
     // alone, with its bound
     const lone = items.length === 1 ? withoutSimulateAfter(items[0]!) : undefined
@@ -608,7 +613,9 @@ async function sizeBySimulation(
       throw new CCTParamsInvalidError(
         input.operation,
         'budget',
-        `the item for ${items[0]!.tokenAddresses.join(', ') || 'no mint'} exceeds the compute, heap or instruction-trace limit alone`,
+        overflow
+          ? `the item for ${items[0]!.tokenAddresses.join(', ') || 'no mint'} and the instructions an earlier transaction of the write lands first do not fit one simulated transaction (bytes or account locks)`
+          : `the item for ${items[0]!.tokenAddresses.join(', ') || 'no mint'} exceeds the compute, heap or instruction-trace limit alone`,
         { cause: err instanceof Error ? err : undefined },
       )
   }
@@ -656,6 +663,24 @@ export function simulatedInstructions(
 }
 
 /**
+ * Recheck 1 N-3: whether a simulation was refused for its size (over the packet, or over the
+ * account locks), not for what it runs. @internal
+ */
+export function isSimulationOverflow(err: unknown): boolean {
+  if (err instanceof CCIPTransactionTooLargeError) return true
+  return (
+    isSimulationFailure(err) &&
+    Reflect.get(Object(err), 'simulationError') === 'TooManyAccountLocks'
+  )
+}
+
+/** Whether `items` simulate instructions they do not send (a split prelude, `landsAfter`). */
+const hasUnsentSimulateAfter = (items: readonly PoolGroupPackItem[]): boolean => {
+  const sent = new Set(items.flatMap((i) => i.instructions))
+  return items.some((i) => (i.simulateAfter ?? []).some((ix) => !sent.has(ix)))
+}
+
+/**
  * An item that was to be simulated after its `simulateAfter` (`simulateAfterFits`), to be sized
  * alone instead, with `computeExtraAlone` added to its `computeExtra`; `undefined` for any other.
  * @internal
@@ -669,8 +694,14 @@ export function withoutSimulateAfter(item: PoolGroupPackItem): PoolGroupPackItem
 /**
  * The CU `items` themselves spent in a simulation of `instructions` (review 57 m-1): the total,
  * less what each top-level instruction run only for an item's `simulateAfter` consumed, read from
- * its `Program … consumed N of M compute units` log line (depth 1). When the logs do not map onto
- * the instructions (truncated logs), the total: a limit too high, never too low.
+ * its `Program … consumed N of M compute units` log line (depth 1).
+ *
+ * Recheck 1 N-1: a limit that errs low fails on chain, so the logs must map onto `instructions`
+ * exactly or the total is kept. Each `invoke [1]` names its program, which must be the
+ * instruction's at the same position. One compute-budget instruction the simulation prepended
+ * (`forSimulation`, when `instructions` carry no limit: the Squads prefix is empty) is skipped. Any
+ * `Log truncated` line, a different count, or any program that differs keeps the total: a limit
+ * too high, never too low.
  * @internal
  */
 export function ownUnits(
@@ -682,30 +713,43 @@ export function ownUnits(
   const sent = new Set(items.flatMap((i) => i.instructions))
   const before = new Set(items.flatMap((i) => i.simulateAfter ?? []).filter((ix) => !sent.has(ix)))
   if (!before.size) return total
-  const consumed = topLevelUnits(result.logs ?? [])
-  if (consumed.length !== instructions.length) return total
-  const spent = instructions.reduce((n, ix, i) => n + (before.has(ix) ? consumed[i]! : 0), 0)
+  const logs = result.logs ?? []
+  if (logs.some((l) => l.includes('Log truncated'))) return total
+  let top = topLevelUnits(logs)
+  // the compute-unit limit the simulation prepended, when the instructions carry none
+  if (
+    top.length === instructions.length + 1 &&
+    top[0]!.program === ComputeBudgetProgram.programId.toBase58() &&
+    !instructions[0]?.programId.equals(ComputeBudgetProgram.programId)
+  )
+    top = top.slice(1)
+  if (
+    top.length !== instructions.length ||
+    top.some((t, i) => t.program !== instructions[i]!.programId.toBase58())
+  )
+    return total
+  const spent = instructions.reduce((n, ix, i) => n + (before.has(ix) ? top[i]!.units : 0), 0)
   return Math.max(0, total - spent)
 }
 
 /**
- * Per top-level instruction, the CU its `consumed N of M` line reports (0 for a builtin, which
- * logs none), from a simulation's logs; one entry per `invoke [1]`.
+ * Per top-level instruction, its program and the CU its `consumed N of M` line reports (0 for a
+ * builtin, which logs none), from a simulation's logs; one entry per `invoke [1]`, in order.
  * @internal
  */
-export function topLevelUnits(logs: readonly string[]): number[] {
-  const out: number[] = []
+export function topLevelUnits(logs: readonly string[]): { program: string; units: number }[] {
+  const out: { program: string; units: number }[] = []
   let depth = 0
   for (const line of logs) {
-    const invoke = /^Program \S+ invoke \[(\d+)\]$/.exec(line)
+    const invoke = /^Program (\S+) invoke \[(\d+)\]$/.exec(line)
     if (invoke) {
-      depth = Number(invoke[1])
-      if (depth === 1) out.push(0)
+      depth = Number(invoke[2])
+      if (depth === 1) out.push({ program: invoke[1]!, units: 0 })
       continue
     }
     const consumed = /^Program \S+ consumed (\d+) of \d+ compute units$/.exec(line)
     if (consumed && depth === 1 && out.length) {
-      out[out.length - 1] = Number(consumed[1])
+      out[out.length - 1]!.units = Number(consumed[1])
       continue
     }
     if (/^Program \S+ (success|failed)/.test(line)) depth = Math.max(0, depth - 1)
