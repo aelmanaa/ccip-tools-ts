@@ -116,6 +116,18 @@ const ASSIGN_MEMBER_ACCOUNTS = 2
 const MAX_NOTICE_RECORDS = 48
 
 /**
+ * Review 57 M-1: the CU a lane's resync (`assign_lane_policies`, follow member) may need once its
+ * member's assignment has landed beyond its simulation before it, for a resync too large to be
+ * simulated after the assignment in one transaction. Before the assignment the lane already
+ * matches its member's old sources; after it the lane is rewritten from the new source's records
+ * (sections copied, the lane resized through a system transfer, its event). The 2i-f fork run r2c
+ * landed two such resyncs at least 12k CU over their simulation together (120,867 simulated, the
+ * 132,954 limit exhausted); 20k a lane covers a full rewrite with room. A bound, not a measure:
+ * only the compute limit (and its fee) grows with it. @internal
+ */
+export const RESYNC_SOURCE_MOVE_CU_PER_LANE = 20_000
+
+/**
  * Members one `assign_member_policies` takes, by the lock rule (note 33 FR3.3, RB.3): ⌊(64 − 8 −
  * records − grants) / 2⌋ with the records in a lookup table: 4 members at 48 records, 3 with one
  * grant account. @internal
@@ -521,9 +533,10 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
     // N-2: each transaction resyncs its members' lanes right after their assignment; a chunk whose
     // resyncs do not fit gets them in transactions of their own (review mn-4: only that chunk), and
     // its lanes are stale in between
-    // 2i-f fork run r2c: the resyncs land after their chunk's assignment, and are simulated after
-    // it (before it, a lane following the member does not change yet, and its compute was
-    // under-measured: `assign_lane_policies` exceeded its limit on chain)
+    // 2i-f fork run r2c: the resyncs land after their chunk's assignment (before it, a lane
+    // following the member does not change yet, and its compute was under-measured:
+    // `assign_lane_policies` exceeded its limit on chain). Review 57 M-1: simulated after it when
+    // both fit one transaction, else alone with a per-lane bound
     const resyncItems = (lanes: typeof resync.lanes, assignment: PoolGroupPackItem) =>
       fittedItems(
         this.name,
@@ -536,7 +549,10 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
           tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
           describe: (l) => `the resync of the lane of ${l.mint.toBase58()} toward ${l.selector}`,
           admits: (chunk) => chunk.every((l) => l.selector === chunk[0]!.selector),
-          landsAfter: assignment.instructions,
+          landsAfter: {
+            instructions: assignment.instructions,
+            computeExtra: (chunk) => RESYNC_SOURCE_MOVE_CU_PER_LANE * chunk.length,
+          },
         },
       )
     const plain = await fittedItems(this.name, chain, parsed, members, build, opts)

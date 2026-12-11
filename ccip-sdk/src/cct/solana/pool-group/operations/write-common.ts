@@ -371,11 +371,19 @@ export async function fittedItems<E>(
     shorter?: (entry: E) => E[] | undefined
     /**
      * Instructions an earlier item of the write lands first and every item here follows (an
-     * assignment its unbundled lane resyncs follow): each item is simulated after them, by this
-     * function and by the packer (`simulateAfter`). Simulated on the state before them, a resync
+     * assignment its unbundled lane resyncs follow). Simulated on the state before them, a resync
      * under-measured its compute (2i-f fork run r2c: `assign_lane_policies` exceeded its limit).
+     * Review 57 M-1: an item that fits one transaction with them is simulated after them (here and
+     * by the packer: `simulateAfter`, `simulateAfterFits`), its CU read as its own (m-1); one that
+     * does not (a full assignment chunk takes every lock) is simulated alone and given
+     * `computeExtra` for what the earlier item changes, the existing bound for state an earlier
+     * transaction grows.
      */
-    landsAfter?: readonly TransactionInstruction[]
+    landsAfter?: {
+      instructions: readonly TransactionInstruction[]
+      /** The CU a chunk may need on the state after them beyond its simulation before them. */
+      computeExtra: (chunk: E[]) => number
+    }
   },
 ): Promise<PoolGroupPackItem[]> {
   if (!entries.length) return []
@@ -386,6 +394,8 @@ export async function fittedItems<E>(
     const stay = new Set(kept(list))
     return (preludeOf?.(list) ?? []).filter((ix) => !stay.has(ix))
   }
+  // review 57 M-1: chunks whose simulation after `landsAfter` ran out of compute: simulated alone
+  const alone = new Set<string>()
   const itemOf = async (chunk: E[]): Promise<PoolGroupPackItem> => {
     const earlier = chunk.filter((e) => split.has(e))
     // 2i a15: the signers' grants are counted while fitting (review A m2)
@@ -397,7 +407,7 @@ export async function fittedItems<E>(
       await build(chunk),
       ...((await postludeOf?.(chunk)) ?? []),
     ])
-    return {
+    const item: PoolGroupPackItem = {
       tokenAddresses: tokenAddressesOf(chunk),
       instructions,
       ...(cpisOf && { cpis: cpisOf(instructions) }),
@@ -406,20 +416,25 @@ export async function fittedItems<E>(
         : {}),
       ...(computeExtraOf?.(chunk) !== undefined && { computeExtra: computeExtraOf(chunk) }),
       ...(signerRoles && { signerRoles }),
-      // a split prelude, or `landsAfter`, lands in an earlier transaction: simulated before this
-      // item
-      ...((earlier.length && preludeOf) || landsAfter?.length
-        ? {
-            simulateAfter: [
-              ...(landsAfter ?? []),
-              ...(earlier.length && preludeOf
-                ? movedOf(earlier).filter(simulatedPrelude ?? (() => true))
-                : []),
-            ],
-          }
-        : {}),
+      // a split prelude lands in an earlier transaction: simulated before this item
+      ...(earlier.length &&
+        preludeOf && { simulateAfter: movedOf(earlier).filter(simulatedPrelude ?? (() => true)) }),
     }
+    if (!landsAfter) return item
+    const before: PoolGroupPackItem = {
+      tokenAddresses: [],
+      instructions: [...landsAfter.instructions],
+    }
+    // review 57 M-1: after them only when both fit one transaction (and it did not run out)
+    if (!alone.has(chunkKey(chunk)) && (await checks.fits([before, item])))
+      return {
+        ...item,
+        simulateAfter: [...landsAfter.instructions, ...(item.simulateAfter ?? [])],
+        simulateAfterFits: true,
+      }
+    return { ...item, computeExtra: (item.computeExtra ?? 0) + landsAfter.computeExtra(chunk) }
   }
+  const chunkKey = (chunk: E[]) => chunk.map((e) => entries.indexOf(e)).join(',')
   // gate 40 round 2 (item 15): the refusal says which limit (a lookup table helps bytes, not locks)
   const tooBig = async (entry: E) => {
     const why = await checks.why?.([await itemOf([entry])])
@@ -538,6 +553,13 @@ export async function fittedItems<E>(
     // a split prelude lands in an earlier transaction: this one cannot be simulated alone
     if (!simulate || chunk.some((e) => split.has(e)) || !(await heavy(item))) {
       items.push(item)
+      return
+    }
+    if (chunk.length === 1 && item.simulateAfterFits) {
+      // review 57 M-1: the earlier item and this one out of compute together: this one alone,
+      // with its `computeExtra`
+      alone.add(chunkKey(chunk))
+      await sized(chunk)
       return
     }
     if (chunk.length === 1) {

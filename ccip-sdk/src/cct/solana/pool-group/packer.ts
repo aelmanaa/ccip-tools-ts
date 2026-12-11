@@ -129,6 +129,13 @@ export type PoolGroupPackItem = {
    */
   simulateAfter?: TransactionInstruction[]
   /**
+   * Review 57 M-1: the item's `simulateAfter` fits one transaction with it (`fittedItems` checked
+   * it). The packer then counts those instructions in the bytes and locks of every transaction it
+   * sizes for the item, so the simulation it runs stays within the limits. Without it (a split
+   * prelude) only the sent instructions are counted, as before.
+   */
+  simulateAfterFits?: boolean
+  /**
    * The item works on state an earlier transaction of the same write grows (a member's later CCV
    * slice merges into the section its earlier slices grew), so its simulation, run before those
    * landed, under-measures it by at most this many CU: its transaction's compute limit is 1.1 × the
@@ -454,7 +461,13 @@ function misfit(
     1,
     input.durableNonces?.length || input.budget?.reserveDurableNonce ? WORST_NONCE : undefined,
   )
-  const size = sizeMisfit(input.payer, limits, [...head, ...items.flatMap((i) => i.instructions)])
+  // review 57 M-1: what the simulation of these items runs, when it must fit too
+  const size = sizeMisfit(input.payer, limits, [
+    ...head,
+    ...simulatedInstructions(
+      items.map((i) => (i.simulateAfterFits ? i : { instructions: i.instructions })),
+    ),
+  ])
   if (size) return size
   // with Squads the items run as CPIs of the execute, which takes its own entries first
   const own = limits.squads ? SQUADS_EXECUTE_TRACE_ENTRIES : head.length
@@ -577,7 +590,8 @@ async function sizeBySimulation(
       addressLookupTableAccounts: limits.tables,
       allowV1: false,
     })
-    unitsConsumed = result.unitsConsumed ?? MAX_COMPUTE_UNIT_LIMIT
+    // review 57 m-1: the items' own CU, without what their `simulateAfter` spent
+    unitsConsumed = ownUnits(result, instructions, items)
   } catch (err) {
     if (!isBatchTooHeavy(err)) throw err
     if (items.length === 1)
@@ -629,6 +643,53 @@ export function simulatedInstructions(
     }),
     ...i.instructions,
   ])
+}
+
+/**
+ * The CU `items` themselves spent in a simulation of `instructions` (review 57 m-1): the total,
+ * less what each top-level instruction run only for an item's `simulateAfter` consumed, read from
+ * its `Program … consumed N of M compute units` log line (depth 1). When the logs do not map onto
+ * the instructions (truncated logs), the total: a limit too high, never too low.
+ * @internal
+ */
+export function ownUnits(
+  result: { unitsConsumed?: number; logs?: string[] | null },
+  instructions: readonly TransactionInstruction[],
+  items: readonly Pick<PoolGroupPackItem, 'instructions' | 'simulateAfter'>[],
+): number {
+  const total = result.unitsConsumed ?? MAX_COMPUTE_UNIT_LIMIT
+  const sent = new Set(items.flatMap((i) => i.instructions))
+  const before = new Set(items.flatMap((i) => i.simulateAfter ?? []).filter((ix) => !sent.has(ix)))
+  if (!before.size) return total
+  const consumed = topLevelUnits(result.logs ?? [])
+  if (consumed.length !== instructions.length) return total
+  const spent = instructions.reduce((n, ix, i) => n + (before.has(ix) ? consumed[i]! : 0), 0)
+  return Math.max(0, total - spent)
+}
+
+/**
+ * Per top-level instruction, the CU its `consumed N of M` line reports (0 for a builtin, which
+ * logs none), from a simulation's logs; one entry per `invoke [1]`.
+ * @internal
+ */
+export function topLevelUnits(logs: readonly string[]): number[] {
+  const out: number[] = []
+  let depth = 0
+  for (const line of logs) {
+    const invoke = /^Program \S+ invoke \[(\d+)\]$/.exec(line)
+    if (invoke) {
+      depth = Number(invoke[1])
+      if (depth === 1) out.push(0)
+      continue
+    }
+    const consumed = /^Program \S+ consumed (\d+) of \d+ compute units$/.exec(line)
+    if (consumed && depth === 1 && out.length) {
+      out[out.length - 1] = Number(consumed[1])
+      continue
+    }
+    if (/^Program \S+ (success|failed)/.test(line)) depth = Math.max(0, depth - 1)
+  }
+  return out
 }
 
 /** The CU `items` need beyond their simulation (each item's own state grows: summed). */
@@ -709,18 +770,20 @@ export async function oneTransactionChecks(input: PackPoolGroupInput): Promise<{
     why,
     tooHeavy: async (items) => {
       const instructions = items.flatMap((i) => i.instructions)
+      // an item's `simulateAfter` runs first, as the packer's own sizing does
+      const simulated = [
+        ...prefix(limits, MAX_COMPUTE_UNIT_LIMIT, 0, input.durableNonces?.[0]),
+        ...simulatedInstructions(items),
+      ]
       try {
         const result = await simulateTransaction(input.chain, {
           payerKey: input.payer,
-          // an item's `simulateAfter` runs first, as the packer's own sizing does
-          instructions: [
-            ...prefix(limits, MAX_COMPUTE_UNIT_LIMIT, 0, input.durableNonces?.[0]),
-            ...simulatedInstructions(items),
-          ],
+          instructions: simulated,
           addressLookupTableAccounts: limits.tables,
           allowV1: false,
         })
-        const units = result.unitsConsumed ?? MAX_COMPUTE_UNIT_LIMIT
+        // review 57 m-1: the items' own CU
+        const units = ownUnits(result, simulated, items)
         // inside a Squads vault the execute instruction's own compute comes on top (S3b N6)
         const overhead = limits.squads ? squadsExecuteOverhead(instructions) : 0
         // review G2-1: with the extra for the state an earlier transaction grows (and the Squads

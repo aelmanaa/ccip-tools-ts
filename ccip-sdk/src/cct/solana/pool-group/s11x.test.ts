@@ -177,7 +177,7 @@ describe('fork r2c: lane resyncs are simulated after the assignment they follow'
       async (chunk) => ix(chunk.length),
       {
         describe: (e) => `lane ${e}`,
-        landsAfter: assignment,
+        landsAfter: { instructions: assignment, computeExtra: () => 0 },
         checks: {
           fits: async () => true,
           tooHeavy: async (sized) => {
