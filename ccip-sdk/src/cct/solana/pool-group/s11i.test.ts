@@ -558,8 +558,9 @@ describe('S11i: sync_member_ccvs', () => {
   it('batch rules: ~18 one-set members, 2 T6-size members, not 3; at 256 entries never 12 records and lanes', () => {
     const small = { lanes: 0, bodyLength: 90, entries: 0, sets: 1 }
     // fix rounds 4-5 (recheck 3 H-1, recheck 4 R4-1 … R4-3): each member after the first is
-    // charged its tail, its request and a 128 B margin; 2i-f (60c84d3) adds 32 B per member for
-    // the deferred refunds: 16 one-set members, not 17 (17, not 18, before 2i-f)
+    // charged its tail, its request and a 128 B margin; 2i-f (bc2e9c3) adds 24 B per member for
+    // the deferred refunds: 16 one-set members, not 17 (17, not 18, before 2i-f). The program lands
+    // 18 and refuses 19 by name (note 52 heap table, row 60): the model keeps 2 members of margin
     assert.ok(
       memberCcvHeapFits(
         1,

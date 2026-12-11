@@ -115,7 +115,7 @@ const meta = (pubkey: PublicKey, isWritable: boolean): AccountMeta => ({
   isWritable,
 })
 
-// ─── heap and locks (`bmg/mint_ccvs.rs` at 7915cf6; the 2i-f charges at 60c84d3) ─────────────────────────────────────────
+// ─── heap and locks (`bmg/mint_ccvs.rs` at 7915cf6; the 2i-f charges at bc2e9c3)
 
 /** Heap free at the handler's start (FR2 measure: 27,008 B, minus ~330 B before the decodes). */
 const HEAP_FREE = 26_678
@@ -172,14 +172,15 @@ const HEAP_RESERVE = 3_072
  * Named heap charges the program adds to its first `require_heap` (a program fix round may add
  * more: keep each one here, under its program name).
  *
- * `DEFERRED_REFUND_HEAP` (2i-f, `base_token_pool::helpers` at 60c84d3; note
- * `52-implementation-2i-f.md`): `sync_member_ccvs` reserves 32 B per member request in its first
+ * `DEFERRED_REFUND_HEAP` (2i-f, `base_token_pool::helpers:233` at bc2e9c3; note
+ * `52-implementation-2i-f.md`, fix round 1: 24 B since the close flag moved into the amount's top
+ * bit, 32 B at 60c84d3): `sync_member_ccvs` reserves 24 B per member request in its first
  * check (`RECORD_HEAP · records + DEFERRED_REFUND_HEAP · members + HEAP_RESERVE`,
  * `bmg/mint_ccvs.rs:138-140`), then allocates `DeferredRefunds::with_capacity(members)` (`:146`),
- * one 32-B entry per member, after the records' decode.
+ * one 24-B entry per member, after the records' decode.
  * @internal
  */
-export const DEFERRED_REFUND_HEAP = 32
+export const DEFERRED_REFUND_HEAP = 24
 /** `MERGE_ENTRY_HEAP` (7 + 16), `MERGE_SET_HEAP`, `MERGE_LANE_HEAP` (follow-up N-R1). */
 const MERGE_ENTRY_HEAP = 23
 const MERGE_SET_HEAP = 128
