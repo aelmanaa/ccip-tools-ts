@@ -677,39 +677,28 @@ describe(
         budget,
         wallet: wallet(owner),
       })
-      await cct()
-        .assignPoolGroupMemberPolicies({
-          ...ref(),
-          policyType: 'security',
-          policyId,
-          tokenAddresses: [D],
-          // 2i-f fork run: with `resync: false` D's lanes kept the group as their SECURITY source,
-          // so the first named sync took every lane off the copy (its source moved) and D's section
-          // ended with no entry; resynced, the lanes serve the policy and go onto the copy
-          budget,
-          confirmCCVChanges: laneChains(D).map((s) => ({
-            tokenAddress: D,
-            remoteChainSelector: s,
-          })),
-          wallet: wallet(owner),
-        })
-        .catch(async (e: unknown) => {
-          // r2b fork run: a resync transaction failed on chain once (passed in two other runs):
-          // its logs name the cause
-          const h: unknown = Reflect.get(Object(Reflect.get(Object(e), 'context')), 'txHash')
-          if (typeof h === 'string') {
-            const t = await local.connection.getTransaction(h, {
-              commitment: 'confirmed',
-              maxSupportedTransactionVersion: 0,
-            })
-            evidence('H-2 assign refused', {
-              err: t?.meta?.err,
-              cu: t?.meta?.computeUnitsConsumed,
-              logs: t?.meta?.logMessages?.slice(-12),
-            })
-          }
-          throw e
-        })
+      // 2i-f round 3: planned unsigned and landed row by row, so the assignment's and each resync's
+      // CU are recorded (the first live check of the resync sizing, review 57 M-1)
+      const assign = await cct().generateUnsignedAssignPoolGroupMemberPolicies({
+        ...ref(),
+        policyType: 'security',
+        policyId,
+        tokenAddresses: [D],
+        // 2i-f fork run: with `resync: false` D's lanes kept the group as their SECURITY source,
+        // so the first named sync took every lane off the copy (its source moved) and D's section
+        // ended with no entry; resynced, the lanes serve the policy and go onto the copy
+        budget,
+        confirmCCVChanges: laneChains(D).map((s) => ({ tokenAddress: D, remoteChainSelector: s })),
+        payer: owner.publicKey.toBase58(),
+      })
+      evidence(
+        'H-2 assign plan',
+        assign.transactions.map((t) => ({
+          names: poolInstructions(local, t).map((p) => p.decoded?.name),
+          limit: t.computeUnitLimit,
+        })),
+      )
+      await landAll('H-2 assign', assign.transactions)
       await landAll(
         'H-2 first sync',
         (
