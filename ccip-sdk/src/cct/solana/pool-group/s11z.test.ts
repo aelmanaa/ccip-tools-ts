@@ -18,7 +18,12 @@ import {
 
 import '../../../index.ts'
 import { PROGRAM, chainWith } from './fixtures.test.helpers.ts'
-import { type PoolGroupPackItem, ownUnits, packPoolGroupTransactions } from './packer.ts'
+import {
+  type PoolGroupPackItem,
+  ownUnits,
+  packPoolGroupTransactions,
+  topLevelUnits,
+} from './packer.ts'
 
 const ix = (program = PROGRAM, accounts = 0, tag = 0) =>
   new TransactionInstruction({
@@ -110,6 +115,33 @@ describe('recheck 1 N-1: ownUnits maps logs by program, keeps the total when uns
         ],
       ),
       400_000,
+    )
+  })
+
+  it('recheck 2 R2-2: a "Program log: failed …" line inside an instruction does not end it', () => {
+    // r1 logs a message starting with "failed" from inside its inner call: the depth must not drop,
+    // or the inner `consumed` line would be read as r1's own
+    const logs = [
+      ...run(other.toBase58(), 100_000),
+      `Program ${PROGRAM.toBase58()} invoke [1]`,
+      `Program ${other.toBase58()} invoke [2]`,
+      'Program log: failed to find the optional account, skipping',
+      `Program ${other.toBase58()} consumed 7000 of 1300000 compute units`,
+      `Program ${other.toBase58()} success`,
+      `Program ${PROGRAM.toBase58()} consumed 30000 of 1300000 compute units`,
+      `Program ${PROGRAM.toBase58()} success`,
+    ]
+    assert.deepEqual(topLevelUnits(logs), [
+      { program: other.toBase58(), units: 100_000 },
+      { program: PROGRAM.toBase58(), units: 30_000 },
+    ])
+    assert.equal(
+      ownUnits(
+        { unitsConsumed: 130_000, logs },
+        [X, r1],
+        [{ instructions: [r1], simulateAfter: [X] }],
+      ),
+      30_000,
     )
   })
 

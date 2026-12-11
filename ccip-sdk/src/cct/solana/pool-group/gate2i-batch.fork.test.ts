@@ -1005,6 +1005,9 @@ describe(
         named && linkedFresh.length === 9,
         'needs the H-2 and link_lanes heap-cliff cases run first',
       )
+      // recheck 2 R2-1: `extra` is the limit less 1.1 × the harness's own simulation, not the
+      // planner's: up to 1,000 CU of drift between the two is allowed
+      const EXTRA_SLACK = 1_000
       /** Per transaction: the lanes (or mints) of its pool instructions named `name`. */
       const countIn = (t: PoolGroupUnsignedTx, name: string, keys: PublicKey[]) =>
         poolInstructions(local, t)
@@ -1029,6 +1032,26 @@ describe(
         })),
         payer: owner.publicKey.toBase58(),
       })
+      // recheck 2: the move's chain records, read statically from this fixture: the group owner moves
+      // SECURITY (no CCV notice: `notice` needs a non-owner authority) on an unfenced group (no
+      // GroupSync), so the assignment passes 0 records and one instruction takes all 9 members
+      // (⌊(56 − 0) / 2⌋ = 28 ≥ 9; the case would fail in setup above 56 records). The resyncs then
+      // reach the alone path by bytes: a resync chunk filled to the packet alone cannot also carry
+      // the assignment
+      const assignIxs = assign.transactions.flatMap((t) =>
+        poolInstructions(local, t).filter((p) => p.decoded?.name === 'assignMemberPolicies'),
+      )
+      const recordCounts = assignIxs.map((p) => {
+        const params = paramsIn(p.decoded?.data)
+        return typeof params === 'object' && params && 'recordCount' in params
+          ? Number(params.recordCount)
+          : -1
+      })
+      evidence('N-2 assignment', { instructions: assignIxs.length, recordCounts })
+      assert.ok(
+        assignIxs.length === 1 && recordCounts.every((n) => n >= 0 && n <= 38),
+        `N-2 expects one assignment of the 9 mints with at most 38 chain records (the owner's move on an unfenced group passes 0): got ${JSON.stringify({ instructions: assignIxs.length, recordCounts })}`,
+      )
       const v2s = linkedFresh.map((m) =>
         deriveTokenPoolChainConfigV2Pda(local.pool, local.evm, new PublicKey(m)),
       )
@@ -1059,7 +1082,7 @@ describe(
         (r) =>
           !r.assigns &&
           r.lanes > 0 &&
-          (r.row.extra ?? 0) >= RESYNC_SOURCE_MOVE_CU_PER_LANE * r.lanes,
+          (r.row.extra ?? 0) >= RESYNC_SOURCE_MOVE_CU_PER_LANE * r.lanes - EXTRA_SLACK,
       )
       assert.ok(alone.length > 0, 'no resync took the alone path')
 
@@ -1120,7 +1143,7 @@ describe(
         (d) =>
           d.inbound > 0 &&
           d.outbound === 0 &&
-          (d.row.extra ?? 0) >= TOKEN_PAUSE_AFTER_CU_PER_MINT * d.inbound,
+          (d.row.extra ?? 0) >= TOKEN_PAUSE_AFTER_CU_PER_MINT * d.inbound - EXTRA_SLACK,
       )
       assert.ok(later.length > 0, 'no later-direction transaction took the alone path')
       for (const m of bare) {

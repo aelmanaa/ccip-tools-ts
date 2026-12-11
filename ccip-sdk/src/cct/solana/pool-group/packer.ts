@@ -752,7 +752,9 @@ export function topLevelUnits(logs: readonly string[]): { program: string; units
       out[out.length - 1]!.units = Number(consumed[1])
       continue
     }
-    if (/^Program \S+ (success|failed)/.test(line)) depth = Math.max(0, depth - 1)
+    // recheck 2 R2-2: a program's own result line (a base58 id), never `Program log: failed…`
+    if (/^Program [1-9A-HJ-NP-Za-km-z]{32,44} (success|failed)/.test(line))
+      depth = Math.max(0, depth - 1)
   }
   return out
 }
