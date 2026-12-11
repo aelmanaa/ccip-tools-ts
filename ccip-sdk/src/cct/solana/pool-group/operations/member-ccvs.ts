@@ -469,6 +469,21 @@ export function memberCcvHeapFits(
   groupChains = 0,
   sourceHeap = 0,
 ): boolean {
+  return memberCcvHeapSpare(records, members, groupChains, sourceHeap) >= 0
+}
+
+/**
+ * Review 57 m-3: the least room {@link memberCcvHeapFits}'s checks leave (free bytes less the
+ * bytes a check needs, over every `require_heap` the program makes for the chunk), or the first
+ * shortfall as a negative number. `memberCcvHeapFits` is `spare >= 0`.
+ * @internal
+ */
+export function memberCcvHeapSpare(
+  records: number | readonly number[],
+  members: readonly Parameters<typeof memberSectionHeap>[0][],
+  groupChains = 0,
+  sourceHeap = 0,
+): number {
   const used =
     typeof records === 'number'
       ? Array.from({ length: records }, () => MEMBER_CCV_RECORD_USED_MAX)
@@ -484,17 +499,24 @@ export function memberCcvHeapFits(
     8 * members.reduce((n, m) => n + (m.evict ?? 0), 0)
   // 2i-f: the deferred refunds' reservation and allocation ({@link DEFERRED_REFUND_HEAP})
   const refunds = DEFERRED_REFUND_HEAP * members.length
-  if (RECORD_HEAP * used.length + refunds + HEAP_RESERVE > free) return false
+  let spare = Number.POSITIVE_INFINITY
+  // one `require_heap`: the room it leaves, or its shortfall
+  const check = (need: number): boolean => {
+    spare = Math.min(spare, free - need)
+    return need <= free
+  }
+  if (!check(RECORD_HEAP * used.length + refunds + HEAP_RESERVE)) return spare
   free -= used.reduce((a, b) => a + b, 0) + refunds
   for (const m of members) {
-    if (LANE_HEAP * m.lanes + HEAP_RESERVE > free) return false
+    if (!check(LANE_HEAP * m.lanes + HEAP_RESERVE)) return spare
     free -= LANE_USED * m.lanes
     for (const stage of memberSectionHeap({ ...m, instructionRecords: used.length })) {
-      if (stage.need > free) return false
+      // the tail (need 0) is no check of its own
+      if (stage.need > 0 && !check(stage.need)) return spare
       free -= stage.used
     }
   }
-  return true
+  return spare
 }
 
 /** Account locks of a sync: fixed, `[Policy]`, `[GroupSync]`, records, per member 3 + lanes + proofs. @internal */

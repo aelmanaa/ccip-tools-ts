@@ -43,6 +43,7 @@ import {
   DEFERRED_REFUND_HEAP,
   POOL_GROUP_MEMBER_CCV_OPERATIONS,
   memberCcvHeapFits,
+  memberCcvHeapSpare,
 } from './operations/member-ccvs.ts'
 import { field } from './operations/write-common.ts'
 
@@ -182,6 +183,72 @@ describe('2i-f: the near-limit batch fixture of gate2i-batch, chosen from the he
     assert.deepEqual(
       calls.filter((c) => !c.startsWith('1/')),
       ['2/7'],
+    )
+  })
+
+  it('review 57 m-3: the modelled room of those two shared calls, as the planner sized them (B beside C: 664 B, near the limit)', () => {
+    // the shapes the planner's admits() passed for them (captured from the plan below with the
+    // records' decode at 1,052 B each: 8 + 8 in force and 4 + 4 pending is under the 1,052 floor)
+    const bc = memberCcvHeapSpare(
+      Array.from({ length: 9 }, () => 1_052),
+      [
+        {
+          lanes: 0,
+          evict: 0,
+          bodyLength: 6_762,
+          entries: 31,
+          sets: 9,
+          defaultMoves: false,
+          foreignHits: 9,
+        },
+        {
+          lanes: 0,
+          evict: 0,
+          bodyLength: 3_610,
+          entries: 25,
+          sets: 7,
+          defaultMoves: false,
+          foreignHits: 8,
+        },
+      ],
+      37,
+    )
+    const cd = memberCcvHeapSpare(
+      Array.from({ length: 7 }, () => 1_052),
+      [
+        {
+          lanes: 0,
+          evict: 0,
+          bodyLength: 6_708,
+          entries: 25,
+          sets: 9,
+          defaultMoves: false,
+          foreignHits: 7,
+        },
+        {
+          lanes: 0,
+          evict: 0,
+          bodyLength: 3_556,
+          entries: 19,
+          sets: 7,
+          defaultMoves: false,
+          foreignHits: 6,
+        },
+      ],
+      37,
+    )
+    assert.deepEqual([bc, cd], [664, 3_264])
+    assert.ok(bc >= 0 && bc < 1_000)
+    // one maximal record more and B beside C would not fit
+    assert.ok(
+      memberCcvHeapSpare(
+        Array.from({ length: 10 }, () => 1_052),
+        [
+          { lanes: 0, evict: 0, bodyLength: 6_762, entries: 31, sets: 9, foreignHits: 10 },
+          { lanes: 0, evict: 0, bodyLength: 3_610, entries: 25, sets: 7, foreignHits: 9 },
+        ],
+        37,
+      ) < 0,
     )
   })
 

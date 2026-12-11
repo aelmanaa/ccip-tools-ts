@@ -46,8 +46,9 @@ import { type CuRow, landRecorded, poolInstructions } from './__tests__/local-2i
 import { waitSlots } from './__tests__/local-2i-fenced.ts'
 import { cctOf, newPoolToken } from './__tests__/local-2i-group.ts'
 import { type Local2i, hasLocal2i, startLocal2i, stopAll, wallet } from './__tests__/local-2i.ts'
-import { poolGroupRecordTableAddresses } from './accounts.ts'
-import type { MintCcvSchedule } from './mint-ccv.ts'
+import { poolGroupPdas, poolGroupRecordTableAddresses } from './accounts.ts'
+import { type MintCcvSchedule, MINT_CCV_SECTION_MARKER } from './mint-ccv.ts'
+import { memberCcvHeapSpare, memberCcvRecordHeap } from './operations/member-ccvs.ts'
 import type { PoolGroupUnsignedTx } from './write-types.ts'
 
 const evidence = (item: string, ...what: unknown[]) =>
@@ -438,8 +439,10 @@ describe(
 
     /** The largest record count of a slice in the group-source plan below (recheck 4 R4-6). */
     let groupMaxRecords = 0
+    /** The H-2 SECURITY policy and the table of its records (review 57 m-4 reuses them). */
+    let named: { policyId: number; budget: { lookupTableAddresses: string[] } } | undefined
 
-    it('fix rounds 4-5 (recheck 3 H-1, recheck 4 R4-6): later slices of several members near the heap limit share calls and land', async () => {
+    it('fix rounds 4-5 (recheck 3 H-1, recheck 4 R4-6, review 57 m-3): a later slice shares a call with another member over 7 maximal sets (4 + 4 pending) and lands, within 4 KB of the modelled heap at landing', async () => {
       const all = [...sizes.keys()]
       // every record on one of six maximal schedules (seven sets with the default), then a maximal
       // pending set on each: the near-limit shape of the sweep (7 maximal sets, a few maximal
@@ -508,11 +511,88 @@ describe(
         calls.some((n) => n >= 2),
         'no call carries several members: the near-limit batch is not exercised',
       )
-      const rows = await landAll('H-1 pending everywhere', plan.transactions)
+      // review 57 m-3: the heap model's room for each shared call, on the sections as they stand
+      // when it lands (its earlier transactions landed): the program's own shape, not a projection
+      const sharedTxs = new Set(shared.map((x) => x.tx))
+      const spares: { tx: number; spare: number; records: number; members: unknown[] }[] = []
+      const measure = async (tx: number) => {
+        for (const { ix, decoded } of poolInstructions(local, plan.transactions[tx]!).filter(
+          (p) => p.decoded?.name === 'syncMemberCcvs' && membersIn(p.decoded.data) >= 2,
+        )) {
+          const chainsIn = chains.filter((c) =>
+            ix.keys.some((k) =>
+              k.pubkey.equals(
+                poolGroupPdas.groupChain(local.pool, new PublicKey(ref().poolGroupAddress), c),
+              ),
+            ),
+          )
+          // in the order the instruction passes them
+          const members = all
+            .map((m) => ({
+              m,
+              at: ix.keys.findIndex((k) =>
+                k.pubkey.equals(deriveTokenPoolConfigPda(local.pool, new PublicKey(m))),
+              ),
+            }))
+            .filter((x) => x.at >= 0)
+            .sort((x, y) => x.at - y.at)
+          const shapes = []
+          for (const [i, { m }] of members.entries()) {
+            const [info] = await local.connection.getMultipleAccountsInfo([
+              deriveTokenPoolConfigPda(local.pool, new PublicKey(m)),
+            ])
+            const at = info!.data.indexOf(MINT_CCV_SECTION_MARKER)
+            const section = await mintSection(local, m)
+            const entries = new Set(section?.chains.map((c) => c.remoteChainSelector) ?? [])
+            shapes.push({
+              lanes: lanesIn(decoded?.data, i),
+              evict: 0,
+              bodyLength: at < 0 ? 0 : info!.data.readUInt16LE(at + 8 + 32 + 4),
+              entries: entries.size,
+              sets: section?.sets.length ?? 0,
+              defaultMoves: false,
+              foreignHits: chainsIn.filter((c) => entries.has(c)).length,
+            })
+          }
+          // every record: 8 + 8 in force, 4 + 4 pending
+          const heap = memberCcvRecordHeap({
+            outbound: wide(0),
+            inbound: wide(0),
+            upcoming: { outbound: pendingList(0), inbound: pendingList(0) },
+          })
+          spares.push({
+            tx,
+            records: chainsIn.length,
+            members: shapes,
+            spare: memberCcvHeapSpare(
+              chainsIn.map(() => heap),
+              shapes,
+              chains.length,
+            ),
+          })
+        }
+      }
+      if (sharedTxs.has(0)) await measure(0)
+      const rows = await landRecorded(
+        local,
+        'H-1 pending everywhere',
+        plan.transactions,
+        [owner],
+        async (i) => {
+          if (sharedTxs.has(i + 1)) await measure(i + 1)
+        },
+      )
+      cu.push(...rows)
+      assert.ok(rows.every((r) => r.landed <= r.limit))
       assert.ok(
         rows.every((r) => typeof r.simulated === 'number'),
         'a planned transaction is refused',
       )
+      evidence('H-1 modelled spare at landing', spares)
+      // the model admitted each shared call on the state it lands on, and it used most of the
+      // modelled heap there (fork runs at 4 + 4: about 2.5 KB of ~26 KB to spare)
+      assert.ok(spares.length > 0)
+      for (const x of spares) assert.ok(x.spare >= 0 && x.spare < 4_000, JSON.stringify(x))
       // recheck 4 R4-6: on the heap-log program build (POOL_GROUPS_2I_HEAPLOG, note 48 "Fix round
       // 5"), each member's free heap at the merge check, per call: member 2's is the figure no
       // measure had (the tail the SDK charges between members)
@@ -587,6 +667,7 @@ describe(
       })
       await waitSlots(local.connection)
       const budget = { lookupTableAddresses: [policyTable] }
+      named = { policyId, budget }
       // a maximal default on the policy (its Policy decode is what the heap model must charge)
       await cct().activatePoolGroupCCVsNow({
         ...ref(),
@@ -705,7 +786,7 @@ describe(
       assert.equal((await mintSection(local, D))?.chains.length, laneChains(D).length)
     })
 
-    it('B-9 (review 53-B recheck 1): 9 fresh lanes link with 8 + 8 group lists in 2 or more calls, split below the heap cliff, no out-of-memory abort', async () => {
+    it("link_lanes heap cliff (review 57 m-5): 9 lanes over a table split by simulation into calls of 6 or fewer, all landing (B-9's vault path: s11x only)", async () => {
       // B-9's own path (a member without its fee vault, created in the lanes' transaction) cannot be
       // built on 2i-f: the join requires the vault (`members.rs:387`) and the SDK's join creates it
       // first (s11x covers that path). This case proves the heap cliff on chain: with a lookup
@@ -853,6 +934,68 @@ describe(
         rows.every((r) => typeof r.simulated === 'number'),
         'a planned transaction is refused',
       )
+    })
+
+    it('review 57 m-4: lanes still sourced from the group are taken off the copy by a named sync, and their entries evicted (SDK and program agree)', async () => {
+      // C (25 lanes on the group's copy) moves to the H-2 policy without its lane resync: its lanes
+      // keep the group as their SECURITY source (`mint_ccvs.rs:322,331`; `member-ccvs.ts` !serves)
+      const C = [...sizes.keys()][2]!
+      assert.ok(named, 'the H-2 case ran first')
+      const before = await mintSection(local, C)
+      assert.equal(before?.chains.length, laneChains(C).length)
+      await cct().assignPoolGroupMemberPolicies({
+        ...ref(),
+        policyType: 'security',
+        policyId: named.policyId,
+        tokenAddresses: [C],
+        resync: false,
+        budget: named.budget,
+        confirmCCVChanges: laneChains(C).map((s) => ({ tokenAddress: C, remoteChainSelector: s })),
+        wallet: wallet(owner),
+      })
+      const plan = await cct().generateUnsignedSyncPoolGroupMemberCCVs({
+        ...ref(),
+        policyId: named.policyId,
+        tokenAddresses: [C],
+        payer: owner.publicKey.toBase58(),
+      })
+      // every lane of C is passed, none asked off (the program takes it off: its source moved)
+      const requests = plan.transactions.flatMap((t) =>
+        poolInstructions(local, t)
+          .filter((p) => p.decoded?.name === 'syncMemberCcvs')
+          .map((p) => {
+            const params = paramsIn(p.decoded?.data)
+            const members =
+              typeof params === 'object' && params && 'members' in params ? params.members : []
+            const m: unknown = Array.isArray(members) ? members[0] : undefined
+            return {
+              lanes: typeof m === 'object' && m && 'laneCount' in m ? Number(m.laneCount) : 0,
+              off: typeof m === 'object' && m && 'lanesOff' in m ? String(m.lanesOff) : 'missing',
+            }
+          }),
+      )
+      evidence('m-4 requests', requests)
+      assert.equal(
+        requests.reduce((n, r) => n + r.lanes, 0),
+        laneChains(C).length,
+      )
+      assert.ok(requests.every((r) => r.off === '0'))
+      await landAll('m-4 named sync, moved-source lanes', plan.transactions)
+      const after = await mintSection(local, C)
+      evidence('m-4 section after', {
+        source: after?.source,
+        entries: after?.chains.length,
+        sets: after?.sets.length,
+      })
+      assert.equal(after?.chains.length ?? 0, 0)
+      for (const s of laneChains(C)) {
+        const lane = await cct().getPoolGroupLane({
+          poolProgramAddress: local.pool.toBase58(),
+          tokenAddress: C,
+          remoteChainSelector: s,
+        })
+        assert.notEqual(lane.ccvFromMint, true, `${s}: still on the mint copy`)
+      }
     })
   },
 )
