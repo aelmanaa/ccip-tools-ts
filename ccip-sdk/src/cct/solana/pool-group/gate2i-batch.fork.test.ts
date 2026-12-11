@@ -27,10 +27,11 @@
 import assert from 'node:assert/strict'
 import { after, before, describe, it } from 'node:test'
 
+import { getAssociatedTokenAddressSync } from '@solana/spl-token'
 import { type Keypair, PublicKey, TransactionInstruction } from '@solana/web3.js'
 
 import '../../../index.ts'
-import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
+import { deriveTokenPoolConfigPda, deriveTokenPoolFeeVaultPda } from '../programs/token-pool.ts'
 import { type EvmRemoteMock, startEvmRemote } from './__tests__/evm-remote-mock.ts'
 import {
   type CcvGroup,
@@ -596,18 +597,39 @@ describe(
         budget,
         wallet: wallet(owner),
       })
-      await cct().assignPoolGroupMemberPolicies({
-        ...ref(),
-        policyType: 'security',
-        policyId,
-        tokenAddresses: [D],
-        // 2i-f fork run: with `resync: false` D's lanes kept the group as their SECURITY source,
-        // so the first named sync took every lane off the copy (its source moved) and D's section
-        // ended with no entry; resynced, the lanes serve the policy and go onto the copy
-        budget,
-        confirmCCVChanges: laneChains(D).map((s) => ({ tokenAddress: D, remoteChainSelector: s })),
-        wallet: wallet(owner),
-      })
+      await cct()
+        .assignPoolGroupMemberPolicies({
+          ...ref(),
+          policyType: 'security',
+          policyId,
+          tokenAddresses: [D],
+          // 2i-f fork run: with `resync: false` D's lanes kept the group as their SECURITY source,
+          // so the first named sync took every lane off the copy (its source moved) and D's section
+          // ended with no entry; resynced, the lanes serve the policy and go onto the copy
+          budget,
+          confirmCCVChanges: laneChains(D).map((s) => ({
+            tokenAddress: D,
+            remoteChainSelector: s,
+          })),
+          wallet: wallet(owner),
+        })
+        .catch(async (e: unknown) => {
+          // r2b fork run: a resync transaction failed on chain once (passed in two other runs):
+          // its logs name the cause
+          const h: unknown = Reflect.get(Object(Reflect.get(Object(e), 'context')), 'txHash')
+          if (typeof h === 'string') {
+            const t = await local.connection.getTransaction(h, {
+              commitment: 'confirmed',
+              maxSupportedTransactionVersion: 0,
+            })
+            evidence('H-2 assign refused', {
+              err: t?.meta?.err,
+              cu: t?.meta?.computeUnitsConsumed,
+              logs: t?.meta?.logMessages?.slice(-12),
+            })
+          }
+          throw e
+        })
       await landAll(
         'H-2 first sync',
         (
@@ -682,6 +704,122 @@ describe(
         'a planned transaction is refused',
       )
       assert.equal((await mintSection(local, D))?.chains.length, laneChains(D).length)
+    })
+
+    it('B-9 (review 53-B recheck 1): 9 fresh mints get their lanes (8 + 8 group lists) in 2 or more transactions, no out-of-memory abort', async () => {
+      // 9 pools with no lane, their group lanes created here (`init_group_lanes`). B-9's own path
+      // (a member without its fee vault, the vault created in the lanes' transaction) cannot be
+      // built on 2i-f: the join requires the vault (`members.rs:387`) and the SDK's join creates it
+      // first; s11x covers that path. This case proves the heap cliff: bytes allow more lanes a
+      // call than the program holds (the Go measure: link static cap 9, 6 land)
+      const fresh: string[] = []
+      const remotes: Awaited<ReturnType<typeof evm.addLane>>[] = []
+      for (let i = 0; i < 9; i++) {
+        const m = await newPoolToken(local, owner, 9)
+        remotes.push(
+          await evm.addLane({
+            solanaMint: m,
+            solanaPoolProgram: local.pool.toBase58(),
+            solanaSelector: local.chain.network.chainSelector,
+          }),
+        )
+        fresh.push(m)
+      }
+      await joinMembers(local, owner, g.group, fresh, remotes, [])
+      const vaults = fresh.map((m) =>
+        getAssociatedTokenAddressSync(
+          new PublicKey(m),
+          deriveTokenPoolFeeVaultPda(local.pool, new PublicKey(m)),
+          true,
+        ),
+      )
+      const before = await local.connection.getMultipleAccountsInfo(vaults)
+      evidence('B-9 vaults before', { missing: before.filter((v) => !v).length })
+      // a lane goes live on creation: create them under the token pause (as gate2i-ccv)
+      const pause = { ...ref(), tokenAddresses: fresh, wallet: wallet(owner) }
+      await cct().setPoolGroupTokenPause({ ...pause, pausedOutbound: true, pausedInbound: true })
+      // SECURITY from the group: the EVM chain's record holds 8 + 8 lists (H-1), each lane grows
+      const init = {
+        ...ref(),
+        remoteChainSelector: local.evm,
+        lanes: fresh.map((tokenAddress, i) => ({
+          tokenAddress,
+          remoteTokenAddress: remotes[i]!.remoteToken,
+          remoteTokenDecimals: 18,
+          remotePoolAddresses: [remotes[i]!.remotePool],
+        })),
+        typeSource: {
+          connection: 'default',
+          remotePool: 'default',
+          fee: 'default',
+          destOverhead: 'default',
+          rateLimit: 'default',
+          security: 'default',
+        } as const,
+        payer: owner.publicKey.toBase58(),
+      }
+      // a lookup table of every account the plan names (bar programs and the signer): bytes then
+      // allow more lanes a call than the heap (the Go measure: static cap 9, 6 land)
+      const first = await cct().generateUnsignedInitPoolGroupLanes(init)
+      const programs = new Set(
+        first.transactions.flatMap((t) => t.instructions.map((ix) => ix.programId.toBase58())),
+      )
+      const named = [
+        ...new Set(
+          first.transactions.flatMap((t) =>
+            t.instructions.flatMap((ix) => ix.keys.map((k) => k.pubkey.toBase58())),
+          ),
+        ),
+      ].filter((k) => !programs.has(k) && k !== owner.publicKey.toBase58())
+      const { lookupTableAddress } = await cct().createLookupTable({
+        mode: 'createEmpty',
+        wallet: wallet(owner),
+      })
+      await waitSlots(local.connection)
+      await cct().appendToLookupTable({
+        lookupTableAddress,
+        additionalAddresses: named,
+        wallet: wallet(owner),
+      })
+      await waitSlots(local.connection)
+      const plan = await cct().generateUnsignedInitPoolGroupLanes({
+        ...init,
+        budget: { lookupTableAddresses: [lookupTableAddress] },
+      })
+      const lanesPerCall = plan.transactions.flatMap((t) =>
+        poolInstructions(local, t)
+          .filter((p) => p.decoded?.name === 'initGroupLanes')
+          .map(
+            ({ ix }) =>
+              fresh.filter((m) =>
+                ix.keys.some((k) =>
+                  k.pubkey.equals(deriveTokenPoolConfigPda(local.pool, new PublicKey(m))),
+                ),
+              ).length,
+          ),
+      )
+      evidence('B-9 plan', {
+        txs: plan.transactions.length,
+        lanesPerCall,
+        tableAddresses: named.length,
+        withoutTable: first.transactions.length,
+      })
+      assert.ok(plan.transactions.length >= 2, `${plan.transactions.length} transactions`)
+      assert.equal(
+        lanesPerCall.reduce((a, b) => a + b, 0),
+        9,
+      )
+      const rows = await landAll('B-9 init lanes', plan.transactions)
+      assert.ok(
+        rows.every((r) => typeof r.simulated === 'number'),
+        'a planned transaction is refused',
+      )
+      const after = await local.connection.getMultipleAccountsInfo(vaults)
+      assert.ok(
+        after.every((v) => !!v),
+        'every fee vault created',
+      )
+      await cct().setPoolGroupTokenPause({ ...pause, pausedOutbound: false, pausedInbound: false })
     })
   },
 )
