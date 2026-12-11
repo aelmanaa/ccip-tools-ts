@@ -621,8 +621,9 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
       describe: (l) =>
         `the member ${l.mint.toBase58()}${listed.length ? ` (with 2 accounts per each of the ${listed.length} listed fee token(s); pass budget.lookupTableAddresses with a table holding the group, its registry, the fee mints and the member's fee vaults)` : ''}`,
-      // a fee vault created or emptied in the same transaction, first: its simulation needs it
-      simulate: prelude.size === 0,
+      // a fee vault created or emptied in the same transaction, first: simulated with it (the item
+      // carries its prelude; review 57 n-3, as B-9 for the lanes). A chunk whose prelude was moved
+      // to an earlier transaction is not simulated here (`fittedItems`)
       ...joinPackOptions(
         ref.program,
         prelude,

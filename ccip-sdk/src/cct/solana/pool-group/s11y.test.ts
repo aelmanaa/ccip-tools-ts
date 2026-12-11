@@ -25,7 +25,12 @@ import '../../../all-chains.ts'
 import { deriveTokenPoolChainConfigV2Pda } from '../../../solana/token-pool.ts'
 import { deriveTokenAdminRegistryPda } from '../programs/router.ts'
 import { deriveTokenPoolChainConfigPda, deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
-import { LANE_LINKED_MARKER, poolGroupPdas, poolGroupsCoder } from './accounts.ts'
+import {
+  LANE_LINKED_MARKER,
+  STATE_GROUP_PAUSE_MARKER,
+  poolGroupPdas,
+  poolGroupsCoder,
+} from './accounts.ts'
 import { typeBit } from './decode.ts'
 import {
   type Accounts,
@@ -49,6 +54,10 @@ import {
   POOL_GROUP_MEMBER_POLICY_OPERATIONS,
   RESYNC_SOURCE_MOVE_CU_PER_LANE,
 } from './operations/member-policies.ts'
+import {
+  POOL_GROUP_TOKEN_PAUSE_OPERATIONS,
+  TOKEN_PAUSE_AFTER_CU_PER_MINT,
+} from './operations/token-pause.ts'
 import { roleTable } from './roles.test.helpers.ts'
 import { POOL_GROUP_ROLES } from './types.ts'
 
@@ -350,5 +359,124 @@ describe('review 57 m-1, m-2: a resync that fits one transaction with its assign
     // (not 1.39M): ceil(1.1 × 20k), no bound added
     assert.equal(txs[1]!.limit, Math.ceil(1.1 * RESYNC_LANE_CU_AFTER))
     assert.ok(sims.every((s) => !s.refused))
+  })
+})
+
+describe('review 57 (round 3): a later token-pause direction is sized after the earlier one', () => {
+  const op2 = POOL_GROUP_TOKEN_PAUSE_OPERATIONS.setPoolGroupTokenPause
+  /** CU of `set_token_pause`: outbound heavy (so the two directions do not share a transaction), inbound 9k after an earlier write of the mint in the simulation, 3k before it. */
+  const OUT_CU = 1_395_000
+  const IN_AFTER = 9_000
+  const IN_BEFORE = 3_000
+
+  it('the inbound clear after a heavy outbound pause: too heavy to simulate after it, sized alone with the bound', async () => {
+    const mint = Keypair.generate().publicKey
+    const a: Accounts = new Map()
+    a.set(GROUP.toBase58(), {
+      data: account(
+        'Group',
+        encodeType('Group', (v) => {
+          Object.assign(v, {
+            version: 3,
+            owner: OWNER,
+            maxBpsFee: 1000,
+            chainSelectors: [bn(SEPOLIA)],
+            nextPolicyId: 8,
+            roles: roleTable({
+              ...Object.fromEntries(POOL_GROUP_ROLES.map((r) => [r, [] as PublicKey[]])),
+              PAUSER_ROLE: [OWNER],
+            }),
+          })
+        }),
+      ),
+      owner: PROGRAM,
+    })
+    a.set(SYSVAR_CLOCK_PUBKEY.toBase58(), { data: clockData(), owner: SYSVAR_OWNER })
+    // the group's slot on the mint: inbound paused
+    const tail = Buffer.alloc(64)
+    STATE_GROUP_PAUSE_MARKER.copy(tail, 0)
+    GROUP.toBuffer().copy(tail, 8)
+    tail[41] = 1
+    put(a, deriveTokenPoolConfigPda(PROGRAM, mint), Buffer.concat([stateData(mint), tail]))
+    const sims: { names: string[]; units: number }[] = []
+    const chain = chainWith(a, {
+      features: '2i-b1',
+      getProgramAccounts: async () => [],
+      simulate: async (tx: VersionedTransaction, config?: unknown) => {
+        // the write guard's simulation reads post-state accounts: the state as it is
+        const read: unknown = Reflect.get(
+          Object(Reflect.get(Object(config), 'accounts')),
+          'addresses',
+        )
+        if (Array.isArray(read))
+          return {
+            context: { slot: 101 },
+            value: {
+              err: null,
+              logs: [],
+              accounts: read.map((k: unknown) => {
+                const data = typeof k === 'string' ? a.get(k)?.data : undefined
+                return data
+                  ? {
+                      data: [data.toString('base64'), 'base64'],
+                      owner: PROGRAM.toBase58(),
+                      lamports: 1,
+                    }
+                  : null
+              }),
+            },
+          }
+        const keys = tx.message.staticAccountKeys
+        const logs: string[] = []
+        const names: string[] = []
+        let units = 0
+        let paused = false
+        for (const ix of tx.message.compiledInstructions) {
+          const program = keys[ix.programIdIndex]!
+          logs.push(`Program ${program.toBase58()} invoke [1]`)
+          if (program.equals(PROGRAM)) {
+            const d = poolGroupsCoder.instruction.decode(Buffer.from(ix.data))
+            const outbound = JSON.stringify(d?.data ?? {}).includes('outbound')
+            names.push(outbound ? 'out' : 'in')
+            const cu = outbound ? OUT_CU : paused ? IN_AFTER : IN_BEFORE
+            paused = true
+            units += cu
+            logs.push(`Program ${program.toBase58()} consumed ${cu} of 1400000 compute units`)
+          }
+          logs.push(`Program ${program.toBase58()} success`)
+        }
+        sims.push({ names, units })
+        return {
+          context: { slot: 0 },
+          value:
+            units > 1_400_000
+              ? {
+                  err: { InstructionError: [names.length, 'ComputationalBudgetExceeded'] },
+                  logs,
+                  unitsConsumed: 1_400_000,
+                  returnData: null,
+                }
+              : { err: null, logs, unitsConsumed: units, returnData: null },
+        }
+      },
+    })
+    Object.assign(chain.connection, { getSlot: async () => 100 })
+    const r = await op2.generate(chain, {
+      poolProgramAddress: PROGRAM.toBase58(),
+      poolGroupAddress: GROUP.toBase58(),
+      payer: OWNER.toBase58(),
+      budget: { computeUnitPrice: 0 },
+      tokenAddresses: [mint.toBase58()],
+      pausedOutbound: true,
+      pausedInbound: false,
+    })
+    const txs = r.transactions.map((t) => t.computeUnitLimit)
+    // the two directions run out of compute together (1.395M + the inbound write): two
+    // transactions, and the inbound write cannot be simulated after the outbound one either. It is
+    // sized alone (3k before it) with the bound: ceil(1.1 × 3k) + 10k, at least the 9k it takes
+    // after it (at 376a7e89: ceil(1.1 × 3k) alone, below what it spends on chain)
+    assert.equal(txs.length, 2, JSON.stringify(sims))
+    assert.equal(txs[1], Math.ceil(1.1 * IN_BEFORE) + TOKEN_PAUSE_AFTER_CU_PER_MINT)
+    assert.ok(txs[1]! >= IN_AFTER)
   })
 })

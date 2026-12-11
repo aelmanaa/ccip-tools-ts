@@ -56,7 +56,7 @@ import {
   poolGroupPdas,
 } from './accounts.ts'
 import { decodePoolGroupEvents } from './events.ts'
-import { GROUP, MINT, NOW, PROGRAM, bn } from './fixtures.test.helpers.ts'
+import { GROUP, MINT, NOW, PROGRAM, bn, patchRecord } from './fixtures.test.helpers.ts'
 import {
   MAX_MINT_CCV_SETS,
   MAX_MINT_CCV_SLOTS,
@@ -1714,7 +1714,7 @@ describe('fix round 4: the heap of multi-member and named-source instructions (r
         Object.assign(v, {
           chainSelectors: Array.from({ length: 256 }, (_, i) => bn(BigInt(i + 1))),
         })
-        const security = (v.defaultPolicy as { security: Record<string, unknown> }).security
+        const security = patchRecord(v, 'defaultPolicy', 'security')
         Object.assign(security, {
           current: { outbound: k(0), inbound: k(1), epoch: bn(1n) },
           pending: { outbound: k(2), inbound: k(3), epoch: bn(2n), activatesAt: bn(T) },

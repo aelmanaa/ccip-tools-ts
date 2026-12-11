@@ -53,6 +53,7 @@ import {
 import { decodeParity, toBigInt } from '../decode.ts'
 import { isUnread } from '../lane.ts'
 import type { PoolGroupLaneRequest } from '../operations/lane.ts'
+import type { PoolGroupPackItem } from '../packer.ts'
 import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { poolState } from '../remote-lane.ts'
 import { isParityGroup, requireGate } from '../roles.ts'
@@ -166,6 +167,15 @@ export type MintFacts = {
 }
 
 /** One mint of one instruction: its pair of remaining accounts and whether the owner co-signs. */
+/**
+ * Review 57 (2i-f round 3): the CU a mint's `set_token_pause` may need once an earlier direction's
+ * write of it has landed beyond its simulation before it, for a later direction too large to be
+ * simulated after the earlier one in one transaction: its `State` group slot was already written
+ * (created or resized by the earlier write: one system transfer, the slot's 64 bytes, its event).
+ * A bound, not a measure: only the compute limit (and its fee) grows with it. @internal
+ */
+export const TOKEN_PAUSE_AFTER_CU_PER_MINT = 10_000
+
 type Entry = {
   mint: PublicKey
   state: PublicKey
@@ -513,8 +523,11 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
       return { group: ref.group, items: [], judge: null, expected, extra: { otherActorSteps: [] } }
     const program = createPoolGroupProgram(chain, ref.program, parsed.payer)
     const roles = { [authority.toBase58()]: signerRole(group.owner, authority) }
-    const items = []
+    const items: PoolGroupPackItem[] = []
     for (const [w, write] of writes.entries()) {
+      // review 57 (2i-f round 3): a later direction lands after the earlier one's items on the same
+      // mints; it is simulated after them when both fit one transaction, else alone with a bound
+      const earlier = [...items]
       // one token owner per instruction: the uncosigned mints, then each co-signing owner's
       const owners = [
         undefined,
@@ -555,6 +568,17 @@ export class SetPoolGroupTokenPause extends PoolGroupWriteOperation<
               describe: (e) => `the token pause of ${e.mint.toBase58()}`,
               // a later direction's simulation needs the earlier one landed
               simulate: w === 0,
+              ...(w > 0 && {
+                landsAfter: {
+                  instructions: (chunk: Entry[]) =>
+                    earlier
+                      .filter((i) =>
+                        chunk.some((e) => i.tokenAddresses.includes(e.mint.toBase58())),
+                      )
+                      .flatMap((i) => i.instructions),
+                  computeExtra: (chunk: Entry[]) => TOKEN_PAUSE_AFTER_CU_PER_MINT * chunk.length,
+                },
+              }),
             },
           )),
         )

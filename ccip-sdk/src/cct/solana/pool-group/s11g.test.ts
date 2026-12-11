@@ -30,7 +30,16 @@ import {
   refusingChainOf,
 } from './__tests__/b1-fixtures.ts'
 import { poolGroupPdas } from './accounts.ts'
-import { CCV, GROUP, MINT, PROGRAM, SEPOLIA, STATE, bn } from './fixtures.test.helpers.ts'
+import {
+  CCV,
+  GROUP,
+  MINT,
+  PROGRAM,
+  SEPOLIA,
+  STATE,
+  bn,
+  patchRecord,
+} from './fixtures.test.helpers.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from './operations/driven-lanes.ts'
 import { POOL_GROUP_MEMBER_POLICY_OPERATIONS } from './operations/member-policies.ts'
 import { readPoolGroup2iState } from './planners/upgrade-status.ts'
@@ -243,9 +252,7 @@ describe('S11g mn-1: assign_member_policies order and the notice defaults', () =
       inline: [['SECURITY_ROLE', [HOLDER]]],
       patch: (v) => {
         Object.assign(v, { minCcvActivationDelay: bn(3600) })
-        const security = (v.defaultPolicy as { security: { current: { outbound: PublicKey[] } } })
-          .security
-        security.current.outbound = [CCV]
+        patchRecord(v, 'defaultPolicy', 'security', 'current').outbound = [CCV]
       },
     })
     put(a, poolGroupPdas.groupMember(PROGRAM, MINT), memberData())

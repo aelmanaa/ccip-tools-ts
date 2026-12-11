@@ -550,7 +550,7 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
           describe: (l) => `the resync of the lane of ${l.mint.toBase58()} toward ${l.selector}`,
           admits: (chunk) => chunk.every((l) => l.selector === chunk[0]!.selector),
           landsAfter: {
-            instructions: assignment.instructions,
+            instructions: () => assignment.instructions,
             computeExtra: (chunk) => RESYNC_SOURCE_MOVE_CU_PER_LANE * chunk.length,
           },
         },

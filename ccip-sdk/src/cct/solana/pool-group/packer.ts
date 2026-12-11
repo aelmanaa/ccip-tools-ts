@@ -136,6 +136,12 @@ export type PoolGroupPackItem = {
    */
   simulateAfterFits?: boolean
   /**
+   * With `simulateAfterFits`: the `computeExtra` the item takes when simulated without its
+   * `simulateAfter` (the two together run out of compute): it is then sized alone, on the state
+   * before them, with this bound added.
+   */
+  computeExtraAlone?: number
+  /**
    * The item works on state an earlier transaction of the same write grows (a member's later CCV
    * slice merges into the section its earlier slices grew), so its simulation, run before those
    * landed, under-measures it by at most this many CU: its transaction's compute limit is 1.1 × the
@@ -594,6 +600,10 @@ async function sizeBySimulation(
     unitsConsumed = ownUnits(result, instructions, items)
   } catch (err) {
     if (!isBatchTooHeavy(err)) throw err
+    // review 57 (round 3): an item and its `simulateAfter` out of compute together: the item
+    // alone, with its bound
+    const lone = items.length === 1 ? withoutSimulateAfter(items[0]!) : undefined
+    if (lone) return sizeBySimulation(input, limits, [lone])
     if (items.length === 1)
       throw new CCTParamsInvalidError(
         input.operation,
@@ -643,6 +653,17 @@ export function simulatedInstructions(
     }),
     ...i.instructions,
   ])
+}
+
+/**
+ * An item that was to be simulated after its `simulateAfter` (`simulateAfterFits`), to be sized
+ * alone instead, with `computeExtraAlone` added to its `computeExtra`; `undefined` for any other.
+ * @internal
+ */
+export function withoutSimulateAfter(item: PoolGroupPackItem): PoolGroupPackItem | undefined {
+  if (!item.simulateAfterFits) return undefined
+  const { simulateAfter: _after, simulateAfterFits: _fits, computeExtraAlone, ...rest } = item
+  return { ...rest, computeExtra: (item.computeExtra ?? 0) + (computeExtraAlone ?? 0) }
 }
 
 /**

@@ -39,6 +39,7 @@ import {
   encodeType,
   groupChainData,
   lane,
+  patchRecord,
 } from './fixtures.test.helpers.ts'
 import {
   feeTokenCap,
@@ -326,7 +327,7 @@ describe('S11b: the shared-engine scope flip (P-H recheck N-1)', () => {
   }
   const withEngine = (writableStatics: number) =>
     groupAccounts((g) => {
-      const security = (g.defaultPolicy as { security: Record<string, unknown> }).security
+      const security = patchRecord(g, 'defaultPolicy', 'security')
       security.hook = {
         allowlist: null,
         blocklist: null,

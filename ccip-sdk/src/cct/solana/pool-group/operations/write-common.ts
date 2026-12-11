@@ -380,7 +380,8 @@ export async function fittedItems<E>(
      * transaction grows.
      */
     landsAfter?: {
-      instructions: readonly TransactionInstruction[]
+      /** What lands first, for a chunk (all of it, or only what touches the chunk's mints). */
+      instructions: (chunk: E[]) => readonly TransactionInstruction[]
       /** The CU a chunk may need on the state after them beyond its simulation before them. */
       computeExtra: (chunk: E[]) => number
     }
@@ -420,17 +421,16 @@ export async function fittedItems<E>(
       ...(earlier.length &&
         preludeOf && { simulateAfter: movedOf(earlier).filter(simulatedPrelude ?? (() => true)) }),
     }
-    if (!landsAfter) return item
-    const before: PoolGroupPackItem = {
-      tokenAddresses: [],
-      instructions: [...landsAfter.instructions],
-    }
+    const first = landsAfter?.instructions(chunk) ?? []
+    if (!landsAfter || !first.length) return item
+    const before: PoolGroupPackItem = { tokenAddresses: [], instructions: [...first] }
     // review 57 M-1: after them only when both fit one transaction (and it did not run out)
     if (!alone.has(chunkKey(chunk)) && (await checks.fits([before, item])))
       return {
         ...item,
-        simulateAfter: [...landsAfter.instructions, ...(item.simulateAfter ?? [])],
+        simulateAfter: [...first, ...(item.simulateAfter ?? [])],
         simulateAfterFits: true,
+        computeExtraAlone: landsAfter.computeExtra(chunk),
       }
     return { ...item, computeExtra: (item.computeExtra ?? 0) + landsAfter.computeExtra(chunk) }
   }

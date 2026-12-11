@@ -54,6 +54,7 @@ import {
   chainWith,
   groupChainData,
   inputOf,
+  patchRecord,
 } from './fixtures.test.helpers.ts'
 import { decodeMintCcvSection, isMintCcvFailure } from './mint-ccv.ts'
 import { GetPoolGroupChains, POOL_GROUP_FENCE_OPERATIONS } from './operations/group-sync.ts'
@@ -658,9 +659,9 @@ describe('S11k: the member crank, behaviour', () => {
         crank({
           chains,
           mints: [MINT, MINT2, MINT3],
-          // 2i-f (60c84d3): 5 record schedules, not 7. With 32 B a member for the deferred refunds,
-          // member 2's 6-lane first slice beside member 1's later slice (7 sets) was 56 B short
-          // at the lane check (8 B to spare before 2i-f)
+          // 2i-f: 5 record schedules, not 7. With 24 B a member for the deferred refunds
+          // (bc2e9c3), member 2's 6-lane first slice beside member 1's later slice (7 sets) is
+          // 40 B short at the lane check (2 × 24 − 8: 8 B to spare before 2i-f)
           ccvs: (c) => [key(900 + (Number(c) % 5))],
           lanes: () => ({ flagged: true }),
           sections: [
@@ -902,7 +903,7 @@ describe('S11k: phase 3 fix round, b2 others', () => {
     const accounts = fencedGroup({
       chains,
       patch: (g) => {
-        const security = (g.defaultPolicy as { security: Record<string, unknown> }).security
+        const security = patchRecord(g, 'defaultPolicy', 'security')
         security.hook = {
           allowlist: null,
           blocklist: null,

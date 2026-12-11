@@ -3,9 +3,9 @@
  * an entry was 32 B at `60c84d3`): the heap the deferred shrink refunds take in `sync_member_ccvs`.
  *
  * `bmg/mint_ccvs.rs:138-146`: the first `require_heap` reserves `DEFERRED_REFUND_HEAP` (24 B,
- * `base_token_pool::helpers:226`) per member request on top of the records and `HEAP_RESERVE`,
- * and `DeferredRefunds::with_capacity(members)` then allocates one 24-B entry per member after
- * the records' decode. The SDK's model (`memberCcvHeapFits`) and the writer model of the tests
+ * `base_token_pool::helpers:233` at bc2e9c3/e92b2cc) per member request on top of the records
+ * and `HEAP_RESERVE`, and `DeferredRefunds::with_capacity(members)` then allocates one 24-B entry
+ * per member after the records' decode. The SDK's model (`memberCcvHeapFits`) and the writer model of the tests
  * (`modelInstructionHeap`) charge both.
  */
 
@@ -38,7 +38,7 @@ import {
   withPending,
 } from './__tests__/b3a-fixtures.ts'
 import { type MSched, modelInstructionHeap } from './__tests__/merge-2ie.ts'
-import { MINT, PROGRAM, bn } from './fixtures.test.helpers.ts'
+import { MINT, PROGRAM, bn, patchRecord } from './fixtures.test.helpers.ts'
 import {
   DEFERRED_REFUND_HEAP,
   POOL_GROUP_MEMBER_CCV_OPERATIONS,
@@ -123,7 +123,7 @@ describe('2i-f: the near-limit batch fixture of gate2i-batch, chosen from the he
       accounts: groupAccounts({
         patch: (v) => {
           Object.assign(v, { chainSelectors: chains.map(bn) })
-          const security = (v.defaultPolicy as { security: Record<string, unknown> }).security
+          const security = patchRecord(v, 'defaultPolicy', 'security')
           Object.assign(security, {
             pending: {
               outbound: [DEF, LATER],

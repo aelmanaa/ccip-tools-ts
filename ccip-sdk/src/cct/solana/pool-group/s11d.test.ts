@@ -40,6 +40,7 @@ import {
   encodeType,
   groupChainData,
   lane,
+  patchRecord,
 } from './fixtures.test.helpers.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from './operations/driven-lanes.ts'
 import { POOL_GROUP_HOOK_OPERATIONS } from './operations/hook-writes.ts'
@@ -411,7 +412,7 @@ describe('S11d m5: flipPoolGroupEngineScope', () => {
   const accountsWith = (recordStatics: PublicKey[]) =>
     groupAccounts({
       patch: (g) => {
-        const security = (g.defaultPolicy as { security: Record<string, unknown> }).security
+        const security = patchRecord(g, 'defaultPolicy', 'security')
         security.hook = { allowlist: null, blocklist: null, policyEngine: engine([key(51)]) }
       },
       record: {
@@ -530,7 +531,7 @@ describe('S11d m7: an edit that keeps the external blocklist passes no typed blo
     const accounts = groupAccounts({
       inline: [['SECURITY_ROLE', [OWNER]]],
       patch: (g) => {
-        const security = (g.defaultPolicy as { security: Record<string, unknown> }).security
+        const security = patchRecord(g, 'defaultPolicy', 'security')
         security.hook = { allowlist: key(43), blocklist: commitment, policyEngine: null }
         Object.assign(security, { hookFlags: 1 })
       },

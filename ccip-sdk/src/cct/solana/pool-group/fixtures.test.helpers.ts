@@ -611,3 +611,24 @@ export function poolGroupSectionsFixture(): IdlPolicySections {
 /** A follow-up's `inputs` field by name (the inputs are typed per op; tests read them generically). */
 export const inputOf = (f: { inputs?: object } | undefined, key: string): unknown =>
   f?.inputs ? Reflect.get(f.inputs, key) : undefined
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null
+
+/**
+ * The nested object at `path` inside an `encodeType` patch value, to patch in place (review 57
+ * n-5: typed, instead of an `as { … }` cast per test), e.g. `patchRecord(g, 'defaultPolicy',
+ * 'security')`.
+ * @throws TypeError if a step is not an object
+ */
+export function patchRecord(
+  value: Record<string, unknown>,
+  ...path: string[]
+): Record<string, unknown> {
+  let at: Record<string, unknown> = value
+  for (const step of path) {
+    const next: unknown = at[step]
+    if (!isRecord(next)) throw new TypeError(`no object at ${path.join('.')} (${step})`)
+    at = next
+  }
+  return at
+}
