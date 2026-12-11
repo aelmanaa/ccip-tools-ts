@@ -123,7 +123,9 @@ export type PoolGroupPackItem = {
   createdPdas?: PublicKey[]
   /**
    * Instructions an earlier transaction of the write runs first (a split prelude: an account
-   * creation the item needs): prepended when the item is simulated for its compute, never sent with it.
+   * creation the item needs; an assignment its lane resyncs follow): prepended when the item is
+   * simulated for its compute, never sent with it. One that the simulated transaction already
+   * carries, or that another of its items also names, runs once ({@link simulatedInstructions}).
    */
   simulateAfter?: TransactionInstruction[]
   /**
@@ -565,7 +567,7 @@ async function sizeBySimulation(
   // simulation runs at price 0: the raised 1.4M limit is never charged
   const instructions = [
     ...prefix(limits, MAX_COMPUTE_UNIT_LIMIT, 0, input.durableNonces?.[0]),
-    ...items.flatMap((i) => [...(i.simulateAfter ?? []), ...i.instructions]),
+    ...simulatedInstructions(items),
   ]
   let unitsConsumed: number | undefined
   try {
@@ -605,6 +607,28 @@ async function sizeBySimulation(
     ...(await sizeBySimulation(input, limits, items.slice(0, half))),
     ...(await sizeBySimulation(input, limits, items.slice(half))),
   ]
+}
+
+/**
+ * The instructions a simulation of `items` runs: each item's `simulateAfter`, then its own. An
+ * instruction runs once: one the items carry themselves, or one an earlier item's `simulateAfter`
+ * already ran, is left out (an assignment and its unbundled lane resyncs packed together, review
+ * of the 2i-f fork run r2c).
+ * @internal
+ */
+export function simulatedInstructions(
+  items: readonly Pick<PoolGroupPackItem, 'instructions' | 'simulateAfter'>[],
+): TransactionInstruction[] {
+  const sent = new Set(items.flatMap((i) => i.instructions))
+  const ran = new Set<TransactionInstruction>()
+  return items.flatMap((i) => [
+    ...(i.simulateAfter ?? []).filter((ix) => {
+      if (sent.has(ix) || ran.has(ix)) return false
+      ran.add(ix)
+      return true
+    }),
+    ...i.instructions,
+  ])
 }
 
 /** The CU `items` need beyond their simulation (each item's own state grows: summed). */
@@ -688,9 +712,10 @@ export async function oneTransactionChecks(input: PackPoolGroupInput): Promise<{
       try {
         const result = await simulateTransaction(input.chain, {
           payerKey: input.payer,
+          // an item's `simulateAfter` runs first, as the packer's own sizing does
           instructions: [
             ...prefix(limits, MAX_COMPUTE_UNIT_LIMIT, 0, input.durableNonces?.[0]),
-            ...instructions,
+            ...simulatedInstructions(items),
           ],
           addressLookupTableAccounts: limits.tables,
           allowV1: false,

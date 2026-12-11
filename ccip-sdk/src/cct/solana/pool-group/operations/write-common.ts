@@ -303,6 +303,7 @@ export async function fittedItems<E>(
     computeExtraOf,
     simulatedPrelude,
     shorter,
+    landsAfter,
   }: {
     /** The signers' roles of every item. */
     signerRoles?: PoolGroupPackItem['signerRoles']
@@ -368,6 +369,13 @@ export async function fittedItems<E>(
      * compute, heap or trace (a member's later CCV slice as one-chain slices, review 43 m-5).
      */
     shorter?: (entry: E) => E[] | undefined
+    /**
+     * Instructions an earlier item of the write lands first and every item here follows (an
+     * assignment its unbundled lane resyncs follow): each item is simulated after them, by this
+     * function and by the packer (`simulateAfter`). Simulated on the state before them, a resync
+     * under-measured its compute (2i-f fork run r2c: `assign_lane_policies` exceeded its limit).
+     */
+    landsAfter?: readonly TransactionInstruction[]
   },
 ): Promise<PoolGroupPackItem[]> {
   if (!entries.length) return []
@@ -398,9 +406,18 @@ export async function fittedItems<E>(
         : {}),
       ...(computeExtraOf?.(chunk) !== undefined && { computeExtra: computeExtraOf(chunk) }),
       ...(signerRoles && { signerRoles }),
-      // a split prelude landed in an earlier transaction: simulated before this item
-      ...(earlier.length &&
-        preludeOf && { simulateAfter: movedOf(earlier).filter(simulatedPrelude ?? (() => true)) }),
+      // a split prelude, or `landsAfter`, lands in an earlier transaction: simulated before this
+      // item
+      ...((earlier.length && preludeOf) || landsAfter?.length
+        ? {
+            simulateAfter: [
+              ...(landsAfter ?? []),
+              ...(earlier.length && preludeOf
+                ? movedOf(earlier).filter(simulatedPrelude ?? (() => true))
+                : []),
+            ],
+          }
+        : {}),
     }
   }
   // gate 40 round 2 (item 15): the refusal says which limit (a lookup table helps bytes, not locks)

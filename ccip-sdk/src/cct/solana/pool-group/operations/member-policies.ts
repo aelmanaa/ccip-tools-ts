@@ -39,6 +39,7 @@ import { POLICY_TYPE_INDEX, POOL_GROUP_POLICY_TYPES, sameKeyList, toBigInt } fro
 import { groupSyncDirtiesSecurity, groupSyncMeta, groupSyncOpenSlot } from '../fence.ts'
 import { followUp } from '../follow-ups.ts'
 import type { IdlPolicySections } from '../lane.ts'
+import type { PoolGroupPackItem } from '../packer.ts'
 import {
   createPoolGroupProgram,
   poolGroupProgramStage,
@@ -520,7 +521,10 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
     // N-2: each transaction resyncs its members' lanes right after their assignment; a chunk whose
     // resyncs do not fit gets them in transactions of their own (review mn-4: only that chunk), and
     // its lanes are stale in between
-    const resyncItems = (lanes: typeof resync.lanes) =>
+    // 2i-f fork run r2c: the resyncs land after their chunk's assignment, and are simulated after
+    // it (before it, a lane following the member does not change yet, and its compute was
+    // under-measured: `assign_lane_policies` exceeded its limit on chain)
+    const resyncItems = (lanes: typeof resync.lanes, assignment: PoolGroupPackItem) =>
       fittedItems(
         this.name,
         chain,
@@ -532,6 +536,7 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
           tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
           describe: (l) => `the resync of the lane of ${l.mint.toBase58()} toward ${l.selector}`,
           admits: (chunk) => chunk.every((l) => l.selector === chunk[0]!.selector),
+          landsAfter: assignment.instructions,
         },
       )
     const plain = await fittedItems(this.name, chain, parsed, members, build, opts)
@@ -554,7 +559,7 @@ export class AssignPoolGroupMemberPolicies extends PoolGroupWriteOperation<
       })
       if (bundle?.length === 1) items.push(bundle[0]!)
       else {
-        items.push(item, ...(await resyncItems(lanes)))
+        items.push(item, ...(await resyncItems(lanes, item)))
         unbundled.push(...lanes)
       }
     }

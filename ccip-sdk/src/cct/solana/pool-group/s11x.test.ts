@@ -20,6 +20,8 @@ import {
 import '../../../index.ts'
 import { PROGRAM, chainWith } from './fixtures.test.helpers.ts'
 import { laneBatchItems } from './operations/lanes.ts'
+import { fittedItems } from './operations/write-common.ts'
+import { simulatedInstructions } from './packer.ts'
 
 const payer = Keypair.generate().publicKey
 const parsed = { payer, authority: payer, program: PROGRAM, guardOptions: {} }
@@ -150,5 +152,74 @@ describe('B-9: lane batches with fee vault creations are sized by simulation', (
     )
     assert.deepEqual(shape(items), [{ lanes: 4, vaultsFirst: 4 }])
     assert.deepEqual(sims, [{ lanes: 4, vaultsFirst: 4 }])
+  })
+})
+
+/**
+ * 2i-f fork run r2c (`gate2i-batch` H-2): an assignment whose lane resyncs do not fit its own
+ * transaction sends them after it, and they were simulated before it landed. A lane that follows
+ * the member does not change until then, so the resync's compute was under-measured and
+ * `assign_lane_policies` exceeded its limit on chain. The resync items are now simulated after the
+ * assignment (`landsAfter`, carried as `simulateAfter` to the packer).
+ */
+describe('fork r2c: lane resyncs are simulated after the assignment they follow', () => {
+  const ix = (tag: number) =>
+    new TransactionInstruction({ programId: PROGRAM, keys: [], data: Buffer.from([tag]) })
+
+  it('fittedItems: every item carries `landsAfter` as simulateAfter, and its sizing simulation runs it first', async () => {
+    const assignment = [ix(200)]
+    const simulated: number[][] = []
+    const items = await fittedItems(
+      'assignPoolGroupMemberPolicies',
+      chainWith(new Map()),
+      parsed,
+      [1, 2, 3],
+      async (chunk) => ix(chunk.length),
+      {
+        describe: (e) => `lane ${e}`,
+        landsAfter: assignment,
+        checks: {
+          fits: async () => true,
+          tooHeavy: async (sized) => {
+            simulated.push(simulatedInstructions(sized).map((i) => i.data[0]!))
+            // the assignment makes 3 resyncs too heavy for one call
+            return sized[0]!.instructions[0]!.data[0]! > 2
+          },
+        },
+      },
+    )
+    assert.deepEqual(
+      items.map((i) => i.instructions.map((x) => x.data[0])),
+      [[2], [1]],
+    )
+    for (const i of items) assert.deepEqual(i.simulateAfter, assignment)
+    assert.deepEqual(simulated, [
+      [200, 3],
+      [200, 2],
+      [200, 1],
+    ])
+  })
+
+  it('simulatedInstructions: an instruction runs once (sent in the transaction, or named twice)', () => {
+    const a = ix(1)
+    const r1 = ix(2)
+    const r2 = ix(3)
+    // the assignment and its resyncs packed into one transaction: the assignment runs once, first
+    assert.deepEqual(
+      simulatedInstructions([
+        { instructions: [a] },
+        { instructions: [r1], simulateAfter: [a] },
+        { instructions: [r2], simulateAfter: [a] },
+      ]).map((i) => i.data[0]),
+      [1, 2, 3],
+    )
+    // two resync items without the assignment: it runs once, before the first
+    assert.deepEqual(
+      simulatedInstructions([
+        { instructions: [r1], simulateAfter: [a] },
+        { instructions: [r2], simulateAfter: [a] },
+      ]).map((i) => i.data[0]),
+      [1, 2, 3],
+    )
   })
 })
