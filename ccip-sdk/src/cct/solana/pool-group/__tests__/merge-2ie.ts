@@ -300,8 +300,12 @@ export function modelInstructionHeap(
     40 * Math.max(0, members.length - 1) -
     8 * members.reduce((n, m) => n + m.evict, 0)
   const heap: ModelHeap = { free: start, eventCap: 256, minSpare: Number.POSITIVE_INFINITY }
-  if (!requireHeap(heap, 1_152 * records.length + 3_072)) return { error: 'MintCcvBatchTooLarge' }
-  heap.free -= records.reduce((n, r) => n + modelRecordHeap(r), 0)
+  // 2i-f (60c84d3, `mint_ccvs.rs:138-146`): 32 B per member request reserved in the first check,
+  // then `DeferredRefunds::with_capacity(members)` allocated after the records
+  const refunds = 32 * members.length
+  if (!requireHeap(heap, 1_152 * records.length + refunds + 3_072))
+    return { error: 'MintCcvBatchTooLarge' }
+  heap.free -= records.reduce((n, r) => n + modelRecordHeap(r), 0) + refunds
   return heap
 }
 
