@@ -53,9 +53,9 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `applyMultiTokenPoolRateLimitPolicyConfigUpdates` ✓ | `setPoolGroupChainPolicy`, `editPoolGroupPolicyChainRecord` |  | Sets and removes rate limit policy records, and removes whole rate limit policies. |
 | `applyMultiTokenPoolInlineRateLimitBucketUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Writes single buckets of existing inline rate limit records, keeping the others. |
 | `applyMultiTokenPoolRateLimitPolicyBucketUpdates` ✓ | `setPoolGroupPolicyRateLimitBucket` |  | Writes single buckets of existing rate limit policy records, keeping the others. |
-| `applyMultiTokenPoolInlineFeeConfigUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Sets and removes inline fee records: a lane's flat fees and transfer fee bps. |
+| `applyMultiTokenPoolInlineFeeConfigUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Sets and removes inline fee records: a lane's flat fees and transfer fee bps. Hand-linked lanes only: a group-driven lane takes its fee from the member's assignment, so a changed write there is refused (`LaneGroupDriven`). For one token on a driven lane, assign it a named FEE policy with that chain's record (`assignPoolGroupMemberPolicies`, EVM `applyTokenFeePolicyUpdates`). |
 | `applyMultiTokenPoolFeePolicyConfigUpdates` ✓ | `setPoolGroupChainPolicy`, `editPoolGroupPolicyChainRecord` |  | Sets and removes fee policy records, and removes whole fee policies. |
-| `applyMultiTokenPoolInlineDestOverheadConfigUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Sets and removes inline destination overhead records: a lane's gas and bytes overhead. |
+| `applyMultiTokenPoolInlineDestOverheadConfigUpdates` ✓ | `setPoolGroupMemberLaneInline` |  | Sets and removes inline destination overhead records: a lane's gas and bytes overhead. Hand-linked lanes only, as for the inline fee: on a group-driven lane use a named policy per token. |
 | `applyMultiTokenPoolDestOverheadPolicyConfigUpdates` ✓ | `setPoolGroupChainPolicy`, `editPoolGroupPolicyChainRecord` |  | Sets and removes destination overhead policy records, and removes whole overhead policies. |
 | `applyMultiTokenPoolInlineSecurityConfigUpdates` ✓ | `schedulePoolGroupCCVs` |  | Sets and removes inline security records: a lane's CCVs and hook. |
 | `applyMultiTokenPoolSecurityPolicyConfigUpdates` ✓ | `schedulePoolGroupCCVs` |  | Sets and removes security policy records, and removes whole security policies. |
@@ -76,7 +76,7 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `cancelMultiTokenPoolDefaultAdminTransfer` ✓ | `cancelPoolGroupOwnershipTransfer` |  | Cancels a scheduled default admin transfer (or renounce). |
 | `changeMultiTokenPoolDefaultAdminDelay` ✓ | `changePoolGroupAdminDelay` |  | Schedules a default admin delay change. |
 | `rollbackMultiTokenPoolDefaultAdminDelay` ✓ | `rollbackPoolGroupAdminDelay` |  | Rolls back a scheduled default admin delay change. |
-| `withdrawMultiTokenPoolFeeTokens` ✓ | `withdrawPoolGroupMemberFeeTokens` |  | Withdraws a multi-token pool's whole balance of each fee token through its PoolConfigManager. |
+| `withdrawMultiTokenPoolFeeTokens` ✓ | `withdrawPoolGroupMemberFeeTokens` |  | Withdraws a multi-token pool's whole balance of each fee token through its PoolConfigManager. Fee residue after a leave: on EVM it stays in the pool for the FEE_COLLECTOR; on Solana (2i-g) it stays owed to the group as a `FeeClaim` in the token's fee vault PDA, which anyone drains to the group's recipient or escrow (`sweepPoolGroupFeeClaim`), the FEE_COLLECTOR releases (`releasePoolGroupFeeClaim`) or withdraws from the escrow (`withdrawPoolGroupFeeEscrow`); while a drainable entry stands the token cannot join another group. List every billing token so no residue goes to the owner. |
 | `getMultiTokenPoolTokenOnboardingPlan` | `getMultiTokenPoolTokenOnboardingPlan` | yes | Plans onboarding tokens onto a multi-token pool from chain state: the remaining steps, which are ready, and what blocks the rest; builds nothing. |
 | `onboardMultiTokenPoolTokens` ✓ | `onboardMultiTokenPoolTokens` | yes | Onboards tokens with `opts.wallet`: lands each ready step the wallet is the actor of, re-planning from chain state after each one, until the plan is done or blocked (a step for another actor, a lane check finding). |
 | `getMultiTokenPoolChainEnablementPlan` | `getMultiTokenPoolChainEnablementPlan` | yes | Plans enabling a remote chain on a multi-token pool from chain state: its records in the named `policy`, the admitted tokens, and the lane checks; builds nothing. |
@@ -160,6 +160,10 @@ This table maps each multi-token pool operation of `EVMTokenManager` to its coun
 | `filePoolGroupExitNotice` ✓ | The token owner files an exit notice against a pause of the pool group that covers its token (2i P-G a1). |
 | `closePoolGroupExitNotice` ✓ | Closes an exit notice; the rent returns to the filer (2i P-G a1). |
 | `releasePoolGroupLeftSlot` ✓ | The token owner frees the slot of a group its token left (2i P-G a2). |
+| `sweepPoolGroupFeeClaim` ✓ | Anyone drains a former group's fee claim on a token's fee vault to the group's fee recipient, or its escrow when the recipient's account is frozen or memo-required; an entry that cannot move stays owed (2i-g). |
+| `releasePoolGroupFeeClaim` ✓ | The claim group's FEE_COLLECTOR gives the owed fees up to the token owner (2i-g, no EVM counterpart). |
+| `withdrawPoolGroupFeeEscrow` ✓ | The group's FEE_COLLECTOR withdraws owed fees the group fee escrow holds, to any recipient (2i-g). |
+| `getPoolGroupFeeClaim` | Reads a token's fee claim: owed, held and free per token, and the claim group's escrow balances (2i-g). |
 | `setPoolGroupFence` ✓ | Creates the pool group's `GroupSync`, enables the fence (one way), sets the paged writes' grace, or abandons an open paged session (2i b2). |
 | `syncPoolGroupRecords` ✓ | Stamps the records a fenced pool group's open paged sessions have not reached (2i b2). |
 | `syncPoolGroupMemberCCVs` ✓ | Copies a SECURITY source into its members' mint-level CCV sections and moves their eligible lanes onto it (2i b3a). |
