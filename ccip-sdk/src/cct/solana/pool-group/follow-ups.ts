@@ -13,6 +13,7 @@ import type { POOL_GROUP_BINDING_OPERATIONS } from './operations/binding.ts'
 import type { POOL_GROUP_CHAIN_OPERATIONS } from './operations/chains.ts'
 import type { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from './operations/driven-lanes.ts'
 import type { POOL_GROUP_FEE_TOKEN_OPERATIONS } from './operations/fee-tokens.ts'
+import type { POOL_GROUP_FEE_CLAIM_OPERATIONS } from './operations/fee-claim-exits.ts'
 import type { POOL_GROUP_EXIT_OPERATIONS } from './operations/group-exit.ts'
 import type { POOL_GROUP_FENCE_OPERATIONS } from './operations/group-sync.ts'
 import type { POOL_GROUP_HOOK_OPERATIONS } from './operations/hook-writes.ts'
@@ -41,6 +42,7 @@ export type PoolGroupWriteOperations = typeof POOL_GROUP_BIND_OPERATIONS &
   typeof POOL_GROUP_DRIVEN_LANE_OPERATIONS &
   typeof POOL_GROUP_FEE_TOKEN_OPERATIONS &
   typeof POOL_GROUP_EXIT_OPERATIONS &
+  typeof POOL_GROUP_FEE_CLAIM_OPERATIONS &
   typeof POOL_GROUP_FENCE_OPERATIONS &
   typeof POOL_GROUP_HOOK_OPERATIONS &
   typeof POOL_GROUP_LANE_OPERATIONS &

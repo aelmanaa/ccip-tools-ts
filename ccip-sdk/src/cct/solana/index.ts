@@ -36,6 +36,8 @@ import { POOL_GROUP_BIND_OPERATIONS } from './pool-group/operations/bind-members
 import { POOL_GROUP_BINDING_OPERATIONS } from './pool-group/operations/binding.ts'
 import { POOL_GROUP_CHAIN_OPERATIONS } from './pool-group/operations/chains.ts'
 import { POOL_GROUP_DRIVEN_LANE_OPERATIONS } from './pool-group/operations/driven-lanes.ts'
+import { POOL_GROUP_FEE_CLAIM_OPERATIONS } from './pool-group/operations/fee-claim-exits.ts'
+import { GetPoolGroupFeeClaim } from './pool-group/operations/fee-claims.ts'
 import { POOL_GROUP_FEE_TOKEN_OPERATIONS } from './pool-group/operations/fee-tokens.ts'
 import { GetPoolGroupRoleHolders } from './pool-group/operations/get-pool-group.ts'
 import {
@@ -131,6 +133,8 @@ import type {
   GetPoolGroupChainsParams,
   GetPoolGroupChainsResult,
   GetPoolGroupFeaturesParams,
+  GetPoolGroupFeeClaimParams,
+  GetPoolGroupFeeClaimResult,
   GetPoolGroupGovernanceDelaysParams,
   GetPoolGroupGovernanceDelaysResult,
   GetPoolGroupHooksParams,
@@ -242,6 +246,16 @@ import type {
   ExecuteMigratePoolGroupResult,
   ExecuteProvePoolGroupLaneUidParams,
   ExecuteProvePoolGroupLaneUidResult,
+  ExecuteSweepPoolGroupFeeClaimParams,
+  ExecuteSweepPoolGroupFeeClaimResult,
+  ExecuteWithdrawPoolGroupFeeEscrowParams,
+  ExecuteWithdrawPoolGroupFeeEscrowResult,
+  GenerateSweepPoolGroupFeeClaimParams,
+  GenerateSweepPoolGroupFeeClaimResult,
+  GenerateWithdrawPoolGroupFeeEscrowParams,
+  GenerateWithdrawPoolGroupFeeEscrowResult,
+  ExecuteReleasePoolGroupFeeClaimParams,
+  ExecuteReleasePoolGroupFeeClaimResult,
   ExecuteReleasePoolGroupLeftSlotParams,
   ExecuteReleasePoolGroupLeftSlotResult,
   ExecuteRemovePoolGroupChainParams,
@@ -406,6 +420,8 @@ import type {
   GenerateMigratePoolGroupResult,
   GenerateProvePoolGroupLaneUidParams,
   GenerateProvePoolGroupLaneUidResult,
+  GenerateReleasePoolGroupFeeClaimParams,
+  GenerateReleasePoolGroupFeeClaimResult,
   GenerateReleasePoolGroupLeftSlotParams,
   GenerateReleasePoolGroupLeftSlotResult,
   GenerateRemovePoolGroupChainParams,
@@ -788,6 +804,7 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   readonly #getPoolGroupFeatures = new GetPoolGroupFeatures()
   readonly #getPoolGroup2iState = new GetPoolGroup2iState()
   readonly #getPoolGroupGovernanceDelays = new GetPoolGroupGovernanceDelays()
+  readonly #getPoolGroupFeeClaim = new GetPoolGroupFeeClaim()
   readonly #getPoolGroupSync = new GetPoolGroupSync()
   readonly #getPoolGroupChains = new GetPoolGroupChains()
   readonly #getPoolGroupLaneRecordLevels = new GetPoolGroupLaneRecordLevels()
@@ -3766,6 +3783,19 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
   }
 
   /**
+   * Reads the fee claim a former pool group holds on a token's fee vault (2i-g): the owed entries, each one's vault balance, held and free part, and the claim group's fee escrow balances.
+   * @remarks Read-only. `claim` is `null` when nothing is owed to a former group (every pool before 2i-g). The owner withdraws only `free`; the held part goes to the group by `sweepPoolGroupFeeClaim` (anyone) or becomes the owner's when the group's FEE_COLLECTOR runs `releasePoolGroupFeeClaim`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or the PDA holds data that is not the token's claim
+   * @example
+   * ```ts
+   * const { claim, balances } = await cct.getPoolGroupFeeClaim({ poolProgramAddress, tokenAddress: mint })
+   * ```
+   */
+  getPoolGroupFeeClaim(opts: GetPoolGroupFeeClaimParams): Promise<GetPoolGroupFeeClaimResult> {
+    return this.#getPoolGroupFeeClaim.query(this.chain, opts)
+  }
+
+  /**
    * Reads a pool group's `GroupSync` and its open paged sessions (2i b2 fenced groups).
    * @remarks Read-only. `groupSync` is `null` before `setPoolGroupFence` `createSync`. Per open session: the records not stamped yet and whether lanes reading them fail closed now (`closingNow`: past its effective time); page them with `syncPoolGroupRecords` (permissionless).
    * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC)
@@ -6442,6 +6472,126 @@ export class SolanaTokenManager extends TokenManager<typeof ChainFamily.Solana> 
     opts: ExecuteReleasePoolGroupLeftSlotParams,
   ): Promise<ExecuteReleasePoolGroupLeftSlotResult> {
     return POOL_GROUP_EXIT_OPERATIONS.releasePoolGroupLeftSlot.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `group_exit(SweepFeeClaim)`: drains a former pool group's fee claim on a token's fee vault to the group's fee recipient, or its fee escrow when the recipient's account is frozen or memo-required (2i-g R13, permissionless).
+   * @remarks Needs a 2i-g pool program. `poolGroupAddress` / `poolGroupId` name the claim's group. An entry that cannot move now (a gated vault or mint, a destination that cannot receive, no recipient) stays owed and is reported in `entries`, never refused; `settled` says whether the claim closes. Signer: anyone (`authority`). Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or the state refuses it; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i-g (feature
+   * `parity2iG` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedSweepPoolGroupFeeClaim({ poolGroupId, tokenAddress: mint, payer })
+   * ```
+   */
+  generateUnsignedSweepPoolGroupFeeClaim(
+    opts: GenerateSweepPoolGroupFeeClaimParams,
+  ): Promise<GenerateSweepPoolGroupFeeClaimResult> {
+    return POOL_GROUP_FEE_CLAIM_OPERATIONS.sweepPoolGroupFeeClaim.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `group_exit(SweepFeeClaim)`: drains a former pool group's fee claim on a token's fee vault to the group's fee recipient, or its fee escrow when the recipient's account is frozen or memo-required (2i-g R13, permissionless).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedSweepPoolGroupFeeClaim}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or the state
+   * refuses it; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i-g
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.sweepPoolGroupFeeClaim({ poolGroupId, tokenAddress: mint, wallet })
+   * ```
+   */
+  sweepPoolGroupFeeClaim(
+    opts: ExecuteSweepPoolGroupFeeClaimParams,
+  ): Promise<ExecuteSweepPoolGroupFeeClaimResult> {
+    return POOL_GROUP_FEE_CLAIM_OPERATIONS.sweepPoolGroupFeeClaim.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `group_exit(ReleaseFeeClaim)`: releases a former pool group's fee claim on a token's fee vault: the owed fees become the token owner's (2i-g R14).
+   * @remarks Needs a 2i-g pool program. `poolGroupAddress` / `poolGroupId` name the claim's group. Signer: a FEE_COLLECTOR_ROLE holder of that group. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or the state refuses it; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i-g (feature
+   * `parity2iG` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedReleasePoolGroupFeeClaim({ poolGroupId, tokenAddress: mint, payer })
+   * ```
+   */
+  generateUnsignedReleasePoolGroupFeeClaim(
+    opts: GenerateReleasePoolGroupFeeClaimParams,
+  ): Promise<GenerateReleasePoolGroupFeeClaimResult> {
+    return POOL_GROUP_FEE_CLAIM_OPERATIONS.releasePoolGroupFeeClaim.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `group_exit(ReleaseFeeClaim)`: releases a former pool group's fee claim on a token's fee vault: the owed fees become the token owner's (2i-g R14).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedReleasePoolGroupFeeClaim}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or the state
+   * refuses it; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i-g
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.releasePoolGroupFeeClaim({ poolGroupId, tokenAddress: mint, wallet })
+   * ```
+   */
+  releasePoolGroupFeeClaim(
+    opts: ExecuteReleasePoolGroupFeeClaimParams,
+  ): Promise<ExecuteReleasePoolGroupFeeClaimResult> {
+    return POOL_GROUP_FEE_CLAIM_OPERATIONS.releasePoolGroupFeeClaim.execute(this.chain, opts)
+  }
+  /**
+   * Builds the unsigned `group_exit(WithdrawFeeEscrow)`: withdraws owed fees the pool group's fee escrow holds in one fee token to any recipient (2i-g R14a).
+   * @remarks Needs a 2i-g pool program. The recipient's token account is created first if missing. Signer: a FEE_COLLECTOR_ROLE holder of the group. Each transaction lists `requiredSigners`.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), `authority` does
+   * not hold the gate, or the state refuses it; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i-g (feature
+   * `parity2iG` missing)
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @example
+   * ```ts
+   * const { transactions } = await sol.generateUnsignedWithdrawPoolGroupFeeEscrow({ poolGroupId, feeTokenAddress, recipient, payer })
+   * ```
+   */
+  generateUnsignedWithdrawPoolGroupFeeEscrow(
+    opts: GenerateWithdrawPoolGroupFeeEscrowParams,
+  ): Promise<GenerateWithdrawPoolGroupFeeEscrowResult> {
+    return POOL_GROUP_FEE_CLAIM_OPERATIONS.withdrawPoolGroupFeeEscrow.generate(this.chain, opts)
+  }
+  /**
+   * Signs and sends `group_exit(WithdrawFeeEscrow)`: withdraws owed fees the pool group's fee escrow holds in one fee token to any recipient (2i-g R14a).
+   * @remarks As {@link SolanaTokenManager.generateUnsignedWithdrawPoolGroupFeeEscrow}.
+   * @throws {@link CCTParamsInvalidError} if a param is invalid (before any RPC), or the state
+   * refuses it; `reason` names the fix
+   * @throws {@link CCTOperationUnsupportedError} if the pool program is not at 2i-g
+   * @throws {@link CCTDataDecodeError} if an account cannot be decoded
+   * @throws {@link CCTStateChangedError} if `expectedSnapshot` moved
+   * @throws {@link CCIPWalletInvalidError} if `wallet` cannot sign Solana transactions
+   * @throws {@link CCTTxFailedError} if a transaction fails
+   * @throws {@link CCTTxNotConfirmedError} if a transaction is not confirmed in time
+   * @example
+   * ```ts
+   * const { transactions } = await sol.withdrawPoolGroupFeeEscrow({ poolGroupId, feeTokenAddress, recipient, wallet })
+   * ```
+   */
+  withdrawPoolGroupFeeEscrow(
+    opts: ExecuteWithdrawPoolGroupFeeEscrowParams,
+  ): Promise<ExecuteWithdrawPoolGroupFeeEscrowResult> {
+    return POOL_GROUP_FEE_CLAIM_OPERATIONS.withdrawPoolGroupFeeEscrow.execute(this.chain, opts)
   }
   /**
    * Builds the unsigned `set_group_providers`: sets the pool group's remote-token source or UID factory (2i P-H a11, a17).

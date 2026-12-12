@@ -138,6 +138,25 @@ export async function groupMemberWithdrawAccounts(
 }
 
 /**
+ * 2i-g rule E for the owner's `withdrawFeeTokens`: on a pool-groups program, refuses ahead what a
+ * former group's claim holds (`FeeClaimPending`, naming owed, held and free); nothing elsewhere.
+ * @throws {@link CCTParamsInvalidError} (param `amount`) when only the free part could not cover it
+ * @internal
+ */
+export async function requireOwnerFreeFees(
+  operation: string,
+  chain: SolanaChain,
+  program: PublicKey,
+  mint: PublicKey,
+  feeMint: PublicKey,
+  vault: PublicKey,
+  amount: bigint | undefined,
+): Promise<void> {
+  if (!(await isPoolGroupsProgram(chain, program))) return
+  await requireFreeFeeAmount(operation, chain, program, mint, feeMint, vault, amount)
+}
+
+/**
  * {@link groupMemberWithdrawAccounts} on a pool-groups program, from the `GroupMember` PDA's
  * account (or `null`).
  * @throws {@link CCTParamsInvalidError} (param `tokenAddress`) while the mint is a group member
@@ -160,6 +179,7 @@ export function memberWithdrawAccounts(
 }
 
 export { listPoolGroupMemberFeeBalances } from './fee-claims.ts'
+import { requireFreeFeeAmount } from './fee-claims.ts'
 
 // ─── withdraw_member_fee_tokens ──────────────────────────────────────────────────────────────
 
@@ -226,13 +246,25 @@ export class WithdrawPoolGroupMemberFeeTokens extends PoolGroupWriteOperation<
       )
     const vault = deriveTokenPoolFeeVaultPda(ref.program, mint)
     const { ata: vaultAccount, tokenProgram } = await resolveATA(chain.connection, feeMint, vault)
-    const balance = tokenAccountAmount(await getAccountInfoFresh(chain.connection, vaultAccount))
+    const vaultInfo = await getAccountInfoFresh(chain.connection, vaultAccount)
+    const balance = tokenAccountAmount(vaultInfo)
     if (balance === 0n || (parsed.amount !== undefined && parsed.amount > balance))
       throw new CCTParamsInvalidError(
         this.name,
         'amount',
         `the member's fee vault holds ${balance} of ${feeMint.toBase58()}${parsed.amount !== undefined ? `, less than ${parsed.amount}` : ''}`,
       )
+    // 2i-g rule E: a former group's claim (rollback era) reserves its held part on this path too
+    await requireFreeFeeAmount(
+      this.name,
+      chain,
+      ref.program,
+      mint,
+      feeMint,
+      vaultAccount,
+      parsed.amount,
+      vaultInfo,
+    )
     const prelude: TransactionInstruction[] = []
     let recipient: PublicKey
     if ('owner' in parsed.recipient) {
@@ -1164,13 +1196,24 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
                 ccvConfig: request.ccv ?? now.ccvConfig,
               }
             : now
+      // 2i-g RB-1: a group-driven lane takes FEE, DEST_OVERHEAD and finality from its member's
+      // assignment and never reads its body's: a changed write is refused (`LaneGroupDriven` on a
+      // 2i-g program; stored and ignored before), an identical one still lands
+      const feeChanged =
+        Object.values(now.tokenTransferFeeConfig).join() !==
+        Object.values(next.tokenTransferFeeConfig).join()
+      if (
+        ext.groupDriven &&
+        (feeChanged || finalityDiffers(now.allowedFinalityConfig, next.allowedFinalityConfig))
+      )
+        throw new CCTParamsInvalidError(
+          this.name,
+          'update',
+          `${where} is group-driven (LaneGroupDriven): its fee, destination overhead and finality come from its member's assignment, so an inline write there is never read. Per token, with a role only: assign the member a named FEE policy carrying this chain's record (assignPoolGroupMemberPolicies), then resync its lanes; per lane: the token owner opts the chain out, closes the driven lane and hand-links it (initPoolGroupLanes with FEE inline), then write the inline fee`,
+        )
       needed |= feeConfigWriteRoles(now.tokenTransferFeeConfig, next.tokenTransferFeeConfig)
       // review S8b m1: G7 on the lane's inline fee when it changes (`require_policy_fee_config`)
-      if (
-        parsed.request.kind !== 'exact' &&
-        Object.values(now.tokenTransferFeeConfig).join() !==
-          Object.values(next.tokenTransferFeeConfig).join()
-      )
+      if (parsed.request.kind !== 'exact' && feeChanged)
         requireInlineFeeConfig(this.name, 'update.fee', next.tokenTransferFeeConfig)
       if (finalityDiffers(now.allowedFinalityConfig, next.allowedFinalityConfig))
         needed |= FINALITY_WRITE

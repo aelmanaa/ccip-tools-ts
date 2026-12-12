@@ -296,6 +296,10 @@ export const POOL_GROUP_SNAPSHOT_RECHECKS: ReadonlyMap<string, PoolGroupRecheck>
     async () => (await import('./group-exit.ts')).POOL_GROUP_EXIT_OPERATIONS,
   ),
   ...lazyRechecks(
+    ['sweepPoolGroupFeeClaim', 'releasePoolGroupFeeClaim', 'withdrawPoolGroupFeeEscrow'],
+    async () => (await import('./fee-claim-exits.ts')).POOL_GROUP_FEE_CLAIM_OPERATIONS,
+  ),
+  ...lazyRechecks(
     ['setPoolGroupProviders', 'provePoolGroupLaneUid'],
     async () => (await import('./providers.ts')).POOL_GROUP_PROVIDER_OPERATIONS,
   ),

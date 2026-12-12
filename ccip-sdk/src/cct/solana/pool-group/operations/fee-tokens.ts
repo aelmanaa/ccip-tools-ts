@@ -87,6 +87,7 @@ import {
   field,
   parseGroupWrite,
   proposalBase,
+  readPoolStates,
 } from './write-common.ts'
 
 // ─── Token accounts and mints, read in place (membership.rs:190-330) ─────────────────────────
@@ -919,7 +920,7 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
               severity: 'warning',
               tokenAddress: '',
               remoteChainSelector: 0n,
-              reason: `the router's billing token ${t} is not listed: a leaving member's fees in it are not swept to the group (the FEE_COLLECTOR withdraws them first with withdrawPoolGroupMemberFeeTokens)`,
+              reason: `the router's billing token ${t} is not listed: a leaving member's fees in it are not swept to the group (the FEE_COLLECTOR withdraws them first with withdrawPoolGroupMemberFeeTokens)${stageAtLeast(parsed.programStage, '2i-g') ? "; nor are they claimed for it (2i-g D-R): list every billing token ('billing') so a leave's residue stays owed to the group" : ''}`,
             }))
         : []),
     ]
@@ -945,6 +946,25 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       }
     if (members?.length && changed.length)
       findings.push(...(await this.vaultFindings(chain, ref, members, added, changed)))
+    // 2i-g D-drop (round 1b): a listed token with a freeze authority can turn a former group's owed
+    // fees into a loss at a member's next join; loudly when the authority is an insider
+    if (stageAtLeast(parsed.programStage, '2i-g')) {
+      const insiders = new Map<string, string>([[group.owner.toBase58(), 'the group owner']])
+      for (const [role, holders] of Object.entries(decodeRoleTable(group)))
+        for (const h of holders) if (!insiders.has(h)) insiders.set(h, `a ${role} holder`)
+      if (members?.length)
+        try {
+          const pools = await readPoolStates(this.name, chain, ref.program, members)
+          pools.forEach((pool, i) => {
+            const o = pool.state.owner.toBase58()
+            if (!insiders.has(o))
+              insiders.set(o, `the pool owner of member ${members[i]!.toBase58()}`)
+          })
+        } catch {
+          // a member whose State cannot be read: its owner is not compared (the warning still runs)
+        }
+      findings.push(...freezeAuthorityFindings(list, mintInfos, insiders))
+    }
     // decision 40-2, review R3-3: every listed token's vault for every member lacking it (a send
     // paying in it fails while it is missing), not only the newly listed ones: a creation that
     // did not land, or a member that joined before the back-fill, is created by a rerun with the
@@ -1090,6 +1110,36 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       ),
     }
   }
+}
+
+/**
+ * 2i-g round 1b: per listed fee token with a freeze authority, a warning that a frozen vault entry
+ * of it is dropped at a member's next join (its owed fees become a loss to the group, a leak to
+ * whoever thaws it); an insistent one, recommending not to list it, when the authority is an
+ * insider (`insiders`: the group owner, role holders, members' pool owners). Pure.
+ * @internal
+ */
+export function freezeAuthorityFindings(
+  list: readonly PublicKey[],
+  mintInfos: readonly (AccountInfo<Buffer> | null | undefined)[],
+  insiders: ReadonlyMap<string, string>,
+): MultiTokenPoolLaneFinding[] {
+  return list.flatMap((mint, i) => {
+    const authority = mintFreezeAuthority(mintInfos[i]?.data)
+    if (!authority) return []
+    const who = insiders.get(authority)
+    return [
+      {
+        check: 'FEE_TOKEN_FREEZE_AUTHORITY' as const,
+        severity: 'warning' as const,
+        tokenAddress: '',
+        remoteChainSelector: 0n,
+        reason: who
+          ? `DO NOT LIST ${mint.toBase58()}: its freeze authority ${authority} is ${who}. A frozen vault entry of a listed token is dropped at a member's next join (2i-g D-drop), so that key can turn the group's owed fees in it into a loss (and take them after a thaw). A group should not list fee tokens its members or role holders issue`
+          : `${mint.toBase58()} has a freeze authority (${authority}): a frozen vault entry of it is dropped at a member's next join (2i-g D-drop), so whoever holds that authority can turn the group's owed fees in it into a loss; the authority can change after listing, so re-check it periodically`,
+      },
+    ]
+  })
 }
 
 /**

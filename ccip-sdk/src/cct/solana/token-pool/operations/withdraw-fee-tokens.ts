@@ -135,9 +135,25 @@ export class WithdrawFeeTokens extends SolanaOperation<
     const feeVault = deriveTokenPoolFeeVaultPda(poolProgram, mint)
     // a pool-groups program (2g D2) takes the mint's GroupMember PDA and refuses while it exists:
     // a member's fees are the group FEE_COLLECTOR_ROLE's; loaded on first use
-    const { groupMemberWithdrawAccounts } =
+    const { groupMemberWithdrawAccounts, requireOwnerFreeFees } =
       await import('../../pool-group/operations/member-admin.ts')
     const memberAccounts = await groupMemberWithdrawAccounts(this.name, chain, poolProgram, mint)
+    const feeVaultTokenAccount = getAssociatedTokenAddressSync(
+      feeMint,
+      feeVault,
+      true,
+      feeTokenProgram,
+    )
+    // 2i-g rule E: only the free part of a token a former group's claim holds is withdrawable
+    await requireOwnerFreeFees(
+      this.name,
+      chain,
+      poolProgram,
+      mint,
+      feeMint,
+      feeVaultTokenAccount,
+      opts.amount,
+    )
 
     const instructions = [
       createAssociatedTokenAccountIdempotentInstruction(
@@ -155,12 +171,7 @@ export class WithdrawFeeTokens extends SolanaOperation<
           state: deriveTokenPoolConfigPda(poolProgram, mint),
           mint,
           feeVault,
-          feeVaultTokenAccount: getAssociatedTokenAddressSync(
-            feeMint,
-            feeVault,
-            true,
-            feeTokenProgram,
-          ),
+          feeVaultTokenAccount,
           recipient,
           feeTokenMint: feeMint,
           feeTokenProgram,
