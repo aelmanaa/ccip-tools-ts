@@ -728,7 +728,10 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     ])
       await assert.rejects(
         inline.generate(linkedChain({ driven: true }), { ...ref, payer, ...lanePart, update }),
-        isParam('update', /LaneGroupDriven[\s\S]*assignPoolGroupMemberPolicies[\s\S]*initPoolGroupLanes/),
+        isParam(
+          'update',
+          /LaneGroupDriven[\s\S]*assignPoolGroupMemberPolicies[\s\S]*initPoolGroupLanes/,
+        ),
       )
     // the same write on a hand-linked lane passes the pre-flight (it reaches the guard's
     // simulation, which this fixture does not serve)

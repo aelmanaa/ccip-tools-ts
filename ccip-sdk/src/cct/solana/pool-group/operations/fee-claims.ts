@@ -41,10 +41,7 @@ import {
 } from '../fee-claim.ts'
 import { type PoolGroupProgramStage, stageAtLeast } from '../program.ts'
 import { decodeRoleTable } from '../roles.ts'
-import type {
-  GetPoolGroupFeeClaimParams,
-  GetPoolGroupFeeClaimResult,
-} from '../types.ts'
+import type { GetPoolGroupFeeClaimParams, GetPoolGroupFeeClaimResult } from '../types.ts'
 import type { PoolGroupMemberFeeBalance } from '../write-types.ts'
 import { decodeOwned, parsePoolGroupProgram } from './common.ts'
 import { isTokenProgram, tokenAccountState } from './fee-tokens.ts'
