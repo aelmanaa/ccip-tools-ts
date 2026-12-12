@@ -114,7 +114,7 @@ export function accountsWith(
 /** A chain over `accounts` whose simulations succeed at `unitsConsumed` (default 50k), or its answer per transaction. */
 export const chainFrom = (
   accounts: Accounts,
-  features: '2i-b3a' | '2i-d' = '2i-d',
+  features: '2i-b3a' | '2i-d' | '2i-g' = '2i-d',
   unitsConsumed: number | ((tx: VersionedTransaction) => number) = 50_000,
 ) => {
   const chain = chainWith(accounts, {

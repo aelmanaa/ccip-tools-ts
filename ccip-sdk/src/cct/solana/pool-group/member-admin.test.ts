@@ -709,6 +709,40 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
     )
   })
 
+  it('2i-g RB-1: a changed fee, dest-overhead or finality write on a group-driven lane is refused (LaneGroupDriven), naming both routes', async () => {
+    const payer = holder('CONFIG_ROLE').toBase58()
+    for (const update of [
+      {
+        kind: 'configV2' as const,
+        tokenTransferFeeConfig: {
+          destGasOverhead: 90_000,
+          destBytesOverhead: 64,
+          finalityFeeUSDCents: 10,
+          fastFinalityFeeUSDCents: 0,
+          finalityTransferFeeBps: 10,
+          fastFinalityTransferFeeBps: 0,
+          isEnabled: true,
+        },
+      },
+      { kind: 'configV2' as const, allowedFinality: { finalityDepth: 5 } },
+    ])
+      await assert.rejects(
+        inline.generate(linkedChain({ driven: true }), { ...ref, payer, ...lanePart, update }),
+        isParam('update', /LaneGroupDriven[\s\S]*assignPoolGroupMemberPolicies[\s\S]*initPoolGroupLanes/),
+      )
+    // the same write on a hand-linked lane passes the pre-flight (it reaches the guard's
+    // simulation, which this fixture does not serve)
+    await assert.rejects(
+      inline.generate(linkedChain(), {
+        ...ref,
+        payer,
+        ...lanePart,
+        update: { kind: 'configV2', allowedFinality: { finalityDepth: 5 } },
+      }),
+      (e: unknown) => !/LaneGroupDriven/.test(String(e)) && /simulateTransaction/.test(String(e)),
+    )
+  })
+
   it('a fast-finality write refuses a missing override while RATE_LIMIT is from a policy', async () => {
     await assert.rejects(
       inline.generate(linkedChain({ sources: [0, 0, 1, 0] }), {
