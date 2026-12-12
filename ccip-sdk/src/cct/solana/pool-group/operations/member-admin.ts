@@ -330,6 +330,17 @@ export class WithdrawPoolGroupMemberFeeTokens extends PoolGroupWriteOperation<
   }
 }
 
+/**
+ * Whether two flat records hold the same values field by field, whatever their key order (review
+ * 65 i3: a parsed and a decoded fee config may order their keys differently). Pure.
+ * @internal
+ */
+export function sameFields(a: object, b: object): boolean {
+  const ka = Object.keys(a)
+  if (ka.length !== Object.keys(b).length) return false
+  return ka.every((k) => String(Reflect.get(a, k)) === String(Reflect.get(b, k)))
+}
+
 // ─── set_member_lane_inline ──────────────────────────────────────────────────────────────────
 
 /** `MAX_LINKED_LANE_OWN_POOLS`: a linked lane's own pools (own-pool legacy bits are a u32). */
@@ -1199,9 +1210,7 @@ export class SetPoolGroupMemberLaneInline extends PoolGroupWriteOperation<
       // 2i-g RB-1: a group-driven lane takes FEE, DEST_OVERHEAD and finality from its member's
       // assignment and never reads its body's: a changed write is refused (`LaneGroupDriven` on a
       // 2i-g program; stored and ignored before), an identical one still lands
-      const feeChanged =
-        Object.values(now.tokenTransferFeeConfig).join() !==
-        Object.values(next.tokenTransferFeeConfig).join()
+      const feeChanged = !sameFields(now.tokenTransferFeeConfig, next.tokenTransferFeeConfig)
       if (
         ext.groupDriven &&
         (feeChanged || finalityDiffers(now.allowedFinalityConfig, next.allowedFinalityConfig))

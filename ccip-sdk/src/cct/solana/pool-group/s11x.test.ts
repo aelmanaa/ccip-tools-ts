@@ -76,9 +76,13 @@ import {
   requireJoinClaimsSettle,
 } from './operations/fee-claims.ts'
 import { freezeAuthorityFindings } from './operations/fee-tokens.ts'
+import { sameFields } from './operations/member-admin.ts'
 import {
+  MAX_JOIN_TRAILING_PER_MEMBER,
   POOL_GROUP_MEMBERSHIP_OPERATIONS,
   joinTrailing,
+  preJoinWithdrawGate,
+  requireJoinTrailingCap,
   requireJoinVaults,
 } from './operations/membership.ts'
 import { POOL_GROUP_PROGRAM_ERROR_RECOVERY, poolGroupProgramError } from './program-errors.ts'
@@ -463,6 +467,16 @@ describe('S11 2i-g: the join planner (accounts, refusals, warnings)', () => {
       p.trailing.map((t) => t.pubkey.toBase58()),
       [vaultH, OLD_GROUP, ata(H, escrow), ata(H, RECIPIENT), RENT_PAYER].map((k) => k.toBase58()),
     )
+  })
+
+  it('review 65 i1: an unmigrated former group (version 2) gives no recipient, so no escrow drop (the entry blocks)', async () => {
+    const a = joinAccounts({ escrowFrozen: true, recipientFrozen: true })
+    a.set(OLD_GROUP.toBase58(), {
+      data: groupData({ recipient: RECIPIENT, version: 2 }),
+      owner: PROGRAM,
+    })
+    const p = (await plan(a)).get(MINT.toBase58())!
+    assert.equal(p.entries[1]!.fate, 'blocks')
   })
 
   it('G22b: escrow frozen, recipient usable: FeeClaimOpen, naming the group, its collector and the drain/release', async () => {
@@ -1112,5 +1126,106 @@ describe('S11 2i-g: join_group accounts (op level)', () => {
     const a = accountsOf()
     put(a, PDA, encodeFeeClaim(claimOf(OLD_GROUP, [[H, 4n]])))
     await assert.rejects(join.generate(chainFrom(a, '2i-g'), params()), /FeeClaimOpen/)
+  })
+
+  it('review 65 m1: withdrawFirst skips an unlisted vault no withdrawal can move (a closed fee mint) and reports it', async () => {
+    const a = accountsOf()
+    const closed = key()
+    const account = ata(closed, PDA)
+    const chain = chainFrom(a, '2i-g')
+    Object.assign(chain.connection, {
+      getTokenAccountsByOwner: async (
+        _owner: PublicKey,
+        { programId }: { programId: PublicKey },
+      ) => ({
+        context: { slot: 0 },
+        value: programId.equals(TOKEN_PROGRAM_ID)
+          ? [{ pubkey: account, account: info(tokenAccount(closed, PDA, 9n)) }]
+          : [],
+      }),
+    })
+    const r = await join.generate(chain, { ...params(), withdrawFirst: true })
+    assert.ok(
+      !programIxs(r).some(
+        (i) => poolGroupsCoder.instruction.decode(i.data)?.name === 'withdrawFeeTokens',
+      ),
+    )
+    assert.deepEqual(r.withdrawn, [])
+    assert.ok(
+      r.findings.some(
+        (f) =>
+          f.check === 'FEE_VAULT_UNLISTED' &&
+          /no withdrawal can move now \(its fee mint is closed/.test(f.reason),
+      ),
+    )
+  })
+})
+
+describe('S11 2i-g fix round 1 (review 65)', () => {
+  const b = (tokenAccount: PublicKey, frozen?: true) => ({
+    feeTokenAddress: F.toBase58(),
+    tokenAccount: tokenAccount.toBase58(),
+    tokenProgram: TOKEN_PROGRAM_ID.toBase58(),
+    ...(frozen && { frozen }),
+  })
+  it('m1: preJoinWithdrawGate names a closed or uninitialized mint, a non-ATA account, a frozen account; passes a plain one', () => {
+    const vault = ata(F, PDA)
+    const mint = info(mintData())
+    assert.match(preJoinWithdrawGate(PDA, b(vault), null)!, /closed or not initialized/)
+    assert.match(
+      preJoinWithdrawGate(PDA, b(vault), info(Buffer.alloc(82)))!,
+      /closed or not initialized/,
+    )
+    assert.match(
+      preJoinWithdrawGate(PDA, b(key()), mint)!,
+      /not the fee vault's associated token account/,
+    )
+    assert.match(preJoinWithdrawGate(PDA, b(vault, true), mint)!, /frozen/)
+    assert.equal(preJoinWithdrawGate(PDA, b(vault), mint), null)
+  })
+
+  it('m3: a member whose claim needs more than 28 trailing accounts is refused, naming the release', () => {
+    const many = Array.from({ length: 29 }, () => ({
+      pubkey: key(),
+      isSigner: false,
+      isWritable: false,
+    }))
+    assert.equal(MAX_JOIN_TRAILING_PER_MEMBER, 28)
+    assert.throws(
+      () => requireJoinTrailingCap('j', [{ mint: MINT, left: null, claimTrailing: many }], []),
+      (e: unknown) =>
+        e instanceof CCTParamsInvalidError &&
+        /needs 29 trailing accounts/.test(e.message) &&
+        /releasePoolGroupFeeClaim/.test(e.message),
+    )
+    requireJoinTrailingCap('j', [{ mint: MINT, left: null, claimTrailing: many.slice(1) }], [])
+  })
+
+  it('i2: the refusal of an escrow-dropped entry of a listed token names the release, a thaw or another group', () => {
+    assert.throws(
+      () =>
+        requireJoinVaults(
+          'j',
+          [
+            {
+              tokenAddress: 'm',
+              feeTokenMint: 'f',
+              frozen: false,
+              amount: 9n,
+              held: 9n,
+              allowed: 0n,
+              escrowDropped: true,
+            },
+          ],
+          true,
+        ),
+      /A drain cannot move an entry whose former group's escrow is frozen/,
+    )
+  })
+
+  it('i3: the fee change check ignores key order', () => {
+    assert.equal(sameFields({ a: 1, b: bn(2) }, { b: 2n, a: '1' }), true)
+    assert.equal(sameFields({ a: 1, b: 2 }, { a: 1, b: 3 }), false)
+    assert.equal(sameFields({ a: 1 }, { a: 1, b: 3 }), false)
   })
 })

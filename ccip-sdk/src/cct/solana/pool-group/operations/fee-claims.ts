@@ -40,23 +40,13 @@ import {
   withdrawableAmount,
 } from '../fee-claim.ts'
 import { type PoolGroupProgramStage, stageAtLeast } from '../program.ts'
-import { decodeRoleTable } from '../roles.ts'
+import { PARITY_GROUP_VERSION, decodeRoleTable } from '../roles.ts'
 import type { GetPoolGroupFeeClaimParams, GetPoolGroupFeeClaimResult } from '../types.ts'
 import type { PoolGroupMemberFeeBalance } from '../write-types.ts'
 import { decodeOwned, parsePoolGroupProgram } from './common.ts'
-import { isTokenProgram, tokenAccountState } from './fee-tokens.ts'
+import { shownTokenAccount, tokenAccountIsFrozen, tokenAccountState } from './fee-tokens.ts'
 import { meta } from './lanes.ts'
 import { tokenAccountAmount } from './members-common.ts'
-
-const TOKEN_ACCOUNT_STATE_AT = 108
-const TOKEN_ACCOUNT_FROZEN = 2
-
-/** Whether a token account (owned by a token program) is frozen. */
-const frozen = (info: AccountInfo<Buffer> | null | undefined): boolean =>
-  !!info &&
-  isTokenProgram(info.owner) &&
-  info.data.length > TOKEN_ACCOUNT_STATE_AT &&
-  info.data[TOKEN_ACCOUNT_STATE_AT] === TOKEN_ACCOUNT_FROZEN
 
 /**
  * The claim in a mint's vault PDA, from the PDA's account (`read_claim`, `fc:186-194`): none when
@@ -136,7 +126,7 @@ export async function readFeeClaimBalances(
         balance,
         held,
         free: freeAmount(balance, held),
-        frozen: frozen(infos[i]),
+        frozen: tokenAccountIsFrozen(infos[i]),
       }
     }),
     escrow: {
@@ -145,7 +135,7 @@ export async function readFeeClaimBalances(
         feeTokenMint: claim.entries[i]!.feeTokenMint,
         account: a.toBase58(),
         balance: tokenAccountAmount(infos[n + i]),
-        frozen: frozen(infos[n + i]),
+        frozen: tokenAccountIsFrozen(infos[n + i]),
       })),
     },
   }
@@ -267,7 +257,7 @@ export async function listPoolGroupMemberFeeBalances(
         tokenAccount: pubkey.toBase58(),
         tokenProgram: (i === 0 ? TOKEN_PROGRAM_ID : TOKEN_2022_PROGRAM_ID).toBase58(),
         amount,
-        ...(frozen(account) && { frozen: true as const }),
+        ...(tokenAccountIsFrozen(account) && { frozen: true as const }),
       })
     }
   })
@@ -360,7 +350,9 @@ export async function planJoinClaims(
     try {
       const decoded = info ? decodeOwned('group', info, new PublicKey(g), program) : null
       factsOf.set(g, {
-        recipient: decoded?.admin.feeRecipient ?? null,
+        // `load_group` (fc:431-434) also requires `version == MAX_GROUP_V`: an unmigrated former
+        // group gives no recipient, so no escrow drop (review 65 i1)
+        recipient: decoded?.version === PARITY_GROUP_VERSION ? decoded.admin.feeRecipient : null,
         collectors: decoded ? decodeRoleTable(decoded).FEE_COLLECTOR_ROLE : [],
       })
     } catch {
@@ -402,16 +394,15 @@ export async function planJoinClaims(
     // `associated_token_state`: shown only when a token program owns it (the derivation is ours)
     const vaultState = (fee: string) => {
       const info = byKey.get(at.get(fee)!.vault.toBase58())
-      return info && isTokenProgram(info.owner) && info.data.length > TOKEN_ACCOUNT_STATE_AT
-        ? { frozen: frozen(info), balance: tokenAccountAmount(info) }
-        : null
+      const shown = shownTokenAccount(info)
+      return shown ? { frozen: shown.frozen, balance: tokenAccountAmount(info) } : null
     }
     const escrowFrozen = (fee: string) => {
       const e = at.get(fee)!
       if (!e.escrow || !e.recipientAta) return false
       const owner = ownerOf.get(fee)!
       return (
-        frozen(byKey.get(e.escrow.toBase58())) &&
+        tokenAccountIsFrozen(byKey.get(e.escrow.toBase58())) &&
         tokenAccountState(byKey.get(e.recipientAta.toBase58()), owner) === 'gated'
       )
     }

@@ -17,7 +17,7 @@
 import { Buffer } from 'buffer'
 
 import { BN } from '@coral-xyz/anchor'
-import { ASSOCIATED_TOKEN_PROGRAM_ID } from '@solana/spl-token'
+import { ASSOCIATED_TOKEN_PROGRAM_ID, getAssociatedTokenAddressSync } from '@solana/spl-token'
 import {
   type AccountInfo,
   type AccountMeta,
@@ -47,7 +47,12 @@ import {
 import { POLICY_TYPE_INDEX, decodeParity, decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
 import { MAX_EXIT_NOTICES, readExitNotices, requirePausedExit } from '../exits.ts'
-import { type PoolGroupFeeClaim, heldAmount, owedOf } from '../fee-claim.ts'
+import {
+  type PoolGroupFeeClaim,
+  MAX_FEE_CLAIM_ENTRIES_MERGED,
+  heldAmount,
+  owedOf,
+} from '../fee-claim.ts'
 import { followUp, lanesByChain } from '../follow-ups.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import {
@@ -108,7 +113,9 @@ import {
   type ListedFeeToken,
   type SweepPrediction,
   ATA_CREATION_CPIS,
+  feeMintGate,
   feeMintOwner,
+  isInitializedMint,
   isTokenProgram,
   joinListedMetas,
   leaveListedMetas,
@@ -119,6 +126,8 @@ import {
   recipientAtaCreations,
   sweepOutcomeOf,
   sweepRecipient,
+  tokenAccountExists,
+  tokenAccountIsFrozen,
 } from './fee-tokens.ts'
 import { readPausedExits } from './group-exit.ts'
 import { readPoolGroupLaneStates } from './lane.ts'
@@ -488,7 +497,15 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
     const vaults = (await joinVaults(chain, ref.program, pools, listed)).map((v) => {
       const plan = claimPlans.get(v.tokenAddress)
       const held = plan?.heldOf.get(v.feeTokenMint) ?? 0n
-      return { ...v, held, allowed: plan?.sameGroup ? held : 0n }
+      const escrowDropped = plan?.entries.some(
+        (e) => e.feeTokenMint === v.feeTokenMint && e.dropReason === 'escrowFrozen',
+      )
+      return {
+        ...v,
+        held,
+        allowed: plan?.sameGroup ? held : 0n,
+        ...(escrowDropped && { escrowDropped: true as const }),
+      }
     })
     const withdrawn = requireJoinVaults(this.name, vaults, parsed.withdrawFirst)
     // 2i-g D-pre: every other non-empty vault of the PDA, withdrawn first with withdrawFirst (the
@@ -611,6 +628,8 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         claimTrailing: claimPlans.get(e.mint.toBase58())?.trailing ?? [],
       }
     })
+    // review 65 m3: the program takes at most (2 + 26) trailing accounts per member
+    requireJoinTrailingCap(this.name, lanes, proofs)
     // per mint, before its join: its fee vault's creation, then `withdrawFirst`'s withdrawals
     const created = await missingFeeVaults(chain, ref.program, parsed.payer, pools)
     // gate 40 finding 4: the vaults a send's fee receipt in a listed fee token pays into
@@ -777,6 +796,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
           (fee) => freezeAuthorities.get(fee) ?? null,
         ),
         ...(parsed.withdrawFirst ? [] : preJoin.findings),
+        ...preJoin.skipped,
       ],
       expectedEvents: [
         'GroupMemberJoined',
@@ -1027,6 +1047,8 @@ type JoinVault = {
   held?: bigint
   /** 2i-g: what may stay in it at the join (a fold: the held part; otherwise 0). */
   allowed?: bigint
+  /** 2i-g: the join drops this token's claim entry because the claim group's escrow is frozen. */
+  escrowDropped?: true
 }
 
 /**
@@ -1040,7 +1062,7 @@ type JoinVault = {
  * @internal
  */
 export const vaultFrozen = (a: AccountInfo<Buffer> | null | undefined): boolean =>
-  !!a && isTokenProgram(a.owner) && a.data.length > 108 && a.data[108] === 2
+  tokenAccountIsFrozen(a)
 
 async function joinVaults(
   chain: SolanaChain,
@@ -1102,7 +1124,7 @@ export function requireJoinVaults(
     throw new CCTParamsInvalidError(
       operation,
       'poolGroupMembers',
-      `${stuck.map((v) => `${v.tokenAddress}'s fee vault holds ${v.amount} of ${v.feeTokenMint}, ${v.held} of it owed to a former group`).join('; ')} (FeeVaultNotEmpty): the owed part is never withdrawable (FeeClaimPending); drain the claim (sweepPoolGroupFeeClaim) or have its FEE_COLLECTOR release it first`,
+      `${stuck.map((v) => `${v.tokenAddress}'s fee vault holds ${v.amount} of ${v.feeTokenMint}, ${v.held} of it owed to a former group`).join('; ')} (FeeVaultNotEmpty): the owed part is never withdrawable (FeeClaimPending); drain the claim (sweepPoolGroupFeeClaim) or have its FEE_COLLECTOR release it first${stuck.some((v) => v.escrowDropped) ? ". A drain cannot move an entry whose former group's escrow is frozen while its recipient's account is gated: only a release by that group's FEE_COLLECTOR, a thaw of the escrow or the recipient's account, or a join of a group that does not list the token gets past it" : ''}`,
     )
   const funded = over.map((v) => ({ ...v, free: v.amount - (v.held ?? 0n) }))
   if (funded.length && !withdrawFirst)
@@ -1145,10 +1167,14 @@ async function preJoinVaults(
 ): Promise<{
   withdrawable: { tokenAddress: string; feeTokenMint: string; amount: bigint }[]
   findings: MultiTokenPoolLaneFinding[]
+  skipped: MultiTokenPoolLaneFinding[]
 }> {
   const withdrawable: { tokenAddress: string; feeTokenMint: string; amount: bigint }[] = []
   const findings: MultiTokenPoolLaneFinding[] = []
-  if (!stageAtLeast(stage, '2i-g')) return { withdrawable, findings }
+  // review 65 m1: what no withdrawal can move now is reported, never withdrawn (it would revert
+  // the whole join)
+  const skipped: MultiTokenPoolLaneFinding[] = []
+  if (!stageAtLeast(stage, '2i-g')) return { withdrawable, findings, skipped }
   const finding = (tokenAddress: string, reason: string): MultiTokenPoolLaneFinding => ({
     check: 'FEE_VAULT_UNLISTED',
     severity: 'warning',
@@ -1171,11 +1197,29 @@ async function preJoinVaults(
       continue
     }
     const plan = claims.get(m)
-    for (const b of balances) {
-      if (required.some((v) => v.tokenAddress === m && v.feeTokenMint === b.feeTokenAddress))
+    const others = balances.filter(
+      (b) => !required.some((v) => v.tokenAddress === m && v.feeTokenMint === b.feeTokenAddress),
+    )
+    const mintInfos = others.length
+      ? await getMultipleAccountsInfoPaged(
+          chain.connection,
+          others.map((b) => new PublicKey(b.feeTokenAddress)),
+        )
+      : []
+    const pda = deriveTokenPoolFeeVaultPda(program, mint)
+    for (const [i, b] of others.entries()) {
+      const free = b.amount - heldAmount(plan?.heldOf.get(b.feeTokenAddress) ?? 0n, b.amount)
+      if (free <= 0n) continue
+      const why = preJoinWithdrawGate(pda, b, mintInfos[i])
+      if (why) {
+        skipped.push(
+          finding(
+            m,
+            `the fee vault of ${m} holds ${free} of ${b.feeTokenAddress}, a token the group does not list, which no withdrawal can move now (${why}): the join leaves it, and the group's FEE_COLLECTOR can withdraw it during the membership once it can move (D-pre)`,
+          ),
+        )
         continue
-      const free = b.amount - (plan?.heldOf.get(b.feeTokenAddress) ?? 0n)
-      if (free <= 0n || b.frozen) continue
+      }
       withdrawable.push({ tokenAddress: m, feeTokenMint: b.feeTokenAddress, amount: free })
       findings.push(
         finding(
@@ -1185,7 +1229,66 @@ async function preJoinVaults(
       )
     }
   }
-  return { withdrawable, findings }
+  return { withdrawable, findings, skipped }
+}
+
+/**
+ * Why the owner's `withdraw_fee_tokens` cannot move a D-pre balance now (review 65 m1), or `null`:
+ * an account that is not the vault's ATA (the instruction derives the ATA), a closed or
+ * uninitialized fee mint, a frozen account, or a gated mint (TransferHook, paused). Pure.
+ * @internal
+ */
+export function preJoinWithdrawGate(
+  pda: PublicKey,
+  b: { feeTokenAddress: string; tokenAccount: string; tokenProgram: string; frozen?: true },
+  mintInfo: AccountInfo<Buffer> | null | undefined,
+): string | null {
+  const feeMint = new PublicKey(b.feeTokenAddress)
+  if (!mintInfo || !isTokenProgram(mintInfo.owner) || !isInitializedMint(mintInfo))
+    return 'its fee mint is closed or not initialized'
+  if (
+    b.tokenAccount !== getAssociatedTokenAddressSync(feeMint, pda, true, mintInfo.owner).toBase58()
+  )
+    return "the account is not the fee vault's associated token account"
+  if (b.frozen) return 'the account is frozen'
+  const gate = feeMintGate(mintInfo)
+  return gate ? `the fee mint is gated: ${gate}` : null
+}
+
+/** `join_group`'s trailing allowance per member: `(2 + MAX_FEE_CLAIM_ENTRIES_MERGED)`. @internal */
+export const MAX_JOIN_TRAILING_PER_MEMBER = 2 + MAX_FEE_CLAIM_ENTRIES_MERGED
+
+/**
+ * The join's trailing cap (`members.rs:361-371`, review 65 m3): at most
+ * {@link MAX_JOIN_TRAILING_PER_MEMBER} trailing accounts per member. A member's own (its left
+ * group's proof and its claim's accounts) are checked alone: within that, any chunk of members fits
+ * its cap, deduplicated or not. Over it, the program would fail with a generic code whose recovery
+ * text names an old SDK; this names the claim instead. Pure.
+ * @throws {@link CCTParamsInvalidError} (param `poolGroupMembers`) for a member over the cap
+ * @internal
+ */
+export function requireJoinTrailingCap(
+  operation: string,
+  lanes: readonly {
+    mint: PublicKey
+    left: string | null | undefined
+    claimTrailing: readonly AccountMeta[]
+  }[],
+  proofs: readonly PublicKey[],
+): void {
+  for (const l of lanes) {
+    const own = joinTrailing(
+      proofs.filter((p) => p.toBase58() === l.left),
+      [l.claimTrailing],
+    ).length
+    if (own > MAX_JOIN_TRAILING_PER_MEMBER)
+      throw new CCTParamsInvalidError(
+        operation,
+        'poolGroupMembers',
+        `${l.mint.toBase58()} needs ${own} trailing accounts to show its former group's claim (its dropped entries' vaults, escrow and recipient accounts), over the ${MAX_JOIN_TRAILING_PER_MEMBER} join_group takes per member: have the former group's FEE_COLLECTOR release the claim (releasePoolGroupFeeClaim), or drain what can move first (sweepPoolGroupFeeClaim), then join`,
+        { context: { trailing: own, cap: MAX_JOIN_TRAILING_PER_MEMBER } },
+      )
+  }
 }
 
 /**
@@ -2817,10 +2920,7 @@ async function predictLeaveSweeps(
       const program = mintInfo?.owner
       swept.push({
         feeMint: x.feeMint.toBase58(),
-        exists:
-          isTokenProgram(program) &&
-          !!vaultInfo?.owner.equals(program!) &&
-          vaultInfo.data.length > 108,
+        exists: isTokenProgram(program) && tokenAccountExists(vaultInfo, program!),
         balance,
         moved: prediction.kind === 'moved' ? prediction.amount : 0n,
       })

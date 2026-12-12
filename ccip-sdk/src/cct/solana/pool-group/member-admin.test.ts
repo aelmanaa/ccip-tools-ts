@@ -18,6 +18,7 @@ import {
 } from '../../../solana/token-pool.ts'
 import { CCTParamsInvalidError } from '../../errors.ts'
 import { deriveTokenPoolChainConfigPda, deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
+import { readTokenPoolChainConfigV2 } from '../token-pool/operations/chain-config-v2.ts'
 import {
   LANE_DRIVEN_MARKER,
   LANE_LINKED_MARKER,
@@ -733,6 +734,37 @@ describe('setPoolGroupMemberLaneInline: token_gate of the fields changed', () =>
           /LaneGroupDriven[\s\S]*assignPoolGroupMemberPolicies[\s\S]*initPoolGroupLanes/,
         ),
       )
+    // review 65 i3: an identical write on the driven lane (the lane's own fee and finality, sent
+    // back) passes the pre-flight and reaches the guard's simulation
+    const current = await readTokenPoolChainConfigV2(
+      linkedChain({ driven: true }),
+      PROGRAM,
+      MINT,
+      SEPOLIA,
+    )
+    assert.ok(current)
+    const c = current.tokenTransferFeeConfig
+    await assert.rejects(
+      inline.generate(linkedChain({ driven: true }), {
+        ...ref,
+        payer,
+        ...lanePart,
+        update: {
+          kind: 'configV2',
+          // the param's own names, in another order than the decoded record's
+          tokenTransferFeeConfig: {
+            isEnabled: c.isEnabled,
+            fastFinalityTransferFeeBps: c.fastFinalityBpsFee,
+            finalityTransferFeeBps: c.finalityBpsFee,
+            fastFinalityFeeUSDCents: c.fastFinalityFee,
+            finalityFeeUSDCents: c.finalityFee,
+            destBytesOverhead: c.destBytesOverhead,
+            destGasOverhead: c.destGasOverhead,
+          },
+        },
+      }),
+      (e: unknown) => !/LaneGroupDriven/.test(String(e)) && /simulateTransaction/.test(String(e)),
+    )
     // the same write on a hand-linked lane passes the pre-flight (it reaches the guard's
     // simulation, which this fixture does not serve)
     await assert.rejects(

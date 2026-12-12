@@ -36,6 +36,7 @@ import type { PoolGroupEvent } from '../events.ts'
 import {
   type PoolGroupFeeClaim,
   drainStep,
+  heldAmount,
   readPoolGroupFeeClaimEvents,
   withdrawableAmount,
 } from '../fee-claim.ts'
@@ -64,6 +65,8 @@ import {
   isInitializedMint,
   isTokenProgram,
   mintDefaultFrozen,
+  tokenAccountExists,
+  tokenAccountFrozen,
   tokenAccountState,
 } from './fee-tokens.ts'
 import { meta } from './lanes.ts'
@@ -77,13 +80,6 @@ import {
   proposalBase,
   singleItem,
 } from './write-common.ts'
-
-const TOKEN_ACCOUNT_STATE_AT = 108
-const TOKEN_ACCOUNT_FROZEN = 2
-
-/** A token account owned by `program` and long enough to hold its state (`token_account_exists`). */
-const exists = (info: AccountInfo<Buffer> | null | undefined, program: PublicKey) =>
-  !!info && info.owner.equals(program) && info.data.length > TOKEN_ACCOUNT_STATE_AT
 
 /** What a drain's builder reads for one claim entry. */
 export type DrainEntryInput = {
@@ -127,7 +123,7 @@ export function planDrainEntry(
   const vault = getAssociatedTokenAddressSync(e.feeMint, vaultPda, true, prog)
   const recipientAta = getAssociatedTokenAddressSync(e.feeMint, recipientWallet, true, prog)
   const escrowAta = getAssociatedTokenAddressSync(e.feeMint, escrow, true, prog)
-  const balance = exists(e.vaultInfo, prog) ? tokenAccountAmount(e.vaultInfo) : 0n
+  const balance = tokenAccountExists(e.vaultInfo, prog) ? tokenAccountAmount(e.vaultInfo) : 0n
   const base = { feeTokenMint, owed: e.owed, balance }
   const metas = (destination: PublicKey) => [
     meta(e.feeMint, false),
@@ -139,7 +135,7 @@ export function planDrainEntry(
     return { ...base, outcome: 'nothing', owedLeft: 0n, metas: metas(recipientAta), creates: false }
   if (closed)
     return { ...base, outcome: 'cleared', owedLeft: 0n, metas: metas(recipientAta), creates: false }
-  const held = e.owed < balance ? e.owed : balance
+  const held = heldAmount(e.owed, balance)
   if (recipientWallet.equals(PublicKey.default))
     return {
       ...base,
@@ -154,7 +150,7 @@ export function planDrainEntry(
   const toEscrow = recipient === 'gated'
   const destination = toEscrow ? escrowAta : recipientAta
   const destinationInfo = toEscrow ? e.escrowInfo : e.recipientInfo
-  const creates = !exists(destinationInfo, prog)
+  const creates = !tokenAccountExists(destinationInfo, prog)
   const at = {
     metas: metas(destination),
     destination: destination.toBase58(),
@@ -166,7 +162,7 @@ export function planDrainEntry(
   const sourceGate =
     balance === 0n || !isInitializedMint(e.mintInfo)
       ? null
-      : e.vaultInfo!.data[TOKEN_ACCOUNT_STATE_AT] === TOKEN_ACCOUNT_FROZEN
+      : tokenAccountFrozen(e.vaultInfo!)
         ? 'VaultFrozen'
         : feeMintGate(e.mintInfo!)
   const step = drainStep(e.owed, balance, !!sourceGate)
@@ -583,7 +579,9 @@ export class WithdrawPoolGroupFeeEscrow extends PoolGroupWriteOperation<
     const tokenProgram = mintInfo!.owner
     const escrowAta = getAssociatedTokenAddressSync(feeMint, escrow, true, tokenProgram)
     const [escrowInfo] = await getMultipleAccountsInfoPaged(chain.connection, [escrowAta])
-    const balance = exists(escrowInfo, tokenProgram) ? tokenAccountAmount(escrowInfo) : 0n
+    const balance = tokenAccountExists(escrowInfo, tokenProgram)
+      ? tokenAccountAmount(escrowInfo)
+      : 0n
     const w = withdrawableAmount(balance, 0n, parsed.amount)
     if ('refused' in w)
       throw new CCTParamsInvalidError(

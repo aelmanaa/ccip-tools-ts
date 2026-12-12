@@ -76,6 +76,7 @@ import {
   listPoolGroupMembers,
   memcmp,
   readPoolGroup,
+  withAllRoleGrants,
 } from './common.ts'
 import { isPrefundedOnly, meta } from './lanes.ts'
 import { tokenAccountAmount } from './members-common.ts'
@@ -193,12 +194,31 @@ export function feeTokenRefusal(info: AccountInfo<Buffer> | null | undefined): s
     : null
 }
 
-/** `token_account_exists`: owned by `program` and long enough to hold its state byte. */
-const tokenAccountExists = (info: AccountInfo<Buffer> | null | undefined, program: PublicKey) =>
+/** `token_account_exists`: owned by `program` and long enough to hold its state byte. @internal */
+export const tokenAccountExists = (
+  info: AccountInfo<Buffer> | null | undefined,
+  program: PublicKey,
+): info is AccountInfo<Buffer> =>
   !!info && info.owner.equals(program) && info.data.length > TOKEN_ACCOUNT_STATE_AT
 
-const tokenAccountFrozen = (info: AccountInfo<Buffer>) =>
+/** The state byte of an existing token account says frozen. @internal */
+export const tokenAccountFrozen = (info: AccountInfo<Buffer>) =>
   info.data[TOKEN_ACCOUNT_STATE_AT] === TOKEN_ACCOUNT_FROZEN
+
+/**
+ * A token account owned by either token program, as `associated_token_state` shows it: `null` when
+ * absent or not a token account, else whether it is frozen. Pure. @internal
+ */
+export const shownTokenAccount = (
+  info: AccountInfo<Buffer> | null | undefined,
+): { frozen: boolean } | null =>
+  info && isTokenProgram(info.owner) && tokenAccountExists(info, info.owner)
+    ? { frozen: tokenAccountFrozen(info) }
+    : null
+
+/** Whether a token account (of either token program) exists and is frozen. Pure. @internal */
+export const tokenAccountIsFrozen = (info: AccountInfo<Buffer> | null | undefined): boolean =>
+  !!shownTokenAccount(info)?.frozen
 
 /**
  * Whether a token account requires memos on incoming transfers (Token-2022 `MemoTransfer`
@@ -948,20 +968,42 @@ export class SetPoolGroupFeeTokens extends PoolGroupWriteOperation<
       findings.push(...(await this.vaultFindings(chain, ref, members, added, changed)))
     // 2i-g D-drop (round 1b): a listed token with a freeze authority can turn a former group's owed
     // fees into a loss at a member's next join; loudly when the authority is an insider
-    if (stageAtLeast(parsed.programStage, '2i-g')) {
+    if (stageAtLeast(parsed.programStage, '2i-g') && list.length) {
+      const skippedCheck = (reason: string): MultiTokenPoolLaneFinding => ({
+        check: 'FEE_TOKEN_FREEZE_AUTHORITY',
+        severity: 'warning',
+        tokenAddress: '',
+        remoteChainSelector: 0n,
+        reason,
+      })
       const insiders = new Map<string, string>([[group.owner.toBase58(), 'the group owner']])
-      for (const [role, holders] of Object.entries(decodeRoleTable(group)))
+      // review 65 m2: every holder, grants included (the signer's alone otherwise)
+      let roles = decodeRoleTable(group)
+      try {
+        roles = decodeRoleTable(
+          await withAllRoleGrants(this.name, chain, ref.program, ref.group, { ...group }),
+        )
+      } catch (err) {
+        findings.push(
+          skippedCheck(
+            `the pool group's role grants could not be listed (${err instanceof Error ? err.message : String(err)}): a fee token's freeze authority was compared with the inline role holders only`,
+          ),
+        )
+      }
+      for (const [role, holders] of Object.entries(roles))
         for (const h of holders) if (!insiders.has(h)) insiders.set(h, `a ${role} holder`)
-      if (members?.length)
+      // per member, so one unreadable State does not drop the others (review 65 m2)
+      for (const m of members ?? [])
         try {
-          const pools = await readPoolStates(this.name, chain, ref.program, members)
-          pools.forEach((pool, i) => {
-            const o = pool.state.owner.toBase58()
-            if (!insiders.has(o))
-              insiders.set(o, `the pool owner of member ${members[i]!.toBase58()}`)
-          })
-        } catch {
-          // a member whose State cannot be read: its owner is not compared (the warning still runs)
+          const [pool] = await readPoolStates(this.name, chain, ref.program, [m])
+          const o = pool!.state.owner.toBase58()
+          if (!insiders.has(o)) insiders.set(o, `the pool owner of member ${m.toBase58()}`)
+        } catch (err) {
+          findings.push(
+            skippedCheck(
+              `the pool State of member ${m.toBase58()} could not be read (${err instanceof Error ? err.message : String(err)}): its pool owner was not compared with the listed tokens' freeze authorities`,
+            ),
+          )
         }
       findings.push(...freezeAuthorityFindings(list, mintInfos, insiders))
     }
