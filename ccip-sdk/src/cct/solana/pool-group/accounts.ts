@@ -1082,6 +1082,15 @@ export const poolGroupPdas = {
       [seed('ccip_tokenpool_group_registry'), group.toBuffer()],
       program,
     )[0],
+  /**
+   * 2i-g R13/R14a: the group fee escrow (`[FEE_ESCROW_SEED, group]`), a data-less PDA whose token
+   * accounts hold owed fees a drain could not pay to the group's recipient.
+   */
+  feeEscrow: (program: PublicKey, group: PublicKey) =>
+    PublicKey.findProgramAddressSync(
+      [seed('ccip_tokenpool_fee_escrow'), group.toBuffer()],
+      program,
+    )[0],
   /** 2i a15: a holder's overflow roles (`GroupRoleGrant`). */
   roleGrant: (program: PublicKey, group: PublicKey, holder: PublicKey) =>
     PublicKey.findProgramAddressSync(

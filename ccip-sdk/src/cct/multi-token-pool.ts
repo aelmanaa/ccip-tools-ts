@@ -433,6 +433,17 @@ export type MultiTokenPoolLane = {
  * - `GROUP_SYNC_PENDING`: a lane of a fenced 2i (b2) pool group reads a record its group's open
  *   paged session has not stamped yet, past the session's effective time: it fails closed
  *   (`GroupSyncPending`) until the record is paged (`syncPoolGroupRecords`, permissionless).
+ * - `FEE_CLAIM_OWED`: Solana pool groups 2i-g: fees stay owed to a group the token left (a leave's
+ *   residue recorded as a `FeeClaim`, or a drain entry that cannot move now and stays owed). A
+ *   warning with the amounts.
+ * - `FEE_CLAIM_DROPPED`: a 2i-g join drops a frozen entry of a former group's claim: its tokens stay
+ *   in the frozen vault, owed to no one once thawed. A warning.
+ * - `FEE_TOKEN_FREEZE_AUTHORITY`: a listed fee token has a freeze authority, which can turn a
+ *   former group's owed fees into a loss at a member's next join (2i-g D-drop); an error-level
+ *   warning when the authority is a member's pool owner, a role holder or the group owner.
+ * - `FEE_VAULT_UNLISTED`: a joining token's fee vault holds a balance in a token the group does not
+ *   list: the group's FEE_COLLECTOR can withdraw it during the membership (2i-g D-pre), unless the
+ *   join withdraws it first (`withdrawFirst`).
  */
 export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'TOKEN_NOT_REGISTERED',
@@ -505,6 +516,10 @@ export const MULTI_TOKEN_POOL_LANE_CHECKS = [
   'FINALITY_INHERITED',
   'EMPTY_POOL_DATA_REFUSED',
   'CCVS_FAIL_AT_ACTIVATION',
+  'FEE_CLAIM_OWED',
+  'FEE_CLAIM_DROPPED',
+  'FEE_TOKEN_FREEZE_AUTHORITY',
+  'FEE_VAULT_UNLISTED',
 ] as const
 
 /** One lane check code. */

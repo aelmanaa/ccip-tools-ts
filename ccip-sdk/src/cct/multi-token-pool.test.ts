@@ -103,8 +103,8 @@ describe('shared runtime tuples', () => {
     // (S8 Q10, routed in S8e), then the Solana 2h groups 3-4 codes (S9 Q12, routed in S9c), then
     // the S9d codes (the S9c review's routed warnings and the migration's stops), then the S9d
     // review's GROWTH_RENT, then S11's RATE_LIMIT_EVENT_MISSING (2i P-T), LANE_ASSIGNMENT_STALE
-    // (b1) and GROUP_SYNC_PENDING (b2), then the phase-3 fix round's FENCE_RECOMMENDED (b2, m-3), FINALITY_INHERITED (2i-c UD-2) and EMPTY_POOL_DATA_REFUSED (2i-c UD-4), then 2i-e's CCVS_FAIL_AT_ACTIVATION
-    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-36, -28), [
+    // (b1) and GROUP_SYNC_PENDING (b2), then the phase-3 fix round's FENCE_RECOMMENDED (b2, m-3), FINALITY_INHERITED (2i-c UD-2) and EMPTY_POOL_DATA_REFUSED (2i-c UD-4), then 2i-e's CCVS_FAIL_AT_ACTIVATION, then 2i-g's four fee-claim codes
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-40, -32), [
       'LANE_UNREADABLE',
       'RAMP_CHANGED',
       'LANE_NOT_MIGRATED',
@@ -114,7 +114,7 @@ describe('shared runtime tuples', () => {
       'FTF_BUCKET_MISSING',
       'REMOTE_POOL_RECORD_EMPTY',
     ])
-    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-28, -14), [
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-32, -18), [
       'MEMBER_LANE_UNLINKED',
       'MINT_NOT_MEMBER',
       'MEMBER_LANE_UNCOUNTED',
@@ -130,7 +130,7 @@ describe('shared runtime tuples', () => {
       'FEE_LIST_MOVES_BALANCE',
       'RECORD_TABLE_STALE',
     ])
-    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-14, -7), [
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-18, -11), [
       'V1_LANES_UNCHECKED',
       'LANE_COUNT_DRIFT',
       'DECIMALS_BOUND',
@@ -139,13 +139,21 @@ describe('shared runtime tuples', () => {
       'STATE_LAYOUT_INVALID',
       'GROWTH_RENT',
     ])
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-7), 'RATE_LIMIT_EVENT_MISSING')
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-6), 'LANE_ASSIGNMENT_STALE')
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-5), 'GROUP_SYNC_PENDING')
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-4), 'FENCE_RECOMMENDED')
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-3), 'FINALITY_INHERITED')
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-2), 'EMPTY_POOL_DATA_REFUSED')
-    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-1), 'CCVS_FAIL_AT_ACTIVATION')
+    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-11), 'RATE_LIMIT_EVENT_MISSING')
+    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-10), 'LANE_ASSIGNMENT_STALE')
+    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-9), 'GROUP_SYNC_PENDING')
+    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-8), 'FENCE_RECOMMENDED')
+    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-7), 'FINALITY_INHERITED')
+    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-6), 'EMPTY_POOL_DATA_REFUSED')
+    assert.equal(MULTI_TOKEN_POOL_LANE_CHECKS.at(-5), 'CCVS_FAIL_AT_ACTIVATION')
+    // 2i-g (the fee claim of a former group): FEE_CLAIM_OWED, FEE_CLAIM_DROPPED,
+    // FEE_TOKEN_FREEZE_AUTHORITY, FEE_VAULT_UNLISTED
+    assert.deepEqual(MULTI_TOKEN_POOL_LANE_CHECKS.slice(-4), [
+      'FEE_CLAIM_OWED',
+      'FEE_CLAIM_DROPPED',
+      'FEE_TOKEN_FREEZE_AUTHORITY',
+      'FEE_VAULT_UNLISTED',
+    ])
     assert.ok(
       MULTI_TOKEN_POOL_LANE_CHECKS.indexOf('REMOTE_UNREADABLE') <
         MULTI_TOKEN_POOL_LANE_CHECKS.indexOf('LANE_UNREADABLE'),

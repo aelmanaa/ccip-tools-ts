@@ -47,6 +47,7 @@ import {
 import { POLICY_TYPE_INDEX, decodeParity, decodeSections } from '../decode.ts'
 import type { PoolGroupEvent } from '../events.ts'
 import { MAX_EXIT_NOTICES, readExitNotices, requirePausedExit } from '../exits.ts'
+import { type PoolGroupFeeClaim, heldAmount, owedOf } from '../fee-claim.ts'
 import { followUp, lanesByChain } from '../follow-ups.ts'
 import { type PoolGroupLaneState, isUnread } from '../lane.ts'
 import {
@@ -64,7 +65,7 @@ import {
 } from '../program.ts'
 import type { PoolState } from '../remote-lane.ts'
 import { attachRoleGrants } from '../role-grants.ts'
-import { finalityNarrower, passesGate, requireGate, roleBit } from '../roles.ts'
+import { decodeRoleTable, finalityNarrower, passesGate, requireGate, roleBit } from '../roles.ts'
 import type { PoolGroupLaneKey, PoolGroupRole } from '../types.ts'
 import {
   type PoolGroupWritePlan,
@@ -91,6 +92,18 @@ import {
   parseTokenAddresses,
   readPoolGroup,
 } from './common.ts'
+import {
+  type JoinClaimPlan,
+  type PoolGroupLeaveFeeClaim,
+  feeClaimOf,
+  joinClaimFindings,
+  leaveFeeClaim,
+  leaveResidue,
+  listPoolGroupMemberFeeBalances,
+  planJoinClaims,
+  readFreezeAuthorities,
+  requireJoinClaimsSettle,
+} from './fee-claims.ts'
 import {
   type ListedFeeToken,
   type SweepPrediction,
@@ -445,8 +458,51 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       info: registryInfo,
       address: registryAddress,
     })
-    const vaults = await joinVaults(chain, ref.program, pools, listed)
+    // 2i-g R15 (fix rounds 1-3): each joining mint's claim of a former group, planned as
+    // `settle_join_claim` will run it: what blocks is refused here (`FeeClaimOpen`)
+    const claimPlans = await planJoinClaims(
+      this.name,
+      chain,
+      parsed.programStage,
+      ref.program,
+      {
+        address: ref.group,
+        feeRecipient: group.admin.feeRecipient,
+        feeCollectors: decodeRoleTable(group).FEE_COLLECTOR_ROLE,
+      },
+      listed.map((t) => t.mint),
+      authority,
+      pools.map((pool) => ({
+        mint: pool.state.mint,
+        shown: [
+          feeVaultTokenAccount(ref.program, pool),
+          ...listed.map((t) =>
+            listedFeeVault(ref.program, pool.state.mint, t.mint, feeMintOwner(t)),
+          ),
+        ],
+      })),
+    )
+    requireJoinClaimsSettle(this.name, claimPlans)
+    // a fold's kept entries may stay in their vaults up to what the claim holds; any claim's held
+    // part is never withdrawable (rule E)
+    const vaults = (await joinVaults(chain, ref.program, pools, listed)).map((v) => {
+      const plan = claimPlans.get(v.tokenAddress)
+      const held = plan?.heldOf.get(v.feeTokenMint) ?? 0n
+      return { ...v, held, allowed: plan?.sameGroup ? held : 0n }
+    })
     const withdrawn = requireJoinVaults(this.name, vaults, parsed.withdrawFirst)
+    // 2i-g D-pre: every other non-empty vault of the PDA, withdrawn first with withdrawFirst (the
+    // group's FEE_COLLECTOR could take it during the membership), reported otherwise
+    const preJoin = await preJoinVaults(
+      this.name,
+      chain,
+      parsed.programStage,
+      ref.program,
+      entries.map((e) => e.mint),
+      vaults,
+      claimPlans,
+    )
+    if (parsed.withdrawFirst) withdrawn.push(...preJoin.withdrawable)
     const next = registryInfo
       ? decodePoolGroupRegistry(
           decodeOwnedData(registryInfo, registryAddress, ref.program),
@@ -528,6 +584,13 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       records,
     )
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
+    const is2iG = stageAtLeast(parsed.programStage, '2i-g')
+    const freezeAuthorities = await readFreezeAuthorities(
+      chain,
+      [...claimPlans.values()].flatMap((p) =>
+        p.entries.filter((e) => e.fate === 'dropped').map((e) => e.feeTokenMint),
+      ),
+    )
     const lanes = entries.map((e, i) => {
       const pool = pools[i]!
       return {
@@ -539,9 +602,13 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
           meta(memberAddresses[i]!, true),
           meta(deriveTokenAdminRegistryPda(pool.state.router, e.mint), false),
           meta(feeVaultTokenAccount(ref.program, pool), false),
+          // 2i-g R15: the [FEE_VAULT, mint] PDA, writable (a fold or an abandon closes its claim)
+          ...(is2iG ? [meta(deriveTokenPoolFeeVaultPda(ref.program, e.mint), true)] : []),
           // G6: +2 per listed fee token, in list order
           ...joinListedMetas(ref.program, e.mint, listed),
         ],
+        // 2i-g: the claim's accounts the join shows after the members (matched by key)
+        claimTrailing: claimPlans.get(e.mint.toBase58())?.trailing ?? [],
       }
     })
     // per mint, before its join: its fee vault's creation, then `withdrawFirst`'s withdrawals
@@ -589,10 +656,11 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         .remainingAccounts([
           meta(rentReceiver, true),
           ...chunk.flatMap((l) => l.metas),
-          // the left groups the chunk's members name, once each (members.rs:296-305)
-          ...proofs
-            .filter((p) => chunk.some((l) => l.left === p.toBase58()))
-            .map((p) => meta(p, false)),
+          ...joinTrailing(
+            // the left groups the chunk's members name, once each (members.rs:296-305)
+            proofs.filter((p) => chunk.some((l) => l.left === p.toBase58())),
+            chunk.map((l) => l.claimTrailing),
+          ),
         ])
         .instruction()
     // 2i-d (design §7): a member list too large for join_group joins with what fits; the rest is
@@ -681,6 +749,13 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         ...sealLanes('acknowledgeLiveAdmission', parsed.acknowledged),
         ...sealLanes('acknowledgeStoppedLanes', parsed.stoppedAcknowledged),
         ...(parsed.withdrawFirst && { 'join.withdrawFirst': true }),
+        ...(claimPlans.size && {
+          'members.feeClaims': [...claimPlans.values()].map((p) => [
+            p.mint,
+            p.claim.poolGroupAddress,
+            p.claim.entries.map((e) => [e.feeTokenMint, String(e.owed)]),
+          ]),
+        }),
       },
       goingLive: admitted.filter((l) => !deferredLane.has(laneId(l))),
       findings: [
@@ -696,8 +771,17 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
           ),
         ),
         ...entries.flatMap((e, i) => inheritedFinalityFindings(e, perMint[i]!.lanes, records)),
+        ...joinClaimFindings(
+          claimPlans,
+          listed.map((t) => t.mint),
+          (fee) => freezeAuthorities.get(fee) ?? null,
+        ),
+        ...(parsed.withdrawFirst ? [] : preJoin.findings),
       ],
-      expectedEvents: ['GroupMemberJoined'],
+      expectedEvents: [
+        'GroupMemberJoined',
+        ...(claimPlans.size ? (['FeeClaimReleased'] as const) : []),
+      ],
       ...((rule4.length || deferred.length) && {
         followUps: (): PoolGroupFollowUp[] => [
           ...(rule4.length
@@ -733,6 +817,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         memberIndices,
         stoppedLanes,
         withdrawn,
+        ...(claimPlans.size && { feeClaims: joinFeeClaimsResult(claimPlans) }),
         poolGroupTrust: await poolGroupTrustOf(this.name, chain, ref, group, trustedPools(records)),
       },
     }
@@ -938,6 +1023,10 @@ type JoinVault = {
   feeTokenMint: string
   amount: bigint
   frozen: boolean
+  /** 2i-g: what a claim in the vault PDA holds of it (never withdrawable, rule E); 0 without. */
+  held?: bigint
+  /** 2i-g: what may stay in it at the join (a fold: the held part; otherwise 0). */
+  allowed?: bigint
 }
 
 /**
@@ -986,9 +1075,11 @@ async function joinVaults(
 }
 
 /**
- * The join's vault rule (2g B5, G6 Q11): every vault absent or empty. A funded vault is emptied
- * first with `withdrawFirst`; a funded frozen vault cannot be (thaw first). Pure.
- * @returns The vaults `withdrawFirst` empties.
+ * The join's vault rule (2g B5, G6 Q11; 2i-g R15): every vault absent, empty, or (a fold) holding
+ * at most what the folded claim holds. A funded vault is emptied first with `withdrawFirst`, which
+ * takes only its free part (`balance - held`, rule E); a frozen funded vault cannot be (thaw
+ * first), and neither can a held part another group is owed. Pure.
+ * @returns The vaults `withdrawFirst` empties, each with the free amount it withdraws.
  * @throws {@link CCTParamsInvalidError} otherwise (`FeeVaultNotEmpty`)
  * @internal
  */
@@ -997,25 +1088,132 @@ export function requireJoinVaults(
   vaults: readonly JoinVault[],
   withdrawFirst: boolean,
 ): { tokenAddress: string; feeTokenMint: string; amount: bigint }[] {
-  const funded = vaults.filter((v) => v.amount > 0n)
-  const frozen = funded.filter((v) => v.frozen)
+  const over = vaults.filter((v) => v.amount > (v.allowed ?? 0n))
+  const frozen = over.filter((v) => v.frozen)
   if (frozen.length)
     throw new CCTParamsInvalidError(
       operation,
       'poolGroupMembers',
-      `${frozen.map((v) => `${v.tokenAddress}'s fee vault holds ${v.amount} of ${v.feeTokenMint}, frozen`).join('; ')} (FeeVaultNotEmpty): no withdrawal can move a frozen balance, so thaw the vault first (the fee mint's freeze authority), then withdraw it (withdrawFirst)`,
+      `${frozen.map((v) => `${v.tokenAddress}'s fee vault holds ${v.amount} of ${v.feeTokenMint}, frozen`).join('; ')} (FeeVaultNotEmpty): no withdrawal can move a frozen balance, so thaw the vault first (the fee mint's freeze authority), then withdraw it (withdrawFirst)${frozen.some((v) => (v.held ?? 0n) > 0n) ? "; a former group's dropped entry of a token this group lists keeps the join refused while that vault stays frozen with a balance: join a group that does not list it, or have the vault thawed and drained" : ''}`,
     )
+  // what stays once the free part is withdrawn: the held part, which only a fold may keep
+  const stuck = over.filter((v) => (v.held ?? 0n) > (v.allowed ?? 0n))
+  if (stuck.length)
+    throw new CCTParamsInvalidError(
+      operation,
+      'poolGroupMembers',
+      `${stuck.map((v) => `${v.tokenAddress}'s fee vault holds ${v.amount} of ${v.feeTokenMint}, ${v.held} of it owed to a former group`).join('; ')} (FeeVaultNotEmpty): the owed part is never withdrawable (FeeClaimPending); drain the claim (sweepPoolGroupFeeClaim) or have its FEE_COLLECTOR release it first`,
+    )
+  const funded = over.map((v) => ({ ...v, free: v.amount - (v.held ?? 0n) }))
   if (funded.length && !withdrawFirst)
     throw new CCTParamsInvalidError(
       operation,
       'withdrawFirst',
-      `${funded.map((v) => `${v.tokenAddress}'s fee vault holds ${v.amount} of ${v.feeTokenMint}`).join('; ')} (FeeVaultNotEmpty): fees earned before a join are the token owner's, swept to the group at its leave otherwise. Pass withdrawFirst: true to withdraw them to authority in the join's transaction, or withdraw them first with withdrawFeeTokens`,
-      { context: { vaults: funded } },
+      `${funded.map((v) => `${v.tokenAddress}'s fee vault holds ${v.amount} of ${v.feeTokenMint}${v.held ? ` (${v.free} free, ${v.held} owed to the group it left)` : ''}`).join('; ')} (FeeVaultNotEmpty): fees earned before a join are the token owner's, swept to the group at its leave otherwise. Pass withdrawFirst: true to withdraw them to authority in the join's transaction, or withdraw them first with withdrawFeeTokens`,
+      {
+        context: {
+          vaults: funded.map(({ tokenAddress, feeTokenMint, amount }) => ({
+            tokenAddress,
+            feeTokenMint,
+            amount,
+          })),
+        },
+      },
     )
-  return funded.map(({ tokenAddress, feeTokenMint, amount }) => ({
+  return funded.map(({ tokenAddress, feeTokenMint, free }) => ({
     tokenAddress,
     feeTokenMint,
-    amount,
+    amount: free,
+  }))
+}
+
+/**
+ * 2i-g D-pre: the other non-empty vaults of each joining mint's PDA (a token the group does not
+ * list): their free part, unfrozen, is what `withdrawFirst` also withdraws, since the group's
+ * FEE_COLLECTOR can take it during the membership (`withdraw_member_fee_tokens`); without
+ * `withdrawFirst` they are reported (`FEE_VAULT_UNLISTED`). A listing the RPC refuses is reported.
+ * Nothing before 2i-g. @internal
+ */
+async function preJoinVaults(
+  operation: string,
+  chain: SolanaChain,
+  stage: PoolGroupProgramStage,
+  program: PublicKey,
+  mints: readonly PublicKey[],
+  required: readonly JoinVault[],
+  claims: ReadonlyMap<string, JoinClaimPlan>,
+): Promise<{
+  withdrawable: { tokenAddress: string; feeTokenMint: string; amount: bigint }[]
+  findings: MultiTokenPoolLaneFinding[]
+}> {
+  const withdrawable: { tokenAddress: string; feeTokenMint: string; amount: bigint }[] = []
+  const findings: MultiTokenPoolLaneFinding[] = []
+  if (!stageAtLeast(stage, '2i-g')) return { withdrawable, findings }
+  const finding = (tokenAddress: string, reason: string): MultiTokenPoolLaneFinding => ({
+    check: 'FEE_VAULT_UNLISTED',
+    severity: 'warning',
+    tokenAddress,
+    remoteChainSelector: 0n,
+    reason,
+  })
+  for (const mint of mints) {
+    const m = mint.toBase58()
+    let balances
+    try {
+      balances = await listPoolGroupMemberFeeBalances(chain, program, mint)
+    } catch (err) {
+      findings.push(
+        finding(
+          m,
+          `the fee vault of ${m} could not be listed (${err instanceof Error ? err.message : String(err)}): a balance in a token the group does not list stays in it, and the group's FEE_COLLECTOR can withdraw it during the membership; withdraw such balances first with withdrawFeeTokens`,
+        ),
+      )
+      continue
+    }
+    const plan = claims.get(m)
+    for (const b of balances) {
+      if (required.some((v) => v.tokenAddress === m && v.feeTokenMint === b.feeTokenAddress))
+        continue
+      const free = b.amount - (plan?.heldOf.get(b.feeTokenAddress) ?? 0n)
+      if (free <= 0n || b.frozen) continue
+      withdrawable.push({ tokenAddress: m, feeTokenMint: b.feeTokenAddress, amount: free })
+      findings.push(
+        finding(
+          m,
+          `the fee vault of ${m} holds ${free} of ${b.feeTokenAddress}, a token the group does not list: it stays the token owner's only until the join; the group's FEE_COLLECTOR can withdraw it during the membership (D-pre). Pass withdrawFirst: true to withdraw it in the join's transaction`,
+        ),
+      )
+    }
+  }
+  return { withdrawable, findings }
+}
+
+/**
+ * The trailing accounts of one `join_group` (all matched by key): the left groups' proofs, then
+ * each member's claim accounts (2i-g), each key once. @internal
+ */
+export function joinTrailing(
+  proofs: readonly PublicKey[],
+  claimTrailing: readonly (readonly AccountMeta[])[],
+): AccountMeta[] {
+  const out: AccountMeta[] = proofs.map((p) => meta(p, false))
+  for (const m of claimTrailing.flat()) {
+    const at = out.findIndex((o) => o.pubkey.equals(m.pubkey))
+    if (at < 0) out.push(m)
+    else if (m.isWritable) out[at] = { ...out[at]!, isWritable: true }
+  }
+  return out
+}
+
+/** The claims a join folds or abandons, for its result. @internal */
+export function joinFeeClaimsResult(
+  plans: ReadonlyMap<string, JoinClaimPlan>,
+): NonNullable<JoinPoolGroupResult['feeClaims']> {
+  return [...plans.values()].map((p) => ({
+    tokenAddress: p.mint,
+    poolGroupAddress: p.claim.poolGroupAddress,
+    outcome: p.sameGroup ? ('folded' as const) : ('abandoned' as const),
+    entries: p.entries.map(({ feeTokenMint, owed, fate }) => ({ feeTokenMint, owed, fate })),
   }))
 }
 
@@ -2222,6 +2420,7 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
     // 2g D11 + G6: each member's vaults move to the group fee recipient in the same instruction
     // (sweep_member_fees); predicted from the accounts read once
     const swept = await predictLeaveSweeps(
+      this.name,
       chain,
       ref.program,
       pools,
@@ -2238,6 +2437,33 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
           `${refused.reason}${refused.error === 'InvalidInputs' ? ' (InvalidInputs): report it' : ''}`,
         )
     })
+    // 2i-g rule D: the claim each member's residue becomes (the program writes none before 2i-g)
+    const is2iG = stageAtLeast(parsed.programStage, '2i-g')
+    const feeClaims = is2iG
+      ? (
+          await Promise.all(
+            swept.map((sw, i) =>
+              leaveFeeClaim(
+                this.name,
+                chain,
+                mints[i]!.toBase58(),
+                sw.claim,
+                sw.pdaInfo,
+                sw.residue,
+              ),
+            ),
+          )
+        ).filter((c): c is PoolGroupLeaveFeeClaim => !!c)
+      : []
+    // a claim's creation is one CPI (three over a pre-funded PDA), as a created PDA counts
+    const claimCpis = new Map(
+      feeClaims.map((c) => {
+        const i = mints.findIndex((m) => m.toBase58() === c.tokenAddress)
+        const sw = swept[i]!
+        const created = !sw.claim
+        return [addresses[i]!.toBase58(), created ? ((sw.pdaInfo?.lamports ?? 0) > 0 ? 3 : 1) : 0]
+      }),
+    )
     const client = createPoolGroupProgram(chain, ref.program, parsed.payer)
     // b1: a leaving member's named policies trail the members (`MemberPolicyMissing` otherwise)
     const memberPolicies = (m: (typeof members)[number]) =>
@@ -2339,7 +2565,8 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
                   ? 2 *
                       (1 + listed.length) *
                       ix.keys.filter((k) => memberKeys.has(k.pubkey.toBase58())).length +
-                    2
+                    2 +
+                    ix.keys.reduce((c, k) => c + (claimCpis.get(k.pubkey.toBase58()) ?? 0), 0)
                   : 0),
             0,
           ),
@@ -2358,8 +2585,12 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
       ...sweeps.flatMap((m) =>
         m.sweeps
           .filter((sw) => sw.outcome === 'unswept')
-          .map((sw) => unsweptFinding(m.tokenAddress, sw.feeTokenMint, sw.amount, sw.reason)),
+          .map((sw) =>
+            unsweptFinding(m.tokenAddress, sw.feeTokenMint, sw.amount, sw.reason, is2iG),
+          ),
       ),
+      ...feeClaims.map(leaveClaimFinding(g)),
+      ...(is2iG ? await unlistedVaultFindings(chain, ref.program, mints, swept) : []),
       ...left.map((mint) => ({
         check: 'LEFT_SLOT' as const,
         severity: 'warning' as const,
@@ -2404,8 +2635,9 @@ export class ClosePoolGroupMembers extends PoolGroupWriteOperation<
         ...(sweeps.some((m) => m.sweeps.some((sw) => sw.outcome === 'unswept'))
           ? (['MemberFeesUnswept'] as const)
           : []),
+        ...(feeClaims.length ? (['FeeClaimRecorded'] as const) : []),
       ],
-      extra: { sweeps, left },
+      extra: { sweeps, left, ...(feeClaims.length && { feeClaims }) },
       outcomes: (events) => leaveOutcomes(events, ref.group, sweeps),
     }
   }
@@ -2446,29 +2678,88 @@ function unsweptFinding(
   feeMint: string,
   amount: bigint,
   reason: string | undefined,
+  claimed = false,
 ): MultiTokenPoolLaneFinding {
   return {
     check: 'FEES_UNSWEPT',
     severity: 'warning',
     tokenAddress: mint,
     remoteChainSelector: 0n,
-    reason: `the leave leaves ${amount} of ${feeMint} in the fee vault of ${mint} (${reason ?? 'a gate'}), which becomes the token owner's after the leave; the FEE_COLLECTOR can withdraw it first with withdrawPoolGroupMemberFeeTokens`,
+    reason: claimed
+      ? `the leave leaves ${amount} of ${feeMint} in the fee vault of ${mint} (${reason ?? 'a gate'}); it stays owed to the group (2i-g FeeClaim): a drain pays the group's recipient once the gate lifts (sweepPoolGroupFeeClaim, anyone), and the owner may withdraw only the free part meanwhile`
+      : `the leave leaves ${amount} of ${feeMint} in the fee vault of ${mint} (${reason ?? 'a gate'}), which becomes the token owner's after the leave; the FEE_COLLECTOR can withdraw it first with withdrawPoolGroupMemberFeeTokens`,
   }
+}
+
+/** A leave's recorded claim, as its warning (2i-g rule D). */
+const leaveClaimFinding =
+  (group: string) =>
+  (c: PoolGroupLeaveFeeClaim): MultiTokenPoolLaneFinding => ({
+    check: 'FEE_CLAIM_OWED',
+    severity: 'warning',
+    tokenAddress: c.tokenAddress,
+    remoteChainSelector: 0n,
+    reason: `the leave of ${c.tokenAddress} records a FeeClaim in its fee vault PDA: ${c.entries.map((e) => `${e.owed} of ${e.feeTokenMint}`).join(', ')} stay owed to ${group} (drained to its recipient or escrow by anyone with sweepPoolGroupFeeClaim, or released by its FEE_COLLECTOR); the signer pays ${c.rentLamports} lamports of rent (returned when the claim closes) and the leave needs about ${c.computeUnits} more compute units. Until it is settled the mint cannot join another group that it still owes a drainable entry (FeeClaimOpen)`,
+  })
+
+/**
+ * 2i-g D-R: balances in tokens the group does not list stay in a leaving member's vault and become
+ * the owner's (only the mint and the listed tokens are swept and claimed): reported, so the
+ * collector withdraws them first (withdrawPoolGroupMemberFeeTokens). A listing the RPC refuses
+ * reports nothing.
+ */
+async function unlistedVaultFindings(
+  chain: SolanaChain,
+  program: PublicKey,
+  mints: readonly PublicKey[],
+  swept: readonly { feeMints: PublicKey[] }[],
+): Promise<MultiTokenPoolLaneFinding[]> {
+  const out: MultiTokenPoolLaneFinding[] = []
+  for (const [i, mint] of mints.entries()) {
+    let balances
+    try {
+      balances = await listPoolGroupMemberFeeBalances(chain, program, mint)
+    } catch {
+      continue
+    }
+    const swepts = new Set(swept[i]!.feeMints.map((k) => k.toBase58()))
+    for (const b of balances.filter((x) => !swepts.has(x.feeTokenAddress)))
+      out.push({
+        check: 'FEE_VAULT_UNLISTED',
+        severity: 'warning',
+        tokenAddress: mint.toBase58(),
+        remoteChainSelector: 0n,
+        reason: `the fee vault of ${mint.toBase58()} holds ${b.amount} of ${b.feeTokenAddress}, a token the group does not list: the leave neither sweeps nor claims it, so it becomes the token owner's (D-R); the group's FEE_COLLECTOR withdraws it first with withdrawPoolGroupMemberFeeTokens, and listing every billing token (setPoolGroupFeeTokens 'billing') avoids it`,
+      })
+  }
+  return out
 }
 
 /**
  * Each leaving member's sweep, predicted (`Sweep::one` over accounts read once): its five in-mint
- * accounts as the program takes them, and per fee mint (the mint, then each listed token other
- * than it) the prediction.
+ * accounts as the program takes them (2i-g: the vault PDA writable, as a leave with a residue
+ * writes its claim there), per fee mint (the mint, then each listed token other than it) the
+ * prediction, and (2i-g rule D) what each swept vault keeps after the sweep beyond a standing
+ * claim's held part: the entries the leave's claim records.
  */
 async function predictLeaveSweeps(
+  operation: string,
   chain: SolanaChain,
   program: PublicKey,
   pools: readonly PoolState[],
   listed: readonly ListedFeeToken[],
   recipientWallet: PublicKey,
   byGroupAdmin: boolean,
-): Promise<{ inMint: AccountMeta[]; feeMints: PublicKey[]; predictions: SweepPrediction[] }[]> {
+): Promise<
+  {
+    inMint: AccountMeta[]
+    feeMints: PublicKey[]
+    predictions: SweepPrediction[]
+    claim: PoolGroupFeeClaim | null
+    pdaInfo: AccountInfo<Buffer> | null | undefined
+    residue: { feeTokenMint: string; owed: bigint }[]
+  }[]
+> {
   const hasRecipient = !recipientWallet.equals(PublicKey.default)
   const plans = pools.map((pool) => {
     const { mint, tokenProgram } = pool.state
@@ -2493,14 +2784,23 @@ async function predictLeaveSweeps(
     }))
     return { mint, feeVaultPda, all }
   })
-  const keys = plans.flatMap((p) => p.all.flatMap((x) => [x.feeMint, x.vault, x.recipient]))
+  const keys = plans.flatMap((p) => [
+    p.feeVaultPda,
+    ...p.all.flatMap((x) => [x.feeMint, x.vault, x.recipient]),
+  ])
   const infos = await getMultipleAccountsInfoPaged(chain.connection, keys)
   let at = 0
   return plans.map((p) => {
+    const pdaInfo = infos[at++]
+    // 2i-g: a claim already in the PDA (rollback era only) keeps its held part in the vaults
+    const claim = feeClaimOf(operation, pdaInfo, p.feeVaultPda, program, p.mint)
+    const swept: Parameters<typeof leaveResidue>[1][number][] = []
     const predictions = p.all.map((x, j) => {
       const [mintInfo, vaultInfo, recipientInfo] = [infos[at], infos[at + 1], infos[at + 2]]
       at += 3
-      return predictSweep({
+      const balance = tokenAccountAmount(vaultInfo)
+      const held = claim ? heldAmount(owedOf(claim, x.feeMint.toBase58()), balance) : undefined
+      const prediction = predictSweep({
         feeMint: x.feeMint,
         feeMintInfo: mintInfo,
         tokenProgram: x.owner,
@@ -2512,19 +2812,35 @@ async function predictLeaveSweeps(
         recipientWallet,
         inMint: j === 0,
         byGroupAdmin,
+        ...(held !== undefined && { held }),
       })
+      const program = mintInfo?.owner
+      swept.push({
+        feeMint: x.feeMint.toBase58(),
+        exists:
+          isTokenProgram(program) &&
+          !!vaultInfo?.owner.equals(program!) &&
+          vaultInfo.data.length > 108,
+        balance,
+        moved: prediction.kind === 'moved' ? prediction.amount : 0n,
+      })
+      return prediction
     })
     const own = p.all[0]!
     return {
       inMint: [
         meta(p.mint, false),
         meta(own.owner, false),
-        meta(p.feeVaultPda, false),
+        // 2i-g R6 (`FeeVaultNotWritable`): always writable, so a residue can be recorded
+        meta(p.feeVaultPda, true),
         meta(own.vault, true),
         meta(own.recipient, true),
       ],
       feeMints: p.all.map((x) => x.feeMint),
       predictions,
+      claim,
+      pdaInfo,
+      residue: leaveResidue(claim, swept),
     }
   })
 }

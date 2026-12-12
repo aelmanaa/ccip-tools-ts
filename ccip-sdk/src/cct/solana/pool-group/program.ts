@@ -102,6 +102,11 @@ const ABSENT = 101
 const OLD_LAYOUT = 102
 /** `AccountNotInitialized`: the instruction ran into the missing account, so it exists. */
 const PRESENT = 3012
+/**
+ * `FeeClaimRecordMissing`: the 2i-g `group_exit(SweepFeeClaim)` probe ran into a system-owned
+ * `exit_notice` (`load_exit_claim`, `fee_claim.rs`), so the variant exists (`parity2iG`).
+ */
+const FEE_CLAIM_RECORD_MISSING = 6221
 
 // `UpgradeableLoaderState::ProgramData`: u32 variant (3), then the u64 slot of the last deploy
 const PROGRAM_DATA_VARIANT = 3
@@ -240,6 +245,22 @@ async function probeInstruction(
           program: poolProgram,
         })
         .instruction()
+    case 'parity2iG':
+      // `group_exit(SweepFeeClaim)` (2i-g, as the program's Go harness probes): `load_exit_claim`
+      // refuses the fresh (system-owned) `exit_notice` first, `FeeClaimRecordMissing` (6221); a 2i
+      // program before 2i-g cannot deserialize the variant (102), a 2h one has no `group_exit` (101)
+      return program.methods
+        .groupExit({ sweepFeeClaim: {} })
+        .accountsStrict({
+          group,
+          state: Keypair.generate().publicKey,
+          exitNotice: Keypair.generate().publicKey,
+          authority: SIMULATION_PAYER,
+          systemProgram: SystemProgram.programId,
+          eventAuthority,
+          program: poolProgram,
+        })
+        .instruction()
     case 'parity2i':
       // `set_group_providers` (2i P-H, on `GroupWrite`): the group is its first account, so a 2i
       // program answers AccountNotInitialized; a 2h program has no such instruction
@@ -285,13 +306,17 @@ async function probe(
     code = customInstructionErrorCode(err)
     detail = getInstructionError(err)?.error ?? (err instanceof Error ? err.message : err)
   }
-  if (code === PRESENT) return true
+  if (feature === 'parity2iG') {
+    // a variant probe: its own present code, and an older `group_exit` (102) or none (101) absent
+    if (code === FEE_CLAIM_RECORD_MISSING) return true
+    if (code === ABSENT || code === OLD_LAYOUT) return false
+  } else if (code === PRESENT) return true
   if (code === ABSENT || (feature === 'drivenLanesV2Layout' && code === OLD_LAYOUT)) return false
   throw new CCTOperationUnsupportedError('getPoolGroupFeatures', 'unknown', {
     context: {
       poolProgram: poolProgram.toBase58(),
       feature,
-      reason: `the probe of ${feature} answered ${JSON.stringify(detail ?? 'success')}, neither present (3012) nor absent (101)`,
+      reason: `the probe of ${feature} answered ${JSON.stringify(detail ?? 'success')}, neither present (${feature === 'parity2iG' ? FEE_CLAIM_RECORD_MISSING : PRESENT}) nor absent (101${feature === 'parity2iG' || feature === 'drivenLanesV2Layout' ? ' or 102' : ''})`,
     },
   })
 }
@@ -397,6 +422,7 @@ const STAGE_FEATURE: Readonly<Record<PoolGroupProgramStage, PoolGroupFeature>> =
   '2i-b2': 'parity2iB2',
   '2i-b3a': 'parity2iB3a',
   '2i-d': 'parity2iD',
+  '2i-g': 'parity2iG',
 }
 
 /** Whether `stage` is `min` or later ({@link POOL_GROUP_PROGRAM_STAGES} order). @internal */
@@ -437,6 +463,8 @@ const STAGE_REMEDY: Readonly<Record<PoolGroupProgramStage, string>> = {
   '2i-b3a': 'upgrade it to the 2i release with b3a (the mint-level CCV copy) first',
   '2i-d':
     'upgrade it to the 2i release with 2i-d (update_member_remote_tokens, in-place members) first',
+  '2i-g':
+    'upgrade it to the 2i release with 2i-g (the fee claim of a former group: drain, release, escrow) first',
 }
 
 /**

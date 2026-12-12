@@ -1936,6 +1936,19 @@ export type JoinPoolGroupResult = {
     /** The amount, in its base units. */
     amount: bigint
   }[]
+  /**
+   * 2i-g: the claims of former groups the join closes, per joining mint that has one: `folded` (a
+   * re-join of the claim's group: the kept entries' fees stay for its FEE_COLLECTOR) or
+   * `abandoned` (another group's claim with nothing drainable left); each owed entry with its fate
+   * (`kept`, `dropped`: a frozen entry closed unpaid, `empty`). Absent when no joining mint has a
+   * claim.
+   */
+  feeClaims?: {
+    tokenAddress: string
+    poolGroupAddress: string
+    outcome: 'folded' | 'abandoned'
+    entries: { feeTokenMint: string; owed: bigint; fate: 'kept' | 'dropped' | 'empty' | 'blocks' }[]
+  }[]
 }
 
 /**
@@ -2060,6 +2073,19 @@ export type ClosePoolGroupMembersResult = {
    * another group of this pool program.
    */
   left: string[]
+  /**
+   * 2i-g rule D: per member whose sweep leaves a balance in a swept vault (a gate, a group with no
+   * recipient, a memo-gated recipient), the `FeeClaim` the leave records in its `[FEE_VAULT, mint]`
+   * PDA: what stays owed to this group (a drain later pays its recipient), the account length, the
+   * rent the signer pays and the compute it adds. Absent when no member leaves a residue.
+   */
+  feeClaims?: {
+    tokenAddress: string
+    entries: { feeTokenMint: string; owed: bigint }[]
+    accountLength: number
+    rentLamports: number
+    computeUnits: number
+  }[]
 }
 
 /**
@@ -2480,6 +2506,8 @@ export type PoolGroupMemberFeeBalance = {
   tokenProgram: string
   /** The balance, in base units. */
   amount: bigint
+  /** The account is frozen (no withdrawal moves it until thawed); absent otherwise. */
+  frozen?: true
 }
 
 /** One inline record of a linked lane, as `setPoolGroupMemberLaneInline` writes it. */
@@ -3184,6 +3212,111 @@ export type ExecuteClosePoolGroupExitNoticeResult = PoolGroupExecuteResult
 /** Signed params of `closePoolGroupExitNotice`. */
 export type ExecuteClosePoolGroupExitNoticeParams =
   SolanaExecuteParams<ClosePoolGroupExitNoticeParams>
+/** A former group's claim on a token's fee vault, by the claim's group (2i-g). */
+export type SweepPoolGroupFeeClaimParams = PoolGroupWriteParams & {
+  /** The token that left the group (its `[FEE_VAULT, mint]` PDA holds the claim). Anyone signs. */
+  tokenAddress: string
+}
+/** `releasePoolGroupFeeClaim`: the claim's group FEE_COLLECTOR_ROLE holder signs as `authority`. */
+export type ReleasePoolGroupFeeClaimParams = PoolGroupWriteParams & {
+  /** The token that left the group. */
+  tokenAddress: string
+}
+/** `withdrawPoolGroupFeeEscrow`: the group's FEE_COLLECTOR_ROLE holder signs as `authority`. */
+export type WithdrawPoolGroupFeeEscrowParams = PoolGroupWriteParams & {
+  /** The fee token to withdraw from the group fee escrow. */
+  feeTokenAddress: string
+  /** The receiving wallet: its associated token account is created first if missing (payer pays). */
+  recipient: string
+  /** The amount in base units; defaults to the escrow's whole balance of the token. */
+  amount?: bigint
+}
+
+/** One entry of a drain, predicted (or, once landed, from its events). */
+export type PoolGroupFeeClaimDrainEntry = {
+  feeTokenMint: string
+  /** Owed before the drain. */
+  owed: bigint
+  /** The vault's balance before the drain. */
+  balance: bigint
+  /**
+   * `moved` (the held part goes to `destination`), `unswept` (stays owed: `reason`), `cleared`
+   * (nothing left to move: an empty vault or a closed fee mint), `nothing` (owed 0).
+   */
+  outcome: 'moved' | 'unswept' | 'cleared' | 'nothing'
+  /** Moved, for `moved`. */
+  amount?: bigint
+  /** The destination token account (the group recipient's, or the escrow's). */
+  destination?: string
+  /** The destination is the group fee escrow (the recipient's account is frozen or memo-gated). */
+  toEscrow?: boolean
+  /** For `unswept`: `VaultFrozen`, `MintPaused`, `MintTransferHook` (the source), `RecipientFrozen`, `RecipientRequiresMemo` (the destination) or `NoRecipient`. */
+  reason?: string
+  /** What stays owed after the drain. */
+  owedLeft: bigint
+}
+/** Result fields of `sweepPoolGroupFeeClaim`. */
+export type SweepPoolGroupFeeClaimResult = {
+  /** The claim's account (the `[FEE_VAULT, mint]` PDA). */
+  claim: string
+  /** Each entry, in claim order. */
+  entries: PoolGroupFeeClaimDrainEntry[]
+  /** Nothing stays owed: the claim closes (`FeeClaimReleased` Drained), its rent to its payer. */
+  settled: boolean
+}
+/** Result fields of `releasePoolGroupFeeClaim`. */
+export type ReleasePoolGroupFeeClaimResult = {
+  claim: string
+  /** What the group gives up to the token owner. */
+  entries: { feeTokenMint: string; owed: bigint }[]
+}
+/** Result fields of `withdrawPoolGroupFeeEscrow`. */
+export type WithdrawPoolGroupFeeEscrowResult = {
+  /** The group fee escrow PDA. */
+  escrow: string
+  /** Its balance of the token before the withdrawal. */
+  balance: bigint
+  /** The amount withdrawn. */
+  amount: bigint
+  /** The receiving token account. */
+  recipient: string
+}
+/** Unsigned params of `sweepPoolGroupFeeClaim`. */
+export type GenerateSweepPoolGroupFeeClaimParams =
+  SolanaGenerateParams<SweepPoolGroupFeeClaimParams>
+/** Unsigned result of `sweepPoolGroupFeeClaim`. */
+export type GenerateSweepPoolGroupFeeClaimResult = PoolGroupUnsignedResult &
+  SweepPoolGroupFeeClaimResult
+/** Signed params of `sweepPoolGroupFeeClaim`. */
+export type ExecuteSweepPoolGroupFeeClaimParams = SolanaExecuteParams<SweepPoolGroupFeeClaimParams>
+/** Signed result of `sweepPoolGroupFeeClaim`. */
+export type ExecuteSweepPoolGroupFeeClaimResult = PoolGroupExecuteResult &
+  SweepPoolGroupFeeClaimResult
+/** Unsigned params of `releasePoolGroupFeeClaim`. */
+export type GenerateReleasePoolGroupFeeClaimParams =
+  SolanaGenerateParams<ReleasePoolGroupFeeClaimParams>
+/** Unsigned result of `releasePoolGroupFeeClaim`. */
+export type GenerateReleasePoolGroupFeeClaimResult = PoolGroupUnsignedResult &
+  ReleasePoolGroupFeeClaimResult
+/** Signed params of `releasePoolGroupFeeClaim`. */
+export type ExecuteReleasePoolGroupFeeClaimParams =
+  SolanaExecuteParams<ReleasePoolGroupFeeClaimParams>
+/** Signed result of `releasePoolGroupFeeClaim`. */
+export type ExecuteReleasePoolGroupFeeClaimResult = PoolGroupExecuteResult &
+  ReleasePoolGroupFeeClaimResult
+/** Unsigned params of `withdrawPoolGroupFeeEscrow`. */
+export type GenerateWithdrawPoolGroupFeeEscrowParams =
+  SolanaGenerateParams<WithdrawPoolGroupFeeEscrowParams>
+/** Unsigned result of `withdrawPoolGroupFeeEscrow`. */
+export type GenerateWithdrawPoolGroupFeeEscrowResult = PoolGroupUnsignedResult &
+  WithdrawPoolGroupFeeEscrowResult
+/** Signed params of `withdrawPoolGroupFeeEscrow`. */
+export type ExecuteWithdrawPoolGroupFeeEscrowParams =
+  SolanaExecuteParams<WithdrawPoolGroupFeeEscrowParams>
+/** Signed result of `withdrawPoolGroupFeeEscrow`. */
+export type ExecuteWithdrawPoolGroupFeeEscrowResult = PoolGroupExecuteResult &
+  WithdrawPoolGroupFeeEscrowResult
+
 /** Unsigned params of `releasePoolGroupLeftSlot`. */
 export type GenerateReleasePoolGroupLeftSlotParams =
   SolanaGenerateParams<ReleasePoolGroupLeftSlotParams>

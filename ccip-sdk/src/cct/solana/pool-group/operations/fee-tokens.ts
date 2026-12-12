@@ -54,6 +54,7 @@ import {
   poolGroupPdas,
 } from '../accounts.ts'
 import type { PoolGroupEvent } from '../events.ts'
+import { heldAmount, mintFreezeAuthority } from '../fee-claim.ts'
 import type { PoolGroupPackItem } from '../packer.ts'
 import { type PoolGroupProgramStage, createPoolGroupProgram, stageAtLeast } from '../program.ts'
 import { decodeRoleTable, isParityGroup, requireGate } from '../roles.ts'
@@ -198,6 +199,57 @@ const tokenAccountExists = (info: AccountInfo<Buffer> | null | undefined, progra
 const tokenAccountFrozen = (info: AccountInfo<Buffer>) =>
   info.data[TOKEN_ACCOUNT_STATE_AT] === TOKEN_ACCOUNT_FROZEN
 
+/**
+ * Whether a token account requires memos on incoming transfers (Token-2022 `MemoTransfer`
+ * enabled; `token_account_requires_memo`).
+ */
+const tokenAccountRequiresMemo = (info: AccountInfo<Buffer>): boolean => {
+  const memo = token2022Extension(info.data, TOKEN_2022_ACCOUNT, TOKEN_2022_EXTENSIONS.MemoTransfer)
+  return !!memo && memo.length > 0 && memo[0] !== 0
+}
+
+/**
+ * `recipient_state` (2i-g, `fee_claim.rs`): a destination token account of `program` is missing,
+ * usable, or gated (frozen or memo-required): where a drain sends an owed fee. Pure.
+ * @internal
+ */
+export function tokenAccountState(
+  info: AccountInfo<Buffer> | null | undefined,
+  program: PublicKey,
+): 'missing' | 'usable' | 'gated' {
+  if (!tokenAccountExists(info, program)) return 'missing'
+  return tokenAccountFrozen(info!) || tokenAccountRequiresMemo(info!) ? 'gated' : 'usable'
+}
+
+/**
+ * `destination_gate` (2i-g): why an existing destination cannot take a drain transfer, if it
+ * cannot (frozen first, then memo-required). Pure.
+ * @internal
+ */
+export function destinationGate(info: AccountInfo<Buffer>): PoolGroupFeeUnsweptReason | null {
+  if (tokenAccountFrozen(info)) return 'RecipientFrozen'
+  return tokenAccountRequiresMemo(info) ? 'RecipientRequiresMemo' : null
+}
+
+/** Whether a mint makes new token accounts frozen (Token-2022 `DefaultAccountState = Frozen`). @internal */
+export function mintDefaultFrozen(info: AccountInfo<Buffer> | null | undefined): boolean {
+  if (!info?.owner.equals(TOKEN_2022_PROGRAM_ID)) return false
+  const state = token2022Extension(
+    info.data,
+    TOKEN_2022_MINT,
+    TOKEN_2022_EXTENSIONS.DefaultAccountState,
+  )
+  return !!state && state[0] === TOKEN_ACCOUNT_FROZEN
+}
+
+/**
+ * `mint_gate` as a drain's source gate (2i-g R13 c): a TransferHook with a program set, or a paused
+ * Pausable mint. Pure.
+ * @internal
+ */
+export const feeMintGate = (info: AccountInfo<Buffer>): PoolGroupFeeUnsweptReason | null =>
+  mintGate(info)
+
 /** `mint_gate` (`membership.rs:558-573`): a TransferHook with a program set, or a paused Pausable. */
 function mintGate(info: AccountInfo<Buffer>): PoolGroupFeeUnsweptReason | null {
   if (!info.owner.equals(TOKEN_2022_PROGRAM_ID)) return null
@@ -237,6 +289,11 @@ export type SweepInput = {
   inMint: boolean
   /** The signer may manage members (`CONFIG`, `TOKEN_MANAGER`): every gate is a skip. */
   byGroupAdmin: boolean
+  /**
+   * 2i-g R5: what a claim already in the vault PDA (rollback era only) holds of this fee token at
+   * the vault's balance: it stays in the vault (the sweep moves `balance - held`).
+   */
+  held?: bigint
 }
 
 /** What {@link predictSweep} predicts for one fee token. @internal */
@@ -278,7 +335,8 @@ export function predictSweep(s: SweepInput): SweepPrediction {
       reason: `the vault passed for ${s.feeMint.toBase58()} is not the fee vault's token account`,
     }
   if (!tokenAccountExists(s.vaultInfo, program)) return { kind: 'nothing' }
-  const amount = tokenAccountAmount(s.vaultInfo)
+  const balance = tokenAccountAmount(s.vaultInfo)
+  const amount = balance - heldAmount(s.held ?? 0n, balance)
   if (
     amount === 0n ||
     s.recipientWallet.equals(PublicKey.default) ||
@@ -314,21 +372,10 @@ function sweepGate(s: SweepInput, program: PublicKey): PoolGroupFeeUnsweptReason
   const gate = mintGate(s.feeMintInfo!)
   if (gate) return gate
   const r = s.recipientInfo
-  if (r === null || r === undefined) {
+  if (r === null || r === undefined)
     // created in the same transaction: initialized frozen when the mint says so
-    const state = token2022Extension(
-      s.feeMintInfo!.data,
-      TOKEN_2022_MINT,
-      TOKEN_2022_EXTENSIONS.DefaultAccountState,
-    )
-    return state && state[0] === TOKEN_ACCOUNT_FROZEN ? 'RecipientFrozen' : null
-  }
-  if (tokenAccountExists(r, program)) {
-    if (tokenAccountFrozen(r)) return 'RecipientFrozen'
-    const memo = token2022Extension(r.data, TOKEN_2022_ACCOUNT, TOKEN_2022_EXTENSIONS.MemoTransfer)
-    if (memo && memo.length > 0 && memo[0] !== 0) return 'RecipientRequiresMemo'
-  }
-  return null
+    return mintDefaultFrozen(s.feeMintInfo) ? 'RecipientFrozen' : null
+  return tokenAccountExists(r, program) ? destinationGate(r) : null
 }
 
 /** `owner_must_fail`: every gate of the member's own mint except the memo-gated recipient. @internal */

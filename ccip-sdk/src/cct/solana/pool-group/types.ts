@@ -17,6 +17,7 @@ import type {
 } from '../../multi-token-pool.ts'
 import type { RateLimitConfig } from '../../rate-limit.ts'
 import type { PoolGroupEvent } from './events.ts'
+import type { PoolGroupFeeClaim } from './fee-claim.ts'
 import type { PoolGroupSync } from './fence.ts'
 import type { PoolGroupWriteFollowUp } from './follow-ups.ts'
 import type { PoolGroupFollowUp } from './write-types.ts'
@@ -39,6 +40,10 @@ import type { PoolGroupFollowUp } from './write-types.ts'
  * mint-level CCV copy; probed with `sync_member_ccvs`) selects the member CCV sync. `parity2iD`
  * (2i-d: incremental member remote tokens and in-place member access; probed with
  * `update_member_remote_tokens`) selects the update chunks of a member list too large for one write.
+ * `parity2iG` (2i-g: the fee claim of a former group, NM1; probed with `group_exit(SweepFeeClaim)`
+ * against a system-owned account, which a 2i-g program answers `FeeClaimRecordMissing` 6221 and an
+ * older one `InstructionDidNotDeserialize` 102, or 101 before 2i) selects the 2i-g join layout (5
+ * accounts per member) and the fee-claim exits.
  */
 export const POOL_GROUP_FEATURES = [
   'groups',
@@ -52,6 +57,7 @@ export const POOL_GROUP_FEATURES = [
   'parity2iB2',
   'parity2iB3a',
   'parity2iD',
+  'parity2iG',
 ] as const
 /** One pool-group feature. */
 export type PoolGroupFeature = (typeof POOL_GROUP_FEATURES)[number]
@@ -60,8 +66,9 @@ export type PoolGroupFeature = (typeof POOL_GROUP_FEATURES)[number]
  * The stages of a pool-groups program, oldest first: `2g`, `2h` (`parity2h`), `2i` (`parity2i`: P-L,
  * P-H, P-T, P-G), `2i-b1` (`parity2iB1`: b1 on 2i), `2i-b2` (`parity2iB2`: b2 on b1, fenced groups)
  * `2i-b3a` (`parity2iB3a`: b3a on b2, the mint-level CCV copy) and `2i-d` (`parity2iD`: 2i-d on b3a
- * and 2i-c, `update_member_remote_tokens`). The SDK picks its encodings by the stage the program
- * answers; a later 2i group adds its stage at the end.
+ * and 2i-c, `update_member_remote_tokens`) and `2i-g` (`parity2iG`: the fee claim of a former group
+ * on 2i-f; 2i-e and 2i-f add no probe of their own). The SDK picks its encodings by the stage the
+ * program answers; a later 2i group adds its stage at the end.
  */
 export const POOL_GROUP_PROGRAM_STAGES = [
   '2g',
@@ -71,6 +78,7 @@ export const POOL_GROUP_PROGRAM_STAGES = [
   '2i-b2',
   '2i-b3a',
   '2i-d',
+  '2i-g',
 ] as const
 /** One pool-groups program stage. */
 export type PoolGroupProgramStage = (typeof POOL_GROUP_PROGRAM_STAGES)[number]
@@ -1459,4 +1467,49 @@ export type GetPoolGroupLaneRecordLevelsResult = (PoolGroupLaneKey &
 export type GetPoolGroupChainsResult = {
   /** The group's chain selectors, in its order. */
   chains: bigint[]
+}
+
+// ─── 2i-g: the fee claim of a former group ───────────────────────────────────────────────────
+
+/** One owed entry of a claim against its vault, and the free part an owner may take. */
+export type PoolGroupFeeClaimBalance = {
+  feeTokenMint: string
+  /** The fee mint's token program (the system program for a closed mint). */
+  tokenProgram: string
+  /** The vault's token account (`[FEE_VAULT, mint]` PDA's ATA). */
+  vault: string
+  owed: bigint
+  balance: bigint
+  /** `min(owed, balance)`: what the claim reserves now. */
+  held: bigint
+  /** `balance - held`: what the owner (or, during a membership, the collector) may take. */
+  free: bigint
+  frozen: boolean
+}
+
+/** A group's fee escrow balance in one fee token (2i-g R13/R14a). */
+export type PoolGroupFeeEscrowBalance = {
+  feeTokenMint: string
+  /** The escrow PDA's token account. */
+  account: string
+  balance: bigint
+  frozen: boolean
+}
+
+/** What `getPoolGroupFeeClaim` reads. */
+export type GetPoolGroupFeeClaimResult = {
+  /** The `[FEE_VAULT, mint]` PDA. */
+  feeVault: string
+  /** The claim, or `null` (no fees owed to a former group). */
+  claim: PoolGroupFeeClaim | null
+  /** Per owed entry: its vault balance, the held and the free part. */
+  balances: PoolGroupFeeClaimBalance[]
+  /** The claim group's fee escrow PDA, and its balances in the claimed tokens. */
+  escrow: { address: string; balances: PoolGroupFeeEscrowBalance[] } | null
+}
+
+/** Parameters of `getPoolGroupFeeClaim`. */
+export type GetPoolGroupFeeClaimParams = PoolGroupProgramRef & {
+  /** The mint whose fee vault PDA may hold a claim. */
+  tokenAddress: string
 }

@@ -455,7 +455,10 @@ const PROBE_TAGS = [
   'group_fence', // `parity2iB2` (2i b2), S11 phase 3
   'sync_member_ccvs', // `parity2iB3a` (2i b3a), S11 phase 3
   'update_member_remote_tokens', // `parity2iD` (2i-d)
+  'group_exit', // `parity2iG` (2i-g): `SweepFeeClaim` (variant 3) only
 ].map((n) => sighash('global', n))
+/** `GroupExitAction::SweepFeeClaim`'s Borsh tag: the `parity2iG` probe's variant. */
+const SWEEP_FEE_CLAIM_TAG = 3
 /** The probe index of each stage's feature (`2h` from `parity2h` on). */
 const STAGE_PROBE = {
   '2g': 4,
@@ -465,6 +468,7 @@ const STAGE_PROBE = {
   '2i-b2': 8,
   '2i-b3a': 9,
   '2i-d': 10,
+  '2i-g': 11,
 } as const
 /** What the feature probes answer: a stage, or `'all'` (a 2h program). */
 export type ProbeFeatures = keyof typeof STAGE_PROBE
@@ -482,6 +486,17 @@ function probeAnswer(accounts: Accounts, tx: VersionedTransaction, features: Pro
   const at = PROBE_TAGS.findIndex((t) => t.equals(tag))
   const first = tx.message.staticAccountKeys[ix.accountKeyIndexes[0] ?? -1]
   if (at < 0 || !first || accounts.has(first.toBase58())) return undefined
+  // 2i-g: only `group_exit(SweepFeeClaim)` probes; a 2i-g program answers FeeClaimRecordMissing
+  // (6221), an older 2i one cannot deserialize the variant (102), a 2h one has no instruction
+  if (at === STAGE_PROBE['2i-g']) {
+    if (ix.data[8] !== SWEEP_FEE_CLAIM_TAG) return undefined
+    const code =
+      at > STAGE_PROBE[features] ? (STAGE_PROBE[features] >= STAGE_PROBE['2i'] ? 102 : 101) : 6221
+    return {
+      context: { slot: 100 },
+      value: { err: { InstructionError: [ixs.length - 1, { Custom: code }] }, logs: [] },
+    }
+  }
   // a program answers InstructionFallbackNotFound to every probe of a later stage than its own: a
   // 2g program (61671e4) to parity2h, a 2h one (the default, `'all'`) to parity2i, 6b40498 to
   // parity2iB1, 15f978b to parity2iB2, b2 without b3a to parity2iB3a, 7915cf6 to parity2iD; f00a2e9
@@ -518,7 +533,7 @@ export function chainWith(
     /**
      * What the feature probes of `PROGRAM` answer: a 2h program (default, every feature up to
      * `parity2h`), a 2i program of a stage (`'2i'` 6b40498, `'2i-b1'` 15f978b, `'2i-b2'` b2,
-     * `'2i-b3a'` 7915cf6, `'2i-d'` f00a2e9: every feature up to that stage's), a 2g program (no `parity2h`), or `'none'`: no
+     * `'2i-b3a'` 7915cf6, `'2i-d'` f00a2e9, `'2i-g'` f227fc7: every feature up to that stage's), a 2g program (no `parity2h`), or `'none'`: no
      * program data and no probe answers (the test mocks them itself). A test that puts
      * `PROGRAM`'s program data in `accounts` probes on its own too.
      */

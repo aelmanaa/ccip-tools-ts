@@ -70,7 +70,8 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
       "the token is bound in another group, or its slot is held by a group it left that has not cut over: leave that group, or cut that group over and pass its Group as the token's proof",
     FeeTokenVaultMissing:
       "pass, per listed fee token and in list order, the fee mint and the member's fee vault (and on a removal the fee mint's token program and the recipient's token account)",
-    TooManyGroupFeeTokens: 'a group lists at most 4 fee tokens',
+    TooManyGroupFeeTokens:
+      'a group lists at most 12 fee tokens on a version-3 registry (2i), 4 on version 2 (2h)',
     InvalidFeeToken:
       'a fee token must be an initialized SPL Token mint, or a Token-2022 mint without MintCloseAuthority, DefaultAccountState, NonTransferable, PermanentDelegate, TransferHook or Pausable',
     MemberPausedByGroup:
@@ -208,6 +209,17 @@ export const POOL_GROUP_PROGRAM_ERROR_RECOVERY: Partial<Record<PoolGroupProgramE
     // 2i-d (incremental member remote tokens)
     MemberRemoteChainNotListed:
       "an update_member_remote_tokens removes a chain the member does not list (EVM InlineRecordNotFound): the list changed since the write was planned; re-plan it from the member's current list (setPoolGroupMemberRemoteTokens does)",
+    // 2i-g (the fee claim of a former group, NM1)
+    FeeClaimPending:
+      "part of this vault's balance is owed to a group the token left (its FeeClaim): withdraw at most the free part (getPoolGroupFeeClaim shows owed, held and free); the held part goes to the group by a drain (sweepPoolGroupFeeClaim, anyone), or becomes the owner's once that group's FEE_COLLECTOR releases the claim (releasePoolGroupFeeClaim)",
+    FeeClaimOpen:
+      "the token's fee vault holds a claim of a group it left with an entry still drainable (or, on a re-join, an entry of a token the group no longer lists): drain it (sweepPoolGroupFeeClaim, anyone) or have that group's FEE_COLLECTOR release it (releasePoolGroupFeeClaim), then join; a frozen vault of the token's own mint blocks until its owner thaws it. An SDK older than stage 2i-g passes no claimed vault accounts and is refused here: upgrade the SDK",
+    FeeClaimInvalid:
+      "the token's fee vault PDA holds data that is not its FeeClaim: a program invariant the SDK never causes; report it with the transaction",
+    FeeClaimRecordMissing:
+      "no fee claim of this group at the account: the claim was drained or released already, or the group passed is not the claim's (getPoolGroupFeeClaim names it)",
+    FeeVaultNotWritable:
+      "pass the fee vault PDA writable on a leave that records fees owed to the group (each member's third in-mint account of close_group_members); an SDK older than stage 2i-g passes it read only: upgrade the SDK",
   }
 
 /** Anchor's `AccountDidNotDeserialize`. */
@@ -231,6 +243,14 @@ const INSTRUCTION_ERROR_RECOVERY: Readonly<
   Record<string, Partial<Record<PoolGroupProgramErrorName, string>>>
 > = {
   // review 35-recheck R-M1: the only InvalidInputs of sync_member_ccvs after its account checks
+  // 62-B RB-7: the 2i-g join takes 5 accounts per member; an older SDK's 4-account list is short
+  // (or, with one proof per member, fails the fee-vault PDA pre-pass)
+  JoinGroup: {
+    FeeTokenVaultMissing:
+      "on a 2i-g pool program each member takes 5 accounts (State, GroupMember, TokenAdminRegistry, the fee vault token account, then the [FEE_VAULT, mint] PDA, writable), then 2 per listed fee token: an SDK older than stage 2i-g builds the old 4-account layout; upgrade the SDK. Otherwise pass, per listed fee token and in list order, the fee mint and the member's fee vault",
+    InvalidInputs:
+      "on a 2i-g pool program each member's fifth account is its [FEE_VAULT, mint] PDA (writable), checked before any write: an SDK older than stage 2i-g builds the old 4-account layout (per-member layout changed); upgrade the SDK. Otherwise a trailing account (a left group's proof, a claim's rent payer, a claimed vault, escrow or recipient account) or the rent receiver is wrong",
+  },
   SyncMemberCcvs: {
     InvalidInputs:
       "a member's section shrinks (a set refreshed, a pending set activated, an entry evicted or collapsed, a lane taken off) while its pool owner's wallet was passed read only. Either the instruction was built outside the SDK with the wallet read only (pass it writable), or the SDK did not foresee this shrink, which is an SDK bug: report it with the transaction. (The program's other InvalidInputs checks of this instruction cannot fail on an SDK-built call.)",

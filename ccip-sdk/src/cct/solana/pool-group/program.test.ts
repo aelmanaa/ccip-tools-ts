@@ -26,6 +26,7 @@ const PROBES = {
   parity2iB2: sighash('global', 'group_fence'),
   parity2iB3a: sighash('global', 'sync_member_ccvs'),
   parity2iD: sighash('global', 'update_member_remote_tokens'),
+  parity2iG: sighash('global', 'group_exit'),
 }
 type Feature = keyof typeof PROBES
 
@@ -95,6 +96,35 @@ describe('getPoolGroupProgramFeatures', () => {
     assert.deepEqual(await getPoolGroupProgramFeatures(none.chain, program), [])
   })
 
+  it('2i-g: group_exit(SweepFeeClaim) answers FeeClaimRecordMissing (6221) on 2i-g, 102 on an older 2i program, 101 on 2h; 3012 fails closed', async () => {
+    const all = {
+      groups: 3012,
+      hooks: 3012,
+      drivenLanes: 3012,
+      drivenLanesV2Layout: 3012,
+      roles: 3012,
+      parity2h: 3012,
+      parity2i: 3012,
+      parity2iB1: 3012,
+      parity2iB2: 3012,
+      parity2iB3a: 3012,
+      parity2iD: 3012,
+    }
+    const g = chainAnswering({ ...all, parity2iG: 6221 })
+    assert.ok((await getPoolGroupProgramFeatures(g.chain, program)).includes('parity2iG'))
+    for (const older of [101, 102]) {
+      const o = chainAnswering({ ...all, parity2iG: older })
+      const f = await getPoolGroupProgramFeatures(o.chain, program)
+      assert.ok(!f.includes('parity2iG') && f.includes('parity2iD'))
+    }
+    const odd = chainAnswering({ ...all, parity2iG: 3012 })
+    await assert.rejects(getPoolGroupProgramFeatures(odd.chain, program), (err) => {
+      assert.ok(err instanceof CCTOperationUnsupportedError)
+      assert.match(String(err.context.reason), /neither present \(6221\) nor absent \(101 or 102\)/)
+      return true
+    })
+  })
+
   it('fails closed on any other answer', async () => {
     for (const answer of [
       102,
@@ -127,7 +157,7 @@ describe('getPoolGroupProgramFeatures', () => {
     ])
   })
 
-  it('every probe builds with the vendored IDL (m11); parity2h probes bind_group_member (S9 Q1), parity2i set_group_providers (S11), parity2iB1 assign_member_policies (S11 phase 2), parity2iB2 group_fence and parity2iB3a sync_member_ccvs (S11 phase 3), parity2iD update_member_remote_tokens (2i-d)', async () => {
+  it('every probe builds with the vendored IDL (m11); parity2h probes bind_group_member (S9 Q1), parity2i set_group_providers (S11), parity2iB1 assign_member_policies (S11 phase 2), parity2iB2 group_fence and parity2iB3a sync_member_ccvs (S11 phase 3), parity2iD update_member_remote_tokens (2i-d), parity2iG group_exit(SweepFeeClaim) (2i-g)', async () => {
     const { chain, calls } = chainAnswering({})
     await getPoolGroupProgramFeatures(chain, Keypair.generate().publicKey)
     assert.deepEqual(calls.sort(), (Object.keys(PROBES) as Feature[]).sort())
@@ -148,11 +178,11 @@ describe('getPoolGroupProgramFeatures', () => {
     await getPoolGroupProgramFeatures(chain, program)
     await getPoolGroupProgramFeatures(chain, program)
     // one probe per feature (groups, hooks, drivenLanes, drivenLanesV2Layout, roles, parity2h,
-    // parity2i, parity2iB1, parity2iB2, parity2iB3a, parity2iD)
-    assert.equal(calls.length, 11)
+    // parity2i, parity2iB1, parity2iB2, parity2iB3a, parity2iD, parity2iG)
+    assert.equal(calls.length, 12)
     slot.value = 8n // an upgrade in place
     await getPoolGroupProgramFeatures(chain, program)
-    assert.equal(calls.length, 22)
+    assert.equal(calls.length, 24)
   })
 
   it('rethrows transport errors instead of reading them as an answer', async () => {

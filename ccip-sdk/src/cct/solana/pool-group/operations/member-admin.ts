@@ -16,8 +16,6 @@ import { Buffer } from 'buffer'
 
 import { BN } from '@coral-xyz/anchor'
 import {
-  TOKEN_2022_PROGRAM_ID,
-  TOKEN_PROGRAM_ID,
   createAssociatedTokenAccountIdempotentInstruction,
   getAssociatedTokenAddressSync,
 } from '@solana/spl-token'
@@ -80,7 +78,6 @@ import {
 } from '../write-operation.ts'
 import type {
   PoolGroupGuardOptions,
-  PoolGroupMemberFeeBalance,
   PoolGroupTrustedPoolsSource,
   SetPoolGroupMemberLaneInlineParams,
   WithdrawPoolGroupMemberFeeTokensParams,
@@ -162,45 +159,7 @@ export function memberWithdrawAccounts(
   return [meta(member, false)]
 }
 
-/**
- * Every fee-token balance of a mint's fee vault (`[FEE_VAULT, mint]` PDA): its token accounts
- * under both token programs, with a positive balance. The removal planner sweeps them with
- * `withdrawPoolGroupMemberFeeTokens` before a leave: the program sweeps only the in-token vault
- * (`close_group_members`, D11), and cannot enumerate the others.
- *
- * @param chain - The Solana chain.
- * @param program - The pool program.
- * @param mint - The member's mint.
- * @returns The non-zero balances (the in-token one included), sorted by `feeTokenAddress`.
- */
-export async function listPoolGroupMemberFeeBalances(
-  chain: SolanaChain,
-  program: PublicKey,
-  mint: PublicKey,
-): Promise<PoolGroupMemberFeeBalance[]> {
-  const vault = deriveTokenPoolFeeVaultPda(program, mint)
-  const lists = await Promise.all(
-    [TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID].map((programId) =>
-      chain.connection.getTokenAccountsByOwner(vault, { programId }),
-    ),
-  )
-  const out: PoolGroupMemberFeeBalance[] = []
-  lists.forEach((list, i) => {
-    for (const { pubkey, account } of list.value) {
-      const amount = tokenAccountAmount(account)
-      if (amount === 0n || account.data.length < 32) continue
-      out.push({
-        feeTokenAddress: new PublicKey(account.data.subarray(0, 32)).toBase58(),
-        tokenAccount: pubkey.toBase58(),
-        tokenProgram: (i === 0 ? TOKEN_PROGRAM_ID : TOKEN_2022_PROGRAM_ID).toBase58(),
-        amount,
-      })
-    }
-  })
-  return out.sort((a, b) =>
-    a.feeTokenAddress < b.feeTokenAddress ? -1 : a.feeTokenAddress > b.feeTokenAddress ? 1 : 0,
-  )
-}
+export { listPoolGroupMemberFeeBalances } from './fee-claims.ts'
 
 // ─── withdraw_member_fee_tokens ──────────────────────────────────────────────────────────────
 
