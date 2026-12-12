@@ -1,14 +1,16 @@
 /**
  * Anchor 0.29 IDL of `base_token_pool 2.1.0` with pool groups (prototype fork, stage 2i groups P-L,
- * P-H, P-T, P-G, b1, b2, b3a, 2i-c, 2i-d and 2i-e merged): the shared types, events and errors of
- * the pool-groups burn-mint program. Has no instructions.
+ * P-H, P-T, P-G, b1, b2, b3a, 2i-c, 2i-d, 2i-e, 2i-f and 2i-g merged): the shared types, events and
+ * errors of the pool-groups burn-mint program. Has no instructions.
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@19508f7 (branch
- * solana-groups-2i-e: 9aa10b7 + the mint CCV copy's ninth set, fix round 1),
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@f227fc7 (branch
+ * solana-groups-2i-g: the 2i-f gate cd86f75 + the fee claim of a former group, NM1, fix round 3),
  * contracts/target/idl/base_token_pool.json. Error codes and events are a superset of
- * `pool-groups-7b2843b` (2h) and `pool-groups-9aa10b7` (2i through 2i-d): 2i-e appends the field
- * `entries_dropped` to the event `MintCcvsSynced` and the errors `MintCcvSetCapExceeded` (6216) and
- * `MintCcvOwnerWalletReadOnly` (6217); every earlier code keeps its name.
+ * `pool-groups-19508f7` (2i-e): 2i-g appends the events `FeeClaimRecorded`, `FeeClaimSwept` and
+ * `FeeClaimReleased` (with the types `FeeClaimEntry` and `FeeClaimReleaseKind`) and the errors
+ * `FeeClaimPending` (6218), `FeeClaimOpen` (6219), `FeeClaimInvalid` (6220),
+ * `FeeClaimRecordMissing` (6221) and `FeeVaultNotWritable` (6222); `MemberFeesUnswept` and
+ * `TooManyGroupFeeTokens` change their docs only; every earlier code keeps its name.
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * event discriminator checked against the IDL's; regenerate rather than edit. Newtypes are inlined
@@ -290,6 +292,28 @@ export type BaseTokenPoolGroups = {
         fields: [
           { name: 'destGasOverhead'; type: 'u32' },
           { name: 'destBytesOverhead'; type: 'u32' },
+        ]
+      }
+    },
+    {
+      name: 'FeeClaimEntry'
+      docs: ["One fee token's owed amount in a `FeeClaim` (design 60 §6.1)."]
+      type: {
+        kind: 'struct'
+        fields: [{ name: 'feeMint'; type: 'publicKey' }, { name: 'owed'; type: 'u64' }]
+      }
+    },
+    {
+      name: 'FeeClaimReleaseKind'
+      docs: ['Why a `FeeClaim` ended.']
+      type: {
+        kind: 'enum'
+        variants: [
+          { name: 'Drained' },
+          { name: 'Collector' },
+          { name: 'Folded' },
+          { name: 'Replaced' },
+          { name: 'Abandoned' },
         ]
       }
     },
@@ -824,6 +848,36 @@ export type BaseTokenPoolGroups = {
         { name: 'mint'; type: 'publicKey'; index: false },
         { name: 'remoteChainSelector'; type: 'u64'; index: false },
         { name: 'amount'; type: 'u64'; index: false },
+      ]
+    },
+    {
+      name: 'FeeClaimRecorded'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'mint'; type: 'publicKey'; index: false },
+        { name: 'leftAt'; type: 'i64'; index: false },
+        { name: 'entries'; type: { vec: { defined: 'FeeClaimEntry' } }; index: false },
+      ]
+    },
+    {
+      name: 'FeeClaimReleased'
+      fields: [
+        { name: 'kind'; type: { defined: 'FeeClaimReleaseKind' }; index: false },
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'mint'; type: 'publicKey'; index: false },
+        { name: 'entries'; type: { vec: { defined: 'FeeClaimEntry' } }; index: false },
+      ]
+    },
+    {
+      name: 'FeeClaimSwept'
+      fields: [
+        { name: 'group'; type: 'publicKey'; index: false },
+        { name: 'mint'; type: 'publicKey'; index: false },
+        { name: 'feeTokenMint'; type: 'publicKey'; index: false },
+        { name: 'amount'; type: 'u64'; index: false },
+        { name: 'recipient'; type: 'publicKey'; index: false },
+        { name: 'toEscrow'; type: 'bool'; index: false },
+        { name: 'owedLeft'; type: 'u64'; index: false },
       ]
     },
     {
@@ -2629,7 +2683,11 @@ export type BaseTokenPoolGroups = {
       name: 'FeeTokenVaultMissing'
       msg: 'Every fee token the group lists must be passed, in list order'
     },
-    { code: 6145; name: 'TooManyGroupFeeTokens'; msg: 'A group lists at most 4 fee tokens' },
+    {
+      code: 6145
+      name: 'TooManyGroupFeeTokens'
+      msg: 'A group lists at most 12 fee tokens (4 on a version-2 registry)'
+    },
     {
       code: 6146
       name: 'InvalidFeeToken'
@@ -2966,6 +3024,27 @@ export type BaseTokenPoolGroups = {
       name: 'MintCcvOwnerWalletReadOnly'
       msg: "The pool owner's wallet must be writable when a sync drops a mint CCV entry"
     },
+    {
+      code: 6218
+      name: 'FeeClaimPending'
+      msg: 'These fees are owed to a former group (FeeClaim): only the free part can be withdrawn'
+    },
+    {
+      code: 6219
+      name: 'FeeClaimOpen'
+      msg: "The mint's fee vault holds a claim of another group: drain or release it first"
+    },
+    {
+      code: 6220
+      name: 'FeeClaimInvalid'
+      msg: "The fee vault PDA holds data that is not this mint's FeeClaim"
+    },
+    { code: 6221; name: 'FeeClaimRecordMissing'; msg: 'No fee claim of this group at the account' },
+    {
+      code: 6222
+      name: 'FeeVaultNotWritable'
+      msg: 'The fee vault PDA must be writable: this leave records fees owed to the group'
+    },
   ]
 }
 
@@ -3245,6 +3324,31 @@ export const IDL: BaseTokenPoolGroups = {
         fields: [
           { name: 'destGasOverhead', type: 'u32' },
           { name: 'destBytesOverhead', type: 'u32' },
+        ],
+      },
+    },
+    {
+      name: 'FeeClaimEntry',
+      docs: ["One fee token's owed amount in a `FeeClaim` (design 60 §6.1)."],
+      type: {
+        kind: 'struct',
+        fields: [
+          { name: 'feeMint', type: 'publicKey' },
+          { name: 'owed', type: 'u64' },
+        ],
+      },
+    },
+    {
+      name: 'FeeClaimReleaseKind',
+      docs: ['Why a `FeeClaim` ended.'],
+      type: {
+        kind: 'enum',
+        variants: [
+          { name: 'Drained' },
+          { name: 'Collector' },
+          { name: 'Folded' },
+          { name: 'Replaced' },
+          { name: 'Abandoned' },
         ],
       },
     },
@@ -3787,6 +3891,36 @@ export const IDL: BaseTokenPoolGroups = {
         { name: 'mint', type: 'publicKey', index: false },
         { name: 'remoteChainSelector', type: 'u64', index: false },
         { name: 'amount', type: 'u64', index: false },
+      ],
+    },
+    {
+      name: 'FeeClaimRecorded',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'mint', type: 'publicKey', index: false },
+        { name: 'leftAt', type: 'i64', index: false },
+        { name: 'entries', type: { vec: { defined: 'FeeClaimEntry' } }, index: false },
+      ],
+    },
+    {
+      name: 'FeeClaimReleased',
+      fields: [
+        { name: 'kind', type: { defined: 'FeeClaimReleaseKind' }, index: false },
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'mint', type: 'publicKey', index: false },
+        { name: 'entries', type: { vec: { defined: 'FeeClaimEntry' } }, index: false },
+      ],
+    },
+    {
+      name: 'FeeClaimSwept',
+      fields: [
+        { name: 'group', type: 'publicKey', index: false },
+        { name: 'mint', type: 'publicKey', index: false },
+        { name: 'feeTokenMint', type: 'publicKey', index: false },
+        { name: 'amount', type: 'u64', index: false },
+        { name: 'recipient', type: 'publicKey', index: false },
+        { name: 'toEscrow', type: 'bool', index: false },
+        { name: 'owedLeft', type: 'u64', index: false },
       ],
     },
     {
@@ -5592,7 +5726,11 @@ export const IDL: BaseTokenPoolGroups = {
       name: 'FeeTokenVaultMissing',
       msg: 'Every fee token the group lists must be passed, in list order',
     },
-    { code: 6145, name: 'TooManyGroupFeeTokens', msg: 'A group lists at most 4 fee tokens' },
+    {
+      code: 6145,
+      name: 'TooManyGroupFeeTokens',
+      msg: 'A group lists at most 12 fee tokens (4 on a version-2 registry)',
+    },
     {
       code: 6146,
       name: 'InvalidFeeToken',
@@ -5928,6 +6066,27 @@ export const IDL: BaseTokenPoolGroups = {
       code: 6217,
       name: 'MintCcvOwnerWalletReadOnly',
       msg: "The pool owner's wallet must be writable when a sync drops a mint CCV entry",
+    },
+    {
+      code: 6218,
+      name: 'FeeClaimPending',
+      msg: 'These fees are owed to a former group (FeeClaim): only the free part can be withdrawn',
+    },
+    {
+      code: 6219,
+      name: 'FeeClaimOpen',
+      msg: "The mint's fee vault holds a claim of another group: drain or release it first",
+    },
+    {
+      code: 6220,
+      name: 'FeeClaimInvalid',
+      msg: "The fee vault PDA holds data that is not this mint's FeeClaim",
+    },
+    { code: 6221, name: 'FeeClaimRecordMissing', msg: 'No fee claim of this group at the account' },
+    {
+      code: 6222,
+      name: 'FeeVaultNotWritable',
+      msg: 'The fee vault PDA must be writable: this leave records fees owed to the group',
     },
   ],
 }

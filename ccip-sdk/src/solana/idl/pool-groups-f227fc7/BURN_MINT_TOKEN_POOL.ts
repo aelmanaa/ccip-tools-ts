@@ -1,22 +1,26 @@
 /**
  * Anchor 0.29 IDL of `burnmint_token_pool 2.1.0` with pool groups (prototype fork, stage 2i groups
- * P-L, P-H, P-T, P-G, b1, b2, b3a, 2i-c, 2i-d and 2i-e merged: layouts and role grants, hooks and
- * providers, the transfer path and rate-limit events, governance and exits, lane modes on named
- * policies and member assignment, fenced groups with paged group-wide writes, the mint-level CCV
- * copy, incremental member remote tokens with in-place member access).
+ * P-L, P-H, P-T, P-G, b1, b2, b3a, 2i-c, 2i-d, 2i-e, 2i-f and 2i-g merged: layouts and role grants,
+ * hooks and providers, the transfer path and rate-limit events, governance and exits, lane modes on
+ * named policies and member assignment, fenced groups with paged group-wide writes, the mint-level
+ * CCV copy, incremental member remote tokens with in-place member access, the fee claim of a former
+ * group).
  *
- * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@19508f7 (branch
- * solana-groups-2i-e: 9aa10b7 + the mint CCV copy's ninth set, fix round 1),
+ * From the pool-groups fork of smartcontractkit/chainlink-ccip-solana@f227fc7 (branch
+ * solana-groups-2i-g: the 2i-f gate cd86f75 + the fee claim of a former group, NM1, fix round 3),
  * contracts/target/idl/burnmint_token_pool.json. Codes and encodings are those of
- * `pool-groups-9aa10b7`: 2i-e changes one doc line (`MintCcvSection.sets` holds at most
- * `MAX_MINT_CCV_SLOTS`, 9), nothing else.
+ * `pool-groups-19508f7`, plus 2i-g's `GroupExitAction` variants `SweepFeeClaim`, `ReleaseFeeClaim`
+ * and `WithdrawFeeEscrow { amount }`, appended after `ReleaseLeftSlot` (tags 0-2 unchanged); the
+ * other changes are docs (`group_exit`, `set_group_fee_tokens`, `withdraw_fee_tokens`,
+ * `lock_or_burn_tokens_v2`).
  *
  * Converted from the `anchor build` IDL (Anchor spec 0.1.0) to the Anchor 0.29 format, with every
  * instruction and account discriminator checked against the IDL's; regenerate rather than edit.
  * Newtypes are inlined as their single field (identical Borsh layout). `GroupMember`,
- * `GroupRegistry` and `GroupSync` are not IDL accounts in the program and are decoded by hand. The
- * `event_cpi` instruction (the `emit_cpi!` self-CPI target, discriminator = Anchor's event tag) is
- * left out: clients never call it.
+ * `GroupRegistry` and `GroupSync` are not IDL accounts in the program and are decoded by hand, as is
+ * the 2i-g `FeeClaim` (raw bytes in the `[FEE_VAULT, mint]` PDA). The `event_cpi` instruction (the
+ * `emit_cpi!` self-CPI target, discriminator = Anchor's event tag) is left out: clients never call
+ * it.
  */
 export type BurnmintTokenPoolGroups = {
   version: '2.1.0'
@@ -624,21 +628,30 @@ export type BurnmintTokenPoolGroups = {
         "Increment 2i P-G a1/a2: the token owner's exits (`GroupExitAction`): file an exit notice",
         'against a pause of the group that covers its mint (accepted by unlink, opt-out close and',
         'leave from `OWNER_EXIT_DELAY` for `OWNER_EXIT_WINDOW`), close one (rent to its payer), or',
-        'release the `left` slot of a group it left after `LEFT_SLOT_RELEASE_DELAY`.',
+        'release the `left` slot of a group it left after `LEFT_SLOT_RELEASE_DELAY`. Increment 2i-g:',
+        "drain a former group's `FeeClaim` (anyone), release it or withdraw the group fee escrow",
+        "(the group's `FEE_COLLECTOR`).",
       ]
       accounts: [
         {
           name: 'group'
           isMut: false
           isSigner: false
-          docs: ['PDA-checked); close: unused (any account).']
+          docs: [
+            "PDA-checked); close: unused (any account); 2i-g fee-claim arms: the claim's group (a",
+            '`Group`, PDA-checked).',
+          ]
         },
         { name: 'state'; isMut: true; isSigner: false; docs: ['release.'] },
         {
           name: 'exitNotice'
           isMut: true
           isSigner: false
-          docs: ['notice (`load_notice`); release: unused (any writable account).']
+          docs: [
+            'notice (`load_notice`); release: unused (any writable account); 2i-g drain and release:',
+            "the `[FEE_VAULT, mint]` PDA holding the claim (checked against the claim's own mint);",
+            'escrow withdrawal: the group fee escrow PDA.',
+          ]
         },
         {
           name: 'authority'
@@ -1005,7 +1018,8 @@ export type BurnmintTokenPoolGroups = {
           docs: [
             'token-pool receipt fees into. In-token BPS fees accrue here until the owner withdraws them',
             'with `withdraw_fee_tokens`. The vault PDA is derived inline rather than passed in: it holds',
-            'no data and never signs here, and every account this instruction takes costs 32 bytes of a',
+            'no data (a `FeeClaim` only while a former group is owed fees, never read here) and never',
+            'signs here, and every account this instruction takes costs 32 bytes of a',
             '`ccip_send` transaction that is already close to the size limit.',
           ]
         },
@@ -1601,7 +1615,8 @@ export type BurnmintTokenPoolGroups = {
       name: 'setGroupFeeTokens'
       docs: [
         "Increment 2h group 3 (G6): the group's fee tokens, swept at every leave besides the mint",
-        '(`FEE_COLLECTOR`, at most 4 safe mints, passed as remaining accounts in list order).',
+        '(`FEE_COLLECTOR`, at most 12 safe mints on a version-3 registry, 4 on version 2, passed as',
+        'remaining accounts in list order).',
       ]
       accounts: [
         { name: 'group'; isMut: false; isSigner: false },
@@ -2336,7 +2351,15 @@ export type BurnmintTokenPoolGroups = {
             'The token this pool wraps. Unrelated to `fee_token_mint`, but part of the fee vault seeds.',
           ]
         },
-        { name: 'feeVault'; isMut: false; isSigner: false },
+        {
+          name: 'feeVault'
+          isMut: false
+          isSigner: false
+          docs: [
+            'It holds no data, except a `FeeClaim` while fees are owed to a group the mint left',
+            '(increment 2i-g): only the free part of a claimed token can then be withdrawn.',
+          ]
+        },
         { name: 'feeVaultTokenAccount'; isMut: true; isSigner: false },
         {
           name: 'recipient'
@@ -3981,6 +4004,9 @@ export type BurnmintTokenPoolGroups = {
           { name: 'FileNotice'; fields: [{ name: 'mint'; type: 'publicKey' }] },
           { name: 'CloseNotice' },
           { name: 'ReleaseLeftSlot' },
+          { name: 'SweepFeeClaim' },
+          { name: 'ReleaseFeeClaim' },
+          { name: 'WithdrawFeeEscrow'; fields: [{ name: 'amount'; type: { option: 'u64' } }] },
         ]
       }
     },
@@ -7277,21 +7303,30 @@ export const IDL: BurnmintTokenPoolGroups = {
         "Increment 2i P-G a1/a2: the token owner's exits (`GroupExitAction`): file an exit notice",
         'against a pause of the group that covers its mint (accepted by unlink, opt-out close and',
         'leave from `OWNER_EXIT_DELAY` for `OWNER_EXIT_WINDOW`), close one (rent to its payer), or',
-        'release the `left` slot of a group it left after `LEFT_SLOT_RELEASE_DELAY`.',
+        'release the `left` slot of a group it left after `LEFT_SLOT_RELEASE_DELAY`. Increment 2i-g:',
+        "drain a former group's `FeeClaim` (anyone), release it or withdraw the group fee escrow",
+        "(the group's `FEE_COLLECTOR`).",
       ],
       accounts: [
         {
           name: 'group',
           isMut: false,
           isSigner: false,
-          docs: ['PDA-checked); close: unused (any account).'],
+          docs: [
+            "PDA-checked); close: unused (any account); 2i-g fee-claim arms: the claim's group (a",
+            '`Group`, PDA-checked).',
+          ],
         },
         { name: 'state', isMut: true, isSigner: false, docs: ['release.'] },
         {
           name: 'exitNotice',
           isMut: true,
           isSigner: false,
-          docs: ['notice (`load_notice`); release: unused (any writable account).'],
+          docs: [
+            'notice (`load_notice`); release: unused (any writable account); 2i-g drain and release:',
+            "the `[FEE_VAULT, mint]` PDA holding the claim (checked against the claim's own mint);",
+            'escrow withdrawal: the group fee escrow PDA.',
+          ],
         },
         {
           name: 'authority',
@@ -7661,7 +7696,8 @@ export const IDL: BurnmintTokenPoolGroups = {
           docs: [
             'token-pool receipt fees into. In-token BPS fees accrue here until the owner withdraws them',
             'with `withdraw_fee_tokens`. The vault PDA is derived inline rather than passed in: it holds',
-            'no data and never signs here, and every account this instruction takes costs 32 bytes of a',
+            'no data (a `FeeClaim` only while a former group is owed fees, never read here) and never',
+            'signs here, and every account this instruction takes costs 32 bytes of a',
             '`ccip_send` transaction that is already close to the size limit.',
           ],
         },
@@ -8263,7 +8299,8 @@ export const IDL: BurnmintTokenPoolGroups = {
       name: 'setGroupFeeTokens',
       docs: [
         "Increment 2h group 3 (G6): the group's fee tokens, swept at every leave besides the mint",
-        '(`FEE_COLLECTOR`, at most 4 safe mints, passed as remaining accounts in list order).',
+        '(`FEE_COLLECTOR`, at most 12 safe mints on a version-3 registry, 4 on version 2, passed as',
+        'remaining accounts in list order).',
       ],
       accounts: [
         { name: 'group', isMut: false, isSigner: false },
@@ -9008,7 +9045,15 @@ export const IDL: BurnmintTokenPoolGroups = {
             'The token this pool wraps. Unrelated to `fee_token_mint`, but part of the fee vault seeds.',
           ],
         },
-        { name: 'feeVault', isMut: false, isSigner: false },
+        {
+          name: 'feeVault',
+          isMut: false,
+          isSigner: false,
+          docs: [
+            'It holds no data, except a `FeeClaim` while fees are owed to a group the mint left',
+            '(increment 2i-g): only the free part of a claimed token can then be withdrawn.',
+          ],
+        },
         { name: 'feeVaultTokenAccount', isMut: true, isSigner: false },
         {
           name: 'recipient',
@@ -10668,6 +10713,9 @@ export const IDL: BurnmintTokenPoolGroups = {
           { name: 'FileNotice', fields: [{ name: 'mint', type: 'publicKey' }] },
           { name: 'CloseNotice' },
           { name: 'ReleaseLeftSlot' },
+          { name: 'SweepFeeClaim' },
+          { name: 'ReleaseFeeClaim' },
+          { name: 'WithdrawFeeEscrow', fields: [{ name: 'amount', type: { option: 'u64' } }] },
         ],
       },
     },

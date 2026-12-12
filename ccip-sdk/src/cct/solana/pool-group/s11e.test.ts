@@ -10,8 +10,8 @@ import { describe, it } from 'node:test'
 
 import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 
-import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-19508f7/BASE_TOKEN_POOL.ts'
-import { IDL as BM_2I } from '../../../solana/idl/pool-groups-19508f7/BURN_MINT_TOKEN_POOL.ts'
+import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-f227fc7/BASE_TOKEN_POOL.ts'
+import { IDL as BM_2I } from '../../../solana/idl/pool-groups-f227fc7/BURN_MINT_TOKEN_POOL.ts'
 import '../../../all-chains.ts'
 import { CCTOperationUnsupportedError, CCTParamsInvalidError } from '../../errors.ts'
 import {

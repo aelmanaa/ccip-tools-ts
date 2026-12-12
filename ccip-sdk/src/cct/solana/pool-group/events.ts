@@ -13,7 +13,7 @@ import { Buffer } from 'buffer'
 import { type IdlEvents, BorshEventCoder, eventDiscriminator } from '@coral-xyz/anchor'
 import { type PublicKey, PublicKey as Key } from '@solana/web3.js'
 
-import type { BaseTokenPoolGroups } from '../../../solana/idl/pool-groups-19508f7/BASE_TOKEN_POOL.ts'
+import type { BaseTokenPoolGroups } from '../../../solana/idl/pool-groups-f227fc7/BASE_TOKEN_POOL.ts'
 import type { SolanaChain, SolanaTransaction } from '../../../solana/index.ts'
 import { withRetry } from '../../../utils.ts'
 import type { MultiTokenPoolLaneFinding } from '../../multi-token-pool.ts'

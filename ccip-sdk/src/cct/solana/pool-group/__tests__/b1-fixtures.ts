@@ -7,7 +7,7 @@
 import { type VersionedTransaction, Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY } from '@solana/web3.js'
 import bs58 from 'bs58'
 
-import { IDL as BASE_2I } from '../../../../solana/idl/pool-groups-19508f7/BASE_TOKEN_POOL.ts'
+import { IDL as BASE_2I } from '../../../../solana/idl/pool-groups-f227fc7/BASE_TOKEN_POOL.ts'
 import {
   LANE_DRIVEN_MARKER,
   POLICY_CHAIN_RECORD_FIXED_LEN,

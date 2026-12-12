@@ -17,7 +17,7 @@ import { describe, it } from 'node:test'
 import { type PublicKey, Keypair } from '@solana/web3.js'
 
 import '../../../index.ts'
-import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-19508f7/BASE_TOKEN_POOL.ts'
+import { IDL as BASE_2I } from '../../../solana/idl/pool-groups-f227fc7/BASE_TOKEN_POOL.ts'
 import { parseSolanaLogs } from '../../../solana/utils.ts'
 import { deriveTokenPoolConfigPda } from '../programs/token-pool.ts'
 import {
