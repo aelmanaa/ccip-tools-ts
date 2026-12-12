@@ -9424,13 +9424,13 @@ export type {
   PoolGroupWriteFollowUp,
   PoolGroupWriteOperationName,
 } from './pool-group/follow-ups.ts'
-export {
-  type PoolGroupFeeClaim,
-  type PoolGroupFeeClaimEntry,
-  type PoolGroupFeeClaimEvent,
-  type PoolGroupFeeClaimReleaseKind,
-  type PoolGroupFeeUnsweptSide,
-  readPoolGroupFeeClaimEvents,
+// the event reader stays internal (the runtime surface is pinned); the shapes are public
+export type {
+  PoolGroupFeeClaim,
+  PoolGroupFeeClaimEntry,
+  PoolGroupFeeClaimEvent,
+  PoolGroupFeeClaimReleaseKind,
+  PoolGroupFeeUnsweptSide,
 } from './pool-group/fee-claim.ts'
 export { poolGroupFollowUpParams } from './pool-group/follow-ups.ts'
 export { withPoolGroupDurableNonce } from './pool-group/packer.ts'
