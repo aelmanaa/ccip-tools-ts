@@ -628,7 +628,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
         claimTrailing: claimPlans.get(e.mint.toBase58())?.trailing ?? [],
       }
     })
-    // review 65 m3: the program takes at most (2 + 26) trailing accounts per member
+    // review 65 m3, program fix round 5: at most 3 + 3 x 26 trailing accounts per member
     requireJoinTrailingCap(this.name, lanes, proofs)
     // per mint, before its join: its fee vault's creation, then `withdrawFirst`'s withdrawals
     const created = await missingFeeVaults(chain, ref.program, parsed.payer, pools)
@@ -707,7 +707,7 @@ export class JoinPoolGroup extends PoolGroupWriteOperation<
       },
       tokenAddressesOf: (chunk) => chunk.map((l) => l.mint.toBase58()),
       describe: (l) =>
-        `the member ${l.mint.toBase58()}${listed.length ? ` (with 2 accounts per each of the ${listed.length} listed fee token(s); pass budget.lookupTableAddresses with a table holding the group, its registry, the fee mints and the member's fee vaults)` : ''}`,
+        `the member ${l.mint.toBase58()}${listed.length ? ` (with 2 accounts per each of the ${listed.length} listed fee token(s); pass budget.lookupTableAddresses with a table holding the group, its registry, the fee mints and the member's fee vaults)` : ''}${l.claimTrailing.length ? ` (with ${l.claimTrailing.length} accounts proving its former group's claim; past 4 escrow-frozen entries pass budget.lookupTableAddresses with a table holding them, which fits up to 16 under the 64 account locks; beyond that have the former group's FEE_COLLECTOR release the claim, releasePoolGroupFeeClaim)` : ''}`,
       // a fee vault created or emptied in the same transaction, first: simulated with it (the item
       // carries its prelude; review 57 n-3, as B-9 for the lanes). A chunk whose prelude was moved
       // to an earlier transaction is not simulated here (`fittedItems`)
@@ -1255,11 +1255,17 @@ export function preJoinWithdrawGate(
   return gate ? `the fee mint is gated: ${gate}` : null
 }
 
-/** `join_group`'s trailing allowance per member: `(2 + MAX_FEE_CLAIM_ENTRIES_MERGED)`. @internal */
-export const MAX_JOIN_TRAILING_PER_MEMBER = 2 + MAX_FEE_CLAIM_ENTRIES_MERGED
+/**
+ * `join_group`'s trailing allowance per member (program fix round 5, `JOIN_TRAILING_PER_MEMBER`,
+ * `members.rs:66-83`): 3 (the left group's proof, the claim's rent payer, its former group) plus 3
+ * per entry (the vault token account; for an escrow-frozen drop also the former group's escrow and
+ * its recipient's token accounts), so every claim the program can hold fits the cap (81). The
+ * transaction's 64 account locks bind first: the packer counts the real accounts. @internal
+ */
+export const MAX_JOIN_TRAILING_PER_MEMBER = 3 + 3 * MAX_FEE_CLAIM_ENTRIES_MERGED
 
 /**
- * The join's trailing cap (`members.rs:361-371`, review 65 m3): at most
+ * The join's trailing cap (`members.rs:384`, review 65 m3, program fix round 5): at most
  * {@link MAX_JOIN_TRAILING_PER_MEMBER} trailing accounts per member. A member's own (its left
  * group's proof and its claim's accounts) are checked alone: within that, any chunk of members fits
  * its cap, deduplicated or not. Over it, the program would fail with a generic code whose recovery
@@ -1285,7 +1291,7 @@ export function requireJoinTrailingCap(
       throw new CCTParamsInvalidError(
         operation,
         'poolGroupMembers',
-        `${l.mint.toBase58()} needs ${own} trailing accounts to show its former group's claim (its dropped entries' vaults, escrow and recipient accounts), over the ${MAX_JOIN_TRAILING_PER_MEMBER} join_group takes per member: have the former group's FEE_COLLECTOR release the claim (releasePoolGroupFeeClaim), or drain what can move first (sweepPoolGroupFeeClaim), then join`,
+        `${l.mint.toBase58()} needs ${own} trailing accounts to show its former group's claim (its left group's proof, the claim's rent payer and former group, its dropped entries' vaults, escrow and recipient accounts), over the ${MAX_JOIN_TRAILING_PER_MEMBER} join_group takes per member: have the former group's FEE_COLLECTOR release the claim (releasePoolGroupFeeClaim), or drain what can move first (sweepPoolGroupFeeClaim), then join`,
         { context: { trailing: own, cap: MAX_JOIN_TRAILING_PER_MEMBER } },
       )
   }

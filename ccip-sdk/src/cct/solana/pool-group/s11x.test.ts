@@ -1184,21 +1184,49 @@ describe('S11 2i-g fix round 1 (review 65)', () => {
     assert.equal(preJoinWithdrawGate(PDA, b(vault), mint), null)
   })
 
-  it('m3: a member whose claim needs more than 28 trailing accounts is refused, naming the release', () => {
-    const many = Array.from({ length: 29 }, () => ({
-      pubkey: key(),
-      isSigner: false,
-      isWritable: false,
-    }))
-    assert.equal(MAX_JOIN_TRAILING_PER_MEMBER, 28)
+  it('m3 (program FR5): a member whose claim needs more than 3 + 3 x 26 = 81 trailing accounts is refused, naming the release', () => {
+    const metas = (n: number) =>
+      Array.from({ length: n }, () => ({ pubkey: key(), isSigner: false, isWritable: false }))
+    const many = metas(82)
+    assert.equal(MAX_JOIN_TRAILING_PER_MEMBER, 81)
+    assert.equal(MAX_JOIN_TRAILING_PER_MEMBER, 3 + 3 * 26)
     assert.throws(
       () => requireJoinTrailingCap('j', [{ mint: MINT, left: null, claimTrailing: many }], []),
       (e: unknown) =>
         e instanceof CCTParamsInvalidError &&
-        /needs 29 trailing accounts/.test(e.message) &&
+        /needs 82 trailing accounts/.test(e.message) &&
+        /over the 81 join_group takes per member/.test(e.message) &&
         /releasePoolGroupFeeClaim/.test(e.message),
     )
+    // 81: at the cap
     requireJoinTrailingCap('j', [{ mint: MINT, left: null, claimTrailing: many.slice(1) }], [])
+    // the left group's proof counts with the member's own: 1 + 81 is over
+    const left = key()
+    assert.throws(
+      () =>
+        requireJoinTrailingCap(
+          'j',
+          [{ mint: MINT, left: left.toBase58(), claimTrailing: many.slice(1) }],
+          [left],
+        ),
+      /needs 82 trailing accounts/,
+    )
+    // a proof another member names does not count against this one
+    requireJoinTrailingCap('j', [{ mint: MINT, left: null, claimTrailing: many.slice(1) }], [left])
+  })
+
+  it('m3 (program FR5, G24): a one-member join with 12 escrow-frozen entries (37 trailing) passes the cap that 28 refused', () => {
+    // the former group is the left group's proof and the claim's former group (one key); the rent
+    // payer is the signer; 3 accounts per escrow-frozen entry: vault, escrow, recipient
+    const former = key()
+    const perEntry = Array.from({ length: 12 }, () =>
+      [key(), key(), key()].map((pubkey) => ({ pubkey, isSigner: false, isWritable: false })),
+    ).flat()
+    const claimTrailing = [{ pubkey: former, isSigner: false, isWritable: false }, ...perEntry]
+    const lane = { mint: MINT, left: former.toBase58(), claimTrailing }
+    assert.equal(joinTrailing([former], [claimTrailing]).length, 37)
+    assert.ok(37 > 2 + 26, 'refused under the old cap (2 + 26)')
+    requireJoinTrailingCap('j', [lane], [former])
   })
 
   it('i2: the refusal of an escrow-dropped entry of a listed token names the release, a thaw or another group', () => {
